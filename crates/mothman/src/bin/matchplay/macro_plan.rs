@@ -248,6 +248,7 @@ pub struct Frame {
     pub(super) shelter: bool,
     pub(super) prefer_army: bool,
     pub(super) mobility: Option<Step>,
+    pub(super) extra_upgrade: Option<Step>,
     pub(super) blink: Option<(Step, Resources)>,
     pub(super) roach_tech: Option<roach_tech::Plan>,
     pub(super) opening: Option<super::pool::Opening>,
@@ -256,6 +257,13 @@ pub struct Frame {
     pub(super) gas: Option<GasProduction>,
     research: Option<(OpeningBuilding, ProductionBuilding)>,
     pub support: Option<super::support_tech::Plan>,
+    pub(super) medivac: Option<super::support_tech::Plan>,
+    pub(super) hydra: Option<super::support_tech::Plan>,
+    pub(super) ravager: Option<CombatProduction>,
+    pub(super) extra_lab: Option<CombatProduction>,
+    reaper_capped: bool,
+    builder_en_route: bool,
+    incomplete_sites: u32,
     hunt: bool,
     pub threatened: bool,
     pub worker_raid: bool,
@@ -514,8 +522,12 @@ impl Frame {
         let goal = if race == WorkerRace::Zerg {
             1
         } else if expand {
-            // Grow beyond the opening roughly once per half mineral line.
-            (workers.workers_including_orders().saturating_add(hidden) / 8).max(3)
+            // Grow beyond the opening roughly once per half mineral line plus mineral-bank overflow
+            // so 4-6 base Terran/Protoss economies never float 5k-15k minerals without exhausting
+            // main-base placement space.
+            (workers.workers_including_orders().saturating_add(hidden) / 8)
+                .saturating_add(world.minerals / 750)
+                .clamp(3, 10)
         } else {
             3
         };
@@ -528,6 +540,32 @@ impl Frame {
                     && u.progress >= 1.
             })
             .count() as u32;
+        let incomplete_sites = world
+            .allies
+            .values()
+            .filter(|u| {
+                u.kind == tech.kind()
+                    && u.health > 0.
+                    && u.progress < 1.
+                    && !world.dead_units.contains(&u.tag)
+            })
+            .count() as u32;
+        let tech_ability = data.units.get(&tech.kind()).map_or(0, |u| u.ability);
+        let tech_worker_orders = if tech_ability != 0 {
+            world
+                .allies
+                .values()
+                .filter(|u| {
+                    u.kind == race.worker_type()
+                        && u.health > 0.
+                        && !world.dead_units.contains(&u.tag)
+                        && u.orders.iter().any(|o| o.ability == tech_ability)
+                })
+                .count() as u32
+        } else {
+            0
+        };
+        let builder_en_route = tech_worker_orders > incomplete_sites;
         // Only overlap new capacity after the opening line is running.
         // Each dispatched builder must have a matching foundation.
         let building = if sites >= 3 && goal > sites + 1 {
@@ -536,7 +574,7 @@ impl Frame {
             ProductionBuilding::observe_goal(world, data, tech, goal)
         }
         .ok_or("missing production data")?;
-        let (gas, research, advanced) = if use_gas {
+        let (gas, research, advanced, reaper_capped) = if use_gas {
             let target = if expand {
                 gas_goal(income::observe(world, race))
             } else {
@@ -559,11 +597,45 @@ impl Frame {
                 )),
                 None => None,
             };
-            let advanced = CombatProduction::observe_advanced(world, data, race)
-                .ok_or("missing advanced army data")?;
-            (Some(gas), research, Some(advanced))
+            let (advanced, reaper_capped) = if race == WorkerRace::Terran {
+                let has_rax_lab = world.allies.values().any(|u| {
+                    u.kind == BARRACKS_TECH_LAB
+                        && u.health > 0.
+                        && u.progress >= 1.
+                        && !u.hallucination
+                        && !world.dead_units.contains(&u.tag)
+                        && attached_to_barracks(world, u.tag)
+                });
+                let has_factory = world.allies.values().any(|u| {
+                    u.kind == OpeningBuilding::Factory.kind()
+                        && u.health > 0.
+                        && !u.hallucination
+                        && !world.dead_units.contains(&u.tag)
+                });
+                let reaper_line = CombatProduction::observe_advanced(world, data, race)
+                    .ok_or("missing advanced army data")?;
+                let reapers_total =
+                    reaper_line.completed_units() + u32::from(reaper_line.observed_pending());
+                if has_rax_lab {
+                    // Once a Barracks Tech Lab completes, train Marauders (51) instead of Reapers (49).
+                    let marauder =
+                        CombatProduction::observe_marauder(world, data).unwrap_or(reaper_line);
+                    (marauder, false)
+                } else {
+                    // Cap opening Reapers to 2 (or once Factory begins) to prevent late-game Reaper gas burn.
+                    let capped = has_factory || reapers_total >= 2;
+                    (reaper_line, capped)
+                }
+            } else {
+                (
+                    CombatProduction::observe_advanced(world, data, race)
+                        .ok_or("missing advanced army data")?,
+                    false,
+                )
+            };
+            (Some(gas), research, Some(advanced), reaper_capped)
         } else {
-            (None, None, None)
+            (None, None, None, false)
         };
         // SC2 can temporarily remove workers inside an extractor from the raw list.
         let gas_jobs = gas.as_ref().map_or(0, GasProduction::worker_target);
@@ -596,6 +668,13 @@ impl Frame {
             prepared_supply: None,
             gas_receipt: None,
             support: None,
+            medivac: None,
+            hydra: None,
+            ravager: None,
+            extra_lab: None,
+            reaper_capped,
+            builder_en_route,
+            incomplete_sites,
             hunt: false,
             threatened: false,
             worker_raid: false,
@@ -613,6 +692,7 @@ impl Frame {
             opening: None,
             rush: None,
             mobility: None,
+            extra_upgrade: None,
             blink: None,
             roach_tech: None,
             natural,
@@ -644,6 +724,17 @@ impl Frame {
                 .ok_or("missing rush production data")?;
         self.rush = Some(goal);
         Ok(())
+    }
+
+    /// Permanently cap fallback Terran Reapers after 2 ordered (or 2m40s), so early Reaper
+    /// casualties never trigger repeated Reaper gas burn that delays Factory/Tanks.
+    pub(super) fn cap_reapers(&mut self, reapers_ordered: u32, tick: u32) {
+        if self.race == WorkerRace::Terran
+            && self.advanced.as_ref().is_some_and(|a| a.kind() == 49)
+            && (reapers_ordered >= 2 || tick >= 3600)
+        {
+            self.reaper_capped = true;
+        }
     }
 
     pub(super) fn request_fighter(&mut self, world: &World, data: &UnitData, last: Option<u32>) {
@@ -791,6 +882,7 @@ impl Frame {
                         .filter_map(roach_tech::Plan::research_slot),
                 )
                 .chain(self.mobility.iter().flat_map(Step::slots))
+                .chain(self.extra_upgrade.iter().flat_map(Step::slots))
                 .chain(self.blink.iter().flat_map(|(step, _)| step.slots()))
                 .chain(self.supply.open_slots())
                 .chain(self.building.open_slots())
@@ -801,6 +893,8 @@ impl Frame {
                 .chain(self.research.iter().flat_map(|(_, b)| b.open_slots()))
                 .chain(self.book_site.iter().flat_map(|(_, b)| b.open_slots()))
                 .chain(self.advanced.iter().flat_map(CombatProduction::open_slots))
+                .chain(self.ravager.iter().flat_map(CombatProduction::open_slots))
+                .chain(self.extra_lab.iter().flat_map(CombatProduction::open_slots))
                 .chain(
                     self.book_product
                         .iter()
@@ -810,6 +904,20 @@ impl Frame {
                 .chain(self.support.iter().flat_map(|s| s.building.open_slots()))
                 .chain(
                     self.support
+                        .iter()
+                        .flat_map(|s| s.products())
+                        .flat_map(CombatProduction::open_slots),
+                )
+                .chain(self.medivac.iter().flat_map(|s| s.building.open_slots()))
+                .chain(
+                    self.medivac
+                        .iter()
+                        .flat_map(|s| s.products())
+                        .flat_map(CombatProduction::open_slots),
+                )
+                .chain(self.hydra.iter().flat_map(|s| s.building.open_slots()))
+                .chain(
+                    self.hydra
                         .iter()
                         .flat_map(|s| s.products())
                         .flat_map(CombatProduction::open_slots),
@@ -832,7 +940,29 @@ impl Frame {
                         .flat_map(CombatProduction::occupied_producers),
                 )
                 .chain(
+                    self.medivac
+                        .iter()
+                        .flat_map(|s| s.products())
+                        .flat_map(CombatProduction::occupied_producers),
+                )
+                .chain(
+                    self.hydra
+                        .iter()
+                        .flat_map(|s| s.products())
+                        .flat_map(CombatProduction::occupied_producers),
+                )
+                .chain(
                     self.advanced
+                        .iter()
+                        .flat_map(CombatProduction::occupied_producers),
+                )
+                .chain(
+                    self.ravager
+                        .iter()
+                        .flat_map(CombatProduction::occupied_producers),
+                )
+                .chain(
+                    self.extra_lab
                         .iter()
                         .flat_map(CombatProduction::occupied_producers),
                 )
@@ -1488,9 +1618,14 @@ impl Frame {
     // at a safe home with enough left for supply, a base and one full round
     // of defenders. Placement and the ledger still check the actual order.
     fn can_grow_production(&self, bank: Resources) -> bool {
-        (!self.threatened && !self.building.observed_pending())
+        if self.builder_en_route {
+            return false;
+        }
+        let parallel_ok = bank.minerals >= 1000 && self.incomplete_sites < 2;
+        (!self.threatened && (!self.building.observed_pending() || parallel_ok))
             || (!self.shelter
                 && self.rush.is_none()
+                && (!self.building.observed_pending() || parallel_ok)
                 && self.natural.as_ref().is_some_and(|hall| {
                     funds_reinforcement(
                         bank.minerals,
@@ -2010,12 +2145,17 @@ impl Frame {
             && self.gas.as_ref().is_some_and(GasProduction::completed)
         {
             use super::support_tech::{Decision, save_for_support};
+            let support_started =
+                plan.building.goal_already_complete() || plan.building.observed_pending();
             let safe = counter_air
+                || (support_started && !self.threatened)
                 || save_for_support(
                     self.combat.completed_units() > 0,
-                    self.advanced
-                        .as_ref()
-                        .is_some_and(|a| a.completed_units() > 0),
+                    self.reaper_capped
+                        || self
+                            .advanced
+                            .as_ref()
+                            .is_some_and(|a| a.completed_units() > 0),
                     self.threatened,
                 );
             if safe
@@ -2303,11 +2443,126 @@ impl Frame {
                 return Ok(step.reserve(ledger));
             }
         }
+        // Secondary mid/late-game tech funded from surplus without starving core production:
+        // Terran Starport -> Medivacs (54), Combat Shield / Zerg Evo +1 upgrades, 2nd Rax TechLab,
+        // and Zerg Ravager (688) morphs.
+        if !counter_air
+            && !self.threatened
+            && build_natural == super::natural::Action::Wait
+            && let Some(plan) = &self.medivac
+        {
+            let mut med_bank = ledger.available();
+            if let Some(tank_plan) = &self.support {
+                med_bank.gas =
+                    med_bank
+                        .gas
+                        .saturating_sub(tank_gas_reserve(world, data, &tank_plan.unit));
+            }
+            use super::support_tech::Decision;
+            if let Decision::Train(product) =
+                plan.decide(game, world, data, med_bank, false, self.shelter)?
+            {
+                return Ok(product.reserve_idle(ledger).map(PurchasePlan::Army));
+            } else if !plan.building.goal_already_complete()
+                && !plan.building.observed_pending()
+                && plan.building.needs_site()
+                && plan.building.prerequisites_ready()
+                && plan.building.open_slots().next().is_some()
+                && med_bank.minerals >= plan.building.price().minerals
+                && med_bank.gas >= plan.building.price().gas
+                && let Some(site) =
+                    production_site(game, world, data, &plan.building, self.shelter)?
+            {
+                return Ok(plan
+                    .building
+                    .reserve(ledger, site)
+                    .map(|r| PurchasePlan::Building(OpeningBuilding::Starport, r)));
+            }
+        }
+        if !counter_air
+            && !self.threatened
+            && build_natural == super::natural::Action::Wait
+            && let Some(plan) = &self.hydra
+        {
+            let h_bank = ledger.available();
+            use super::support_tech::Decision;
+            if let Decision::Train(product) =
+                plan.decide(game, world, data, h_bank, false, self.shelter)?
+            {
+                return Ok(product.reserve_idle(ledger).map(PurchasePlan::Army));
+            } else if !plan.building.goal_already_complete()
+                && !plan.building.observed_pending()
+                && plan.building.needs_site()
+                && plan.building.prerequisites_ready()
+                && plan.building.open_slots().next().is_some()
+                && h_bank.minerals >= plan.building.price().minerals
+                && h_bank.gas >= plan.building.price().gas
+                && let Some(site) =
+                    production_site(game, world, data, &plan.building, self.shelter)?
+            {
+                return Ok(plan
+                    .building
+                    .reserve(ledger, site)
+                    .map(|r| PurchasePlan::Building(OpeningBuilding::HydraliskDen, r)));
+            }
+        }
+        if !counter_air
+            && !self.threatened
+            && build_natural == super::natural::Action::Wait
+            && let Some(step) = &self.extra_upgrade
+        {
+            let mut upg_bank = ledger.available();
+            if self.race == WorkerRace::Terran
+                && let Some(tank_plan) = &self.support
+            {
+                upg_bank.gas =
+                    upg_bank
+                        .gas
+                        .saturating_sub(tank_gas_reserve(world, data, &tank_plan.unit));
+            }
+            if step.funded(upg_bank) {
+                match step {
+                    Step::Study(goal, slot) => return Ok(goal.reserve(*slot, ledger)),
+                    Step::Build(kind, bld) => {
+                        if let Some(site) = production_site(game, world, data, bld, self.shelter)? {
+                            return Ok(bld
+                                .reserve(ledger, site)
+                                .map(|r| PurchasePlan::Building(*kind, r)));
+                        }
+                    }
+                    Step::Attach(_) => {}
+                }
+            }
+        }
+        if !counter_air
+            && !self.threatened
+            && build_natural == super::natural::Action::Wait
+            && let Some(lab) = &self.extra_lab
+            && self.allows_fallback_addon(lab)
+            && ledger.available().minerals >= lab.price().minerals + self.combat.price().minerals
+            && ledger.available().gas >= lab.price().gas + floor
+            && let Some(lab_ready) =
+                mothman::local::building::available_lab(game, world, lab.clone())?
+        {
+            return Ok(lab_ready.reserve_idle(ledger).map(PurchasePlan::Army));
+        }
+        if !counter_air
+            && !self.threatened
+            && build_natural == super::natural::Action::Wait
+            && let Some(rav) = &self.ravager
+            && rav.open_slots().next().is_some()
+            && ledger.available().minerals >= rav.price().minerals
+            && ledger.available().gas >= rav.price().gas + floor
+            && bank.supply_halves >= rav.price().supply_halves
+        {
+            return Ok(rav.reserve_idle(ledger).map(PurchasePlan::Army));
+        }
         ledger.protect(Resources {
             gas: floor,
             ..Resources::default()
         });
-        if let Some(army) = &self.advanced
+        if !self.reaper_capped
+            && let Some(army) = &self.advanced
             && prefer_advanced(
                 army.open_slots().next().is_some(),
                 ledger.available().gas,
@@ -2830,5 +3085,155 @@ mod tests {
         assert_eq!(mineral_target(&world), 2);
         world.neutral.get_mut(&2).unwrap().mineral_contents = 0;
         assert_eq!(mineral_target(&world), 0);
+    }
+
+    #[test]
+    fn v27_terran_reaper_cap_marauder_switch_and_mineral_overflow_cap() {
+        use mothman::world::UnitType;
+        let mut data = UnitData::default();
+        for (kind, ability, mineral_cost, vespene_cost, food_required, food_provided, structure) in [
+            (18, 318, 400, 0, 0., 15., true),
+            (19, 319, 100, 0, 0., 8., true),
+            (20, 320, 75, 0, 0., 0., true),
+            (21, 321, 150, 0, 0., 0., true),
+            (27, 328, 150, 100, 0., 0., true),
+            (37, 421, 50, 25, 0., 0., true),
+            (45, 524, 50, 0, 1., 0., false),
+            (48, 560, 50, 0, 1., 0., false),
+            (49, 561, 50, 50, 1., 0., false),
+            (51, 563, 100, 25, 2., 0., false),
+        ] {
+            data.units.insert(
+                kind,
+                UnitType {
+                    ability,
+                    mineral_cost,
+                    vespene_cost,
+                    food_required,
+                    food_provided,
+                    structure,
+                    ..Default::default()
+                },
+            );
+        }
+        let unit = |tag, kind, x| Unit {
+            tag,
+            kind,
+            x,
+            health: 100.,
+            progress: 1.,
+            ..Default::default()
+        };
+        let mut world = World {
+            minerals: 2500,
+            vespene: 300,
+            food_cap: 100,
+            food_used: 40,
+            ..Default::default()
+        };
+        world.allies.insert(1, unit(1, 18, 10.));
+        world.allies.insert(2, unit(2, 21, 12.));
+        world.allies.insert(3, unit(3, 21, 14.));
+        world.allies.insert(4, unit(4, 21, 16.));
+        for tag in 10..26 {
+            world.allies.insert(tag, unit(tag, 45, 10.));
+        }
+        let structures = mothman::owm::EnemyStructureHistory::default();
+
+        // With 1 Reaper and no Factory/TechLab, Reaper is uncapped.
+        world.allies.insert(30, unit(30, 49, 12.));
+        let f1 = Frame::observe(
+            &world,
+            &data,
+            WorkerRace::Terran,
+            true,
+            true,
+            0,
+            &structures,
+        )
+        .unwrap();
+        assert_eq!(f1.advanced.as_ref().unwrap().kind(), 49);
+        assert!(!f1.reaper_capped);
+        // Mineral overflow scaling: 16/8 + 2500/750 = 2 + 3 = 5 (> 3 sites, so building needs sites).
+        assert!(!f1.building.goal_already_complete());
+        assert!(f1.can_grow_production(Resources {
+            minerals: 1200,
+            ..Resources::default()
+        }));
+
+        // 2nd Reaper caps opening Reapers.
+        world.allies.insert(31, unit(31, 49, 12.));
+        let f2 = Frame::observe(
+            &world,
+            &data,
+            WorkerRace::Terran,
+            true,
+            true,
+            0,
+            &structures,
+        )
+        .unwrap();
+        assert_eq!(f2.advanced.as_ref().unwrap().kind(), 49);
+        assert!(f2.reaper_capped);
+
+        // Even if both opening Reapers die, cumulative cap_reapers(2, _) keeps Reapers capped.
+        world.allies.remove(&30);
+        world.allies.remove(&31);
+        let mut f_dead = Frame::observe(
+            &world,
+            &data,
+            WorkerRace::Terran,
+            true,
+            true,
+            0,
+            &structures,
+        )
+        .unwrap();
+        assert!(!f_dead.reaper_capped);
+        f_dead.cap_reapers(2, 2000);
+        assert!(f_dead.reaper_capped);
+
+        // Walking SCV en route to build a Barracks blocks duplicate parallel placement.
+        world
+            .allies
+            .get_mut(&10)
+            .unwrap()
+            .orders
+            .push(mothman::world::Order {
+                ability: 321,
+                ..Default::default()
+            });
+        let f_walk = Frame::observe(
+            &world,
+            &data,
+            WorkerRace::Terran,
+            true,
+            true,
+            0,
+            &structures,
+        )
+        .unwrap();
+        assert!(f_walk.builder_en_route);
+        assert!(!f_walk.can_grow_production(Resources {
+            minerals: 1500,
+            ..Resources::default()
+        }));
+        world.allies.get_mut(&10).unwrap().orders.clear();
+
+        // Attaching a completed BarracksTechLab switches advanced to Marauder (51), uncapped.
+        world.allies.insert(40, unit(40, 37, 13.));
+        world.allies.get_mut(&2).unwrap().add_on_tag = 40;
+        let f3 = Frame::observe(
+            &world,
+            &data,
+            WorkerRace::Terran,
+            true,
+            true,
+            0,
+            &structures,
+        )
+        .unwrap();
+        assert_eq!(f3.advanced.as_ref().unwrap().kind(), 51);
+        assert!(!f3.reaper_capped);
     }
 }

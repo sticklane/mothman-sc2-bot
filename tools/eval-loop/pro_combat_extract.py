@@ -247,7 +247,7 @@ def build_combat_features(
             fs = unit_spec(f.unit_id)
             if fs.is_worker:
                 ally_workers += 1
-            elif not fs.is_structure:
+            elif (not fs.is_structure) or fs.ground_range > 0.0 or fs.air_range > 0.0:
                 ally_combat += 1
             if d2 <= 9.0:
                 ally_packed += 1
@@ -274,7 +274,7 @@ def build_combat_features(
         es = unit_spec(e.unit_id)
         if es.is_worker:
             enemy_workers += 1
-        elif not es.is_structure:
+        elif (not es.is_structure) or es.ground_range > 0.0 or es.air_range > 0.0:
             enemy_combat += 1
         if d2 <= 16.0:
             enemy_close4 += 1

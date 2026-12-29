@@ -36,6 +36,7 @@ from pro_combat_schema import (
     ACTOR_LIVE_COLS,
     ALLY_FEAT_DIM,
     ALLY_LIVE_COLS,
+    ARMED_STATIC_DEFENSE_IDS,
     DEFAULT_SPELL_THRESHOLDS,
     ENEMY_FEAT_DIM,
     ENEMY_LIVE_COLS,
@@ -51,6 +52,8 @@ from pro_combat_schema import (
     RACES,
     SPATIAL_ACTION_INDICES,
     UNIT_EMB_DIM,
+    UNIT_IDS,
+    UNIT_VOCAB_SIZE,
     WORKER_UNIT_IDS,
     WORKER_V2_ACTIONS,
     WORKER_V2_FEAT_DIM,
@@ -133,6 +136,16 @@ CORE_LIVE_SPELL_ARCHETYPES: tuple[tuple[str, tuple[int, ...], int, bool], ...] =
     ("CorrosiveBile", (688,), 12, False),
 )
 ENERGY_CASTER_UNIT_IDS = frozenset({50, 75, 77, 111, 126, 495, 499})
+ARMED_STATIC_DEFENSE_IDXS = frozenset(unit_idx(uid) for uid in ARMED_STATIC_DEFENSE_IDS)
+# Fortified ground threats: Bunker, AutoTurret, PhotonCannon, SpineCrawler, PlanetaryFortress,
+# SiegeTankSieged, LurkerMPBurrowed, LiberatorAG, ShieldBattery.
+FORTIFIED_GROUND_DEFENSE_IDXS = frozenset(
+    unit_idx(uid) for uid in (24, 31, 66, 98, 130, 32, 503, 734, 1910)
+)
+# Fortified air threats: MissileTurret, Bunker, AutoTurret, PhotonCannon, SporeCrawler, ShieldBattery.
+FORTIFIED_AIR_DEFENSE_IDXS = frozenset(
+    unit_idx(uid) for uid in (23, 24, 31, 66, 99, 1910)
+)
 TAG32_MASK = 0xFFFFFFFF
 
 
@@ -165,7 +178,15 @@ class Stage2Config:
     focus_kill_bonus: float = 1.25
     focus_intent_bonus: float = 0.30
     focus_missed_low_hp_penalty: float = 0.65
-    focus_out_of_range_penalty: float = 0.45
+    focus_out_of_range_penalty: float = 0.75
+    aux_in_range_target_weight: float = 0.06
+    crushed_val_adv_thresh: float = -0.45
+    disadv_attack_gate: float = -0.40
+    fortified_attack_gate: float = -0.15
+    home_defense_dist_norm: float = 0.25
+    crushed_retreat_save_bonus: float = 0.65
+    crushed_dive_die_penalty: float = 0.85
+    protoss_near_range_hp_thresh: float = 0.42
     spell_horizon: int = 64
     spell_impact_bonus: float = 0.65
     spell_base_cast_bonus: float = 0.25
@@ -181,6 +202,9 @@ class Stage2Config:
     apply_emission_ipw: bool = True
     ipw_max_factor: float = 2.5
     target_noop_weight_share: float = 0.35
+    disadv_fort_weight_share: float = 0.08
+    disadv_fort_max_boost: float = 3.5
+    disadv_live_kl_weight: float = 0.22
 
     # Optimization & regularization
     epochs: int = 12
@@ -211,6 +235,8 @@ class Stage2Config:
     min_live_bio_stim_ratio: float = 0.65
     min_live_archetype_cast_ratio: float = 0.70
     expand_abilities: bool = False
+    expand_units: bool = False
+    align_offline_static_defenses: bool = True
     seed: int = 2026
 
 
@@ -462,7 +488,17 @@ def _resolve_move_target(
 def parse_traj_jsonl(path: Path, side: int) -> tuple[list[dict[str, Any]], dict[str, int]]:
     """Parse one `p1_pro_traj.jsonl` or `p2_pro_traj.jsonl` file into normalized combat rows."""
     records: list[dict[str, Any]] = []
-    stats = {"lines": 0, "combat_rows": 0, "worker_skipped": 0, "malformed_skipped": 0}
+    stats = {
+        "lines": 0,
+        "combat_rows": 0,
+        "worker_skipped": 0,
+        "malformed_skipped": 0,
+        "compact_reload_remapped": 0,
+        "legacy_pf_idx_upgraded": 0,
+        "legacy_bunker_val_upgraded": 0,
+    }
+    bunker_idx = unit_idx(24)
+    pf_idx = unit_idx(130)
     if not path.is_file():
         return records, stats
 
@@ -483,7 +519,10 @@ def parse_traj_jsonl(path: Path, side: int) -> tuple[list[dict[str, Any]], dict[
 
             # Skip companion worker logs if interleaved in the same JSONL stream.
             rec_kind = str(rec.get("record_type") or rec.get("kind") or "combat").lower()
-            if rec_kind == "worker" or ("worker_feats" in rec and "actor_feats" not in rec):
+            if (
+                rec_kind in ("worker", "worker_v2")
+                or (("worker_feats" in rec or "worker_v2_feats" in rec) and "actor_feats" not in rec)
+            ):
                 stats["worker_skipped"] += 1
                 continue
 
@@ -562,15 +601,92 @@ def parse_traj_jsonl(path: Path, side: int) -> tuple[list[dict[str, Any]], dict[
                 else None
             )
 
+            e_idx_list = [int(v) for v in enemy_idx]
+            a_idx_list = [int(v) for v in ally_idx]
+            # v2.7a embeds the legacy 86-unit v2.6-model, which logs PF (130) under Bunker idx 5
+            # (with PF props splash=1, struct=1, val=0.70) and Bunker (24) with legacy val=0.10.
+            # Upgrade both cleanly on ingest so v2.7-model trains unit_emb[86] & Bunker val=0.30.
+            n_legacy_e_bunk = 0
+            for k in range(K_ENEMIES):
+                if float(enemy_mask[k]) <= 0.5:
+                    continue
+                if e_idx_list[k] == bunker_idx:
+                    if (
+                        float(ef_arr[k, 8]) > 0.5
+                        and float(ef_arr[k, 9]) > 0.5
+                        and float(ef_arr[k, 10]) >= 0.65
+                    ):
+                        e_idx_list[k] = pf_idx
+                        stats["legacy_pf_idx_upgraded"] += 1
+                    elif (
+                        float(ef_arr[k, 8]) < 0.5
+                        and 0.05 <= float(ef_arr[k, 10]) < 0.25
+                    ):
+                        ef_arr[k, 10] = 0.30
+                        n_legacy_e_bunk += 1
+            if n_legacy_e_bunk > 0:
+                stats["legacy_bunker_val_upgraded"] += 1
+                ak_v = unit_spec(unit_kind).value_k
+                if unit_kind == 24:
+                    ak_v = 0.10
+                ally_vis = sum(
+                    (0.10 if a_idx_list[k] == bunker_idx else unit_spec(UNIT_IDS[a_idx_list[k]]).value_k)
+                    for k in range(K_ALLIES)
+                    if float(ally_mask[k]) > 0.5 and 0 <= a_idx_list[k] < UNIT_VOCAB_SIZE
+                )
+                enemy_vis = sum(
+                    (0.10 if e_idx_list[k] == bunker_idx else unit_spec(UNIT_IDS[e_idx_list[k]]).value_k)
+                    for k in range(K_ENEMIES)
+                    if float(enemy_mask[k]) > 0.5 and 0 <= e_idx_list[k] < UNIT_VOCAB_SIZE
+                )
+                tot_old = max(ak_v + ally_vis + enemy_vis, 0.20)
+                old_adv = max(-0.999, min(0.999, float(af_arr[18])))
+                diff_old = old_adv * (tot_old + 0.10)
+                ally_old = max(0.0, 0.5 * (tot_old + diff_old))
+                enemy_old = max(0.0, 0.5 * (tot_old - diff_old))
+                enemy_new = enemy_old + 0.20 * n_legacy_e_bunk
+                af_arr[18] = (ally_old - enemy_new) / (ally_old + enemy_new + 0.10)
+
             explicit_mv = rec.get("move_target")
+            hp_live = float(af_arr[38]) if float(af_arr[37]) > 0.5 else 1.0
+            weapon_ready_live = (
+                float(af_arr[40]) >= 0.5 if float(af_arr[37]) > 0.5 else False
+            )
+            val_adv_live = float(af_arr[18])
+            u_spec = unit_spec(unit_kind)
+            my_range_live = max(u_spec.ground_range, u_spec.air_range)
+            # v2.7: Rust caps healthy reloading ranged MoveBackRetreat (6) into a compact <=3.5t
+            # kite step while logging chosen_action=6 and raw pre-cap move_pred. Relabel non-outnumbered
+            # executed reload steps as MoveBackShort (5) with <=3.0t stride to restore pro cadence.
+            if (
+                chosen_action == 6
+                and emitted
+                and float(af_arr[37]) > 0.5
+                and my_range_live >= 3.0
+                and hp_live >= 0.45
+                and not weapon_ready_live
+                and val_adv_live >= -0.35
+                and (
+                    explicit_mv is None
+                    or (
+                        isinstance(explicit_mv, list)
+                        and len(explicit_mv) == 3
+                        and math.expm1(max(0.0, min(4.0, float(explicit_mv[2])))) <= 4.0
+                    )
+                )
+            ):
+                chosen_action = 5
+                stats["compact_reload_remapped"] += 1
+
             mv_tgt, mv_msk = _resolve_move_target(
                 chosen_action,
                 mp_arr.tolist(),
                 explicit_mv if isinstance(explicit_mv, list) else None,
             )
+            if chosen_action == 5 and explicit_mv is None and mv_msk > 0.5:
+                mv_tgt[2] = min(mv_tgt[2], math.log1p(3.0))
             # If ProHybrid triggered defensive Blink on a wounded Stalker, move_pred still
             # holds the raw pre-override network vector; do not supervise a forward Blink vector.
-            hp_live = float(af_arr[38]) if float(af_arr[37]) > 0.5 else 1.0
             if (
                 chosen_action == 12
                 and ability_idx in MOBILITY_POINT_ABILITIES
@@ -592,10 +708,10 @@ def parse_traj_jsonl(path: Path, side: int) -> tuple[list[dict[str, Any]], dict[
                     "actor_idx": actor_idx,
                     "prev_orders": [int(p) for p in prev_orders],
                     "actor_feats": af_arr,
-                    "enemy_idx": [int(v) for v in enemy_idx],
+                    "enemy_idx": e_idx_list,
                     "enemy_mask": [float(v) for v in enemy_mask],
                     "enemy_feats": ef_arr,
-                    "ally_idx": [int(v) for v in ally_idx],
+                    "ally_idx": a_idx_list,
                     "ally_mask": [float(v) for v in ally_mask],
                     "ally_feats": ff_arr,
                     "chosen_action": chosen_action,
@@ -934,36 +1050,70 @@ def _dense_micro_shaping(
     act = rec["chosen_action"]
     tick = rec["tick"]
     tag32 = rec["tag32"]
-    hp_frac = float(af[38]) if float(af[37]) > 0.5 else 1.0
-    weapon_ready = float(af[40]) >= 0.5 if float(af[37]) > 0.5 else False
+    live_known = float(af[37]) > 0.5
+    hp_frac = float(af[38]) if live_known else 1.0
+    weapon_ready = float(af[40]) >= 0.5 if live_known else False
+    val_adv = float(af[18])
 
-    # (a) Wounded-unit survival credit
+    spec = unit_spec(rec["unit_kind"])
+    my_range = max(spec.ground_range, spec.air_range)
+    threat_fort_idxs = (
+        FORTIFIED_AIR_DEFENSE_IDXS if spec.is_air else FORTIFIED_GROUND_DEFENSE_IDXS
+    )
+    enemy_has_fortified = any(
+        e_mask[k] > 0.5 and e_idx[k] in threat_fort_idxs for k in range(K_ENEMIES)
+    )
+    defending_home = (float(af[25]) <= cfg.home_defense_dist_norm) and (not enemy_has_fortified)
+    severely_outnumbered = (val_adv < cfg.crushed_val_adv_thresh) and (not defending_home)
+    offensive_disadv_blocked = (not defending_home) and (
+        val_adv < cfg.disadv_attack_gate
+        or (enemy_has_fortified and val_adv < cfg.fortified_attack_gate)
+    )
+
+    # (a) Wounded-unit survival credit + crushed/outnumbered disengage credit
     wounded_credit = 0.0
+    d_info = deaths.get(tag32)
+    d_loop = int(d_info["loop"]) if d_info is not None else None
+    died_soon = d_loop is not None and tick <= d_loop <= tick + cfg.wounded_horizon
+    survived_soon = (d_loop is None) or (d_loop > tick + cfg.wounded_horizon)
+    is_escape = (
+        act in (5, 6)
+        or (act == 12 and rec["ability_idx"] in MOBILITY_POINT_ABILITIES)
+        or (act == 11 and rec["ability_idx"] in ESCAPE_SELF_ABILITIES)
+    )
     if hp_frac < cfg.wounded_hp_thresh:
-        d_info = deaths.get(tag32)
-        d_loop = int(d_info["loop"]) if d_info is not None else None
-        died_soon = d_loop is not None and tick <= d_loop <= tick + cfg.wounded_horizon
-        survived_soon = (d_loop is None) or (d_loop > tick + cfg.wounded_horizon)
-        is_escape = (
-            act in (5, 6)
-            or (act == 12 and rec["ability_idx"] in MOBILITY_POINT_ABILITIES)
-            or (act == 11 and rec["ability_idx"] in ESCAPE_SELF_ABILITIES)
-        )
         is_stay = act in (0, 1, 2, 3, 4, 9, 10)
         if is_escape:
             wounded_credit = cfg.wounded_save_bonus if survived_soon else -0.15
         elif is_stay:
             wounded_credit = -cfg.wounded_die_penalty if died_soon else 0.0
+    elif severely_outnumbered or (
+        enemy_has_fortified and val_adv < cfg.disadv_attack_gate
+    ):
+        # Crushed disadvantage or outnumbered vs fortified line: reward preserving army
+        # via retreat/escape and penalize suicidal forward dives.
+        if is_escape:
+            wounded_credit = cfg.crushed_retreat_save_bonus if survived_soon else 0.0
+        elif act in (1, 2, 3, 4):
+            wounded_credit = -cfg.crushed_dive_die_penalty if died_soon else -0.25
 
-    # (b) Weapon-ready efficiency and healthy melee commitment
+    # (b) Weapon-ready efficiency and healthy melee commitment (gated when outnumbered/fortified)
     weapon_credit = 0.0
-    spec = unit_spec(rec["unit_kind"])
-    my_range = max(spec.ground_range, spec.air_range)
-    if hp_frac >= cfg.wounded_hp_thresh and my_range > 0.0:
+    if (
+        hp_frac >= cfg.wounded_hp_thresh
+        and my_range > 0.0
+        and not offensive_disadv_blocked
+    ):
         is_melee_ground = (
             not spec.is_air
             and not spec.is_worker
             and 0.0 < spec.ground_range <= 1.5
+        )
+        is_protoss = (float(af[3]) > 0.5) or (float(af[4]) > 0.5) or (float(af[5]) > 0.5)
+        near_range_hp_min = (
+            cfg.protoss_near_range_hp_thresh
+            if (is_protoss and not enemy_has_fortified)
+            else 0.55
         )
         any_in_reach = any(
             e_mask[k] > 0.5 and float(ef[k, 4]) > 0.5 for k in range(K_ENEMIES)
@@ -992,7 +1142,7 @@ def _dense_micro_shaping(
                         weapon_credit = 0.5 * cfg.weapon_cd_kite_bonus
         elif (
             my_range >= 3.0
-            and hp_frac >= 0.55
+            and hp_frac >= near_range_hp_min
             and weapon_ready
             and rec["nearest_enemy_dist"] <= my_range + cfg.near_range_margin
         ):
@@ -1272,9 +1422,37 @@ def build_live_dataset(
                 ipw_per_action[c] = round(fac, 4)
         raw_w = raw_w * ipw_vec
 
-    # Rebalance NoOp vs Active total AWR mass to target_noop_weight_share (default 0.50,
-    # matching Stage-1 offline balance and anchor_net's live P(NoOp) ~ 0.53) so T=0.0 argmax
-    # rollouts (~81% NoOp) do not induce a spurious +NoOp bias on live_known (actor_feats[37]).
+    # Rebalance disadvantaged / fortified active AWR mass (excluding home-base defense) so
+    # negative front trade scores on away/fortified attacks do not starve retreat gradients.
+    if 0.0 < cfg.disadv_fort_weight_share < 0.8:
+        fort_all_idxs = list(FORTIFIED_GROUND_DEFENSE_IDXS | FORTIFIED_AIR_DEFENSE_IDXS)
+        af_np = np.stack([r["actor_feats"] for r in all_rows], axis=0)
+        ek_np = np.asarray([r["enemy_idx"] for r in all_rows], dtype=np.int64)
+        em_np = np.asarray([r["enemy_mask"] for r in all_rows], dtype=np.float32) > 0.5
+        has_fort = (np.isin(ek_np, fort_all_idxs) & em_np).any(axis=1)
+        away_or_fort = (af_np[:, 25] > cfg.home_defense_dist_norm) | has_fort
+        df_m = (
+            away_or_fort
+            & (
+                (af_np[:, 18] < cfg.crushed_val_adv_thresh)
+                | (has_fort & (af_np[:, 18] < cfg.fortified_attack_gate))
+            )
+            & (act_arr > 0)
+            & elig_mask
+        )
+        other_act_m = (~df_m) & (act_arr > 0) & elig_mask
+        if df_m.any() and other_act_m.any():
+            df_sum = float(raw_w[df_m].sum())
+            oth_sum = float(raw_w[other_act_m].sum())
+            if df_sum > 1e-6 and oth_sum > 1e-6:
+                cur_share = df_sum / (df_sum + oth_sum)
+                if cur_share < cfg.disadv_fort_weight_share:
+                    target_ratio = cfg.disadv_fort_weight_share / (1.0 - cfg.disadv_fort_weight_share)
+                    boost = min(cfg.disadv_fort_max_boost, (target_ratio * oth_sum) / df_sum)
+                    raw_w[df_m] *= boost
+
+    # Rebalance NoOp vs Active total AWR mass to target_noop_weight_share (default 0.35)
+    # so T=0.0 argmax rollouts (~80% NoOp) do not induce a spurious +NoOp bias on live_known.
     if 0.0 < cfg.target_noop_weight_share < 1.0:
         noop_m = (act_arr == 0) & elig_mask
         act_m = (act_arr > 0) & elig_mask
@@ -1404,6 +1582,87 @@ def build_live_dataset(
     return tensors, summary
 
 
+def align_offline_static_defense_features(
+    data: dict[str, torch.Tensor],
+) -> tuple[dict[str, torch.Tensor], dict[str, int]]:
+    """Align legacy data-v2.1 offline tensors with v2.7 static-defense & Bunker semantics.
+
+    In data-v2.1, armed static defenses (Turret/Bunker/AutoTurret/Cannon/Spine/Spore/PF)
+    were excluded from ally_combat / enemy_combat (actor_feats[10, 11, 17]) and Bunker (24)
+    used value_k=0.10 instead of 0.30. Updating affected rows keeps offline BC and validation
+    aligned with live v2.7a Rust features without re-extracting 2.5M offline rows.
+    """
+    out = dict(data)
+    af = data["actor_feats"].clone()
+    ef = data["enemy_feats"].clone()
+    ek = data["enemy_kind_idx"]
+    em = data["enemy_mask"] > 0.5
+    fk = data["ally_kind_idx"]
+    fm = data["ally_mask"] > 0.5
+
+    sd_lookup = torch.zeros(UNIT_VOCAB_SIZE, dtype=torch.bool)
+    for idx_v in ARMED_STATIC_DEFENSE_IDXS:
+        if 0 <= idx_v < UNIT_VOCAB_SIZE:
+            sd_lookup[idx_v] = True
+    val_lookup = torch.tensor(
+        [unit_spec(uid).value_k for uid in UNIT_IDS], dtype=torch.float32
+    )
+
+    e_sd = em & sd_lookup[ek.clamp(0, UNIT_VOCAB_SIZE - 1)]
+    a_sd = fm & sd_lookup[fk.clamp(0, UNIT_VOCAB_SIZE - 1)]
+    add_enemy = e_sd.sum(dim=1).to(torch.float32)
+    add_ally = a_sd.sum(dim=1).to(torch.float32)
+    sd_rows = (add_enemy > 0.0) | (add_ally > 0.0)
+
+    if sd_rows.any():
+        ac_old = torch.round(torch.expm1((af[sd_rows, 10] * 4.0).clamp(0.0, 8.0)))
+        ec_old = torch.round(torch.expm1((af[sd_rows, 11] * 4.0).clamp(0.0, 8.0)))
+        ac_new = ac_old + add_ally[sd_rows]
+        ec_new = ec_old + add_enemy[sd_rows]
+        af[sd_rows, 10] = torch.log1p(ac_new) / 4.0
+        af[sd_rows, 11] = torch.log1p(ec_new) / 4.0
+        af[sd_rows, 17] = (ac_new + 1.0 - ec_new) / (ac_new + 1.0 + ec_new + 1e-5)
+
+    bunker_idx = unit_idx(24)
+    e_bunk_legacy = em & (ek == bunker_idx) & (ef[:, :, 10] < 0.25)
+    a_bunk = fm & (fk == bunker_idx)
+    if e_bunk_legacy.any():
+        ef[:, :, 10] = torch.where(
+            e_bunk_legacy, torch.full_like(ef[:, :, 10], 0.30), ef[:, :, 10]
+        )
+    n_e_bunk = e_bunk_legacy.sum(dim=1).to(torch.float32)
+    n_a_bunk = a_bunk.sum(dim=1).to(torch.float32)
+    bunk_rows = (n_e_bunk > 0.0) | (n_a_bunk > 0.0)
+    if bunk_rows.any():
+        legacy_val = val_lookup.clone()
+        legacy_val[bunker_idx] = 0.10
+        ak_v = legacy_val[data["actor_kind_idx"][bunk_rows].clamp(0, UNIT_VOCAB_SIZE - 1)]
+        ally_vis = (
+            legacy_val[fk[bunk_rows].clamp(0, UNIT_VOCAB_SIZE - 1)]
+            * fm[bunk_rows].to(torch.float32)
+        ).sum(dim=1)
+        enemy_vis = (
+            legacy_val[ek[bunk_rows].clamp(0, UNIT_VOCAB_SIZE - 1)]
+            * em[bunk_rows].to(torch.float32)
+        ).sum(dim=1)
+        tot_old = (ak_v + ally_vis + enemy_vis).clamp_min(0.20)
+        old_adv = af[bunk_rows, 18].clamp(-0.999, 0.999)
+        diff_old = old_adv * (tot_old + 0.10)
+        ally_old = (0.5 * (tot_old + diff_old)).clamp_min(0.0)
+        enemy_old = (0.5 * (tot_old - diff_old)).clamp_min(0.0)
+        ally_new = ally_old + 0.20 * n_a_bunk[bunk_rows]
+        enemy_new = enemy_old + 0.20 * n_e_bunk[bunk_rows]
+        af[bunk_rows, 18] = (ally_new - enemy_new) / (ally_new + enemy_new + 0.10)
+
+    out["actor_feats"] = af
+    out["enemy_feats"] = ef
+    return out, {
+        "static_defense_rows_aligned": int(sd_rows.sum().item()),
+        "enemy_bunker_slots_upgraded": int(e_bunk_legacy.sum().item()),
+        "bunker_val_adv_rows_updated": int(bunk_rows.sum().item()),
+    }
+
+
 def _load_linear(mod: nn.Linear, layer: dict[str, Any]) -> None:
     with torch.no_grad():
         mod.weight.copy_(torch.tensor(layer["w"], dtype=torch.float32))
@@ -1421,15 +1680,36 @@ def load_bundle_into_net(
     *,
     dropout: float = 0.05,
     target_num_abilities: int | None = None,
+    target_unit_vocab_size: int | None = None,
 ) -> tuple[ProCombatV2Net, WorkerDefenseNet | None, dict[str, dict[str, float]]]:
     """Hydrate a ProCombatV2Net (and optional WorkerDefenseNet) from pro_combat_v2.json."""
     validate_bundle(bundle)
     w = bundle["weights"]
+    src_n_u = len(w["unit_emb"])
+    n_u = (
+        src_n_u
+        if target_unit_vocab_size is None
+        else max(src_n_u, int(target_unit_vocab_size))
+    )
     src_n_ab = len(w["ability_head"]["b"])
     n_ab = src_n_ab if target_num_abilities is None else max(src_n_ab, int(target_num_abilities))
-    net = ProCombatV2Net(dropout=dropout, num_abilities=n_ab)
+    net = ProCombatV2Net(dropout=dropout, num_abilities=n_ab, unit_vocab_size=n_u)
     with torch.no_grad():
-        net.unit_emb.weight.copy_(torch.tensor(w["unit_emb"], dtype=torch.float32))
+        src_emb = torch.tensor(w["unit_emb"], dtype=torch.float32)
+        net.unit_emb.weight[:src_n_u].copy_(src_emb)
+        if n_u > src_n_u:
+            # Initialize newly appended v2.7 PlanetaryFortress (130, idx 86) from the average
+            # of Bunker (24) and SiegeTankSieged (32) embeddings (armed static splash fortress).
+            bunk_i = unit_idx(24)
+            tank_i = unit_idx(32)
+            pf_i = unit_idx(130)
+            for new_i in range(src_n_u, n_u):
+                if new_i == pf_i and bunk_i < src_n_u and tank_i < src_n_u:
+                    net.unit_emb.weight[new_i].copy_(
+                        0.5 * (src_emb[bunk_i] + src_emb[tank_i])
+                    )
+                else:
+                    net.unit_emb.weight[new_i].copy_(src_emb[0])
         net.prev_emb.weight.copy_(torch.tensor(w["prev_emb"], dtype=torch.float32))
     _load_linear(net.enemy_fc1, w["enemy_fc1"])
     _load_linear(net.enemy_fc2, w["enemy_fc2"])
@@ -1682,6 +1962,28 @@ def stage2_live_awr_loss(
         else:
             loss_tgt = act_logits.new_zeros(())
 
+        loss_tgt_aux = act_logits.new_zeros(())
+        if cfg.aux_in_range_target_weight > 0.0:
+            valid_e = (em > 0.5) & (ef[:, :, 13] > 0.5)
+            in_r_combat = valid_e & (ef[:, :, 4] > 0.5) & (ef[:, :, 9] < 0.5)
+            n_valid = valid_e.sum(dim=1)
+            n_in_r = in_r_combat.sum(dim=1)
+            hp_for_min = ef[:, :, 14].masked_fill(~in_r_combat, 2.0)
+            hp_for_max = ef[:, :, 14].masked_fill(~in_r_combat, -1.0)
+            min_in_hp, best_in_slot = hp_for_min.min(dim=1)
+            max_in_hp = hp_for_max.max(dim=1).values
+            has_oor_e = (valid_e & (ef[:, :, 4] <= 0.5)).any(dim=1)
+            not_sieged_tank = ak != unit_idx(32)
+            aux_sel = (
+                not_sieged_tank
+                & (n_valid >= 2)
+                & (n_in_r >= 1)
+                & (min_in_hp <= 0.65)
+                & (((n_in_r >= 2) & ((max_in_hp - min_in_hp) >= 0.15)) | has_oor_e)
+            )
+            if aux_sel.any():
+                loss_tgt_aux = F.cross_entropy(tgt_logits[aux_sel], best_in_slot[aux_sel])
+
         ab_sel = (y_ab >= 0) & (w > 0.0)
         if ab_sel.any():
             aw = w[ab_sel]
@@ -1691,11 +1993,18 @@ def stage2_live_awr_loss(
         else:
             loss_ab = act_logits.new_zeros(())
 
-        loss_awr = loss_act + 0.60 * loss_mv + 0.40 * loss_tgt + 0.50 * loss_ab
+        loss_awr = (
+            loss_act
+            + 0.60 * loss_mv
+            + 0.40 * loss_tgt
+            + cfg.aux_in_range_target_weight * loss_tgt_aux
+            + 0.50 * loss_ab
+        )
     else:
         loss_act = act_logits.new_zeros(())
         loss_mv = act_logits.new_zeros(())
         loss_tgt = act_logits.new_zeros(())
+        loss_tgt_aux = act_logits.new_zeros(())
         loss_ab = act_logits.new_zeros(())
         loss_awr = act_logits.new_zeros(())
 
@@ -1717,6 +2026,7 @@ def stage2_live_awr_loss(
         "awr_act": float(loss_act.detach()),
         "awr_mv": float(loss_mv.detach()),
         "awr_tgt": float(loss_tgt.detach()),
+        "awr_tgt_aux": float(loss_tgt_aux.detach()),
         "awr_ab": float(loss_ab.detach()),
         "kl_live_act_nats": float(kl_act.detach()),
         "kl_live_cast_nats": float(kl_cast.detach()),
@@ -2052,6 +2362,21 @@ def probe_live_sensitivity(
         picked_in = ef[multi_in][row_i, picks, 4] > 0.5
         target_oor_rate = float((~picked_in).float().mean().item())
 
+    # Probe 5 (v2.7): Severely outnumbered live discipline (val_adv=-0.65) + MoveBackShort share
+    af_crushed = af_rd.clone()
+    af_crushed[:, 17] = -0.60
+    af_crushed[:, 18] = -0.65
+    l_cr = net(race, ak, prev, af_crushed, ek, em, ef, fk, fm, ff)[0]
+    p_cr = l_cr.softmax(dim=-1)
+    p13_cr = l_cr[:, 1:].softmax(dim=-1)
+    crushed_atk = float((p_cr[:, 1] + p_cr[:, 2] + p_cr[:, 3]).mean().item())
+    crushed_ret = float((p_cr[:, 5] + p_cr[:, 6]).mean().item())
+    crushed_atk_a13 = float(p13_cr[:, 0:3].sum(dim=-1).mean().item())
+    crushed_ret_a13 = float((p13_cr[:, 4] + p13_cr[:, 5]).mean().item())
+    mbs_cd = float(p13_cd[:, 4].mean().item())
+    mbr_cd = float(p13_cd[:, 5].mean().item())
+    mbs_share_cd = mbs_cd / max(mbs_cd + mbr_cd, 1e-6)
+
     return {
         "live_weight_norms": live_column_norms(net),
         "live_noop_prob_anchor": round(live_noop_anchor, 5),
@@ -2070,6 +2395,11 @@ def probe_live_sensitivity(
         "stalker_live_p_act_ready": round(stalker_p_act_ready, 5),
         "stalker_blink_hp_selectivity": round(stalker_blink_hp_sel, 5),
         "target_out_of_range_rate": round(target_oor_rate, 5),
+        "crushed_live_atk_rate": round(crushed_atk, 5),
+        "crushed_live_retreat_rate": round(crushed_ret, 5),
+        "crushed_live_atk_active13": round(crushed_atk_a13, 5),
+        "crushed_live_retreat_active13": round(crushed_ret_a13, 5),
+        "move_back_short_share_cd": round(mbs_share_cd, 5),
     }
 
 
@@ -2084,6 +2414,9 @@ def export_stage2_bundle(
     """Export schema=2 pro_combat_v2.json PRESERVING unlocked Stage-2 live input weights."""
     net.eval()
     bundle = schema_metadata()
+    n_u = net.unit_emb.num_embeddings
+    bundle["unit_ids"] = bundle["unit_ids"][:n_u]
+    bundle["unit_props"] = bundle["unit_props"][:n_u]
     n_ab = net.ability_head.out_features
     bundle["abilities"] = bundle["abilities"][:n_ab]
     bundle["calibration"] = calibration
@@ -2289,7 +2622,9 @@ def build_stage2_golden_vectors(
                     live_data["ally_feats"][pick].numpy().copy(),
                 )
 
-    # 3. Synthetic boundary live-populated vectors (wounded high-ground + solo 0-allies).
+    # 3. Synthetic boundary live-populated vectors (wounded high-ground, solo 0-allies,
+    # fortified static-defense line, and v2.7 PlanetaryFortress idx 86).
+    n_bundle_u = len(bundle["unit_ids"])
     syn_live_specs = [
         (
             "live_synth_wounded_stalker_highground",
@@ -2299,6 +2634,8 @@ def build_stage2_golden_vectors(
             [1.0, 0.18, 0.0, 0.0, 0.75],
             [(unit_idx(48), 0.15, 0.0), (unit_idx(51), 0.90, 0.0)],
             [(unit_idx(74), 0.65)],
+            0.0,
+            0.0,
         ),
         (
             "live_synth_solo_ghost_ready_lowground",
@@ -2308,13 +2645,54 @@ def build_stage2_golden_vectors(
             [1.0, 0.85, 0.70, 1.0, -0.50],
             [(unit_idx(75), 0.30, 0.80)],
             [],
+            0.0,
+            0.0,
+        ),
+        (
+            "live_synth_terran_vs_bunker_cannon_fortified",
+            0,
+            unit_idx(48),
+            [1, 0, 0],
+            [1.0, 0.95, 0.0, 1.0, 0.0],
+            [(unit_idx(24), 0.95, 0.0), (unit_idx(66), 0.90, 0.90)],
+            [(unit_idx(48), 0.90)],
+            -0.33,
+            -0.55,
         ),
     ]
+    if n_bundle_u > unit_idx(130):
+        syn_live_specs.append(
+            (
+                "live_synth_zerg_vs_planetary_fortress_outnumbered",
+                2,
+                unit_idx(110),
+                [1, 1, 0],
+                [1.0, 0.92, 0.0, 1.0, 0.0],
+                [(unit_idx(130), 0.95, 0.0), (unit_idx(48), 0.85, 0.0)],
+                [(unit_idx(110), 0.90)],
+                -0.45,
+                -0.60,
+            )
+        )
     live_vs_offline_max_delta = 0.0
-    for label, r_i, ak_i, prev_o, live_actor, live_enemies, live_allies in syn_live_specs:
+    for (
+        label,
+        r_i,
+        ak_i,
+        prev_o,
+        live_actor,
+        live_enemies,
+        live_allies,
+        count_adv,
+        val_adv,
+    ) in syn_live_specs:
         af = np.zeros(ACTOR_FEAT_DIM, dtype=np.float32)
         af[r_i * 3] = 1.0
         af[9] = 0.25
+        af[10] = math.log1p(len(live_allies)) / 4.0
+        af[11] = math.log1p(len(live_enemies)) / 4.0
+        af[17] = count_adv
+        af[18] = val_adv
         af[37:42] = live_actor
         ek = [0] * K_ENEMIES
         em = [0.0] * K_ENEMIES
@@ -2322,7 +2700,11 @@ def build_stage2_golden_vectors(
         for k, (e_u, e_hp, e_sh) in enumerate(live_enemies):
             ek[k] = e_u
             em[k] = 1.0
+            e_sp = unit_spec(UNIT_IDS[e_u])
             ef[k, :6] = [0.25 + 0.05 * k, 0.05 * k, 0.25 + 0.05 * k, 0.4, 1.0, 1.0]
+            ef[k, 8] = 1.0 if e_sp.is_caster_or_splash else 0.0
+            ef[k, 9] = 1.0 if e_sp.is_structure else 0.0
+            ef[k, 10] = min(e_sp.value_k, 1.0)
             ef[k, 13:16] = [1.0, e_hp, e_sh]
         fk = [0] * K_ALLIES
         fm = [0.0] * K_ALLIES
@@ -2512,6 +2894,36 @@ def load_live_cache(
                     config.ipw_max_factor, max(1.0, float(n_all_c) / float(n_elig_c))
                 )
         raw_w = raw_w * ipw_vec
+    if 0.0 < config.disadv_fort_weight_share < 0.8:
+        fort_all_idxs = list(FORTIFIED_GROUND_DEFENSE_IDXS | FORTIFIED_AIR_DEFENSE_IDXS)
+        af_np = tensors["actor_feats"].numpy()
+        ek_np = tensors["enemy_kind_idx"].numpy()
+        em_np = tensors["enemy_mask"].numpy() > 0.5
+        has_fort = (np.isin(ek_np, fort_all_idxs) & em_np).any(axis=1)
+        away_or_fort = (af_np[:, 25] > config.home_defense_dist_norm) | has_fort
+        df_m = (
+            away_or_fort
+            & (
+                (af_np[:, 18] < config.crushed_val_adv_thresh)
+                | (has_fort & (af_np[:, 18] < config.fortified_attack_gate))
+            )
+            & (act_arr > 0)
+            & elig_mask
+        )
+        other_act_m = (~df_m) & (act_arr > 0) & elig_mask
+        if df_m.any() and other_act_m.any():
+            df_sum = float(raw_w[df_m].sum())
+            oth_sum = float(raw_w[other_act_m].sum())
+            if df_sum > 1e-6 and oth_sum > 1e-6:
+                cur_share = df_sum / (df_sum + oth_sum)
+                if cur_share < config.disadv_fort_weight_share:
+                    target_ratio = config.disadv_fort_weight_share / (
+                        1.0 - config.disadv_fort_weight_share
+                    )
+                    boost = min(
+                        config.disadv_fort_max_boost, (target_ratio * oth_sum) / df_sum
+                    )
+                    raw_w[df_m] *= boost
     if 0.0 < config.target_noop_weight_share < 1.0:
         noop_m = (act_arr == 0) & elig_mask
         act_m = (act_arr > 0) & elig_mask
@@ -2595,22 +3007,53 @@ def train_stage2(
     offline_split_audit = verify_zero_leakage(
         set(train_shas), set(val_shas), splits_path, reserved_path
     )
+    off_tr_align: dict[str, int] = {}
+    off_va_align: dict[str, int] = {}
+    if cfg.align_offline_static_defenses:
+        train_off, off_tr_align = align_offline_static_defense_features(train_off)
+        val_off, off_va_align = align_offline_static_defense_features(val_off)
+        print(
+            f"Aligned offline static defenses: train={off_tr_align}, val={off_va_align}",
+            flush=True,
+        )
 
     # 3. Load frozen KL anchor (Stage-1 v2.1) and trainable init weights (v2.1 or warm-start).
     anchor_path = kl_anchor_path or base_model_path
     init_path = init_weights_path or base_model_path
     anchor_bundle = load_bundle(anchor_path)
     anchor_sha256 = _sha256_file(anchor_path)
-    anchor_net, _, base_cal = load_bundle_into_net(anchor_bundle, dropout=cfg.dropout)
+    init_bundle = anchor_bundle if init_path == anchor_path else load_bundle(init_path)
+    init_sha256 = anchor_sha256 if init_path == anchor_path else _sha256_file(init_path)
+
+    src_n_u = len(init_bundle["weights"]["unit_emb"])
+    target_n_u = (
+        max(src_n_u, UNIT_VOCAB_SIZE)
+        if cfg.expand_units
+        else max(src_n_u, len(anchor_bundle["weights"]["unit_emb"]))
+    )
+    max_live_u = int(
+        max(
+            int(live_data["actor_kind_idx"].max().item()),
+            int(live_data["enemy_kind_idx"].max().item()),
+            int(live_data["ally_kind_idx"].max().item()),
+        )
+    )
+    if max_live_u >= target_n_u:
+        target_n_u = max(target_n_u, UNIT_VOCAB_SIZE)
+
+    anchor_net, _, base_cal = load_bundle_into_net(
+        anchor_bundle, dropout=cfg.dropout, target_unit_vocab_size=target_n_u
+    )
     anchor_net = anchor_net.to(device).eval()
     for p in anchor_net.parameters():
         p.requires_grad_(False)
 
-    init_bundle = anchor_bundle if init_path == anchor_path else load_bundle(init_path)
-    init_sha256 = anchor_sha256 if init_path == anchor_path else _sha256_file(init_path)
     target_n_ab = NUM_ABILITIES if cfg.expand_abilities else None
     net, worker_net, _init_cal = load_bundle_into_net(
-        init_bundle, dropout=cfg.dropout, target_num_abilities=target_n_ab
+        init_bundle,
+        dropout=cfg.dropout,
+        target_num_abilities=target_n_ab,
+        target_unit_vocab_size=target_n_u,
     )
     net = net.to(device)
     torch.manual_seed(cfg.seed)
@@ -2622,9 +3065,23 @@ def train_stage2(
         init_norms = pre_norms
     else:
         init_norms = unlock_live_columns(net, init_std=cfg.live_init_std, seed=cfg.seed)
-    if cfg.freeze_unit_emb:
-        net.unit_emb.weight.requires_grad_(False)
     hooks = register_live_grad_hooks(net, cfg.live_lr_mult)
+    frozen_unit_emb_prefix: torch.Tensor | None = None
+    partial_freeze_unit_emb = cfg.freeze_unit_emb and (target_n_u > src_n_u)
+    if cfg.freeze_unit_emb:
+        if partial_freeze_unit_emb:
+            # Keep legacy unit_emb[0..src_n_u] bit-for-bit identical (preserving worker_policy_v2
+            # and worker_policy) while letting appended rows (e.g. PlanetaryFortress idx 86) learn.
+            frozen_unit_emb_prefix = net.unit_emb.weight[:src_n_u].detach().clone()
+
+            def _zero_legacy_unit_emb_grad(grad: torch.Tensor) -> torch.Tensor:
+                out_g = grad.clone()
+                out_g[:src_n_u].zero_()
+                return out_g
+
+            hooks.append(net.unit_emb.weight.register_hook(_zero_legacy_unit_emb_grad))
+        else:
+            net.unit_emb.weight.requires_grad_(False)
 
     # Measure exact Stage-1 anchor baseline on validation_combat.npz.
     base_val_act, base_val_mv, base_val_tgt, base_val_ab = predict_dataset(
@@ -2658,9 +3115,19 @@ def train_stage2(
     )
 
     trainable_params = [p for p in net.parameters() if p.requires_grad]
-    opt = torch.optim.AdamW(
-        trainable_params, lr=cfg.lr, weight_decay=cfg.weight_decay
-    )
+    if partial_freeze_unit_emb:
+        other_params = [p for p in trainable_params if p is not net.unit_emb.weight]
+        opt = torch.optim.AdamW(
+            [
+                {"params": other_params, "weight_decay": cfg.weight_decay},
+                {"params": [net.unit_emb.weight], "weight_decay": 0.0},
+            ],
+            lr=cfg.lr,
+        )
+    else:
+        opt = torch.optim.AdamW(
+            trainable_params, lr=cfg.lr, weight_decay=cfg.weight_decay
+        )
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(
         opt, T_max=max(1, cfg.epochs), eta_min=cfg.lr * 0.1
     )
@@ -2668,6 +3135,10 @@ def train_stage2(
     n_live = len(live_data["action_label"])
     n_off = len(train_off["action_label"])
     idx_dev = device if device.type == "cuda" else torch.device("cpu")
+    fort_lookup_dev = torch.zeros(target_n_u, dtype=torch.bool, device=device)
+    for f_idx in FORTIFIED_GROUND_DEFENSE_IDXS | FORTIFIED_AIR_DEFENSE_IDXS:
+        if 0 <= f_idx < target_n_u:
+            fort_lookup_dev[f_idx] = True
 
     best_feasible_obj = float("inf")
     best_feasible_state: dict[str, torch.Tensor] | None = None
@@ -2727,13 +3198,66 @@ def train_stage2(
                     + cfg.dt_kl_mult * kl_off_dt
                 )
 
+                # v2.7c Pro Crushed/Fortified Active-13 Healthy-Live KL Anchor: prevents open-field
+                # live_known/weapon_ready weights from overriding Stage-1 pro retreat discipline
+                # on away-from-home crushed (val_adv < -0.45) or fortified-disadvantage states,
+                # using active-13 KL ONLY (zero NoOp inflation) and never pulling home defenders.
+                kl_disadv_live = o_act_p.new_zeros(())
+                if cfg.disadv_live_kl_weight > 0.0:
+                    o_has_fort = (
+                        (o_em > 0.5) & fort_lookup_dev[o_ek.clamp(0, target_n_u - 1)]
+                    ).any(dim=1)
+                    o_away = o_af[:, 25] > cfg.home_defense_dist_norm
+                    o_disadv = (o_away & (o_af[:, 18] < cfg.crushed_val_adv_thresh)) | (
+                        o_has_fort & (o_af[:, 18] < -0.10)
+                    )
+                    if o_disadv.any():
+                        nd = int(o_disadv.sum().item())
+                        d_af = o_af[o_disadv].clone()
+                        d_ef = o_ef[o_disadv].clone()
+                        d_ff = o_ff[o_disadv].clone()
+                        d_em = o_em[o_disadv]
+                        d_fm = o_fm[o_disadv]
+                        d_af[:, 37] = 1.0
+                        d_af[:, 38] = 0.60 + 0.40 * torch.rand(nd, device=device)
+                        d_af[:, 40] = (torch.rand(nd, device=device) < 0.75).to(d_af.dtype)
+                        d_ef[:, :, 13] = d_em
+                        d_ef[:, :, 14] = (
+                            0.60 + 0.40 * torch.rand((nd, K_ENEMIES), device=device)
+                        ) * d_em
+                        d_ff[:, :, 8] = (
+                            0.60 + 0.40 * torch.rand((nd, K_ALLIES), device=device)
+                        ) * d_fm
+                        d_act_p = net(
+                            o_race[o_disadv],
+                            o_ak[o_disadv],
+                            o_prev[o_disadv],
+                            d_af,
+                            o_ek[o_disadv],
+                            d_em,
+                            d_ef,
+                            o_fk[o_disadv],
+                            d_fm,
+                            d_ff,
+                        )[0]
+                        d_act_q = o_act_q[o_disadv]
+                        kl_disadv_live = kl_categorical(d_act_p[:, 1:], d_act_q[:, 1:])
+
                 kl_comb = cfg.kl_live_frac * kl_live + (1.0 - cfg.kl_live_frac) * kl_off
-                loss = loss_awr + cfg.bc_weight * loss_bc + cfg.kl_weight * kl_comb
+                loss = (
+                    loss_awr
+                    + cfg.bc_weight * loss_bc
+                    + cfg.kl_weight * kl_comb
+                    + cfg.disadv_live_kl_weight * kl_disadv_live
+                )
 
                 opt.zero_grad(set_to_none=True)
                 loss.backward()
                 torch.nn.utils.clip_grad_norm_(trainable_params, 2.0)
                 opt.step()
+                if frozen_unit_emb_prefix is not None:
+                    with torch.no_grad():
+                        net.unit_emb.weight[:src_n_u].copy_(frozen_unit_emb_prefix)
 
                 acc["total"] += float(loss.detach())
                 acc["awr"] += parts["awr"]
@@ -2944,11 +3468,16 @@ def train_stage2(
         "warm_started_live": warm_started_live,
         "model_size_bytes": len(model_bytes),
         "model_sha256": hashlib.sha256(model_bytes).hexdigest(),
+        "unit_vocab_size": net.unit_emb.num_embeddings,
         "param_count": sum(p.numel() for p in net.parameters()),
         "best_epoch": best_epoch,
         "val_guard_passed": val_guard_passed,
         "config": asdict(cfg),
         "offline_split_audit": offline_split_audit,
+        "offline_static_defense_alignment": {
+            "train": off_tr_align,
+            "val": off_va_align,
+        },
         "live_dataset_summary": live_summary,
         "calibration": final_cal,
         "anchor_vs_stage2_validation": {
@@ -3686,6 +4215,8 @@ def main() -> None:
     parser.add_argument("--min-live-bio-stim-ratio", type=float, default=0.65)
     parser.add_argument("--min-live-archetype-cast-ratio", type=float, default=0.70)
     parser.add_argument("--expand-abilities", action="store_true")
+    parser.add_argument("--expand-units", action="store_true")
+    parser.add_argument("--no-align-offline-static-defenses", action="store_true")
     parser.add_argument("--train-worker-v2", action="store_true")
     parser.add_argument(
         "--worker-v2-only",
@@ -3700,6 +4231,8 @@ def main() -> None:
     parser.add_argument("--keep-v21-calibration", action="store_true")
     parser.add_argument("--keep-unemitted-awr", action="store_true")
     parser.add_argument("--noop-weight-share", type=float, default=0.35)
+    parser.add_argument("--disadv-fort-weight-share", type=float, default=0.08)
+    parser.add_argument("--disadv-live-kl-weight", type=float, default=0.22)
     parser.add_argument("--seed", type=int, default=2026)
     parser.add_argument("--device", default="auto")
     args = parser.parse_args()
@@ -3748,10 +4281,14 @@ def main() -> None:
         min_live_bio_stim_ratio=args.min_live_bio_stim_ratio,
         min_live_archetype_cast_ratio=args.min_live_archetype_cast_ratio,
         expand_abilities=args.expand_abilities,
+        expand_units=args.expand_units,
+        align_offline_static_defenses=not args.no_align_offline_static_defenses,
         freeze_unit_emb=not args.unfreeze_unit_emb,
         recalibrate_val=not args.keep_v21_calibration,
         keep_unemitted_awr=args.keep_unemitted_awr,
         target_noop_weight_share=args.noop_weight_share,
+        disadv_fort_weight_share=args.disadv_fort_weight_share,
+        disadv_live_kl_weight=args.disadv_live_kl_weight,
         seed=args.seed,
     )
     wv2_rollouts = (

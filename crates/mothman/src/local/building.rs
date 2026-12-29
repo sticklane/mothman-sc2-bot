@@ -309,6 +309,34 @@ impl FirstBuilding {
             world
                 .placement_failures
                 .exclude(building.ability(), &mut site_groups[0]);
+            // Exclude candidate sites overlapping an in-flight worker's pending build target so
+            // concurrent construction never collides with a walking builder before foundation spawn.
+            let pending_targets: Vec<(f32, f32)> = world
+                .allies
+                .values()
+                .filter(|u| {
+                    matches!(u.kind, 45 | 84 | 104)
+                        && u.health > 0.0
+                        && !world.dead_units.contains(&u.tag)
+                })
+                .flat_map(|u| u.orders.iter())
+                .filter(|o| {
+                    o.target == 0
+                        && o.point.is_some()
+                        && data
+                            .units
+                            .values()
+                            .any(|ty| ty.structure && ty.ability == o.ability)
+                })
+                .filter_map(|o| o.point)
+                .collect();
+            if !pending_targets.is_empty() {
+                site_groups[0].retain(|&(sx, sy)| {
+                    !pending_targets
+                        .iter()
+                        .any(|&(px, py)| (sx - px).hypot(sy - py) < 3.5)
+                });
+            }
         }
         let points: Vec<_> = site_groups.iter().flatten().copied().collect();
         if let Some(search) = &mut self.search {

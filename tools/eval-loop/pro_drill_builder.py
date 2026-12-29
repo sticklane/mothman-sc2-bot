@@ -265,7 +265,12 @@ APPROX_VALUE: dict[str, float] = {
     "factory-flying": 300.0,
     "starport-flying": 300.0,
     "photon-cannon": 150.0,
+    "shield-battery": 100.0,
+    "pylon": 0.0,
+    "spine-crawler": 150.0,
     "spore-crawler": 125.0,
+    "creep-tumor-burrowed": 0.0,
+    "hatchery": 300.0,
     "marine": 50.0,
     "reaper": 125.0,
     "marauder": 137.5,
@@ -669,6 +674,51 @@ def sanitize_combat_rosters(
     return own, enemy
 
 
+FORTIFIED_ARMED_STRUCTS: frozenset[str] = frozenset({
+    "planetary-fortress",
+    "photon-cannon",
+    "spine-crawler",
+    "spore-crawler",
+    "missile-turret",
+})
+FORTIFIED_SIEGE_UNITS: frozenset[str] = frozenset({
+    "siege-tank-sieged",
+    "lurker-mp-burrowed",
+    "liberator-ag",
+})
+FORTIFIED_SUPPORT_STRUCTS: frozenset[str] = frozenset({
+    "pylon",
+    "shield-battery",
+    "creep-tumor-burrowed",
+})
+REPLAY_STATIC_TO_ARENA: dict[str, str] = {
+    "Bunker": "bunker",
+    "PhotonCannon": "photon-cannon",
+    "ShieldBattery": "shield-battery",
+    "SpineCrawler": "spine-crawler",
+    "SporeCrawler": "spore-crawler",
+    "PlanetaryFortress": "planetary-fortress",
+    "MissileTurret": "missile-turret",
+}
+
+
+def _count_loaded_transport_cargo(lt_specs: list[Any] | None) -> dict[str, int]:
+    counts: dict[str, int] = {}
+    for lt in lt_specs or []:
+        if not isinstance(lt, dict):
+            continue
+        tname = str(lt.get("transport", "")).lower()
+        if tname:
+            counts[tname] = counts.get(tname, 0) + 1
+        for row in lt.get("cargo") or []:
+            if not row:
+                continue
+            cname = str(row[0]).lower()
+            cnt = int(row[1]) if len(row) > 1 else 1
+            counts[cname] = counts.get(cname, 0) + cnt
+    return counts
+
+
 def lint_scenario_construct_validity(
     sc: dict[str, Any],
     arena_mod: Any | None = None,
@@ -678,6 +728,8 @@ def lint_scenario_construct_validity(
     sid = str(sc.get("id") or "<unnamed>")
     mode = str(sc.get("scoring_mode") or "combat")
     patterns = {str(p).lower() for p in (sc.get("patterns") or [])}
+    is_fortified = "fortified-line" in patterns
+    is_outnumbered = "outnumbered-disengage" in patterns
     arena = arena_mod or load_arena_module()
 
     if not sc.get("allow_incompatible_base75689", False):
@@ -709,12 +761,23 @@ def lint_scenario_construct_validity(
     p2_pre_b = list(sc.get("p2_pre_burrowed") or [])
     p1_pre_c = bool(sc.get("p1_pre_cloaked", False))
     p2_pre_c = bool(sc.get("p2_pre_cloaked", False))
-    loaded_p1 = {str(lt.get("transport", "")).lower() for lt in (sc.get("p1_loaded_transports") or []) if isinstance(lt, dict)}
-    loaded_p2 = {str(lt.get("transport", "")).lower() for lt in (sc.get("p2_loaded_transports") or []) if isinstance(lt, dict)}
+    p1_lt_list = list(sc.get("p1_loaded_transports") or [])
+    p2_lt_list = list(sc.get("p2_loaded_transports") or [])
+    loaded_p1 = {str(lt.get("transport", "")).lower() for lt in p1_lt_list if isinstance(lt, dict)}
+    loaded_p2 = {str(lt.get("transport", "")).lower() for lt in p2_lt_list if isinstance(lt, dict)}
+    lt_p1_counts = _count_loaded_transport_cargo(p1_lt_list)
+    lt_p2_counts = _count_loaded_transport_cargo(p2_lt_list)
 
     for flabel, p1_e, p2_e in front_items:
-        p1_all = _count_unit_entries(p1_e)
-        p2_all = _count_unit_entries(p2_e)
+        p1_raw = _count_unit_entries(p1_e)
+        p2_raw = _count_unit_entries(p2_e)
+        p1_all = dict(p1_raw)
+        p2_all = dict(p2_raw)
+        if not fights:
+            for k, v in lt_p1_counts.items():
+                p1_all[k] = p1_all.get(k, 0) + v
+            for k, v in lt_p2_counts.items():
+                p2_all[k] = p2_all.get(k, 0) + v
         p1_combat = {u: n for u, n in p1_all.items() if u not in WORKER_UNITS}
         p2_combat = {u: n for u, n in p2_all.items() if u not in WORKER_UNITS}
         p1_w = {u: n for u, n in p1_all.items() if u in WORKER_UNITS}
@@ -729,6 +792,23 @@ def lint_scenario_construct_validity(
             errs.append(f"{sid}[{flabel}]: P1 has cloaked/burrowed units vs 0 P2 detection")
         if _side_has_cloak_or_burrow(p2_all, p2_upgs, p2_pre_b, p2_pre_c) and not (set(p1_all) & DETECTOR_UNITS):
             errs.append(f"{sid}[{flabel}]: P2 has cloaked/burrowed units vs 0 P1 detection")
+
+        # (a2) Fortified-line construct invariants (power, creep, pre-loaded bunkers)
+        if is_fortified:
+            has_fort_anchor = bool(
+                (set(p1_all) | set(p2_all)) & (FORTIFIED_ARMED_STRUCTS | FORTIFIED_SIEGE_UNITS)
+                or "bunker" in loaded_p1
+                or "bunker" in loaded_p2
+            )
+            if not has_fort_anchor:
+                errs.append(f"{sid}[{flabel}]: fortified-line missing armed static defense, loaded bunker, or siege anchor")
+            for slbl, sraw, sall in (("P1", p1_raw, p1_all), ("P2", p2_raw, p2_all)):
+                if "bunker" in sraw:
+                    errs.append(f"{sid}[{flabel}]: {slbl} raw unloaded bunker must use loaded_transports")
+                if ({"photon-cannon", "shield-battery"} & set(sall)) and "pylon" not in sall:
+                    errs.append(f"{sid}[{flabel}]: {slbl} photon-cannon/shield-battery missing powering pylon")
+                if ({"spine-crawler", "spore-crawler"} & set(sall)) and not ({"creep-tumor-burrowed", "hatchery"} & set(sall)):
+                    errs.append(f"{sid}[{flabel}]: {slbl} spine/spore crawler missing creep-tumor-burrowed or hatchery")
 
         # (b) >30% AA-only dead weight vs 0 combat air (or excessive AA-only on mineral raids)
         p1_air_v = sum(APPROX_VALUE.get(u, 100.0) * n for u, n in p1_all.items() if u in COMBAT_AIR_UNITS)
@@ -747,11 +827,12 @@ def lint_scenario_construct_validity(
                 errs.append(f"{sid}[{flabel}]: P2 has {100.0*aa2/v2_c:.0f}% AA-only value on mineral drill vs {p1_air_v:.0f} P1 air")
 
         # (c) >35% unarmed utility / empty-transport dead weight
+        fort_exempt = FORTIFIED_SUPPORT_STRUCTS if is_fortified else frozenset()
         if v1_c > 0.0:
             un1 = sum(
                 APPROX_VALUE.get(u, 100.0) * n
                 for u, n in p1_combat.items()
-                if u in UNARMED_UTILITY_UNITS and u not in loaded_p1
+                if u in UNARMED_UTILITY_UNITS and u not in loaded_p1 and u not in fort_exempt
             )
             if un1 / v1_c > 0.35:
                 errs.append(f"{sid}[{flabel}]: P1 unarmed/empty-transport value {100.0*un1/v1_c:.0f}% > 35%")
@@ -759,7 +840,7 @@ def lint_scenario_construct_validity(
             un2 = sum(
                 APPROX_VALUE.get(u, 100.0) * n
                 for u, n in p2_combat.items()
-                if u in UNARMED_UTILITY_UNITS and u not in loaded_p2
+                if u in UNARMED_UTILITY_UNITS and u not in loaded_p2 and u not in fort_exempt
             )
             if un2 / v2_c > 0.35:
                 errs.append(f"{sid}[{flabel}]: P2 unarmed/empty-transport value {100.0*un2/v2_c:.0f}% > 35%")
@@ -771,6 +852,16 @@ def lint_scenario_construct_validity(
                 ratio = v1_w / max(1.0, v2_w)
                 if not (0.75 <= ratio <= 1.35):
                     errs.append(f"{sid}[{flabel}]: pure worker combat ratio {ratio:.2f}x outside [0.75, 1.35]")
+            elif is_outnumbered:
+                if not bool(sc.get("allow_disengage", False)):
+                    errs.append(f"{sid}[{flabel}]: outnumbered-disengage must set allow_disengage=True")
+                ratio = v1_c / max(1.0, v2_c)
+                if not (0.22 <= ratio <= 0.55 or 1.80 <= ratio <= 4.50):
+                    errs.append(f"{sid}[{flabel}]: outnumbered-disengage ratio {ratio:.2f}x outside [0.22,0.55] U [1.80,4.50]")
+            elif is_fortified:
+                ratio = v1_c / max(1.0, v2_c)
+                if not (0.45 <= ratio <= 1.85):
+                    errs.append(f"{sid}[{flabel}]: fortified-line ratio {ratio:.2f}x outside [0.45, 1.85]")
             else:
                 ratio = v1_c / max(1.0, v2_c)
                 if not (0.75 <= ratio <= 1.35):
@@ -3917,6 +4008,686 @@ def build_legacy_excluded_suite(
     }
 
 
+FORTIFIED_MAX_SAMPLE_AGE = 480
+FORTIFIED_MAX_MISSING_FRAC = 0.45
+
+
+def extract_fortified_and_outnumbered_contacts(
+    battles_path: Path,
+    orders_path: Path,
+    allowed_shas: dict[str, str],
+    *,
+    max_sample_age: int = FORTIFIED_MAX_SAMPLE_AGE,
+    max_missing_pos_frac: float = FORTIFIED_MAX_MISSING_FRAC,
+) -> tuple[dict[str, list[dict[str, Any]]], dict[str, list[dict[str, Any]]]]:
+    """Extract D1/D2-clean real pro fortified-line and outnumbered contacts from orders.gz.
+
+    Strictly uses recent sampled positions (<= MAX_POSITION_SAMPLE_AGE) for mobile units
+    (no birth fallbacks) and build positions for immobile static defense structures.
+    """
+    battles = json.loads(battles_path.read_text(encoding="utf-8"))
+    by_sha: dict[str, dict[int, dict[str, Any]]] = defaultdict(dict)
+    for row in battles:
+        if row.get("cohort") != "pro":
+            continue
+        sha = str(row.get("sha", ""))
+        if sha not in allowed_shas:
+            continue
+        by_sha[sha][int(row["side"])] = row
+
+    fort_by_mu: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    outnum_by_mu: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    armed_static_set = {"bunker", "photon-cannon", "spine-crawler", "planetary-fortress"}
+
+    with gzip.open(orders_path, "rt", encoding="utf-8") as fh:
+        for line in fh:
+            g = json.loads(line)
+            sha = str(g.get("sha", ""))
+            if sha not in allowed_shas:
+                continue
+            sides = g.get("sides") or ()
+            if len(sides) < 2:
+                continue
+            mu_by_side = {int(s[0]): str(s[1]) for s in sides}
+            b_sides = by_sha.get(sha, {})
+            replay_map = str(b_sides.get(1, {}).get("map") or b_sides.get(2, {}).get("map") or "")
+            patch = str(b_sides.get(1, {}).get("patch") or b_sides.get(2, {}).get("patch") or "5.0")
+
+            pos_by_tick: dict[int, dict[int, tuple[float, float]]] = defaultdict(dict)
+            raw_by_tag: dict[int, list[tuple[int, float, float]]] = defaultdict(list)
+            for t, tag, x, y in (g.get("positions") or ()):
+                it, itag, fx, fy = int(t), int(tag), float(x), float(y)
+                pos_by_tick[it][itag] = (fx, fy)
+                raw_by_tag[itag].append((it, fx, fy))
+            snap_ticks = sorted(pos_by_tick)
+            if not snap_ticks:
+                continue
+            pos_ticks_by_tag: dict[int, list[int]] = {}
+            pos_xy_by_tag: dict[int, list[tuple[float, float]]] = {}
+            for itag, rows in raw_by_tag.items():
+                rows.sort(key=lambda r: r[0])
+                pos_ticks_by_tag[itag] = [r[0] for r in rows]
+                pos_xy_by_tag[itag] = [(r[1], r[2]) for r in rows]
+
+            def _recent_pos(
+                itag: int,
+                target_tick: int,
+                _ticks_map: dict[int, list[int]] = pos_ticks_by_tag,
+                _xy_map: dict[int, list[tuple[float, float]]] = pos_xy_by_tag,
+            ) -> tuple[float, float] | None:
+                ticks = _ticks_map.get(itag)
+                if not ticks:
+                    return None
+                idx = bisect.bisect_right(ticks, target_tick) - 1
+                if idx < 0 or target_tick - ticks[idx] > max_sample_age:
+                    return None
+                return _xy_map[itag][idx]
+
+            statics: list[tuple[int, int, int | None, str, float, float]] = []
+            mobiles: list[tuple[int, int, int, int | None, str, list[Any]]] = []
+            combat_deaths: list[tuple[int, float, float]] = []
+            for tag_s, u in (g.get("units") or {}).items():
+                owner, born, utype, ux, uy, died, morphs = u
+                if owner not in (1, 2):
+                    continue
+                tag = int(tag_s)
+                died_i = int(died) if died is not None else None
+                if utype in REPLAY_STATIC_TO_ARENA:
+                    statics.append((int(owner), int(born), died_i, REPLAY_STATIC_TO_ARENA[utype], float(ux), float(uy)))
+                elif any(m[1] in REPLAY_STATIC_TO_ARENA for m in (morphs or ())):
+                    for mt, mtype in morphs:
+                        if mtype in REPLAY_STATIC_TO_ARENA:
+                            statics.append((int(owner), int(mt), died_i, REPLAY_STATIC_TO_ARENA[mtype], float(ux), float(uy)))
+                            break
+                elif (
+                    utype in REPLAY_TO_ARENA_UNIT
+                    or utype in ("Cyclone", "Raven", "Mothership")
+                    or any(m[1] in REPLAY_TO_ARENA_UNIT for m in (morphs or ()))
+                ):
+                    mobiles.append((tag, int(owner), int(born), died_i, str(utype), list(morphs or ())))
+                    if died_i is not None:
+                        dp = _recent_pos(tag, died_i)
+                        if dp is not None:
+                            combat_deaths.append((died_i, dp[0], dp[1]))
+
+            best_fort_for_game: dict[tuple[str, str], dict[str, Any]] = {}
+            best_outnum_for_game: dict[str, dict[str, Any]] = {}
+
+            for snap_t in snap_ticks:
+                near_deaths = [d for d in combat_deaths if snap_t - 60 <= d[0] <= snap_t + 360]
+                if len(near_deaths) < 2:
+                    continue
+                snap = pos_by_tick[snap_t]
+                live_m: dict[int, list[tuple[str, float, float, bool]]] = {1: [], 2: []}
+                missing_cnt = 0
+                total_live = 0
+                for tag, owner, born, died_i, utype, morphs in mobiles:
+                    if born > snap_t or (died_i is not None and died_i <= snap_t):
+                        continue
+                    cur = utype
+                    for mt, mtype in morphs:
+                        if mt <= snap_t:
+                            cur = mtype
+                    incompat = cur in ("Cyclone", "Raven", "Mothership")
+                    mapped = REPLAY_TO_ARENA_UNIT.get(cur, "")
+                    if not incompat and not mapped:
+                        continue
+                    total_live += 1
+                    pos = snap.get(tag) or _recent_pos(tag, snap_t)
+                    if pos is None:
+                        missing_cnt += 1
+                        continue
+                    live_m[owner].append((mapped, pos[0], pos[1], incompat))
+                if total_live == 0 or (missing_cnt / total_live) > max_missing_pos_frac:
+                    continue
+
+                for def_side in (1, 2):
+                    atk_side = 3 - def_side
+                    mu = mu_by_side.get(atk_side, "")
+                    if mu not in MATCHUPS:
+                        continue
+                    # (1) Fortified-line contacts anchored at an armed static defense
+                    def_statics_now = [
+                        (sname, sx, sy)
+                        for so, sb, sd, sname, sx, sy in statics
+                        if so == def_side and sb <= snap_t and (sd is None or sd > snap_t)
+                    ]
+                    armed_anchors = [(sn, sx, sy) for sn, sx, sy in def_statics_now if sn in armed_static_set]
+                    for anchor_kind, sx, sy in armed_anchors:
+                        if not any(math.hypot(dx - sx, dy - sy) <= 18.0 for _, dx, dy in near_deaths):
+                            continue
+                        near_atk = [u for u in live_m[atk_side] if math.hypot(u[1] - sx, u[2] - sy) <= 17.0]
+                        near_def = [u for u in live_m[def_side] if math.hypot(u[1] - sx, u[2] - sy) <= 17.0]
+                        if len(near_atk) < 3 or len(near_def) < 1:
+                            continue
+                        if any(u[3] for u in near_atk) or any(u[3] for u in near_def):
+                            continue
+                        near_st = [
+                            sn for sn, ox, oy in def_statics_now if math.hypot(ox - sx, oy - sy) <= 13.0
+                        ]
+                        atk_c = dict(Counter(u[0] for u in near_atk))
+                        def_c = dict(Counter(u[0] for u in near_def))
+                        st_c = dict(Counter(near_st))
+                        v_atk = roster_value(atk_c)
+                        v_def_eff = roster_value(def_c) + roster_value(st_c) + 200.0 * st_c.get("bunker", 0)
+                        if v_atk < 300.0 or v_def_eff < 350.0:
+                            continue
+                        ratio = v_atk / max(1.0, v_def_eff)
+                        if not (0.45 <= ratio <= 1.80):
+                            continue
+                        score_v = min(v_atk, v_def_eff)
+                        cand = {
+                            "sha": sha,
+                            "split": allowed_shas[sha],
+                            "mu": mu,
+                            "loop": snap_t,
+                            "map_replay": replay_map,
+                            "patch": patch,
+                            "fort_kind": anchor_kind,
+                            "own": atk_c,
+                            "enemy": def_c,
+                            "enemy_statics": st_c,
+                            "value_ratio": ratio,
+                            "score_val": score_v,
+                            "abilities": [],
+                        }
+                        key = (mu, anchor_kind)
+                        prev = best_fort_for_game.get(key)
+                        if prev is None or abs(math.log(ratio)) < abs(math.log(prev["value_ratio"])):
+                            best_fort_for_game[key] = cand
+
+                    # (2) Siege-zone contacts (SiegeTankSieged / LurkerMPBurrowed)
+                    siege_anchors = [
+                        u for u in live_m[def_side] if not u[3] and u[0] in ("siege-tank-sieged", "lurker-mp-burrowed")
+                    ]
+                    if siege_anchors:
+                        sx, sy = siege_anchors[0][1], siege_anchors[0][2]
+                        if any(math.hypot(dx - sx, dy - sy) <= 18.0 for _, dx, dy in near_deaths):
+                            near_atk = [u for u in live_m[atk_side] if math.hypot(u[1] - sx, u[2] - sy) <= 17.0]
+                            near_def = [u for u in live_m[def_side] if math.hypot(u[1] - sx, u[2] - sy) <= 17.0]
+                            if (
+                                len(near_atk) >= 4
+                                and len(near_def) >= 3
+                                and not any(u[3] for u in near_atk)
+                                and not any(u[3] for u in near_def)
+                            ):
+                                atk_c = dict(Counter(u[0] for u in near_atk))
+                                def_c = dict(Counter(u[0] for u in near_def))
+                                v_atk = roster_value(atk_c)
+                                v_def = roster_value(def_c)
+                                ratio = v_atk / max(1.0, v_def)
+                                if v_atk >= 450.0 and v_def >= 500.0 and 0.50 <= ratio <= 1.60:
+                                    cand = {
+                                        "sha": sha,
+                                        "split": allowed_shas[sha],
+                                        "mu": mu,
+                                        "loop": snap_t,
+                                        "map_replay": replay_map,
+                                        "patch": patch,
+                                        "fort_kind": "siege-zone",
+                                        "own": atk_c,
+                                        "enemy": def_c,
+                                        "enemy_statics": {},
+                                        "value_ratio": ratio,
+                                        "score_val": min(v_atk, v_def),
+                                        "abilities": [],
+                                    }
+                                    key = (mu, "siege-zone")
+                                    prev = best_fort_for_game.get(key)
+                                    if prev is None or abs(math.log(ratio)) < abs(math.log(prev["value_ratio"])):
+                                        best_fort_for_game[key] = cand
+
+                    # (3) Severely outnumbered contacts (P1 is 0.25x..0.48x of P2, incl. optional statics)
+                    if len(live_m[atk_side]) >= 3 and len(live_m[def_side]) >= 5:
+                        for _, dpx, dpy in near_deaths[:3]:
+                            near_atk = [u for u in live_m[atk_side] if math.hypot(u[1] - dpx, u[2] - dpy) <= 15.0]
+                            near_def = [u for u in live_m[def_side] if math.hypot(u[1] - dpx, u[2] - dpy) <= 17.0]
+                            if (
+                                not (3 <= len(near_atk) <= 10)
+                                or len(near_def) < 6
+                                or any(u[3] for u in near_atk)
+                                or any(u[3] for u in near_def)
+                            ):
+                                continue
+                            near_st = [
+                                sn for sn, ox, oy in def_statics_now
+                                if sn in armed_static_set and math.hypot(ox - dpx, oy - dpy) <= 14.0
+                            ]
+                            atk_c = dict(Counter(u[0] for u in near_atk))
+                            def_c = dict(Counter(u[0] for u in near_def))
+                            st_c = dict(Counter(near_st))
+                            v_atk = roster_value(atk_c)
+                            v_def = roster_value(def_c) + roster_value(st_c) + 200.0 * st_c.get("bunker", 0)
+                            ratio = v_atk / max(1.0, v_def)
+                            if v_atk >= 300.0 and v_def >= 900.0 and 0.25 <= ratio <= 0.48:
+                                cand_o = {
+                                    "sha": sha,
+                                    "split": allowed_shas[sha],
+                                    "mu": mu,
+                                    "loop": snap_t,
+                                    "map_replay": replay_map,
+                                    "patch": patch,
+                                    "fort_kind": next(iter(st_c), "army-advantage"),
+                                    "own": atk_c,
+                                    "enemy": def_c,
+                                    "enemy_statics": st_c,
+                                    "value_ratio": ratio,
+                                    "score_val": v_atk,
+                                    "abilities": [],
+                                }
+                                prev_o = best_outnum_for_game.get(mu)
+                                if prev_o is None or (bool(st_c), -abs(ratio - 0.36)) > (
+                                    bool(prev_o["enemy_statics"]),
+                                    -abs(prev_o["value_ratio"] - 0.36),
+                                ):
+                                    best_outnum_for_game[mu] = cand_o
+
+            for (mu, _), cand in best_fort_for_game.items():
+                fort_by_mu[mu].append(cand)
+            for mu, cand_o in best_outnum_for_game.items():
+                outnum_by_mu[mu].append(cand_o)
+
+    return fort_by_mu, outnum_by_mu
+
+
+def _place_p2_fortifications(
+    enemy_statics: dict[str, int],
+    enemy_mobile: dict[str, int],
+    own_mobile: dict[str, int],
+    enemy_race: str,
+) -> tuple[list[list[Any]], list[dict[str, Any]], dict[str, float]]:
+    """Build construct-valid P2 static defense entries, loaded bunkers, and battery energy."""
+    struct_entries: list[list[Any]] = []
+    loaded_transports: list[dict[str, Any]] = []
+    extra_energy: dict[str, float] = {}
+    p1_has_air = any(u in COMBAT_AIR_UNITS for u in own_mobile)
+
+    n_bunk = min(2, int(enemy_statics.get("bunker", 0)))
+    if n_bunk > 0 and enemy_race == "Terran":
+        ys = [0.0] if n_bunk == 1 else [-2.2, 2.2]
+        for y in ys:
+            loaded_transports.append({
+                "transport": "bunker",
+                "dx": 3.8,
+                "dy": y,
+                "cargo": [["marine", 4]],
+            })
+        # Trim overlapping mobile marines if plenty exist so bunker cargo stays realistic
+        if enemy_mobile.get("marine", 0) > 6:
+            enemy_mobile["marine"] = max(4, enemy_mobile["marine"] - 2 * n_bunk)
+
+    if int(enemy_statics.get("planetary-fortress", 0)) > 0 and enemy_race == "Terran":
+        struct_entries.append(["planetary-fortress", 1, 4.6, 0.0])
+
+    n_can = min(2, int(enemy_statics.get("photon-cannon", 0)))
+    n_bat = min(1, int(enemy_statics.get("shield-battery", 0)))
+    if (n_can > 0 or n_bat > 0) and enemy_race == "Protoss":
+        c_ys = [0.0] if n_can == 1 else [-2.0, 2.0]
+        for y in c_ys[:n_can]:
+            struct_entries.append(["photon-cannon", 1, 4.0, y])
+        if n_bat > 0 or n_can > 0:
+            struct_entries.append(["shield-battery", 1, 5.4, 0.0])
+            extra_energy["shield-battery"] = 100.0
+        struct_entries.append(["pylon", 1, 6.6, 0.0])
+
+    n_spine = min(2, int(enemy_statics.get("spine-crawler", 0)))
+    n_spore = min(1, int(enemy_statics.get("spore-crawler", 0))) if p1_has_air else 0
+    if (n_spine > 0 or n_spore > 0) and enemy_race == "Zerg":
+        s_ys = [0.0] if n_spine == 1 else [-2.0, 2.0]
+        for y in s_ys[:n_spine]:
+            struct_entries.append(["spine-crawler", 1, 4.2, y])
+        if n_spore > 0:
+            struct_entries.append(["spore-crawler", 1, 5.4, 0.0])
+        struct_entries.append(["creep-tumor-burrowed", 1, 4.8, 0.0])
+
+    return struct_entries, loaded_transports, extra_energy
+
+
+def _sanitize_fortified_sides(
+    our_race: str,
+    enemy_race: str,
+    own_raw: dict[str, int],
+    enemy_raw: dict[str, int],
+    *,
+    has_loaded_bunker: bool = False,
+) -> tuple[dict[str, int], dict[str, int]] | None:
+    """Clean AA dead-weight, unarmed utility, and detection without forcing 1:1 mobile balance."""
+    own = {u: int(n) for u, n in own_raw.items() if int(n) > 0}
+    enemy = {u: int(n) for u, n in enemy_raw.items() if int(n) > 0}
+    if not own or (not enemy and not has_loaded_bunker):
+        return None
+    p1_air_v = sum(APPROX_VALUE.get(u, 100.0) * n for u, n in own.items() if u in COMBAT_AIR_UNITS)
+    p2_air_v = sum(APPROX_VALUE.get(u, 100.0) * n for u, n in enemy.items() if u in COMBAT_AIR_UNITS)
+    if p2_air_v <= 0.0:
+        own = {u: n for u, n in own.items() if u not in AA_ONLY_UNITS}
+    if p1_air_v <= 0.0:
+        enemy = {u: n for u, n in enemy.items() if u not in AA_ONLY_UNITS}
+    for roster in (own, enemy):
+        while roster:
+            tot_v = roster_value(roster)
+            un_u = [u for u in roster if u in UNARMED_UTILITY_UNITS]
+            if not un_u or tot_v <= 0.0:
+                break
+            if sum(APPROX_VALUE.get(u, 100.0) * roster[u] for u in un_u) / tot_v <= 0.28:
+                break
+            u_trim = max(un_u, key=lambda u: (roster[u] * APPROX_VALUE.get(u, 100.0), u))
+            if roster[u_trim] > 1:
+                roster[u_trim] -= 1
+            else:
+                del roster[u_trim]
+    if not own or (not enemy and not has_loaded_bunker):
+        return None
+    for attacker, defender, def_race in ((own, enemy, enemy_race), (enemy, own, our_race)):
+        cloak_cnt = sum(n for u, n in attacker.items() if u in CLOAK_OR_BURROW_UNITS)
+        if cloak_cnt > 0:
+            det_needed = 2 if cloak_cnt >= 4 else 1
+            cur_det = sum(n for u, n in defender.items() if u in DETECTOR_UNITS)
+            if cur_det < det_needed:
+                if def_race == "Protoss":
+                    defender["observer"] = defender.get("observer", 0) + (det_needed - cur_det)
+                elif def_race == "Zerg":
+                    defender["overseer"] = defender.get("overseer", 0) + (det_needed - cur_det)
+                elif cur_det == 0:
+                    for cu in list(attacker):
+                        if cu in CLOAK_OR_BURROW_UNITS:
+                            del attacker[cu]
+    if not own or (not enemy and not has_loaded_bunker):
+        return None
+    if enemy and not _sides_can_fight_each_other(own, enemy) and not has_loaded_bunker:
+        return None
+    return own, enemy
+
+
+def _make_fortified_or_outnumbered_scenario(
+    contact: dict[str, Any],
+    local_map: str,
+    arena_mod: Any,
+    *,
+    kind: str,
+    id_prefix: str,
+    slot_tag: str = "",
+) -> dict[str, Any] | None:
+    """Build one construct-valid fortified-line or outnumbered-disengage scenario."""
+    mu = contact["mu"]
+    our_race = RACE_NAME[mu[0]]
+    enemy_race = RACE_NAME[mu[2]]
+    is_outnum = kind == "outnumbered"
+    own_raw = cap_roster_proportionally(dict(contact["own"]), max_units=8 if is_outnum else 14)
+    enemy_raw = cap_roster_proportionally(dict(contact["enemy"]), max_units=16 if is_outnum else 11)
+    enemy_statics = dict(contact.get("enemy_statics") or {})
+
+    has_bunk = int(enemy_statics.get("bunker", 0)) > 0 and enemy_race == "Terran"
+    san = _sanitize_fortified_sides(our_race, enemy_race, own_raw, enemy_raw, has_loaded_bunker=has_bunk)
+    if san is None:
+        return None
+    own_c, enemy_c = san
+
+    struct_entries, loaded_p2, extra_e2 = _place_p2_fortifications(enemy_statics, enemy_c, own_c, enemy_race)
+    struct_val = sum(APPROX_VALUE.get(str(e[0]), 100.0) * int(e[1]) for e in struct_entries)
+    bunk_val = sum(
+        APPROX_VALUE.get(lt["transport"], 100.0) + sum(APPROX_VALUE.get(cu, 50.0) * int(cn) for cu, cn in lt["cargo"])
+        for lt in loaded_p2
+    )
+    v1 = roster_value(own_c)
+    v2_eff = roster_value(enemy_c) + struct_val + bunk_val
+    if v1 < 250.0 or v2_eff < 350.0:
+        return None
+
+    if is_outnum:
+        # Ensure genuine 0.25x..0.50x disadvantage for P1
+        if v1 / v2_eff > 0.50:
+            own_c = _trim_value_toward(own_c, v2_eff * 0.40)
+            v1 = roster_value(own_c)
+        if not (0.24 <= v1 / max(1.0, v2_eff) <= 0.52):
+            return None
+    else:
+        # Fortified-line assault: keep ratio cleanly in [0.55, 1.50]
+        if v1 / v2_eff > 1.50:
+            own_c = _trim_value_toward(own_c, v2_eff * 1.25)
+            v1 = roster_value(own_c)
+        elif v1 / v2_eff < 0.55 and roster_value(enemy_c) > 250.0:
+            target_mob = max(200.0, (v1 / 0.72) - struct_val - bunk_val)
+            enemy_c = _trim_value_toward(enemy_c, target_mob)
+            v2_eff = roster_value(enemy_c) + struct_val + bunk_val
+        if not (0.50 <= v1 / max(1.0, v2_eff) <= 1.65):
+            return None
+
+    p1_entries = build_concave_entries(own_c, side=1, base_x=3.9, layer_step=1.6, row_step=1.1, spacing=1.05)
+    p2_base_x = 5.6 if (struct_entries or loaded_p2) else 4.0
+    p2_mob_entries = build_concave_entries(enemy_c, side=2, base_x=p2_base_x, layer_step=1.6, row_step=1.1, spacing=1.05) if enemy_c else []
+    p2_entries = struct_entries + p2_mob_entries
+
+    fort_kind = str(contact.get("fort_kind") or "fortified")
+    tag_mid = f"{kind}-{fort_kind.replace('-', '')}" if not is_outnum else "outnumbered"
+    slot_part = f"-{slot_tag}" if slot_tag else ""
+    sid = f"{id_prefix}-{mu.lower()}-{tag_mid}{slot_part}-{contact['sha'][:8]}"
+
+    ab_set = set(contact.get("abilities") or ())
+    p1_upgs = infer_upgrades(our_race, own_c, contact["loop"], ab_set, enemy_counts=enemy_c)
+    p2_upgs = infer_upgrades(enemy_race, enemy_c, contact["loop"], ab_set, enemy_counts=own_c)
+    e1 = dict(caster_energy_map(own_c) or {})
+    e2 = dict(caster_energy_map(enemy_c) or {})
+    e2.update(extra_e2)
+
+    patterns = ["pro-authentic", "disengage-allowed"]
+    if is_outnum:
+        patterns.append("outnumbered-disengage")
+    if struct_entries or loaded_p2 or (set(enemy_c) & FORTIFIED_SIEGE_UNITS):
+        patterns.append("fortified-line")
+        patterns.append(fort_kind)
+
+    def _fmt_units(d: dict[str, int]) -> str:
+        return ", ".join(f"{n} {u}" for u, n in sorted(d.items()))
+
+    map_label = f" from {contact['map_replay']}" if contact.get("map_replay") else ""
+    sc: dict[str, Any] = {
+        "id": sid,
+        "our_race": our_race,
+        "enemy_race": enemy_race,
+        "description": (
+            f"Pro {mu} {'outnumbered disengage' if is_outnum else f'fortified-line ({fort_kind})'} "
+            f"({contact['split']}, loop {contact['loop']}){map_label}: "
+            f"{_fmt_units(own_c)} vs {_fmt_units(enemy_c)}"
+            + (f" + {fort_kind}" if (struct_entries or loaded_p2) else "")
+            + "."
+        ),
+        "origin_match_id": contact["sha"],
+        "pro_origin_split": contact["split"],
+        "source": "pro-db",
+        "tier": "canonical",
+        "category": "kiting-concave",
+        "terrain": "open",
+        "scoring_mode": "combat",
+        "map": local_map,
+        "duel_seed": _seed_for_id(sid),
+        "max_loops": 840 if is_outnum else 960,
+        "stalemate_no_damage_loops": 224 if is_outnum else 336,
+        "concede_grace_loops": 168,
+        "allow_disengage": True,
+        "disperse_spawns": True,
+        "p1_upgrades": p1_upgs,
+        "p2_upgrades": p2_upgs,
+        "p1_units": p1_entries,
+        "p2_units": p2_entries,
+        "patterns": patterns,
+        "pro_evidence": {
+            "split": contact["split"],
+            "replay_map": contact["map_replay"],
+            "loop": contact["loop"],
+            "fort_kind": fort_kind,
+            "value_ratio": round(v1 / max(1.0, v2_eff), 3),
+        },
+    }
+    if loaded_p2:
+        sc["p2_loaded_transports"] = loaded_p2
+    if e1:
+        sc["p1_energy"] = e1
+    if e2:
+        sc["p2_energy"] = e2
+    sc["base75689_compat"] = arena_mod.classify_base75689_compat(sc)
+    if lint_scenario_construct_validity(sc, arena_mod=arena_mod):
+        return None
+    return sc
+
+
+def build_fortified_disengage_suite(
+    battles_path: Path,
+    orders_path: Path,
+    splits_path: Path,
+    maps_dir: Path,
+    expansion_contacts_path: Path = DEFAULT_EXPANSION_CONTACTS,
+    *,
+    split: str = "train",
+    exclude_origins: set[str] | None = None,
+    prefer_unused_origins: set[str] | None = None,
+    suite_name: str = "fortified-train-v2.7",
+    id_prefix: str = "pro-v27-fort",
+) -> dict[str, Any]:
+    """Build strictly split-isolated fortified-line and outnumbered-disengage drill suites.
+
+    - split='train': 27 drills (3/matchup across all 9 matchups: 2 fortified + 1 outnumbered).
+    - split='validation': 12 drills balanced 4P / 4T / 4Z across all static-defense + outnumbered archetypes.
+    """
+    if split not in ALLOWED_DEV_SPLITS:
+        raise ValueError(f"Disallowed split for fortified suite: {split!r}")
+    arena_mod = load_arena_module()
+    allowed_shas, _ = load_allowed_origins(splits_path, expansion_contacts_path, allowed_splits=(split,))
+    if exclude_origins:
+        allowed_shas = {sha: sp for sha, sp in allowed_shas.items() if sha not in exclude_origins}
+    available_maps = discover_maps(maps_dir)
+    fort_by_mu, outnum_by_mu = extract_fortified_and_outnumbered_contacts(
+        battles_path, orders_path, allowed_shas
+    )
+
+    prefer_avoid = prefer_unused_origins or set()
+    used_origins: set[str] = set()
+    scenarios: list[dict[str, Any]] = []
+    map_cursor = 0
+
+    def _pick_fort(mu: str, preferred_kinds: tuple[str, ...], slot_tag: str) -> dict[str, Any] | None:
+        nonlocal map_cursor
+        cands = [c for c in fort_by_mu.get(mu, []) if c["sha"] not in used_origins]
+        cands.sort(
+            key=lambda c: (
+                0 if c["fort_kind"] in preferred_kinds else 1,
+                preferred_kinds.index(c["fort_kind"]) if c["fort_kind"] in preferred_kinds else 9,
+                1 if c["sha"] in prefer_avoid else 0,
+                abs(math.log(max(0.1, c["value_ratio"]))),
+                -c["score_val"],
+                c["sha"],
+            )
+        )
+        for cand in cands:
+            local_map = choose_local_map(cand["map_replay"], available_maps, map_cursor)
+            sc = _make_fortified_or_outnumbered_scenario(
+                cand, local_map, arena_mod, kind="fort", id_prefix=id_prefix, slot_tag=slot_tag
+            )
+            if sc is not None:
+                used_origins.add(cand["sha"])
+                map_cursor += 1
+                return sc
+        return None
+
+    def _pick_outnum(mu: str, slot_tag: str) -> dict[str, Any] | None:
+        nonlocal map_cursor
+        cands = [c for c in outnum_by_mu.get(mu, []) if c["sha"] not in used_origins]
+        cands.sort(
+            key=lambda c: (
+                0 if c["enemy_statics"] else 1,
+                1 if c["sha"] in prefer_avoid else 0,
+                abs(c["value_ratio"] - 0.36),
+                -c["score_val"],
+                c["sha"],
+            )
+        )
+        for cand in cands:
+            local_map = choose_local_map(cand["map_replay"], available_maps, map_cursor)
+            sc = _make_fortified_or_outnumbered_scenario(
+                cand, local_map, arena_mod, kind="outnumbered", id_prefix=id_prefix, slot_tag=slot_tag
+            )
+            if sc is not None:
+                used_origins.add(cand["sha"])
+                map_cursor += 1
+                return sc
+        return None
+
+    if split == "train":
+        # 3 drills per matchup across all 9 matchups (27 total: 18 fortified + 9 outnumbered)
+        fort_prefs: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
+            "PvP": (("photon-cannon",), ("photon-cannon", "siege-zone")),
+            "PvT": (("bunker",), ("planetary-fortress", "siege-zone")),
+            "PvZ": (("spine-crawler",), ("siege-zone", "spine-crawler")),
+            "TvP": (("photon-cannon",), ("photon-cannon", "siege-zone")),
+            "TvT": (("planetary-fortress", "bunker"), ("siege-zone", "bunker", "planetary-fortress")),
+            "TvZ": (("spine-crawler",), ("siege-zone", "spine-crawler")),
+            "ZvP": (("photon-cannon",), ("photon-cannon", "siege-zone")),
+            "ZvT": (("bunker",), ("planetary-fortress", "siege-zone")),
+            "ZvZ": (("spine-crawler",), ("siege-zone", "spine-crawler")),
+        }
+        for mu in MATCHUPS:
+            p1_kinds, p2_kinds = fort_prefs[mu]
+            sc1 = _pick_fort(mu, p1_kinds, "f01")
+            if sc1 is not None:
+                scenarios.append(sc1)
+            sc2 = _pick_fort(mu, p2_kinds, "f02")
+            if sc2 is not None:
+                scenarios.append(sc2)
+            sc3 = _pick_outnum(mu, "o01")
+            if sc3 is not None:
+                scenarios.append(sc3)
+    else:
+        # Balanced 12-drill validation suite: 4 Protoss P1, 4 Terran P1, 4 Zerg P1
+        # covering Bunkers, Planetary Fortresses, Cannons+Batteries, Spine Crawlers, Siege Zones, and Outnumbered!
+        val_plan: list[tuple[str, str, tuple[str, ...], str]] = [
+            ("PvT", "fort", ("bunker",), "d01"),
+            ("PvZ", "fort", ("spine-crawler",), "d02"),
+            ("PvP", "fort", ("photon-cannon",), "d03"),
+            ("PvZ", "outnum", (), "d04"),
+            ("TvP", "fort", ("photon-cannon",), "d05"),
+            ("TvT", "fort", ("planetary-fortress",), "d06"),
+            ("TvZ", "fort", ("spine-crawler", "siege-zone"), "d07"),
+            ("TvP", "outnum", (), "d08"),
+            ("ZvT", "fort", ("bunker",), "d09"),
+            ("ZvT", "fort", ("planetary-fortress",), "d10"),
+            ("ZvP", "fort", ("photon-cannon",), "d11"),
+            ("ZvZ", "outnum", (), "d12"),
+        ]
+        for mu, skind, pkinds, stag in val_plan:
+            if skind == "fort":
+                sc = _pick_fort(mu, pkinds, stag)
+                if sc is None:
+                    # Fallback to another fortified matchup for same P1 race
+                    for alt_mu in (m for m in MATCHUPS if m[0] == mu[0] and m != mu):
+                        sc = _pick_fort(alt_mu, ("planetary-fortress", "bunker", "photon-cannon", "spine-crawler", "siege-zone"), stag)
+                        if sc is not None:
+                            break
+            else:
+                sc = _pick_outnum(mu, stag)
+                if sc is None:
+                    for alt_mu in (m for m in MATCHUPS if m[0] == mu[0] and m != mu):
+                        sc = _pick_outnum(alt_mu, stag)
+                        if sc is not None:
+                            break
+            if sc is not None:
+                scenarios.append(sc)
+
+    assert_no_leakage(scenarios, splits_path, expansion_contacts_path)
+    splits_map = json.loads(splits_path.read_text(encoding="utf-8"))
+    for sc in scenarios:
+        sha = str(sc["origin_match_id"])
+        if splits_map.get(sha) != split:
+            raise ValueError(f"Split mismatch on {sc['id']}: expected {split!r}, got {splits_map.get(sha)!r}")
+        if exclude_origins and sha in exclude_origins:
+            raise ValueError(f"Overlap violation on {sc['id']}: {sha} in exclude_origins")
+
+    return {
+        "schema_version": 3,
+        "suite_name": suite_name,
+        "splits_used": [split],
+        "scenarios": scenarios,
+    }
+
+
 def validate_catalog_file(catalog_path: Path, arena_script: Path = ARENA_SCRIPT) -> list[str]:
     """Load and validate a generated catalog with sc2-tactics-arena.py."""
     arena_mod = load_arena_module(arena_script)
@@ -3959,6 +4730,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--legacy-excluded-out", type=Path, default=None, help="Optional output JSON path for stratified legacy-excluded-30 rescue benchmark")
     parser.add_argument("--worker-rush-out", type=Path, default=None, help="Optional output JSON path for v2.5 symmetric worker-rush combat suite")
     parser.add_argument("--noncombat-out", type=Path, default=None, help="Optional output JSON path for v2.5 Base75689-clean non-combat & repair suite")
+    parser.add_argument("--fortified-train-out", type=Path, default=None, help="Optional output JSON path for strictly train-only v2.7 fortified-line & outnumbered suite")
+    parser.add_argument("--fortified-dev-out", type=Path, default=None, help="Optional output JSON path for strictly validation-only v2.7 fortified-line & outnumbered suite")
     parser.add_argument("--completed-catalog", type=Path, default=None, help="Path to full-live-1421/completed-catalog.json (required with --legacy-excluded-out)")
     parser.add_argument("--drill-results-csv", type=Path, default=None, help="Path to drill-results.csv (required with --legacy-excluded-out)")
     args = parser.parse_args(argv)
@@ -3970,8 +4743,10 @@ def main(argv: list[str] | None = None) -> int:
         and args.legacy_excluded_out is None
         and args.worker_rush_out is None
         and args.noncombat_out is None
+        and args.fortified_train_out is None
+        and args.fortified_dev_out is None
     ):
-        parser.error("Specify --out-dir, --train-out, --blind-out, --legacy-excluded-out, --worker-rush-out, and/or --noncombat-out")
+        parser.error("Specify --out-dir, --train-out, --blind-out, --legacy-excluded-out, --worker-rush-out, --noncombat-out, --fortified-train-out, and/or --fortified-dev-out")
     if args.blind_out is not None and args.test_replays_dir is None:
         parser.error("--blind-out requires --test-replays-dir")
     if args.legacy_excluded_out is not None and (args.completed_catalog is None or args.drill_results_csv is None):
@@ -4168,6 +4943,72 @@ def main(argv: list[str] | None = None) -> int:
             "count": len(nc_suite["scenarios"]),
             "by_objective": dict(Counter(s["non_combat_objective"] for s in nc_suite["scenarios"])),
             "by_compat": dict(Counter(s["base75689_compat"]["tier"] for s in nc_suite["scenarios"])),
+        }
+
+    excl_fort = set(dev_origins_built)
+    for ep in args.exclude_origin_path:
+        if ep.is_file():
+            try:
+                edoc = json.loads(ep.read_text(encoding="utf-8"))
+                excl_fort.update(_collect_scenario_origins(edoc.get("scenarios") or []))
+            except (OSError, ValueError):
+                pass
+
+    if args.fortified_train_out is not None:
+        args.fortified_train_out.parent.mkdir(parents=True, exist_ok=True)
+        ft_suite = build_fortified_disengage_suite(
+            args.battles,
+            args.orders,
+            args.splits,
+            args.maps_dir,
+            args.expansion_contacts,
+            split="train",
+            exclude_origins=excl_fort or None,
+            suite_name="fortified-train-v2.7",
+            id_prefix="pro-v27-fort",
+        )
+        args.fortified_train_out.write_text(json.dumps(ft_suite, indent=2) + "\n", encoding="utf-8")
+        to_validate.append(("fortified-train-v2.7", args.fortified_train_out))
+        ft_sc = ft_suite["scenarios"]
+        summary["fortified_train_v27"] = {
+            "path": str(args.fortified_train_out),
+            "count": len(ft_sc),
+            "unique_origins": len(_collect_scenario_origins(ft_sc)),
+            "by_matchup": dict(Counter(f"{s['our_race'][0]}v{s['enemy_race'][0]}" for s in ft_sc)),
+            "by_split": dict(Counter(s["pro_origin_split"] for s in ft_sc)),
+            "by_fort_kind": dict(Counter(s["pro_evidence"]["fort_kind"] for s in ft_sc)),
+            "outnumbered_count": sum(1 for s in ft_sc if "outnumbered-disengage" in (s.get("patterns") or [])),
+            "by_compat": dict(Counter(s["base75689_compat"]["tier"] for s in ft_sc)),
+            "geometry": suite_gap_summary(ft_sc),
+        }
+
+    if args.fortified_dev_out is not None:
+        args.fortified_dev_out.parent.mkdir(parents=True, exist_ok=True)
+        fd_suite = build_fortified_disengage_suite(
+            args.battles,
+            args.orders,
+            args.splits,
+            args.maps_dir,
+            args.expansion_contacts,
+            split="validation",
+            exclude_origins=excl_fort or None,
+            suite_name="fortified-dev-v2.7",
+            id_prefix="pro-v27-fdev",
+        )
+        args.fortified_dev_out.write_text(json.dumps(fd_suite, indent=2) + "\n", encoding="utf-8")
+        to_validate.append(("fortified-dev-v2.7", args.fortified_dev_out))
+        fd_sc = fd_suite["scenarios"]
+        summary["fortified_dev_v27"] = {
+            "path": str(args.fortified_dev_out),
+            "count": len(fd_sc),
+            "unique_origins": len(_collect_scenario_origins(fd_sc)),
+            "by_p1_race": dict(Counter(s["our_race"] for s in fd_sc)),
+            "by_matchup": dict(Counter(f"{s['our_race'][0]}v{s['enemy_race'][0]}" for s in fd_sc)),
+            "by_split": dict(Counter(s["pro_origin_split"] for s in fd_sc)),
+            "by_fort_kind": dict(Counter(s["pro_evidence"]["fort_kind"] for s in fd_sc)),
+            "outnumbered_count": sum(1 for s in fd_sc if "outnumbered-disengage" in (s.get("patterns") or [])),
+            "by_compat": dict(Counter(s["base75689_compat"]["tier"] for s in fd_sc)),
+            "geometry": suite_gap_summary(fd_sc),
         }
 
     for label, path in to_validate:

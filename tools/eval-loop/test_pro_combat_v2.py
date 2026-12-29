@@ -550,6 +550,74 @@ class ProCombatV2Tests(unittest.TestCase):
         self.assertTrue(bool((ax[3:][non_probe, 25] == 0.0).all().item()))
         self.assertTrue(bool((ax[3:][~non_probe, 25] > 0.0).all().item()))
 
+    def test_v27_planetary_fortress_bunker_and_static_defense_combat_counts(self) -> None:
+        # 1. Verify v2.7 schema additions and backward compatibility
+        self.assertEqual(schema.LEGACY_UNIT_VOCAB_SIZE, 86)
+        self.assertEqual(schema.UNIT_VOCAB_SIZE, 87)
+        self.assertEqual(schema.unit_idx(130), 86)
+        self.assertEqual(schema.NAME_TO_UNIT_ID["planetaryfortress"], 130)
+        pf = schema.unit_spec(130)
+        self.assertEqual(pf.ground_range, 6.0)
+        self.assertEqual(pf.air_range, 0.0)
+        self.assertAlmostEqual(pf.value_k, 0.70, places=5)
+        self.assertTrue(pf.is_caster_or_splash)
+        self.assertTrue(pf.is_structure)
+        self.assertAlmostEqual(schema.unit_spec(24).value_k, 0.30, places=5)
+        self.assertEqual(schema.ARMED_STATIC_DEFENSE_IDS, frozenset({23, 24, 31, 66, 98, 99, 130}))
+        self.assertNotIn(1910, schema.ARMED_STATIC_DEFENSE_IDS)
+
+        # 2. Both legacy 86-unit and v2.7 87-unit bundles validate and run reference_forward
+        torch.manual_seed(31)
+        cal = {r: {"temperature": 1.0, "noop_bias": 0.0, "cast_bias": 0.0} for r in schema.RACES}
+        b86 = trainer.export_bundle(trainer.ProCombatV2Net(dropout=0.0, unit_vocab_size=86).eval(), cal)
+        b87 = trainer.export_bundle(trainer.ProCombatV2Net(dropout=0.0, unit_vocab_size=87).eval(), cal)
+        schema.validate_bundle(b86)
+        schema.validate_bundle(b87)
+        self.assertEqual(len(b86["unit_ids"]), 86)
+        self.assertEqual(len(b87["unit_ids"]), 87)
+        self.assertEqual(b87["unit_ids"][86], 130)
+
+        af = np.zeros(schema.ACTOR_FEAT_DIM, dtype=np.float32)
+        ef = np.zeros((schema.K_ENEMIES, schema.ENEMY_FEAT_DIM), dtype=np.float32)
+        ff = np.zeros((schema.K_ALLIES, schema.ALLY_FEAT_DIM), dtype=np.float32)
+        ek = [86, 0, 0, 0, 0, 0, 0, 0]
+        em = [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        fk = [0] * schema.K_ALLIES
+        fm = [0.0] * schema.K_ALLIES
+        out87 = schema.reference_forward(b87, 2, schema.unit_idx(110), [0, 0, 0], af, ek, em, ef, fk, fm, ff)
+        self.assertEqual(len(out87["action_logits"]), schema.NUM_ACTIONS)
+
+        # 3. Armed static defenses count in ally_combat & enemy_combat, while unarmed ShieldBattery does not
+        actor = ex.UnitState(1, 2, 110, 20.0, 20.0, 100, 100, None, False)
+        ally_spine = ex.UnitState(2, 2, 98, 18.0, 20.0, 100, 100, None, False)
+        enemy_pf = ex.UnitState(10, 1, 130, 25.0, 20.0, 100, 100, None, False)
+        enemy_bunk = ex.UnitState(11, 1, 24, 26.0, 20.0, 100, 100, None, False)
+        enemy_bat = ex.UnitState(12, 1, 1910, 27.0, 20.0, 100, 100, None, False)
+        feat = ex.build_combat_features(
+            actor,
+            "ZvT",
+            "Z",
+            [actor, ally_spine],
+            [enemy_pf, enemy_bunk, enemy_bat],
+            [(10.0, 10.0)],
+            (80.0, 80.0),
+            1,
+            [0, 0, 0],
+            4,
+            set(),
+            None,
+        )
+        self.assertIsNotNone(feat)
+        actor_feats, e_kind, _, e_feats, _, _, _, _, _ = feat
+        # ally_combat == 1 (ally SpineCrawler), enemy_combat == 2 (PF + Bunker; ShieldBattery excluded)
+        self.assertAlmostEqual(float(actor_feats[10]), math.log1p(1) / 4.0, places=5)
+        self.assertAlmostEqual(float(actor_feats[11]), math.log1p(2) / 4.0, places=5)
+        # count_adv = (1 + 1 - 2) / (1 + 1 + 2) = 0.0
+        self.assertAlmostEqual(float(actor_feats[17]), 0.0, places=4)
+        self.assertEqual(int(e_kind[0]), 86)
+        self.assertAlmostEqual(float(e_feats[0, 10]), 0.70, places=5)
+        self.assertAlmostEqual(float(e_feats[1, 10]), 0.30, places=5)
+
 
 if __name__ == "__main__":
     unittest.main()

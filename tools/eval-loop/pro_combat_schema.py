@@ -153,7 +153,7 @@ _RAW_UNIT_SPECS: tuple[UnitSpec, ...] = (
     UnitSpec(9, "Baneling", 0.5, 0.0, 3.50, 0.075, False, False, True, False),
     UnitSpec(10, "Mothership", 7.0, 7.0, 2.83, 0.60, True, False, True, False),
     UnitSpec(23, "MissileTurret", 0.0, 7.0, 0.0, 0.10, False, False, False, True),
-    UnitSpec(24, "Bunker", 6.0, 6.0, 0.0, 0.10, False, False, False, True),
+    UnitSpec(24, "Bunker", 6.0, 6.0, 0.0, 0.30, False, False, False, True),
     UnitSpec(31, "AutoTurret", 6.0, 6.0, 0.0, 0.05, False, False, False, True),
     UnitSpec(32, "SiegeTankSieged", 13.0, 0.0, 0.0, 0.275, False, False, True, False),
     UnitSpec(33, "SiegeTank", 7.0, 0.0, 3.15, 0.275, False, False, True, False),
@@ -234,13 +234,27 @@ _RAW_UNIT_SPECS: tuple[UnitSpec, ...] = (
     UnitSpec(1910, "ShieldBattery", 0.0, 0.0, 0.0, 0.10, False, False, True, True),
     UnitSpec(1911, "ObserverSiegeMode", 0.0, 0.0, 0.0, 0.10, True, False, False, False),
     UnitSpec(1912, "OverseerSiegeMode", 0.0, 0.0, 0.0, 0.20, True, False, False, False),
+    # v2.7 appended at index 86 (keeping 0..85 identical for backward compatibility).
+    UnitSpec(130, "PlanetaryFortress", 6.0, 0.0, 0.0, 0.70, False, False, True, True),
 )
 
 UNIT_SPECS: tuple[UnitSpec, ...] = _RAW_UNIT_SPECS
 UNIT_IDS: tuple[int, ...] = tuple(u.unit_id for u in UNIT_SPECS)
+LEGACY_UNIT_VOCAB_SIZE = 86
 UNIT_VOCAB_SIZE = len(UNIT_IDS)
 UNIT_ID_TO_IDX: dict[int, int] = {uid: i for i, uid in enumerate(UNIT_IDS)}
 UNIT_SPEC_BY_ID: dict[int, UnitSpec] = {u.unit_id: u for u in UNIT_SPECS}
+
+
+def is_armed_static_defense_spec(spec: UnitSpec) -> bool:
+    """True for armed static-defense structures (Turret/Bunker/AutoTurret/Cannon/Spine/Spore/PF)."""
+    return spec.is_structure and (spec.ground_range > 0.0 or spec.air_range > 0.0)
+
+
+ARMED_STATIC_DEFENSE_IDS = frozenset(
+    u.unit_id for u in UNIT_SPECS if is_armed_static_defense_spec(u)
+)
+FORTIFIED_DEFENSE_IDS = ARMED_STATIC_DEFENSE_IDS | frozenset({32, 503, 734, 1910})
 
 # Normalized lowercase name -> unit_id for tracker string lookup.
 NAME_TO_UNIT_ID: dict[str, int] = {
@@ -735,11 +749,15 @@ def validate_bundle(bundle: dict[str, Any]) -> None:
         raise ValueError("unexpected pro-combat-v2 schema header")
     if tuple(bundle.get("actions", ())) != ACTION_FAMILIES:
         raise ValueError("action family mismatch")
-    if tuple(bundle.get("unit_ids", ())) != UNIT_IDS:
+    bundle_unit_ids = tuple(bundle.get("unit_ids", ()))
+    n_u = len(bundle_unit_ids)
+    if not (LEGACY_UNIT_VOCAB_SIZE <= n_u <= UNIT_VOCAB_SIZE) or bundle_unit_ids != UNIT_IDS[:n_u]:
         raise ValueError("unit_ids vocabulary mismatch")
+    if len(bundle.get("unit_props", ())) != n_u:
+        raise ValueError("unit_props length mismatch with unit_ids")
     w = bundle["weights"]
     expected = {
-        "unit_emb": (UNIT_VOCAB_SIZE, UNIT_EMB_DIM),
+        "unit_emb": (n_u, UNIT_EMB_DIM),
         "prev_emb": (PREV_VOCAB_SIZE, PREV_EMB_DIM),
     }
     for key, shape in expected.items():

@@ -14,11 +14,18 @@ const COMPLETE_PROGRESS: f32 = 1.0;
 const BARRACKS: u32 = 21;
 pub const BARRACKS_TECH_LAB: u32 = 37;
 const FACTORY: u32 = 27;
+const STARPORT: u32 = 28;
 const SIEGED_TANK: u32 = 32;
 const SIEGE_TANK: u32 = 33;
 const FACTORY_TECH_LAB: u32 = 39;
+const MARAUDER: u32 = 51;
+const MEDIVAC: u32 = 54;
 const ROBOTICS_FACILITY: u32 = 71;
 const IMMORTAL: u32 = 83;
+const HYDRALISK: u32 = 107;
+const ROACH: u32 = 110;
+const RAVAGER: u32 = 688;
+const RAVAGER_COCOON: u32 = 687;
 
 fn addon_parent(kind: u32) -> Option<u32> {
     match kind {
@@ -74,6 +81,94 @@ impl CombatProduction {
             WorkerRace::Zerg => (112, 151),
         };
         Self::observe_unit(world, data, unit, producer, race)
+    }
+
+    pub fn observe_marauder(world: &World, data: &UnitData) -> Option<Self> {
+        Self::observe_unit(world, data, MARAUDER, BARRACKS, WorkerRace::Terran)
+    }
+
+    pub fn observe_medivac(world: &World, data: &UnitData) -> Option<Self> {
+        Self::observe_unit(world, data, MEDIVAC, STARPORT, WorkerRace::Terran)
+    }
+
+    pub fn observe_hydralisk(world: &World, data: &UnitData) -> Option<Self> {
+        Self::observe_unit(world, data, HYDRALISK, 151, WorkerRace::Zerg)
+    }
+
+    /// Morph a healthy, completed, out-of-immediate-danger Roach into a Ravager using the
+    /// exact morph delta cost (`Ravager - Roach = 25m / 75g / 1.0 supply`).
+    pub fn observe_ravager_morph(world: &World, data: &UnitData) -> Option<Self> {
+        let ravager = data.units.get(&RAVAGER)?;
+        let roach = data.units.get(&ROACH)?;
+        if ravager.ability == 0 || ravager.ability > i32::MAX as u32 {
+            return None;
+        }
+        let supply_delta = (ravager.food_required - roach.food_required).max(0.0);
+        let price = Resources {
+            minerals: ravager.mineral_cost.saturating_sub(roach.mineral_cost),
+            gas: ravager.vespene_cost.saturating_sub(roach.vespene_cost),
+            supply_halves: (supply_delta * 2.0).round() as u32,
+        };
+        let mut prerequisites_ready = false;
+        let mut observed_pending = false;
+        let mut completed_tags = Vec::new();
+        let mut producers = Vec::new();
+        let mut occupied = Vec::new();
+        let mut enemies: Vec<(f32, f32)> = Vec::new();
+        for e in world.enemies.values() {
+            if e.health > 0.0 && !e.hallucination && !world.dead_units.contains(&e.tag) {
+                enemies.push((e.x, e.y));
+            }
+        }
+        for (&tag, unit) in &world.allies {
+            if !alive(world, tag, unit) {
+                continue;
+            }
+            if unit.kind == 97 && complete(unit) {
+                prerequisites_ready = true;
+            }
+            if unit.kind == RAVAGER {
+                if complete(unit) {
+                    completed_tags.push(tag);
+                } else {
+                    observed_pending = true;
+                }
+            } else if unit.kind == RAVAGER_COCOON {
+                observed_pending = true;
+            } else if unit.kind == ROACH && complete(unit) && !unit.is_burrowed && !unit.lifted() {
+                if unit.orders.iter().any(|o| o.ability == ravager.ability) {
+                    observed_pending = true;
+                    occupied.push(ProducerTag(tag));
+                } else if unit.health >= unit.health_max * 0.75
+                    && !enemies
+                        .iter()
+                        .any(|&(ex, ey)| (ex - unit.x).hypot(ey - unit.y) <= 8.0)
+                {
+                    producers.push(ProductionSlot {
+                        producer: ProducerTag(tag),
+                        index: 0,
+                    });
+                }
+            }
+        }
+        if !prerequisites_ready {
+            producers.clear();
+        }
+        completed_tags.sort_unstable();
+        producers.sort_unstable_by_key(|slot| slot.producer.0);
+        occupied.sort_unstable_by_key(|tag| tag.0);
+        Some(Self {
+            kind: RAVAGER,
+            ability: ravager.ability,
+            price,
+            prerequisites_ready,
+            observed_pending,
+            completed_tags,
+            producers,
+            occupied,
+            warp: None,
+            claim: Claim::Producer,
+        })
     }
 
     pub fn observe_barracks_lab(world: &World, data: &UnitData) -> Option<Self> {
@@ -165,7 +260,7 @@ impl CombatProduction {
                     observed_pending = true;
                 }
             }
-            if kind != SIEGE_TANK
+            if !matches!(kind, SIEGE_TANK | MARAUDER)
                 && (unit.kind == tech_kind
                     || matches!((tech_kind, unit.kind), (62, 133) | (92, 102)))
                 && completed
@@ -192,11 +287,11 @@ impl CombatProduction {
             }
             let ready = completed && !unit.flying && (race != WorkerRace::Protoss || unit.powered);
             let has_required_addon = match kind {
-                SIEGE_TANK => has_tech_lab(world, unit),
+                SIEGE_TANK | MARAUDER => has_tech_lab(world, unit),
                 _ if is_addon => unit.add_on_tag == 0,
                 _ => true,
             };
-            if kind == SIEGE_TANK && ready && has_required_addon {
+            if matches!(kind, SIEGE_TANK | MARAUDER) && ready && has_required_addon {
                 prerequisites_ready = true;
             }
             let producer = ProducerTag(tag);
@@ -957,5 +1052,83 @@ mod tests {
         );
         assert!(completed.reserve(&mut ledger).is_none());
         assert!(completed.reserve_next(&mut ledger).is_some());
+    }
+
+    #[test]
+    fn v27_marauder_medivac_hydralisk_and_ravager_morph_production() {
+        let mut data = UnitData::default();
+        for &(id, ab, m, g, food, structure) in &[
+            (21u32, 321u32, 150u32, 0u32, 0.0f32, true),
+            (28, 329, 150, 100, 0.0, true),
+            (37, 421, 50, 25, 0.0, true),
+            (51, 563, 100, 25, 2.0, false),
+            (54, 620, 100, 100, 2.0, false),
+            (91, 1157, 150, 100, 0.0, true),
+            (97, 1165, 150, 0, 0.0, true),
+            (107, 1345, 100, 50, 2.0, false),
+            (110, 1351, 75, 25, 2.0, false),
+            (688, 2330, 100, 100, 3.0, false),
+        ] {
+            data.units.insert(
+                id,
+                UnitType {
+                    ability: ab,
+                    mineral_cost: m,
+                    vespene_cost: g,
+                    food_required: food,
+                    structure,
+                    ..Default::default()
+                },
+            );
+        }
+
+        // Marauder requires Tech Lab on Barracks; Medivac trains from Starport.
+        let mut w_t = World::default();
+        let mut rax_naked = unit(1, 21);
+        rax_naked.add_on_tag = 0;
+        let mut rax_lab = unit(2, 21);
+        rax_lab.add_on_tag = 3;
+        w_t.allies.insert(1, rax_naked);
+        w_t.allies.insert(2, rax_lab);
+        w_t.allies.insert(3, unit(3, 37));
+        w_t.allies.insert(4, unit(4, 28));
+        let mar = CombatProduction::observe_marauder(&w_t, &data).unwrap();
+        assert!(mar.prerequisites_ready());
+        assert_eq!(mar.open_slots().count(), 1);
+        let med = CombatProduction::observe_medivac(&w_t, &data).unwrap();
+        assert!(med.prerequisites_ready());
+        assert_eq!(med.open_slots().count(), 1);
+
+        // Ravager morph delta cost is 25m / 75g / 1.0 supply (2 halves) and skips enemies <= 8t.
+        let mut w_z = World::default();
+        w_z.allies.insert(10, unit(10, 97)); // Roach Warren
+        w_z.allies.insert(11, unit(11, 91)); // Hydralisk Den
+        w_z.allies.insert(12, unit(12, 151)); // Larva
+        let mut safe_roach = unit(13, 110);
+        safe_roach.x = 5.0;
+        safe_roach.health = 145.0;
+        safe_roach.health_max = 145.0;
+        let mut threatened_roach = unit(14, 110);
+        threatened_roach.x = 20.0;
+        threatened_roach.health = 145.0;
+        threatened_roach.health_max = 145.0;
+        let mut enemy = unit(99, 51);
+        enemy.x = 24.0;
+        w_z.allies.insert(13, safe_roach);
+        w_z.allies.insert(14, threatened_roach);
+        w_z.enemies.insert(99, enemy);
+        let rav = CombatProduction::observe_ravager_morph(&w_z, &data).unwrap();
+        assert_eq!(rav.price().minerals, 25);
+        assert_eq!(rav.price().gas, 75);
+        assert_eq!(rav.price().supply_halves, 2);
+        let slots: Vec<u64> = rav.open_slots().map(|s| s.producer.0).collect();
+        assert_eq!(
+            slots,
+            vec![13],
+            "only safe non-threatened Roach should morph"
+        );
+        let hydra = CombatProduction::observe_hydralisk(&w_z, &data).unwrap();
+        assert!(hydra.prerequisites_ready());
+        assert_eq!(hydra.open_slots().count(), 1);
     }
 }

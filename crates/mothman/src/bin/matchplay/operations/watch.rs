@@ -135,12 +135,28 @@ impl Operations {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn watch_lines(
         &mut self,
         world: &World,
         data: &UnitData,
         map: &MapInfo,
         visible: &[&Unit],
+        force: &mut Vec<&Unit>,
+        external: &mut Vec<Candidate>,
+    ) {
+        let all_force = force.clone();
+        self.watch_lines_with_fronts(world, data, map, visible, &all_force, force, external);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn watch_lines_with_fronts(
+        &mut self,
+        world: &World,
+        data: &UnitData,
+        map: &MapInfo,
+        visible: &[&Unit],
+        all_force: &[&Unit],
         force: &mut Vec<&Unit>,
         external: &mut Vec<Candidate>,
     ) {
@@ -154,9 +170,19 @@ impl Operations {
         });
         let threatened = !active.is_empty();
         self.reinforce(&active, data, visible, force, external);
+        // Near-maxed armies (>= 170 supply) release quiet-base mineral guards so the full
+        // army pushes out to close the game instead of stalling at 200/200.
+        if world.food_used >= 170 {
+            return;
+        }
+        let mut total_reserved = 0.0_f32;
+        let max_total_reserved = DEPARTURE_SUPPLY * 1.5;
         for base in quiet {
+            if total_reserved >= max_total_reserved {
+                break;
+            }
             let center = xy(base);
-            let forward: f32 = force
+            let forward: f32 = all_force
                 .iter()
                 .filter(|u| distance(xy(u), center) > 2. * HOME_RADIUS)
                 .map(|u| data.units[&u.kind].food_required)
@@ -181,7 +207,7 @@ impl Operations {
                 continue;
             };
             let mut rally = vec![];
-            let mut needed = DEPARTURE_SUPPLY;
+            let mut needed = DEPARTURE_SUPPLY.min(max_total_reserved - total_reserved);
             // Keep the same guards first. Only fill free places with idle
             // local units, in the tag order used by the parent planner.
             for existing in [true, false] {
@@ -213,6 +239,7 @@ impl Operations {
                         rally.push(u.tag);
                     }
                     needed -= kind.food_required;
+                    total_reserved += kind.food_required;
                     self.reserves.insert(u.tag);
                     false
                 });

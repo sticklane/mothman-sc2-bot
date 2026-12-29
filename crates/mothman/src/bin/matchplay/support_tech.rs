@@ -71,11 +71,60 @@ impl Plan {
             WorkerRace::Protoss => (OpeningBuilding::RoboticsFacility, None),
             WorkerRace::Zerg => (OpeningBuilding::Spire, None),
         };
+        let unit = CombatProduction::observe_support(world, data, race)?;
+        // Scale Factory / Robotics Facility to 2 sites when banking heavy mid/late-game surplus,
+        // avoiding concurrent placement collisions while another worker is en route to place.
+        let worker_placing = world.allies.values().any(|u| {
+            u.kind == race.worker_type()
+                && u.health > 0.
+                && !world.dead_units.contains(&u.tag)
+                && u.orders.iter().any(|o| {
+                    o.target == 0
+                        && o.point.is_some()
+                        && data
+                            .units
+                            .values()
+                            .any(|ty| ty.structure && ty.ability == o.ability)
+                })
+        });
+        let goal = if matches!(race, WorkerRace::Terran | WorkerRace::Protoss)
+            && !worker_placing
+            && unit.completed_units() >= 2
+            && world.minerals >= 1000
+            && world.vespene >= 350
+        {
+            2
+        } else {
+            1
+        };
+        let building = if goal > 1 {
+            ProductionBuilding::observe_goal(world, data, kind, goal)?
+        } else {
+            ProductionBuilding::observe(world, data, kind)?
+        };
         Some(Self {
             kind,
             lab,
-            building: ProductionBuilding::observe(world, data, kind)?,
-            unit: CombatProduction::observe_support(world, data, race)?,
+            building,
+            unit,
+        })
+    }
+
+    pub fn observe_medivac(world: &World, data: &UnitData) -> Option<Self> {
+        Some(Self {
+            kind: OpeningBuilding::Starport,
+            lab: None,
+            building: ProductionBuilding::observe(world, data, OpeningBuilding::Starport)?,
+            unit: CombatProduction::observe_medivac(world, data)?,
+        })
+    }
+
+    pub fn observe_hydralisk(world: &World, data: &UnitData) -> Option<Self> {
+        Some(Self {
+            kind: OpeningBuilding::HydraliskDen,
+            lab: None,
+            building: ProductionBuilding::observe(world, data, OpeningBuilding::HydraliskDen)?,
+            unit: CombatProduction::observe_hydralisk(world, data)?,
         })
     }
 

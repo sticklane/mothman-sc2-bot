@@ -177,6 +177,7 @@ pub struct Planner {
     last_damage: std::collections::BTreeMap<u64, u32>,
     builder: Option<u64>,
     retry_after: u32,
+    consecutive_failures: u32,
     exposed: bool,
     pub last: Option<Advice>,
 }
@@ -377,7 +378,11 @@ impl Planner {
         // disappears, a completion or cancellation must not lock future sites.
         if pending {
             self.retry_after = world.tick.saturating_add(CONFIRM_LOOPS);
-        } else if complete || world.tick >= self.retry_after {
+            self.consecutive_failures = 0;
+        } else if complete {
+            self.builder = None;
+            self.consecutive_failures = 0;
+        } else if world.tick >= self.retry_after {
             self.builder = None;
         }
         if let Some(tag) = self.builder {
@@ -388,7 +393,11 @@ impl Planner {
             });
             if release_claim(failed, world.dead_units.contains(&tag), pending, complete) {
                 self.builder = None;
-                let delay = if world.dead_units.contains(&tag) {
+                let dead = world.dead_units.contains(&tag);
+                if failed {
+                    self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+                }
+                let delay = if dead || self.consecutive_failures >= 2 {
                     LOST_BUILDER_LOOPS
                 } else {
                     CONFIRM_LOOPS
@@ -843,6 +852,37 @@ mod tests {
         assert!(p.waiting(&world, 318, false, false));
         world.tick = 48 + LOST_BUILDER_LOOPS;
         assert!(!p.waiting(&world, 318, false, false));
+
+        // Repeated consecutive deferred failures back off for LOST_BUILDER_LOOPS.
+        use mothman::actions::{ActionError, ActionResult};
+        let mut p2 = Planner::default();
+        let mut w2 = World {
+            tick: 100,
+            ..Default::default()
+        };
+        p2.accepted(11, 100);
+        w2.action_errors.push(ActionError {
+            unit_tag: Some(11),
+            ability: Some(318),
+            result: Some(ActionResult(208)),
+        });
+        assert!(p2.waiting(&w2, 318, false, false));
+        w2.action_errors.clear();
+        w2.tick = 100 + CONFIRM_LOOPS;
+        assert!(!p2.waiting(&w2, 318, false, false));
+        // Second consecutive failure backs off LOST_BUILDER_LOOPS.
+        p2.accepted(12, w2.tick);
+        w2.action_errors.push(ActionError {
+            unit_tag: Some(12),
+            ability: Some(318),
+            result: Some(ActionResult(208)),
+        });
+        assert!(p2.waiting(&w2, 318, false, false));
+        w2.action_errors.clear();
+        w2.tick += CONFIRM_LOOPS;
+        assert!(p2.waiting(&w2, 318, false, false));
+        w2.tick += LOST_BUILDER_LOOPS - CONFIRM_LOOPS;
+        assert!(!p2.waiting(&w2, 318, false, false));
     }
 
     #[test]

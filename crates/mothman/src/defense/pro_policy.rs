@@ -1151,7 +1151,7 @@ fn default_spell_threshold(api_id: u32) -> f32 {
         3662 => 0.55,  // BurrowUp
         3675 => 0.065, // Stimpack
         3676 => 0.045, // CloakOn
-        3687 => 0.15,  // Blink
+        3687 => 0.22,  // Blink
         _ => 0.15,
     }
 }
@@ -1250,12 +1250,24 @@ impl ProCombatBundle {
     }
 
     pub fn unit_idx(&self, unit_id: u32) -> usize {
-        self.unit_ids.binary_search(&unit_id).unwrap_or(0)
+        if let Some(idx) = self.unit_ids.iter().position(|&id| id == unit_id) {
+            return idx;
+        }
+        // Backward-compatible fallback for PlanetaryFortress (130) on legacy 86-unit bundles.
+        if unit_id == 130 {
+            return self.unit_ids.iter().position(|&id| id == 24).unwrap_or(0);
+        }
+        0
     }
 
     pub fn unit_prop(&self, unit_id: u32) -> [f32; 8] {
-        let idx = self.unit_idx(unit_id);
-        self.unit_props[idx]
+        if let Some(idx) = self.unit_ids.iter().position(|&id| id == unit_id) {
+            return self.unit_props[idx];
+        }
+        if unit_id == 130 {
+            return [6.0, 0.0, 0.0, 0.70, 0.0, 0.0, 1.0, 1.0];
+        }
+        self.unit_props[0]
     }
 
     /// Exact pure-Rust forward pass matching `pro_combat_schema.py::reference_forward`.
@@ -1923,7 +1935,8 @@ impl ProPolicyState {
                     repair_assigned += 1;
                     continue;
                 }
-                if w_hp_frac >= 0.35 && repair_assigned < 8 {
+                let max_repairers = if dmg_struct.kind == 130 { 12 } else { 8 };
+                if w_hp_frac >= 0.35 && repair_assigned < max_repairers {
                     repair_assigned += 1;
                     decisions.push(UnitDecision {
                         tag: w.tag,
@@ -2419,6 +2432,103 @@ impl ProPolicyState {
         let mut decisions = Vec::new();
         let mut seen = BTreeSet::new();
 
+        // Full-game away-from-home severely-outnumbered disengage gate:
+        // ONLY active in full-game macro context (live friendly Town Hall + >= 12 workers, NEVER
+        // on tactical drills or multi-front skirmishes), when far from home (> 28t), locally
+        // crushed (val_adv < -0.45 including armed static defenses), AND substantial friendly
+        // home-rally reinforcements (>= 8.0 supply within 22t of a Town Hall and out of enemy
+        // contact > 14t) exist outside this front.
+        let front_crushed_home: Option<(f32, f32)> =
+            (!home_halls.is_empty()).then_some(()).and_then(|()| {
+                let live_workers = world
+                    .allies
+                    .values()
+                    .filter(|u| {
+                        worker(u)
+                            && u.health > 0.0
+                            && !u.hallucination
+                            && !world.dead_units.contains(&u.tag)
+                    })
+                    .count();
+                if live_workers < 12 {
+                    return None;
+                }
+                let (hx, hy) = nearest_friendly_hall_center(world, &sorted_tags)?;
+                let mut fcx = 0.0_f64;
+                let mut fcy = 0.0_f64;
+                let mut f_cnt = 0usize;
+                let mut front_ally_val = 0.0_f32;
+                let mut front_tag_set: BTreeSet<u64> = BTreeSet::new();
+                for &t in &sorted_tags {
+                    front_tag_set.insert(t);
+                    if let Some(u) = world.allies.get(&t)
+                        && u.health > 0.0
+                        && !u.hallucination
+                        && !world.dead_units.contains(&t)
+                    {
+                        fcx += f64::from(u.x);
+                        fcy += f64::from(u.y);
+                        f_cnt += 1;
+                        front_ally_val += bundle.unit_prop(u.kind)[3];
+                    }
+                }
+                if f_cnt == 0 {
+                    return None;
+                }
+                let front_center = (fcx / f_cnt as f64, fcy / f_cnt as f64);
+                let hp_pt = (f64::from(hx), f64::from(hy));
+                if distance_sq(front_center, hp_pt) <= 28.0_f64.powi(2) {
+                    return None;
+                }
+                let reinforcements_supply: f32 = world
+                    .allies
+                    .values()
+                    .filter(|u| {
+                        !front_tag_set.contains(&u.tag)
+                            && u.health > 0.0
+                            && u.progress >= 1.0
+                            && !u.hallucination
+                            && !u.lifted()
+                            && !worker(u)
+                            && !world.dead_units.contains(&u.tag)
+                            && data.units.get(&u.kind).is_some_and(|k| {
+                                !k.structure
+                                    && k.movement_speed > 0.0
+                                    && (k.ground_range > 0.0 || k.air_range > 0.0)
+                            })
+                            && home_halls.iter().any(|&(bx, by)| {
+                                distance_sq(xy(u), (f64::from(bx), f64::from(by)))
+                                    <= 22.0_f64.powi(2)
+                            })
+                            && !visible_enemies
+                                .iter()
+                                .any(|e| distance_sq(xy(u), xy(e)) <= 14.0_f64.powi(2))
+                    })
+                    .map(|u| data.units.get(&u.kind).map_or(0.0, |k| k.food_required))
+                    .sum();
+                if reinforcements_supply < 8.0 {
+                    return None;
+                }
+                let scan_r2 = 20.0_f64.powi(2);
+                let mut front_enemy_val = 0.0_f32;
+                for &e in &visible_enemies {
+                    if distance_sq(front_center, xy(e)) > scan_r2 {
+                        continue;
+                    }
+                    let p = bundle.unit_prop(e.kind);
+                    if p[5] > 0.5 {
+                        continue;
+                    }
+                    if p[7] <= 0.5 || p[0] > 0.0 || p[1] > 0.0 {
+                        let v = if e.kind == 24 { p[3].max(0.30) } else { p[3] };
+                        front_enemy_val += v;
+                    }
+                }
+                let val_adv =
+                    (front_ally_val - front_enemy_val) / (front_ally_val + front_enemy_val + 0.25);
+                (val_adv < -0.45).then_some((hx, hy))
+            });
+
         // Unified squad-wide Stim: when any Bio unit on this front qualifies for Stim,
         // stim all eligible unbuffed Marines/Marauders within STIM_SQUAD_RADIUS together in
         // one batched command, gated by a per-front Stim cooldown.
@@ -2708,12 +2818,12 @@ impl ProPolicyState {
                 }
                 // Deployed LiberatorAG (734) auto-fires inside its Defender circle; manual
                 // DirectTarget orders outside the circle fail with SC2 ActionResult=209.
+                // Deployed SiegeTankSieged (32) has strict 2.0..=13.0t direct-target bounds.
                 let has_target_in_reach = !zero_weapon
                     && unit.kind != 734
-                    && local_enemies
-                        .iter()
-                        .take(K_ENEMIES)
-                        .any(|e| targetable(e) && in_reach(unit, kind, e));
+                    && local_enemies.iter().take(K_ENEMIES).any(|e| {
+                        targetable(e) && in_reach(unit, kind, e) && sieged_tank_in_range(unit, e)
+                    });
                 if !has_target_in_reach {
                     action_logits[3] = -1e9;
                 }
@@ -2995,6 +3105,44 @@ impl ProPolicyState {
                     // of running further out of the fight on the next tick.
                     if just_blinked && matches!(chosen, 5..=8) {
                         chosen = 1;
+                    }
+                    // (3a-ii) Away-from-home severely-outnumbered disengage: when a small vanguard
+                    // is crushed far from home (< -0.45 val_adv vs enemy army + static defenses)
+                    // while >= 8 supply of reinforcements exist back at home, pull back toward
+                    // home instead of feeding piecemeal.
+                    if let Some((hx, hy)) = front_crushed_home
+                        && !defending_workers
+                        && !just_blinked
+                    {
+                        let start = xy(unit);
+                        let retreat_angle = direction(start, (f64::from(hx), f64::from(hy)));
+                        if let Some((rx, ry)) = resolve_move_destination(
+                            world,
+                            data,
+                            map,
+                            unit,
+                            retreat_angle,
+                            5.5,
+                            hazards,
+                        ) {
+                            let target = Target::Point {
+                                x: rx as f32,
+                                y: ry as f32,
+                            };
+                            if !has_equivalent_active_order(unit, MOVE, target)
+                                && !escape_cooldown_blocks(world, unit, track)
+                            {
+                                chosen = 6;
+                                maybe_decision = Some(UnitDecision {
+                                    tag,
+                                    kind: unit.kind,
+                                    ability: MOVE,
+                                    target,
+                                    intent: Intent::Escape,
+                                    move_dir: Some((retreat_angle.cos(), retreat_angle.sin())),
+                                });
+                            }
+                        }
                     }
                     // (3b) Home/mineral-line defense commitment: do not flee behind your own
                     // miners while armed and ready to fight.
@@ -4037,7 +4185,7 @@ fn build_features(
         let d2 = distance_sq(actor_pos, xy(a));
         if p[5] > 0.5 {
             ally_workers += 1;
-        } else if p[7] <= 0.5 {
+        } else if p[7] <= 0.5 || p[0] > 0.0 || p[1] > 0.0 {
             ally_combat += 1;
         }
         if d2 <= 9.0 {
@@ -4069,7 +4217,7 @@ fn build_features(
         let d2 = distance_sq(actor_pos, xy(e));
         if p[5] > 0.5 {
             enemy_workers += 1;
-        } else if p[7] <= 0.5 {
+        } else if p[7] <= 0.5 || p[0] > 0.0 || p[1] > 0.0 {
             enemy_combat += 1;
         }
         if d2 <= 16.0 {
@@ -4444,6 +4592,15 @@ pub fn is_immobile_unit(unit: &Unit, data: &UnitData) -> bool {
             .units
             .get(&unit.kind)
             .is_some_and(|k| k.movement_speed <= 0.0)
+}
+
+fn sieged_tank_in_range(unit: &Unit, enemy: &Unit) -> bool {
+    if unit.kind != 32 {
+        return true;
+    }
+    let dist = (enemy.x - unit.x).hypot(enemy.y - unit.y);
+    let edge = dist - unit.radius - enemy.radius;
+    edge >= 2.25 && dist <= 13.0
 }
 
 fn is_immobile_deployed(unit: &Unit, kind: &crate::world::UnitType) -> bool {
@@ -6140,7 +6297,9 @@ fn execute_action(
                 .iter()
                 .take(K_ENEMIES)
                 .enumerate()
-                .filter(|(_, e)| targetable(e) && in_reach(unit, kind, e))
+                .filter(|(_, e)| {
+                    targetable(e) && in_reach(unit, kind, e) && sieged_tank_in_range(unit, e)
+                })
                 .max_by(|(ia, ea), (ib, eb)| {
                     output.target_logits[*ia]
                         .total_cmp(&output.target_logits[*ib])
@@ -10394,6 +10553,212 @@ mod tests {
         assert!(
             in_props.iter().any(|p| p.order.ability == ATTACK),
             "in-range ready MOVEing Stalker must fire at dt=8 (4L lag)"
+        );
+    }
+
+    #[test]
+    fn v27_schema_pf_static_defense_tank_clamp_and_outnumbered_disengage() {
+        let map = test_map([0xff; 32]);
+        let mut data = UnitData::default();
+        for &(id, race, gr, ar, spd, food, structure) in &[
+            (32u32, 1i32, 13.0f32, 0.0f32, 0.0f32, 3.0f32, false), // SiegeTankSieged
+            (105, 2, 0.1, 0.0, 4.13, 0.5, false),                  // Zergling
+            (110, 2, 4.0, 0.0, 3.15, 2.0, false),                  // Roach
+            (66, 3, 7.0, 7.0, 0.0, 0.0, true),                     // PhotonCannon
+            (130, 1, 6.0, 0.0, 0.0, 0.0, true),                    // PlanetaryFortress
+            (86, 2, 0.0, 0.0, 0.0, 0.0, true),                     // Hatchery
+        ] {
+            data.units.insert(
+                id,
+                UnitType {
+                    race,
+                    ground_range: gr,
+                    air_range: ar,
+                    movement_speed: spd,
+                    food_required: food,
+                    structure,
+                    ..Default::default()
+                },
+            );
+        }
+
+        // 1. Legacy 86-unit bundle fallback for PlanetaryFortress (130) & non-sorted unit_ids lookup.
+        let mut bundle = synthetic_test_bundle([0.0; NUM_ACTIONS], None);
+        assert_eq!(
+            bundle.unit_prop(130),
+            [6.0, 0.0, 0.0, 0.70, 0.0, 0.0, 1.0, 1.0],
+            "legacy bundle without 130 must return exact PF properties"
+        );
+        bundle.unit_ids.push(130);
+        bundle
+            .unit_props
+            .push([6.0, 0.0, 0.0, 0.70, 0.0, 0.0, 1.0, 1.0]);
+        assert_eq!(
+            bundle.unit_idx(130),
+            bundle.unit_ids.len() - 1,
+            "linear scan unit_idx must locate appended PlanetaryFortress (130) at end"
+        );
+        assert_eq!(default_spell_threshold(BLINK_ABILITY), 0.22);
+
+        // 2. Armed static defenses (PhotonCannon 66 + PlanetaryFortress 130) counted in enemy_combat.
+        let mut w_sd = World {
+            tick: 240,
+            ..World::default()
+        };
+        let roach = unit(1, 110, 6.0, 8.0);
+        let cannon = unit(100, 66, 11.0, 8.0);
+        let pf = unit(101, 130, 12.0, 8.0);
+        w_sd.allies.insert(1, roach.clone());
+        w_sd.enemies.insert(100, cannon.clone());
+        w_sd.enemies.insert(101, pf.clone());
+        let feats = build_features(
+            &bundle,
+            &w_sd,
+            &map,
+            &roach,
+            2,
+            0,
+            (1.0, 0.0),
+            &[&cannon, &pf],
+            &[],
+            &[],
+            None,
+            None,
+        );
+        assert!(
+            feats.actor_feats[11] > 0.0,
+            "armed static defenses (Cannon + PF) must count in enemy_combat actor_feats[11], got {}",
+            feats.actor_feats[11]
+        );
+
+        // 3. SiegeTankSieged (32) strict 2.0..=13.0t direct-target clamp.
+        let mut dt_bias = [-10.0_f32; NUM_ACTIONS];
+        dt_bias[3] = 5.0; // DirectTarget
+        let mut st_tank =
+            state_with_synthetic_bundle(CombatPolicy::ProHybrid, 1, None, dt_bias, None);
+        let mut w_tank = World {
+            tick: 240,
+            ..World::default()
+        };
+        let mut tank = unit(10, 32, 2.0, 8.0);
+        tank.radius = 0.875;
+        let mut ling_far = unit(200, 105, 15.7, 8.0); // 13.7t > 13.0t
+        ling_far.radius = 0.375;
+        w_tank.allies.insert(10, tank);
+        w_tank.enemies.insert(200, ling_far);
+        st_tank.observe(&w_tank);
+        let far_props = st_tank.plan_front(
+            &FramePerception::new(&w_tank),
+            &data,
+            &map,
+            &[10],
+            &[],
+            true,
+        );
+        assert!(
+            far_props.is_empty(),
+            "SiegeTankSieged must not manual-target Zergling at 13.7t (> 13.0t)"
+        );
+        w_tank.enemies.get_mut(&200).unwrap().x = 14.0; // 12.0t <= 13.0t
+        let ok_props = st_tank.plan_front(
+            &FramePerception::new(&w_tank),
+            &data,
+            &map,
+            &[10],
+            &[],
+            true,
+        );
+        assert!(
+            ok_props
+                .iter()
+                .any(|p| p.order.ability == ATTACK && p.order.target == 200),
+            "SiegeTankSieged must still target enemy cleanly at 12.0t (<= 13.0t)"
+        );
+        // Edge-to-edge min range guard: Zealot (r=0.50) at center 3.37t from Tank (r=0.875)
+        // has edge distance 1.995t (< 2.25t) -> must NOT manual-target (prevents 23/210).
+        let zealot_close = w_tank.enemies.get_mut(&200).unwrap();
+        zealot_close.kind = 73;
+        zealot_close.radius = 0.50;
+        zealot_close.x = 2.0 + 3.37;
+        let close_props = st_tank.plan_front(
+            &FramePerception::new(&w_tank),
+            &data,
+            &map,
+            &[10],
+            &[],
+            true,
+        );
+        assert!(
+            close_props.is_empty(),
+            "SiegeTankSieged must not manual-target Zealot at 3.37t center (edge 1.995t < 2.25t)"
+        );
+
+        // 4. Away-from-home severely-outnumbered disengage: MUST NOT trigger on tactical drills
+        // (< 12 workers), and MUST disengage toward home in full-game macro (>= 12 workers +
+        // >= 8 supply home-rally reinforcements).
+        let mut atk_bias = [-10.0_f32; NUM_ACTIONS];
+        atk_bias[1] = 6.0;
+        let mut st_dis =
+            state_with_synthetic_bundle(CombatPolicy::ProHybrid, 1, None, atk_bias, None);
+        let mut w_dis = World {
+            tick: 240,
+            ..World::default()
+        };
+        let mut hatch = unit(50, 86, 4.0, 8.0);
+        hatch.progress = 1.0;
+        w_dis.allies.insert(50, hatch);
+        for i in 0..5u64 {
+            w_dis
+                .allies
+                .insert(60 + i, unit(60 + i, 110, 6.0 + i as f32 * 0.5, 8.0));
+        }
+        let mut vanguard = unit(70, 110, 40.0, 8.0);
+        vanguard.health = 145.0;
+        vanguard.health_max = 145.0;
+        w_dis.allies.insert(70, vanguard);
+        w_dis.enemies.insert(300, unit(300, 130, 45.0, 8.0));
+        w_dis.enemies.insert(301, unit(301, 130, 45.0, 9.0));
+        w_dis.enemies.insert(302, unit(302, 66, 45.0, 7.0));
+        let mut bytes = vec![
+            0x4a, 0xb1, 2, 0x22, 0xae, 2, 0x12, 0xab, 2, 8, 1, 0x12, 4, 8, 48, 16, 48, 0x1a, 0xa0,
+            2,
+        ];
+        bytes.extend(std::iter::repeat_n(0xffu8, 48 * 6));
+        let mut wide_map = MapInfo::decode(&bytes).unwrap();
+        wide_map.start_locations = vec![(4.0, 8.0)];
+        st_dis.observe(&w_dis);
+        // Without >= 12 workers (tactical drill / multi-front skirmish), must NOT force Escape!
+        let drill_props = st_dis.plan_front(
+            &FramePerception::new(&w_dis),
+            &data,
+            &wide_map,
+            &[70],
+            &[],
+            true,
+        );
+        assert!(
+            !drill_props.iter().any(|p| p.intent == Intent::Escape),
+            "tactical drill without >=12 workers must not trigger full-game home disengage: {drill_props:?}"
+        );
+        // With >= 12 workers (real full-game macro) + >= 8 supply home-rally reinforcements, disengage!
+        for i in 0..12u64 {
+            w_dis
+                .allies
+                .insert(400 + i, unit(400 + i, 104, 5.0 + i as f32 * 0.1, 8.0));
+        }
+        let dis_props = st_dis.plan_front(
+            &FramePerception::new(&w_dis),
+            &data,
+            &wide_map,
+            &[70],
+            &[],
+            true,
+        );
+        assert!(
+            dis_props
+                .iter()
+                .any(|p| p.order.ability == MOVE && p.intent == Intent::Escape),
+            "crushed away-from-home vanguard in full game with >=12 workers & >=8 supply home reinforcements must disengage toward home, got {dis_props:?}"
         );
     }
 }

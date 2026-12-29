@@ -449,6 +449,9 @@ pub fn play(
     let mut pool = None;
     let mut rush = None;
     let mut mobility = None;
+    let mut combat_shield = None;
+    let mut zerg_missile = None;
+    let mut zerg_carapace = None;
     let mut glial = None;
     let mut blink = None;
     let mut books = shadow_book.map(book_trace::Trace::new);
@@ -567,17 +570,32 @@ pub fn play(
                     research::Site::Structure(OpeningBuilding::SpawningPool),
                     game.upgrade(research::METABOLIC_BOOST)?,
                 ));
-                if research_glial {
+                if research_glial || (use_gas && expand && !rush_goal && !fixed_pool) {
                     glial = Some(research::Project::new(
                         research::Site::Structure(OpeningBuilding::RoachWarren),
                         game.upgrade(research::GLIAL)?,
                     ));
+                    if let Ok(u) = game.upgrade(research::ZERG_MISSILE_1) {
+                        zerg_missile = Some(research::Project::new(
+                            research::Site::Structure(OpeningBuilding::EvolutionChamber),
+                            u,
+                        ));
+                    }
+                    if let Ok(u) = game.upgrade(research::ZERG_CARAPACE_1) {
+                        zerg_carapace = Some(research::Project::new(
+                            research::Site::Structure(OpeningBuilding::EvolutionChamber),
+                            u,
+                        ));
+                    }
                 }
-            } else if own == WorkerRace::Terran && research_stim {
+            } else if own == WorkerRace::Terran && (research_stim || support_tech) {
                 mobility = Some(research::Project::new(
                     research::Site::BarracksLab,
                     game.upgrade(research::STIM)?,
                 ));
+                if let Ok(u) = game.upgrade(research::COMBAT_SHIELD) {
+                    combat_shield = Some(research::Project::new(research::Site::BarracksLab, u));
+                }
             } else if own == WorkerRace::Protoss && support_tech {
                 mobility = Some(research::Project::new(
                     research::Site::Structure(OpeningBuilding::TwilightCouncil),
@@ -715,6 +733,10 @@ pub fn play(
             occupancy.hidden,
             &structures,
         )?;
+        frame.cap_reapers(
+            stats.army_by_kind.get(&49).copied().unwrap_or(0),
+            world.tick,
+        );
         supply_opening.observe(&world, &data, &mut frame);
         if let Some(goal) = rush_commit {
             frame.commit_rush(&world, &data, goal)?;
@@ -842,7 +864,152 @@ pub fn play(
                 .ok_or("missing support tech data")?;
             tech_stats.observe(world.tick, &tech);
             frame.threatened = threatened;
+            if race == WorkerRace::Terran {
+                // Terran mid-game Starport -> Medivacs (54) once >= 1 Tank is completed.
+                if tech.unit.completed_units() >= 1
+                    && let Some(med) = support_tech::Plan::observe_medivac(&world, &data)
+                {
+                    let bio_count = world
+                        .allies
+                        .values()
+                        .filter(|u| {
+                            matches!(u.kind, 48 | 51)
+                                && u.health > 0.
+                                && !u.hallucination
+                                && !world.dead_units.contains(&u.tag)
+                        })
+                        .count() as u32;
+                    let med_target = (bio_count / 6).clamp(2, 6);
+                    let med_total =
+                        med.unit.completed_units() + u32::from(med.unit.observed_pending());
+                    if med_total < med_target {
+                        frame.medivac = Some(med);
+                    }
+                }
+                // Combat Shield (16) on existing Barracks Tech Lab right after Stim completes.
+                if world.upgrades.contains(&research::STIM)
+                    && let Some(project) = combat_shield.as_mut()
+                    && project.observe(&world, &mut stats) == research::Status::Available
+                {
+                    frame.extra_upgrade =
+                        research::Step::observe(project.goal, &world, &data, &frame.combat);
+                }
+                // Add a 2nd Barracks Tech Lab once >= 5 Barracks and Stim is started/complete
+                // so Terran trains Marauders in parallel alongside Marines.
+                let rax_labs = world
+                    .allies
+                    .values()
+                    .filter(|u| {
+                        u.kind == mothman::economy::BARRACKS_TECH_LAB
+                            && u.health > 0.
+                            && !u.hallucination
+                            && !world.dead_units.contains(&u.tag)
+                    })
+                    .count();
+                if frame.sites >= 5
+                    && rax_labs == 1
+                    && (stats.stim_order.is_some() || world.upgrades.contains(&research::STIM))
+                    && world.vespene >= 200
+                {
+                    frame.extra_lab =
+                        mothman::economy::CombatProduction::observe_barracks_lab(&world, &data);
+                }
+            }
             frame.support = Some(tech);
+        } else if rush_commit.is_none()
+            && race == WorkerRace::Zerg
+            && use_gas
+            && expand
+            && frame.opening.is_none()
+        {
+            frame.threatened = threatened;
+            // Zerg Hydralisk Den (91) -> Hydralisks (107) once Lair/Hive completes (unless
+            // counter_air already requested Spire/Corruptors).
+            let has_lair = world.allies.values().any(|u| {
+                matches!(u.kind, 100 | 101)
+                    && u.health > 0.
+                    && u.progress >= 1.
+                    && !u.hallucination
+                    && !world.dead_units.contains(&u.tag)
+            });
+            let has_hydra_den = world.allies.values().any(|u| {
+                u.kind == 91
+                    && u.health > 0.
+                    && u.progress >= 1.
+                    && !u.hallucination
+                    && !world.dead_units.contains(&u.tag)
+            });
+            let mut hydra_total = 0u32;
+            if has_lair
+                && frame.support.is_none()
+                && let Some(hydra) = support_tech::Plan::observe_hydralisk(&world, &data)
+            {
+                hydra_total =
+                    hydra.unit.completed_units() + u32::from(hydra.unit.observed_pending());
+                let roach_rav_total = world
+                    .allies
+                    .values()
+                    .filter(|u| {
+                        matches!(u.kind, 110 | 688 | 687)
+                            && u.health > 0.
+                            && !u.hallucination
+                            && !world.dead_units.contains(&u.tag)
+                    })
+                    .count() as u32;
+                if !hydra.building.goal_already_complete() || hydra_total < roach_rav_total.max(4) {
+                    frame.hydra = Some(hydra);
+                }
+            }
+            // Zerg Ravager (688) morphs: gated strictly AFTER Lair + Glial (started/complete) +
+            // Hydralisk Den + initial Hydra backbone (>= 4 Hydras or >= 200 gas), capped at <= 4
+            // alive and <= 25% of Roach+Ravager so Ravagers never starve Hydralisks or upgrades.
+            let glial_ready =
+                world.upgrades.contains(&research::GLIAL) || stats.glial_order.is_some();
+            if has_lair
+                && has_hydra_den
+                && glial_ready
+                && (hydra_total >= 4 || world.vespene >= 200)
+                && let Some(rav) =
+                    mothman::economy::CombatProduction::observe_ravager_morph(&world, &data)
+            {
+                let roaches = frame
+                    .advanced
+                    .as_ref()
+                    .filter(|a| a.kind() == 110)
+                    .map_or(0, |a| a.completed_units());
+                let rav_total = rav.completed_units() + u32::from(rav.observed_pending());
+                if roaches >= 4
+                    && rav_total < 4
+                    && rav_total.saturating_mul(4) < roaches.saturating_add(rav_total)
+                {
+                    frame.ravager = Some(rav);
+                }
+            }
+            // Zerg Evo Chamber +1 Missile (59) -> +1 Carapace (56) after Lair + Hydra Den + 3 bases.
+            let zerg_halls = world
+                .allies
+                .values()
+                .filter(|u| {
+                    matches!(u.kind, 86 | 100 | 101)
+                        && u.health > 0.
+                        && u.progress >= 1.
+                        && !u.hallucination
+                        && !world.dead_units.contains(&u.tag)
+                })
+                .count();
+            if has_lair && has_hydra_den && zerg_halls >= 3 {
+                if let Some(project) = zerg_missile.as_mut()
+                    && project.observe(&world, &mut stats) == research::Status::Available
+                    && let Some(adv) = &frame.advanced
+                {
+                    frame.extra_upgrade = research::Step::observe(project.goal, &world, &data, adv);
+                } else if let Some(project) = zerg_carapace.as_mut()
+                    && project.observe(&world, &mut stats) == research::Status::Available
+                    && let Some(adv) = &frame.advanced
+                {
+                    frame.extra_upgrade = research::Step::observe(project.goal, &world, &data, adv);
+                }
+            }
         }
         if let Some(advanced) = &frame.advanced {
             let tags = advanced.completed_tags();
@@ -1096,6 +1263,17 @@ pub fn play(
             *stats.capacity_frames.entry(reason).or_default() += 1;
         }
         let (slots, mut external) = production::proposals(plan.as_ref())?;
+        // Release any army unit reserved by production (e.g. Roach morphing to Ravager)
+        // from tactical groups so runtime ownership admits the Intent::Production morph.
+        if !slots.is_empty() {
+            army.retain(|tag| !slots.iter().any(|s| s.producer.0 == *tag));
+            active_front_tags.retain(|tag| !slots.iter().any(|s| s.producer.0 == *tag));
+            for c in &mut front_clusters {
+                c.tags
+                    .retain(|tag| !slots.iter().any(|s| s.producer.0 == *tag));
+            }
+            front_clusters.retain(|c| !c.tags.is_empty());
+        }
         external.extend(position);
         let pressure = previous.as_ref().map_or_else(Pressure::default, |before| {
             Pressure::between(before, &world)
@@ -1468,6 +1646,7 @@ pub fn play(
                 .copied()
                 .filter(|t| {
                     !owned_tags.contains(t)
+                        && !slots.iter().any(|s| s.producer.0 == *t)
                         && world.allies.get(t).is_some_and(|u| {
                             u.orders.is_empty()
                                 && !u.lifted()
@@ -1768,7 +1947,10 @@ pub fn play(
             if let Admission::Research(id) = &receipt
                 && let Some(state) = mobility
                     .iter_mut()
+                    .chain(combat_shield.iter_mut())
                     .chain(glial.iter_mut())
+                    .chain(zerg_missile.iter_mut())
+                    .chain(zerg_carapace.iter_mut())
                     .chain(blink.iter_mut())
                     .find(|p| p.goal.upgrade.id == id.0)
             {

@@ -77,11 +77,17 @@ V1_VAL_POOLED_LL = 1.38722
 class ProCombatV2Net(nn.Module):
     """Exact PyTorch implementation matching pro_combat_schema.reference_forward."""
 
-    def __init__(self, dropout: float = 0.10, num_abilities: int = NUM_ABILITIES) -> None:
+    def __init__(
+        self,
+        dropout: float = 0.10,
+        num_abilities: int = NUM_ABILITIES,
+        unit_vocab_size: int = UNIT_VOCAB_SIZE,
+    ) -> None:
         super().__init__()
         self.dropout = dropout
         self.num_abilities = int(num_abilities)
-        self.unit_emb = nn.Embedding(UNIT_VOCAB_SIZE, UNIT_EMB_DIM)
+        self.unit_vocab_size = int(unit_vocab_size)
+        self.unit_emb = nn.Embedding(self.unit_vocab_size, UNIT_EMB_DIM)
         self.prev_emb = nn.Embedding(PREV_VOCAB_SIZE, PREV_EMB_DIM)
 
         self.enemy_fc1 = nn.Linear(UNIT_EMB_DIM + ENEMY_FEAT_DIM, ENEMY_HIDDEN_DIM)
@@ -852,6 +858,9 @@ def export_bundle(
     net.zero_stage1_live_columns()
     bundle = schema_metadata()
     n_ab = net.ability_head.out_features
+    n_u = net.unit_emb.num_embeddings
+    bundle["unit_ids"] = bundle["unit_ids"][:n_u]
+    bundle["unit_props"] = bundle["unit_props"][:n_u]
     bundle["abilities"] = bundle["abilities"][:n_ab]
     bundle["calibration"] = calibration
     bundle["weights"] = {

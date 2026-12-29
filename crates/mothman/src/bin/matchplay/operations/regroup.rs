@@ -28,6 +28,7 @@ impl Pause {
 }
 
 impl Operations {
+    #[cfg(test)]
     pub(super) fn regroup(
         &mut self,
         world: &World,
@@ -37,17 +38,35 @@ impl Operations {
         force: &mut Vec<&Unit>,
         external: &mut Vec<Candidate>,
     ) {
+        let all_force = force.clone();
+        self.regroup_with_fronts(world, data, map, visible, &all_force, force, external);
+    }
+
+    /// Keep fortification staging aware of `all_force` (including active ProHybrid front units)
+    /// while only issuing `operations` retreat commands to units remaining in `force`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn regroup_with_fronts(
+        &mut self,
+        world: &World,
+        data: &UnitData,
+        map: &MapInfo,
+        visible: &[&Unit],
+        all_force: &[&Unit],
+        force: &mut Vec<&Unit>,
+        external: &mut Vec<Candidate>,
+    ) {
         let (Some(home), Some(goal)) = (self.home, self.objective) else {
             return;
         };
         self.staging.retain(|tag, p| {
             self.structures.contains_key(tag)
-                && p.waiting(force, data)
+                && p.waiting(all_force, data)
                 && visible
                     .iter()
                     .find(|g| g.tag == *tag)
                     .is_none_or(|g| mothman::defense::fort::defended(g, visible, data))
         });
+        let owned_tags: BTreeSet<u64> = force.iter().map(|u| u.tag).collect();
         // Adjacent structures may cover the same shooter. Offer one exit per unit.
         let mut pulling = BTreeSet::new();
         for &gun in visible {
@@ -56,26 +75,28 @@ impl Operations {
                 continue;
             }
             let Some(mut exit) =
-                mothman::defense::fort::regroup(world, data, map, force, visible, gun)
+                mothman::defense::fort::regroup(world, data, map, all_force, visible, gun)
             else {
                 continue;
             };
-            exit.tags.retain(|tag| {
-                self.retreat.may_redirect(&world.allies[tag]) && pulling.insert(*tag)
-            });
-            if exit.tags.is_empty() {
-                continue;
-            }
-            // Measure reserves in the same area on entry and release. Units
-            // already behind the lead squad are not new reinforcements.
+            // Measure reserves in the same area across `all_force` so incoming reinforcements
+            // stage cleanly even when the engaged vanguard is owned by ProHybrid.
             self.staging.entry(gun.tag).or_insert_with(|| {
                 let mut p = Pause {
                     site,
                     supply: exit.supply,
                 };
-                p.supply = p.supply.max(p.nearby(force, data));
+                p.supply = p.supply.max(p.nearby(all_force, data));
                 p
             });
+            exit.tags.retain(|tag| {
+                owned_tags.contains(tag)
+                    && self.retreat.may_redirect(&world.allies[tag])
+                    && pulling.insert(*tag)
+            });
+            if exit.tags.is_empty() {
+                continue;
+            }
             let (x, y) = exit.point;
             external.push(Candidate {
                 source: ARMY,

@@ -1408,5 +1408,176 @@ class TestV25ConstructLinterAndHarnessFixes(unittest.TestCase):
             self.assertEqual(tel["pro_weights_sha256"], "abcd1234")
 
 
+class TestFortifiedAndOutnumberedDrills(unittest.TestCase):
+    def _base_sc(self, sid: str, **overrides):
+        sc = {
+            "id": sid,
+            "our_race": "Protoss",
+            "enemy_race": "Terran",
+            "scoring_mode": "combat",
+            "allow_disengage": True,
+            "p1_units": [["stalker", 1, -3.9, 0.0], ["stalker", 1, -3.9, 1.1], ["stalker", 1, -3.9, -1.1]],
+            "p2_units": [["marine", 1, 5.6, 0.0], ["marine", 1, 5.6, 1.1], ["marine", 1, 5.6, -1.1]],
+            "patterns": ["pro-authentic", "fortified-line"],
+        }
+        sc.update(overrides)
+        return sc
+
+    def test_fortified_and_outnumbered_linter_invariants(self):
+        # 1. Valid pre-loaded Bunker passes.
+        ok_bunk = self._base_sc(
+            "fort-bunker-ok",
+            p2_loaded_transports=[{"transport": "bunker", "dx": 3.8, "dy": 0.0, "cargo": [["marine", 4]]}],
+        )
+        self.assertEqual(pdb.lint_scenario_construct_validity(ok_bunk, arena_mod=ARENA), [])
+
+        # 2. Raw unloaded Bunker in p2_units MUST fail.
+        bad_bunk = self._base_sc(
+            "fort-bunker-raw",
+            p2_units=[["bunker", 1, 3.8, 0.0], ["marine", 4, 5.6, 0.0]],
+        )
+        errs = pdb.lint_scenario_construct_validity(bad_bunk, arena_mod=ARENA)
+        self.assertTrue(any("raw unloaded bunker" in e for e in errs), errs)
+
+        # 3. Photon Cannon + Shield Battery WITH Pylon passes; WITHOUT Pylon fails.
+        ok_can = self._base_sc(
+            "fort-cannon-ok",
+            enemy_race="Protoss",
+            p2_units=[
+                ["photon-cannon", 1, 4.0, 0.0],
+                ["shield-battery", 1, 5.4, 0.0],
+                ["pylon", 1, 6.6, 0.0],
+                ["stalker", 2, 5.6, 1.5],
+            ],
+        )
+        self.assertEqual(pdb.lint_scenario_construct_validity(ok_can, arena_mod=ARENA), [])
+        bad_can = dict(ok_can, id="fort-cannon-unpowered", p2_units=[u for u in ok_can["p2_units"] if u[0] != "pylon"])
+        errs = pdb.lint_scenario_construct_validity(bad_can, arena_mod=ARENA)
+        self.assertTrue(any("missing powering pylon" in e for e in errs), errs)
+
+        # 4. Spine Crawler WITH creep-tumor-burrowed passes; WITHOUT creep fails.
+        ok_spine = self._base_sc(
+            "fort-spine-ok",
+            enemy_race="Zerg",
+            p2_units=[
+                ["spine-crawler", 1, 4.2, 0.0],
+                ["creep-tumor-burrowed", 1, 4.8, 0.0],
+                ["roach", 4, 5.6, 0.0],
+            ],
+        )
+        self.assertEqual(pdb.lint_scenario_construct_validity(ok_spine, arena_mod=ARENA), [])
+        bad_spine = dict(
+            ok_spine,
+            id="fort-spine-nocreep",
+            p2_units=[u for u in ok_spine["p2_units"] if u[0] != "creep-tumor-burrowed"],
+        )
+        errs = pdb.lint_scenario_construct_validity(bad_spine, arena_mod=ARENA)
+        self.assertTrue(any("missing creep-tumor-burrowed" in e for e in errs), errs)
+
+        # 5. Planetary Fortress passes cleanly.
+        ok_pf = self._base_sc(
+            "fort-pf-ok",
+            our_race="Zerg",
+            p1_units=[["ravager", 3, -3.9, 0.0], ["roach", 2, -5.0, 0.0]],
+            p2_units=[["planetary-fortress", 1, 4.6, 0.0], ["marauder", 1, 6.0, 0.0]],
+        )
+        self.assertEqual(pdb.lint_scenario_construct_validity(ok_pf, arena_mod=ARENA), [])
+
+        # 6. Outnumbered-disengage: valid 0.35x passes; missing allow_disengage or balanced 1.0x fails.
+        ok_out = self._base_sc(
+            "outnum-ok",
+            our_race="Zerg",
+            enemy_race="Zerg",
+            p1_units=[["roach", 4, -3.9, 0.0]],
+            p2_units=[["roach", 10, 4.0, 0.0]],
+            patterns=["pro-authentic", "disengage-allowed", "outnumbered-disengage"],
+        )
+        self.assertEqual(pdb.lint_scenario_construct_validity(ok_out, arena_mod=ARENA), [])
+        bad_out_nodis = dict(ok_out, id="outnum-nodis", allow_disengage=False)
+        errs = pdb.lint_scenario_construct_validity(bad_out_nodis, arena_mod=ARENA)
+        self.assertTrue(any("allow_disengage=True" in e for e in errs), errs)
+        bad_out_even = dict(ok_out, id="outnum-even", p2_units=[["roach", 4, 4.0, 0.0]])
+        errs = pdb.lint_scenario_construct_validity(bad_out_even, arena_mod=ARENA)
+        self.assertTrue(any("outnumbered-disengage ratio" in e for e in errs), errs)
+
+        # 7. Standard balanced combat drill still enforces strict [0.75, 1.35] ratio.
+        bad_bal = self._base_sc(
+            "std-unbalanced",
+            our_race="Zerg",
+            enemy_race="Zerg",
+            p1_units=[["roach", 4, -3.9, 0.0]],
+            p2_units=[["roach", 10, 4.0, 0.0]],
+            patterns=["pro-authentic"],
+        )
+        errs = pdb.lint_scenario_construct_validity(bad_bal, arena_mod=ARENA)
+        self.assertTrue(any("combat value ratio" in e for e in errs), errs)
+
+    def test_fortified_suite_split_isolation_and_no_test_leakage(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            maps_dir = root / "maps"
+            maps_dir.mkdir()
+            (maps_dir / "AcropolisAIE.SC2Map").write_bytes(b"")
+            sha_tr = "1" * 64
+            sha_va = "2" * 64
+            sha_te = "3" * 64
+            sha_re = "4" * 64
+
+            splits_p = root / "splits.json"
+            splits_p.write_text(
+                json.dumps({sha_tr: "train", sha_va: "validation", sha_te: "test", sha_re: "train"})
+            )
+            ec_p = root / "ec.json"
+            ec_p.write_text(json.dumps({"scenarios": [{"id": "res", "origin_match_id": sha_re}]}))
+            battles_p = root / "battles.json"
+            battles_p.write_text(json.dumps([]))
+
+            def _make_game(sha: str):
+                units = {
+                    "10": [2, 2000, "PlanetaryFortress", 100.0, 100.0, None, []],
+                    "11": [2, 2000, "Marauder", 102.0, 100.0, 6200, []],
+                    "12": [2, 2000, "Marine", 102.0, 101.0, 6210, []],
+                }
+                positions = [
+                    [5760, 11, 102.0, 100.0],
+                    [5760, 12, 102.0, 101.0],
+                    [6000, 11, 102.0, 100.0],
+                    [6000, 12, 102.0, 101.0],
+                ]
+                for i in range(6):
+                    uid = str(100 + i)
+                    units[uid] = [1, 2000, "Roach", 20.0, 20.0, 6220 if i < 2 else None, []]
+                    positions.append([6000, 100 + i, 96.0 + i * 0.4, 100.0])
+                return {
+                    "sha": sha,
+                    "sides": [[1, "ZvT"], [2, "TvZ"]],
+                    "units": units,
+                    "positions": positions,
+                }
+
+            orders_p = root / "orders.gz"
+            with gzip.open(orders_p, "wt", encoding="utf-8") as fh:
+                for sha in (sha_tr, sha_va, sha_te, sha_re):
+                    fh.write(json.dumps(_make_game(sha)) + "\n")
+
+            tr_suite = pdb.build_fortified_disengage_suite(
+                battles_p, orders_p, splits_p, maps_dir, ec_p, split="train"
+            )
+            va_suite = pdb.build_fortified_disengage_suite(
+                battles_p, orders_p, splits_p, maps_dir, ec_p, split="validation"
+            )
+            tr_shas = {s["origin_match_id"] for s in tr_suite["scenarios"]}
+            va_shas = {s["origin_match_id"] for s in va_suite["scenarios"]}
+            self.assertEqual(tr_shas, {sha_tr})
+            self.assertEqual(va_shas, {sha_va})
+            self.assertTrue(tr_shas.isdisjoint(va_shas))
+            self.assertNotIn(sha_te, tr_shas | va_shas)
+            self.assertNotIn(sha_re, tr_shas | va_shas)
+            with self.assertRaisesRegex(ValueError, "Disallowed split"):
+                pdb.build_fortified_disengage_suite(
+                    battles_p, orders_p, splits_p, maps_dir, ec_p, split="test"
+                )
+
+
 if __name__ == "__main__":
     unittest.main()

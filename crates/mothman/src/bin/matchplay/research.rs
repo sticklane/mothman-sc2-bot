@@ -7,10 +7,13 @@ use mothman::{
 };
 
 pub const STIM: u32 = Upgrade::STIM;
+pub const COMBAT_SHIELD: u32 = 16;
 pub const CHARGE: u32 = 86;
 pub const BLINK: u32 = 87;
 pub const METABOLIC_BOOST: u32 = 66;
 pub const GLIAL: u32 = 2;
+pub const ZERG_CARAPACE_1: u32 = 56;
+pub const ZERG_MISSILE_1: u32 = 59;
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Site {
@@ -227,12 +230,23 @@ impl Project {
     pub fn observe(&mut self, w: &World, stats: &mut Stats) -> Status {
         if w.upgrades.contains(&self.goal.upgrade.id) {
             match self.goal.upgrade.id {
-                STIM => stats.stim_complete.get_or_insert(w.tick),
-                CHARGE => stats.charge_complete.get_or_insert(w.tick),
-                BLINK => stats.blink_complete.get_or_insert(w.tick),
-                GLIAL => stats.glial_complete.get_or_insert(w.tick),
-                _ => stats.speed_complete.get_or_insert(w.tick),
-            };
+                STIM => {
+                    stats.stim_complete.get_or_insert(w.tick);
+                }
+                CHARGE => {
+                    stats.charge_complete.get_or_insert(w.tick);
+                }
+                BLINK => {
+                    stats.blink_complete.get_or_insert(w.tick);
+                }
+                GLIAL => {
+                    stats.glial_complete.get_or_insert(w.tick);
+                }
+                METABOLIC_BOOST => {
+                    stats.speed_complete.get_or_insert(w.tick);
+                }
+                _ => {}
+            }
             self.pending = None;
             return Status::Complete;
         }

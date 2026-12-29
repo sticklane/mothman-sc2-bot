@@ -461,6 +461,7 @@ impl Operations {
         if force.is_empty() {
             return Vec::new();
         }
+        let all_force = force.clone();
         if !active_fronts.is_empty() {
             force.retain(|u| !active_fronts.contains(&u.tag));
             if force.is_empty() {
@@ -625,7 +626,9 @@ impl Operations {
         if !recall && self.cohesion.is_none() {
             covered.extend(self.cover_raids(world, data, &visible, &mut force, external));
             if !self.reserve && !self.guard_expansion && !self.protect_growth {
-                self.watch_lines(world, data, map, &visible, &mut force, external);
+                self.watch_lines_with_fronts(
+                    world, data, map, &visible, &all_force, &mut force, external,
+                );
             } else {
                 self.reserves.clear();
             }
@@ -727,7 +730,7 @@ impl Operations {
         if self.wave.is_none() && self.cohesion.is_none() {
             self.assemble_outside_fire(world, data, &visible, &mut force, external);
             self.spread_approach(world, data, map, &visible, &mut force, external);
-            self.regroup(world, data, map, &visible, &mut force, external);
+            self.regroup_with_fronts(world, data, map, &visible, &all_force, &mut force, external);
             if force.is_empty() {
                 return groups;
             }
@@ -800,6 +803,58 @@ impl Operations {
             }
             if let Some(post) = post {
                 self.escort_column(world, data, post, goal, &mut tags);
+            }
+            // Mid/late-game anti-trickle wave assembly (post-opening >= 6500 loops):
+            // when the home bases are unthreatened and the army is below 170 supply, hold
+            // freshly trained idle home reinforcements until a real wave (>= 16 supply when
+            // forward army is small, >= 10 supply otherwise) accumulates instead of streaming
+            // 2-4 units piecemeal across the map every few seconds.
+            let live_workers = world
+                .allies
+                .values()
+                .filter(|u| {
+                    matches!(u.kind, 45 | 84 | 104)
+                        && u.health > 0.0
+                        && !world.dead_units.contains(&u.tag)
+                })
+                .count();
+            if self.wave.is_none()
+                && self.first_departed
+                && world.tick >= 6500
+                && world.food_used < 170
+                && live_workers >= 12
+                && distance(origin, goal) > 2.5 * HOME_RADIUS
+                && !visible
+                    .iter()
+                    .any(|e| distance(origin, xy(e)) <= 2.0 * HOME_RADIUS)
+            {
+                let base_centers: Vec<Point> = watch::working_bases(world).map(xy).collect();
+                let near_home = |u: &Unit| -> bool {
+                    distance(xy(u), origin) <= 2.0 * HOME_RADIUS
+                        || base_centers
+                            .iter()
+                            .any(|&b| distance(xy(u), b) <= 1.5 * HOME_RADIUS)
+                };
+                let forward_supply: f32 = all_force
+                    .iter()
+                    .filter(|u| !near_home(u))
+                    .map(|u| data.units[&u.kind].food_required)
+                    .sum();
+                let home_idle_supply: f32 = world
+                    .allies
+                    .values()
+                    .filter(|u| tags.contains(&u.tag) && u.orders.is_empty() && near_home(u))
+                    .map(|u| data.units.get(&u.kind).map_or(0.0, |k| k.food_required))
+                    .sum();
+                let min_wave = if forward_supply < 20.0 { 16.0 } else { 10.0 };
+                if home_idle_supply > 0.0 && home_idle_supply < min_wave {
+                    tags.retain(|tag| {
+                        world
+                            .allies
+                            .get(tag)
+                            .is_none_or(|u| !(u.orders.is_empty() && near_home(u)))
+                    });
+                }
             }
             self.proposed = Some(goal);
             attack_route(external, goal, tags);
@@ -3596,5 +3651,89 @@ mod tests {
         let mut candidates = Vec::new();
         ops.plan(&world, &data, &map, &[2, 3, 4, 5], &mut candidates);
         assert_eq!(route_for(&candidates, 2), Some((14.0, 14.0)));
+    }
+
+    #[test]
+    fn v27_anti_trickle_wave_assembly_and_high_supply_reserve_release() {
+        let mut data = UnitData::default();
+        data.units.insert(
+            18,
+            UnitType {
+                structure: true,
+                ..Default::default()
+            },
+        );
+        data.units.insert(
+            45,
+            UnitType {
+                food_required: 1.0,
+                ..Default::default()
+            },
+        );
+        data.units.insert(
+            48,
+            UnitType {
+                ground_range: 5.0,
+                air_range: 5.0,
+                food_required: 2.0,
+                movement_speed: 3.15,
+                ..Default::default()
+            },
+        );
+        let mut bytes = vec![
+            0x4a, 0xb1, 2, 0x22, 0xae, 2, 0x12, 0xab, 2, 8, 1, 0x12, 4, 8, 48, 16, 48, 0x1a, 0xa0,
+            2,
+        ];
+        bytes.extend(std::iter::repeat_n(0xffu8, 48 * 6));
+        let mut map = MapInfo::decode(&bytes).unwrap();
+        map.start_locations = vec![(6.0, 6.0), (42.0, 42.0)];
+        let mut world = World {
+            tick: 7000,
+            food_used: 90,
+            ..Default::default()
+        };
+        world.allies.insert(1, unit(1, 18, 6.0, 6.0));
+        for w in 100..116 {
+            world.allies.insert(w, unit(w, 45, 7.0, 6.0));
+        }
+        // 4 idle Marines (8 supply < 16 min_wave with 0 forward supply) at home -> held!
+        let mut army = Vec::new();
+        for tag in 2..=5 {
+            world.allies.insert(tag, unit(tag, 48, 8.0, 8.0));
+            army.push(tag);
+        }
+        let mut ops = Operations {
+            first_departed: true,
+            departed: true,
+            ..Default::default()
+        };
+        let mut orders = Vec::new();
+        ops.plan(&world, &data, &map, &army, &mut orders);
+        assert!(
+            orders.is_empty(),
+            "small trickle (8 supply < 16) at tick 7000 should hold at home: {orders:?}"
+        );
+
+        // Add 4 more Marines (total 16 supply >= 16 min_wave) -> launches together!
+        for tag in 6..=9 {
+            world.allies.insert(tag, unit(tag, 48, 12.0, 12.0));
+            army.push(tag);
+        }
+        orders.clear();
+        ops.plan(&world, &data, &map, &army, &mut orders);
+        assert!(
+            orders.iter().any(|c| c.tags.len() >= 8),
+            "full 16-supply wave should launch together: {orders:?}"
+        );
+
+        // At food_used >= 170, quiet-base watch reserves must release completely.
+        ops.reserves.insert(2);
+        world.food_used = 175;
+        orders.clear();
+        ops.plan(&world, &data, &map, &army, &mut orders);
+        assert!(
+            ops.reserves.is_empty(),
+            "reserves should release completely at food_used >= 170"
+        );
     }
 }

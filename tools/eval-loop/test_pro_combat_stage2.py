@@ -45,6 +45,7 @@ from pro_combat_schema import (
 from pro_combat_stage2 import (
     Stage2Config,
     _dense_micro_shaping,
+    align_offline_static_defense_features,
     build_live_dataset,
     discover_duels,
     evaluate_spell_preservation,
@@ -1344,6 +1345,336 @@ class TestProCombatStage2(unittest.TestCase):
         )
         self.assertAlmostEqual(w_short_cd, cfg.weapon_cd_kite_bonus, places=5)
         self.assertAlmostEqual(w_long_cd, -cfg.healthy_long_retreat_penalty, places=5)
+
+    def test_v27_reload_remap_disadv_fortified_shaping_aux_target_and_expand_units(self) -> None:
+        cfg = Stage2Config()
+
+        # 1. Compact reload remap in parse_traj_jsonl
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "p1_pro_traj.jsonl"
+            r_compact = _combat_row(
+                unit_kind=74,
+                race="P",
+                hp_frac=0.80,
+                weapon_ready=0.0,
+                chosen_action=6,
+                move_pred=[-0.98, 0.05, 2.15],
+                emitted=True,
+            )
+            r_outnumbered = _combat_row(
+                unit_kind=74,
+                race="P",
+                hp_frac=0.80,
+                weapon_ready=0.0,
+                chosen_action=6,
+                move_pred=[-0.98, 0.05, 2.15],
+                emitted=True,
+            )
+            r_outnumbered["actor_feats"][18] = -0.55
+            r_wounded = _combat_row(
+                unit_kind=74,
+                race="P",
+                hp_frac=0.25,
+                weapon_ready=0.0,
+                chosen_action=6,
+                move_pred=[-0.98, 0.05, 2.15],
+                emitted=True,
+            )
+            r_melee = _combat_row(
+                unit_kind=105,
+                race="Z",
+                hp_frac=0.85,
+                weapon_ready=0.0,
+                chosen_action=6,
+                move_pred=[-0.98, 0.05, 2.15],
+                emitted=True,
+            )
+            p.write_text(
+                "".join(json.dumps(r) + "\n" for r in (r_compact, r_outnumbered, r_wounded, r_melee))
+            )
+            rows, stats = parse_traj_jsonl(p, side=1)
+            self.assertEqual(stats["compact_reload_remapped"], 1)
+            self.assertEqual(rows[0]["chosen_action"], 5)
+            self.assertLessEqual(float(np.expm1(rows[0]["move_target"][2])), 3.01)
+            self.assertEqual(rows[1]["chosen_action"], 6)
+            self.assertEqual(rows[2]["chosen_action"], 6)
+            self.assertEqual(rows[3]["chosen_action"], 6)
+
+            # 1b. Legacy 86-unit PF fallback (idx=5, splash=1, struct=1, val=0.70) -> idx 86,
+            # and legacy 86-unit Bunker (idx=5, splash=0, val=0.10) -> val=0.30 + shifted val_adv!
+            r_pf_leg = _combat_row(unit_kind=110, race="Z", chosen_action=6)
+            r_pf_leg["enemy_idx"][0] = unit_idx(24)
+            r_pf_leg["enemy_feats"][0][8] = 1.0
+            r_pf_leg["enemy_feats"][0][9] = 1.0
+            r_pf_leg["enemy_feats"][0][10] = 0.70
+            r_bunk_leg = _combat_row(unit_kind=48, race="T", chosen_action=1)
+            r_bunk_leg["actor_feats"][18] = 0.25
+            r_bunk_leg["enemy_idx"] = [unit_idx(24)] + [0] * (K_ENEMIES - 1)
+            r_bunk_leg["enemy_mask"] = [1.0] + [0.0] * (K_ENEMIES - 1)
+            r_bunk_leg["enemy_feats"][0][8] = 0.0
+            r_bunk_leg["enemy_feats"][0][9] = 1.0
+            r_bunk_leg["enemy_feats"][0][10] = 0.10
+            r_bunk_leg["ally_idx"] = [unit_idx(48), unit_idx(48), unit_idx(48)] + [0] * (K_ALLIES - 3)
+            r_bunk_leg["ally_mask"] = [1.0, 1.0, 1.0] + [0.0] * (K_ALLIES - 3)
+            p_leg = Path(td) / "p1_legacy.jsonl"
+            p_leg.write_text(json.dumps(r_pf_leg) + "\n" + json.dumps(r_bunk_leg) + "\n")
+            leg_rows, leg_stats = parse_traj_jsonl(p_leg, side=1)
+            self.assertEqual(leg_stats["legacy_pf_idx_upgraded"], 1)
+            self.assertEqual(leg_stats["legacy_bunker_val_upgraded"], 1)
+            self.assertEqual(leg_rows[0]["enemy_idx"][0], unit_idx(130))
+            self.assertAlmostEqual(float(leg_rows[1]["enemy_feats"][0, 10]), 0.30, places=5)
+            self.assertAlmostEqual(float(leg_rows[1]["actor_feats"][18]), -0.10 / 0.60, places=4)
+
+        # 2. Disadvantage / fortified shaping gate + Protoss healthy-hull near-range close-in
+        def _mk_rec(
+            *,
+            unit_kind: int,
+            race_slot: int,
+            val_adv: float,
+            hp_frac: float = 0.90,
+            weapon_ready: float = 1.0,
+            chosen_action: int = 1,
+            enemy_uid: int = 48,
+            e_in_range: float = 1.0,
+            nearest_dist: float = 4.5,
+            home_dist_norm: float = 0.60,
+            tag32: int = 9101,
+        ) -> dict:
+            af = np.zeros(ACTOR_FEAT_DIM, dtype=np.float32)
+            af[race_slot] = 1.0
+            af[18] = val_adv
+            af[25] = home_dist_norm
+            af[37] = 1.0
+            af[38] = hp_frac
+            af[40] = weapon_ready
+            ef = np.zeros((K_ENEMIES, ENEMY_FEAT_DIM), dtype=np.float32)
+            ef[0, 2] = nearest_dist / 16.0
+            ef[0, 4] = e_in_range
+            ef[0, 13] = 1.0
+            ef[0, 14] = 0.95
+            return {
+                "side": 1,
+                "tick": 300,
+                "unit_tag": (1 << 32) | tag32,
+                "tag32": tag32,
+                "unit_kind": unit_kind,
+                "actor_feats": af,
+                "enemy_feats": ef,
+                "enemy_mask": [1.0] + [0.0] * (K_ENEMIES - 1),
+                "enemy_idx": [unit_idx(enemy_uid)] + [0] * (K_ENEMIES - 1),
+                "chosen_action": chosen_action,
+                "ability_idx": -1,
+                "emitted": True,
+                "x": 50.0,
+                "y": 50.0,
+                "nearest_enemy_dist": nearest_dist,
+                "prev_orders": [0, 0, 0],
+                "target_slot": -1,
+                "target_tag": None,
+                "enemy_tags": None,
+            }
+
+        # Crushed disadvantage (val_adv=-0.60): diving & dying penalized, retreat+survive rewarded,
+        # and offensive weapon_ready bonus completely suppressed!
+        deaths = {9101: {"loop": 316, "owner": 1, "unit_id": 110, "x": 50.0, "y": 50.0, "value": 100.0}}
+        w_die, weap_die, _, _ = _dense_micro_shaping(
+            _mk_rec(unit_kind=110, race_slot=6, val_adv=-0.60, chosen_action=1), deaths, {}, cfg
+        )
+        self.assertAlmostEqual(w_die, -cfg.crushed_dive_die_penalty, places=5)
+        self.assertEqual(weap_die, 0.0)
+
+        w_esc, weap_esc, _, _ = _dense_micro_shaping(
+            _mk_rec(unit_kind=110, race_slot=6, val_adv=-0.60, chosen_action=6), {}, {}, cfg
+        )
+        self.assertAlmostEqual(w_esc, cfg.crushed_retreat_save_bonus, places=5)
+        self.assertEqual(weap_esc, 0.0)
+
+        # Home-base mineral-line defense (home_dist_norm=0.10 <= 0.25, no enemy static defense):
+        # MUST keep fighting at home instead of fleeing probes/hatchery!
+        w_home, weap_home, _, _ = _dense_micro_shaping(
+            _mk_rec(unit_kind=74, race_slot=4, val_adv=-0.60, chosen_action=1, home_dist_norm=0.10),
+            {},
+            {},
+            cfg,
+        )
+        self.assertEqual(w_home, 0.0)
+        self.assertAlmostEqual(weap_home, cfg.weapon_ready_fire_bonus, places=5)
+
+        # Moderate disadvantage (-0.25) vs PlanetaryFortress (130) blocks offensive shaping
+        _, weap_pf, _, _ = _dense_micro_shaping(
+            _mk_rec(unit_kind=110, race_slot=6, val_adv=-0.25, chosen_action=1, enemy_uid=130),
+            {},
+            {},
+            cfg,
+        )
+        self.assertEqual(weap_pf, 0.0)
+
+        # Ground Zergling vs AA-only MissileTurret (23) at -0.25 is NOT blocked as ground fortification
+        _, weap_turret, _, _ = _dense_micro_shaping(
+            _mk_rec(unit_kind=105, race_slot=6, val_adv=-0.25, chosen_action=1, enemy_uid=23, nearest_dist=3.0),
+            {},
+            {},
+            cfg,
+        )
+        self.assertAlmostEqual(weap_turret, cfg.melee_commit_bonus, places=5)
+
+        # Protoss shieldless healthy-hull (0.45) near-range close-in rewarded, Terran Marine at 0.45 not
+        _, weap_p_close, _, _ = _dense_micro_shaping(
+            _mk_rec(
+                unit_kind=74,
+                race_slot=4,
+                val_adv=0.0,
+                hp_frac=0.45,
+                chosen_action=1,
+                e_in_range=0.0,
+                nearest_dist=8.5,
+            ),
+            {},
+            {},
+            cfg,
+        )
+        _, weap_t_close, _, _ = _dense_micro_shaping(
+            _mk_rec(
+                unit_kind=48,
+                race_slot=0,
+                val_adv=0.0,
+                hp_frac=0.45,
+                chosen_action=1,
+                e_in_range=0.0,
+                nearest_dist=7.5,
+            ),
+            {},
+            {},
+            cfg,
+        )
+        self.assertAlmostEqual(weap_p_close, cfg.near_range_close_bonus, places=5)
+        self.assertEqual(weap_t_close, 0.0)
+
+        # 3. align_offline_static_defense_features upgrades Bunker & static-defense counts cleanly
+        off_af = torch.zeros(2, ACTOR_FEAT_DIM, dtype=torch.float32)
+        off_af[0, 10] = float(np.log1p(3) / 4.0)
+        off_af[0, 11] = 0.0
+        off_af[0, 18] = 0.25  # 4 Marines (0.20) vs legacy Bunker (0.10) => +0.10 / 0.40 = 0.25
+        off_ek = torch.zeros(2, K_ENEMIES, dtype=torch.long)
+        off_ek[0, 0] = unit_idx(24)
+        off_ek[1, 0] = unit_idx(48)
+        off_em = torch.zeros(2, K_ENEMIES, dtype=torch.float32)
+        off_em[:, 0] = 1.0
+        off_ef = torch.zeros(2, K_ENEMIES, ENEMY_FEAT_DIM, dtype=torch.float32)
+        off_ef[0, 0, 10] = 0.10
+        off_ef[1, 0, 10] = 0.05
+        off_fk = torch.zeros(2, K_ALLIES, dtype=torch.long)
+        off_fk[0, :3] = unit_idx(48)
+        off_fm = torch.zeros(2, K_ALLIES, dtype=torch.float32)
+        off_fm[0, :3] = 1.0
+        aligned, al_stats = align_offline_static_defense_features(
+            {
+                "actor_kind_idx": torch.full((2,), unit_idx(48), dtype=torch.long),
+                "actor_feats": off_af,
+                "enemy_kind_idx": off_ek,
+                "enemy_mask": off_em,
+                "enemy_feats": off_ef,
+                "ally_kind_idx": off_fk,
+                "ally_mask": off_fm,
+            }
+        )
+        self.assertEqual(al_stats["static_defense_rows_aligned"], 1)
+        self.assertEqual(al_stats["enemy_bunker_slots_upgraded"], 1)
+        self.assertAlmostEqual(float(aligned["enemy_feats"][0, 0, 10]), 0.30, places=5)
+        self.assertAlmostEqual(float(aligned["actor_feats"][0, 11]), float(np.log1p(1) / 4.0), places=5)
+        self.assertAlmostEqual(float(aligned["actor_feats"][0, 18]), -0.10 / 0.60, places=4)
+        # Row 1 (Marine only, no static defense) untouched
+        torch.testing.assert_close(aligned["actor_feats"][1], off_af[1])
+        torch.testing.assert_close(aligned["enemy_feats"][1], off_ef[1])
+
+        # 4. Auxiliary in-range lowest-EHP target loss fires on out-of-range vs in-range wounded pairs
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            sp, rp, shas = _make_splits_and_reserved(tmp)
+            offline_dir = tmp / "offline"
+            _write_synthetic_offline_npz(offline_dir, shas)
+
+            # Build a legacy 86-unit bundle to test 86 -> 87 --expand-units preservation!
+            torch.manual_seed(99)
+            net86 = ProCombatV2Net(dropout=0.0, unit_vocab_size=86)
+            wnet = WorkerDefenseNet()
+            cal = {r: {"temperature": 1.0, "noop_bias": 0.0, "cast_bias": 0.0} for r in RACES}
+            b86 = export_bundle(net86, cal, wnet)
+            b86_path = tmp / "stage1_86.json"
+            b86_path.write_text(json.dumps(b86))
+            self.assertEqual(len(b86["unit_ids"]), 86)
+
+            # Live rows include enemy PlanetaryFortress (130 -> idx 86) AND in-range wounded enemy!
+            p1_rows = []
+            for i in range(16):
+                p1_rows.append(
+                    _combat_row(
+                        tick=220 + 4 * i,
+                        unit_tag=(1 << 32) | (900 + i),
+                        unit_kind=110 if i % 2 == 0 else 74,
+                        race="Z" if i % 2 == 0 else "P",
+                        hp_frac=0.85,
+                        weapon_ready=1.0,
+                        chosen_action=6 if i % 2 == 0 else 3,
+                        target_slot=0 if i % 2 == 1 else -1,
+                        enemy_specs=[
+                            (130 if i % 2 == 0 else 48, (1 << 32) | 950, 4.5, 1.0, 0.35, 0.0),
+                            (48, (1 << 32) | 951, 9.5, 0.0, 0.15, 0.0),
+                        ],
+                    )
+                )
+            _write_duel(
+                tmp / "rollouts" / "arm1" / "pf_scen",
+                scenario_id="pf_scen",
+                origin_match_id=shas["train_a"],
+                p1_rows=p1_rows,
+                p2_rows=[],
+                deaths=[],
+            )
+
+            # Verify aux target loss is strictly positive on an out-of-range vs in-range batch
+            net87_probe, _, _ = load_bundle_into_net(b86, dropout=0.0, target_unit_vocab_size=87)
+            anc87_probe = copy.deepcopy(net87_probe).eval()
+            live_t, _ = build_live_dataset([tmp / "rollouts" / "arm1"], splits_path=sp, reserved_path=rp)
+            _, _, parts = stage2_live_awr_loss(
+                net87_probe, anc87_probe, live_t, torch.arange(len(p1_rows)), torch.device("cpu"), cfg
+            )
+            self.assertGreater(parts["awr_tgt_aux"], 0.0)
+
+            # Run full train_stage2 with expand_units=True from legacy 86-unit bundle
+            out_dir = tmp / "out_v27"
+            cfg_run = Stage2Config(
+                epochs=3,
+                batch_size=8,
+                offline_batch_size=32,
+                lr=1e-3,
+                expand_units=True,
+                max_val_jsd=0.25,
+                max_val_ll_drift_pct=25.0,
+            )
+            rep = train_stage2(
+                [tmp / "rollouts" / "arm1"],
+                out_dir,
+                base_model_path=b86_path,
+                offline_data_dir=offline_dir,
+                splits_path=sp,
+                reserved_path=rp,
+                config=cfg_run,
+                device_str="cpu",
+            )
+            b87_out = load_bundle(out_dir / "pro_combat_v2.json")
+            validate_bundle(b87_out)
+            self.assertEqual(len(b87_out["unit_ids"]), 87)
+            self.assertEqual(b87_out["unit_ids"][86], 130)
+            # Legacy unit_emb[0..85] MUST be bit-for-bit identical (zero AdamW drift!)
+            self.assertEqual(b87_out["weights"]["unit_emb"][:86], b86["weights"]["unit_emb"])
+            self.assertLess(rep["golden_parity_max_abs_diff"], 1e-4)
+            self.assertIn("crushed_live_atk_rate", rep["live_sensitivity_probes"])
+            self.assertIn("move_back_short_share_cd", rep["live_sensitivity_probes"])
+            golden = json.loads((out_dir / "golden_vectors.json").read_text())
+            g_names = {c["name"] for c in golden["combat_cases"]}
+            self.assertIn("live_synth_terran_vs_bunker_cannon_fortified", g_names)
+            self.assertIn("live_synth_zerg_vs_planetary_fortress_outnumbered", g_names)
 
 
 if __name__ == "__main__":
