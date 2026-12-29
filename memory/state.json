@@ -1,65 +1,38 @@
 {
   "schema": "mothman-state/v1",
-  "rebuilt_at": "2026-12-29T17:15:00Z",
+  "rebuilt_at": "2026-12-29T17:44:40Z",
   "record_counts": {
     "decisions": 23,
-    "waves": 66
+    "waves": 68
   },
   "head_record_ids": {
     "decisions": "q-20261229-1715-01",
-    "waves": "gate-20261229-1715-parity"
+    "waves": "wav-20261229-1744-01"
   },
   "live_production": {
-    "wave_id": "W08A-v2.8a",
-    "deploy_id": "dep-20261229-1416-01",
-    "source_sha": "dd174355f8ccf52f520687c22d529144bf40224b",
-    "package_sha": "3c5f25d05c2f7c536c92b88448bf1838495bac32",
-    "model_sha": "cdc3237a7320e5b84062050ece4b65de13620f0897580ecfe0ee55982a3302a4",
-    "binary_sha": "e23f38236739f880091dba4e26e52d5c7714380d2ee2d1050dfb3817f8d4a652",
+    "wave_id": "W08B-v2.8b",
+    "deploy_id": "dep-20261229-1744-01",
+    "source_sha": "691fe7c94bad24709bb740d8c23a6befa4abeab7",
+    "package_sha": "6aa20c6f626ffe80549d7956e71311337e57123a",
+    "model_sha": "45b97457a94d1fe71012c97b91ea89121769f1766e7660d7a569d6b087338f26",
+    "binary_sha": "f47f71e3bbbfd5fc06e95acdc0f815c5e3d3bd723d800d9e8cd89248ead72d0a",
     "competition_id": 38,
-    "deploy_run_id": 52538737921,
-    "readback_run_id": 52539062164,
+    "deploy_run_id": 52576702134,
+    "readback_run_id": 52577091533,
     "controls_untouched": true,
-    "deployed_at": "2026-12-29T14:14:58Z",
+    "deployed_at": "2026-12-29T17:39:14Z",
     "rust_accounts_md5": {
-      "Mothman-P": "588de4178a1086b62cdb184dd9619ca8",
-      "Mothman-PR": "becf115b87975323f657dcbfb154fa05",
-      "Mothman-T": "8739f758e3da32eb31d00ea9023e3a42",
-      "Mothman-TR": "fc94f960feaac109b411d8cea4cdb184",
-      "Mothman-X": "b3ce06b51eff7de7dd622e3219677d33",
-      "Mothman-XR": "f3aa645e83b41d7984e945973e28c4d5",
-      "Mothman-Z": "083712d050dcee385d25cad5f70968a8",
-      "Mothman-ZR": "e77b19129abed7ecdcb7cc0c77dfd8b7"
+      "Mothman-P": "c8730d097b89aaecaa0c6d1d4230619f",
+      "Mothman-PR": "ed728b06a2e3bbea5ca2cf863dfe3b4e",
+      "Mothman-T": "e7dea519ef6a2514ab28be612d005a3c",
+      "Mothman-TR": "d80600b5ae9cd1e0c325dc52b7e868fd",
+      "Mothman-X": "2b18ba9f13c40ee062ce5c7af33362df",
+      "Mothman-XR": "c110488618898bbfcfb82f4ea696637c",
+      "Mothman-Z": "48675e4a895ff833bc0490faf8e34601",
+      "Mothman-ZR": "b0b74cda63cd7eb73f6c653345d9a428"
     }
   },
-  "active_wave": {
-    "wave_id": "W08B-v2.8b",
-    "parent_wave_id": "W08A-v2.8a",
-    "runtime_root": "eval-loop/runtime/checks/pro-combat-v2.8b",
-    "status": "in_progress",
-    "scorecard_version": "v3-d3-d6",
-    "opened_at": "2026-12-29T14:20:00Z",
-    "owners": {
-      "bot-architect": "crates/mothman/**",
-      "drill-auditor": "memory/**, tools/eval-loop/{pro_macro_extract,pro_drill_builder}.py",
-      "film-reviewer": "v2.8b visual film sign-off",
-      "model-researcher": "tools/eval-loop/{pro_combat_schema,pro_combat_iql,train_pro_macro_meta}.py",
-      "verifier": "v2.8b full release gates + AI Arena ship"
-    },
-    "gates": {
-      "parity": "passed",
-      "dev27-v2.5b": "passed",
-      "fortified-dev-v2.7": "passed",
-      "detect-dev-v2.8": "passed",
-      "ladder18": "passed",
-      "openings24": "passed",
-      "film": "passed",
-      "blind-v5": "passed",
-      "blind-v6": "passed",
-      "noncombat-v2.5b": "passed"
-    },
-    "summary": "Open Wave 8B (v2.8b): Looped L=3 IQL critic, 44 KB Looped ROA-Star+IQL 5s MacroMeta (D=48), and 4 live-replay macro/tech fixes."
-  },
+  "active_wave": null,
   "sealed_budgets": {
     "hsc28_virgin_2026": {
       "initial": 124,
