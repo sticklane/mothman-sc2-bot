@@ -118,6 +118,7 @@ ENEMY_HIDDEN_DIM = 48
 ALLY_HIDDEN_DIM = 32
 BACKBONE_DIM = 192
 HEAD_HIDDEN_DIM = 128
+Q_CRITIC_HIDDEN_DIM = 64
 WORKER_HIDDEN_DIM = 48
 
 # Fusion input width:
@@ -707,6 +708,108 @@ def reference_forward(
     }
 
 
+def _softmax_1d(x: np.ndarray) -> np.ndarray:
+    z = x - float(np.max(x))
+    e = np.exp(z)
+    return e / float(np.sum(e))
+
+
+def reference_q_critic_from_h2(
+    bundle: dict[str, Any],
+    race_idx: int,
+    h2: np.ndarray,
+) -> tuple[list[float], float | None] | None:
+    """Pure-NumPy forward pass for optional `q_critic` head from post-ReLU h2 (128d)."""
+    qc = bundle.get("q_critic")
+    if qc is None:
+        return None
+    n_bins = int(qc["n_bins"])
+    v_min = float(qc["v_min"])
+    v_max = float(qc["v_max"])
+    head = qc["heads"][race_idx]
+
+    h_q = _relu(_linear(h2, head["fc1"]))
+    q_raw = _linear(h_q, head["q_bins"]).astype(np.float32)
+    if n_bins == 1:
+        q_vals = q_raw.tolist()
+    else:
+        dz = (v_max - v_min) / float(n_bins)
+        z = np.asarray([v_min + (i + 0.5) * dz for i in range(n_bins)], dtype=np.float32)
+        q_mat = q_raw.reshape(NUM_ACTIONS, n_bins)
+        q_vals = [float(np.dot(_softmax_1d(q_mat[a]), z)) for a in range(NUM_ACTIONS)]
+
+    v_val: float | None = None
+    if head.get("v_bins") is not None:
+        v_raw = _linear(h_q, head["v_bins"]).astype(np.float32)
+        if n_bins == 1:
+            v_val = float(v_raw[0])
+        else:
+            dz = (v_max - v_min) / float(n_bins)
+            z = np.asarray([v_min + (i + 0.5) * dz for i in range(n_bins)], dtype=np.float32)
+            v_val = float(np.dot(_softmax_1d(v_raw), z))
+    return q_vals, v_val
+
+
+def reference_q_forward(
+    bundle: dict[str, Any],
+    race_idx: int,
+    actor_kind_idx: int,
+    prev_orders: list[int] | tuple[int, ...],
+    actor_feats: list[float] | np.ndarray,
+    enemy_kind_idx: list[int] | np.ndarray,
+    enemy_mask: list[float] | np.ndarray,
+    enemy_feats: list[list[float]] | np.ndarray,
+    ally_kind_idx: list[int] | np.ndarray,
+    ally_mask: list[float] | np.ndarray,
+    ally_feats: list[list[float]] | np.ndarray,
+) -> tuple[list[float], float | None] | None:
+    """Compute exact (q_values[14], v_value) from raw inputs matching Rust bit-for-bit."""
+    if bundle.get("q_critic") is None:
+        return None
+    weights = bundle["weights"]
+    unit_emb = np.asarray(weights["unit_emb"], dtype=np.float32)
+    prev_emb = np.asarray(weights["prev_emb"], dtype=np.float32)
+
+    a_vec = np.asarray(actor_feats, dtype=np.float32)
+    e_idx = np.asarray(enemy_kind_idx, dtype=np.int64)
+    e_msk = np.asarray(enemy_mask, dtype=np.float32)
+    e_ft = np.asarray(enemy_feats, dtype=np.float32)
+    f_idx = np.asarray(ally_kind_idx, dtype=np.int64)
+    f_msk = np.asarray(ally_mask, dtype=np.float32)
+    f_ft = np.asarray(ally_feats, dtype=np.float32)
+
+    e_in = np.concatenate([unit_emb[e_idx], e_ft], axis=-1)
+    e1 = _relu(_linear(e_in, weights["enemy_fc1"]))
+    e2 = _relu(_linear(e1, weights["enemy_fc2"])) * e_msk[:, None]
+    e_count = float(e_msk.sum())
+    if e_count > 0.0:
+        e_mean = e2.sum(axis=0) / e_count
+        e_max = np.where(e_msk[:, None] > 0.5, e2, -1e9).max(axis=0)
+    else:
+        e_mean = np.zeros(ENEMY_HIDDEN_DIM, dtype=np.float32)
+        e_max = np.zeros(ENEMY_HIDDEN_DIM, dtype=np.float32)
+
+    f_in = np.concatenate([unit_emb[f_idx], f_ft], axis=-1)
+    a1 = _relu(_linear(f_in, weights["ally_fc1"])) * f_msk[:, None]
+    a_count = float(f_msk.sum())
+    if a_count > 0.0:
+        a_mean = a1.sum(axis=0) / a_count
+        a_max = np.where(f_msk[:, None] > 0.5, a1, -1e9).max(axis=0)
+    else:
+        a_mean = np.zeros(ALLY_HIDDEN_DIM, dtype=np.float32)
+        a_max = np.zeros(ALLY_HIDDEN_DIM, dtype=np.float32)
+
+    p_vecs = [prev_emb[int(p)] for p in prev_orders]
+    fused = np.concatenate(
+        [unit_emb[int(actor_kind_idx)], *p_vecs, a_vec, e_max, e_mean, a_max, a_mean],
+        axis=0,
+    )
+    h0 = _relu(_layernorm(_linear(fused, weights["fc0"]), weights["ln0"]))
+    h1 = _relu(_layernorm(_linear(h0, weights["fc1"]) + h0, weights["ln1"]))
+    h2 = _relu(_linear(h1, weights["fc2"]))
+    return reference_q_critic_from_h2(bundle, race_idx, h2)
+
+
 def reference_worker_forward(
     bundle: dict[str, Any],
     enemy_kind_idx: int,
@@ -794,6 +897,56 @@ def validate_bundle(bundle: dict[str, Any]) -> None:
             raise ValueError(f"worker_policy_v2.fc2.w shape {fc2_w.shape}")
         if out_w.shape != (NUM_WORKER_V2_ACTIONS, WORKER_V2_HIDDEN2_DIM):
             raise ValueError(f"worker_policy_v2.out.w shape {out_w.shape}")
+    if bundle.get("q_critic") is not None:
+        qc = bundle["q_critic"]
+        h_dim = int(qc.get("hidden_dim", 0))
+        if h_dim < 1:
+            raise ValueError(f"q_critic.hidden_dim must be >= 1, got {h_dim}")
+        n_bins = int(qc.get("n_bins", 0))
+        if n_bins < 1:
+            raise ValueError(f"q_critic.n_bins must be >= 1, got {n_bins}")
+        v_min = float(qc["v_min"])
+        v_max = float(qc["v_max"])
+        if not (math.isfinite(v_min) and math.isfinite(v_max) and v_min < v_max):
+            raise ValueError(f"q_critic invalid support [{v_min}, {v_max}]")
+        heads = qc.get("heads", ())
+        if len(heads) != 3:
+            raise ValueError(f"q_critic.heads length {len(heads)} != 3")
+        for r_i, head in enumerate(heads):
+            fc1_w = np.asarray(head["fc1"]["w"])
+            fc1_b = np.asarray(head["fc1"]["b"])
+            q_w = np.asarray(head["q_bins"]["w"])
+            q_b = np.asarray(head["q_bins"]["b"])
+            if fc1_w.shape != (h_dim, HEAD_HIDDEN_DIM) or fc1_b.shape != (h_dim,):
+                raise ValueError(f"q_critic.heads[{r_i}].fc1 shape {fc1_w.shape}/{fc1_b.shape}")
+            if q_w.shape != (NUM_ACTIONS * n_bins, h_dim) or q_b.shape != (NUM_ACTIONS * n_bins,):
+                raise ValueError(f"q_critic.heads[{r_i}].q_bins shape {q_w.shape}/{q_b.shape}")
+            if head.get("v_bins") is not None:
+                v_w = np.asarray(head["v_bins"]["w"])
+                v_b = np.asarray(head["v_bins"]["b"])
+                if v_w.shape != (n_bins, h_dim) or v_b.shape != (n_bins,):
+                    raise ValueError(f"q_critic.heads[{r_i}].v_bins shape {v_w.shape}/{v_b.shape}")
+    if bundle.get("q_rerank") is not None:
+        qr = bundle["q_rerank"]
+        beta = float(qr["beta"])
+        if not (math.isfinite(beta) and beta >= 0.0):
+            raise ValueError(f"q_rerank.beta must be finite >= 0, got {qr['beta']}")
+        if not (0.0 <= float(qr["min_pro_prob"]) <= 1.0):
+            raise ValueError(f"q_rerank.min_pro_prob out of [0,1]: {qr['min_pro_prob']}")
+        if float(qr["q_clip"]) <= 0.0:
+            raise ValueError(f"q_rerank.q_clip must be > 0, got {qr['q_clip']}")
+        if not isinstance(qr["active_only"], bool):
+            raise ValueError("q_rerank.active_only must be bool")
+        if qr.get("beta_by_race") is not None:
+            bbr = qr["beta_by_race"]
+            if not isinstance(bbr, (list, tuple)) or len(bbr) != 3:
+                raise ValueError(f"q_rerank.beta_by_race must be list of 3 floats, got {bbr!r}")
+            for r_i, val in enumerate(bbr):
+                if isinstance(val, bool) or not isinstance(val, (int, float)):
+                    raise TypeError(f"q_rerank.beta_by_race[{r_i}] must be numeric, got {val!r}")
+                fv = float(val)
+                if not (math.isfinite(fv) and fv >= 0.0):
+                    raise ValueError(f"q_rerank.beta_by_race[{r_i}] must be finite >= 0, got {val!r}")
 
 
 def load_bundle(path: Path) -> dict[str, Any]:

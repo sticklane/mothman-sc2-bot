@@ -26,6 +26,7 @@ pub fn digest(world: &World) -> String {
         allies,
         passengers,
         enemies,
+        hidden_enemies,
         neutral,
         effects,
         dead_units,
@@ -49,7 +50,7 @@ pub fn digest(world: &World) -> String {
         loads.sort_unstable_by_key(|(tag, _)| **tag);
         write!(digest, "{loads:?}").unwrap();
     }
-    for units in [allies, enemies] {
+    for units in [allies, enemies, hidden_enemies] {
         let mut entries: Vec<_> = units.iter().collect();
         entries.sort_unstable_by_key(|entry| *entry.0);
         write!(digest, "{entries:?}").unwrap();

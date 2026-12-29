@@ -232,7 +232,65 @@ class TestCombatDpsAudit(unittest.TestCase):
         })
         self.assertIn("Swapped-Side Trade", md)
         self.assertIn("Blink & DisruptorPhased Orb Summary", md)
+        self.assertIn("Coordination & Multimodal Movement Summary", md)
         self.assertTrue(all(ord(ch) <= 127 for ch in md))
+
+    def test_overkill_aoe_overlap_and_multimodal_kite_entropy(self) -> None:
+        # 4 Stalkers (13 base dmg each) all directly target a 20 HP enemy Stalker on tick 100:
+        # shots 1 & 2 reach 26 >= 20 HP, so shots 3 & 4 are wasted lethal shots (2/4 = 50%).
+        # Also 3 Psi Storms (1036): casts at tick 100 (55,50) and tick 120 (56.5,50.5) overlap (d=1.58<=2.5, dt=20<=44),
+        # while cast at tick 160 (62,50) does not overlap -> 1/3 = 33.33% AoE overlap.
+        # Move orders cover 4 distinct relative sectors (back, left, right, fwd) -> 2.000 bits entropy, bimodality 1.0.
+        enemy = _unit(201, 74, 4, 56.0, 50.0, 20.0, 80.0, 0.0, 80.0)
+        s1 = _unit(101, 74, 1, 50.0, 50.0, 80.0, 80.0, 80.0, 80.0)
+        s2 = _unit(102, 74, 1, 50.0, 50.0, 80.0, 80.0, 80.0, 80.0)
+        s3 = _unit(103, 74, 1, 50.0, 50.0, 80.0, 80.0, 80.0, 80.0)
+        s4 = _unit(104, 74, 1, 50.0, 50.0, 80.0, 80.0, 80.0, 80.0)
+        frames = [
+            (100, _obs([s1, s2, s3, s4, enemy])),
+            (120, _obs([s1, s2, s3, s4, enemy])),
+            (160, _obs([s1, s2, s3, s4, enemy])),
+        ]
+        sent = {
+            "100": [
+                {"ability": 23, "units": [101, 102, 103, 104], "target": 201, "result": 1, "queued": False},
+                {"ability": 1036, "units": [101], "x": 55.0, "y": 50.0, "result": 1, "queued": False},
+            ],
+            "120": [
+                {"ability": 1036, "units": [102], "x": 56.5, "y": 50.5, "result": 1, "queued": False},
+                {"ability": 16, "units": [101], "x": 46.0, "y": 50.0, "result": 1, "queued": False},  # back (180)
+                {"ability": 16, "units": [102], "x": 50.0, "y": 54.0, "result": 1, "queued": False},  # left (+90)
+                {"ability": 16, "units": [103], "x": 50.0, "y": 46.0, "result": 1, "queued": False},  # right (-90)
+                {"ability": 16, "units": [104], "x": 54.0, "y": 50.0, "result": 1, "queued": False},  # fwd (0)
+            ],
+            "160": [
+                {"ability": 1036, "units": [103], "x": 62.0, "y": 50.0, "result": 1, "queued": False},
+            ],
+        }
+        res = CDA.analyze_p1_frames(frames, sent, UID_NAMES, WEAPON_TABLE)
+        co = CDA.summarize_coordination_and_multimodality(
+            res["overkill_total_shots"],
+            res["overkill_wasted_shots"],
+            res["overkill_multi_volleys"],
+            res["overkill_wasted_volleys"],
+            res["aoe_casts_total"],
+            res["aoe_overlaps"],
+            res["kite_dir_counts"],
+        )
+        self.assertEqual(co["total_direct_shots"], 4)
+        self.assertEqual(co["wasted_lethal_shots"], 2)
+        self.assertAlmostEqual(co["overkill_rate_pct"], 50.0, places=2)
+        self.assertEqual(co["aoe_casts_total"], 3)
+        self.assertEqual(co["aoe_overlaps"], 1)
+        self.assertAlmostEqual(co["aoe_overlap_rate_pct"], 33.33, places=2)
+        self.assertEqual(co["kite_move_cmds"], 4)
+        self.assertAlmostEqual(co["kite_dir_entropy_bits"], 2.0, places=3)
+        self.assertAlmostEqual(co["lateral_flank_pct"], 50.0, places=1)
+        self.assertAlmostEqual(co["flank_bimodality"], 1.0, places=3)
+        self.assertEqual(co["kite_dir_bins"]["back"], 1)
+        self.assertEqual(co["kite_dir_bins"]["left"], 1)
+        self.assertEqual(co["kite_dir_bins"]["right"], 1)
+        self.assertEqual(co["kite_dir_bins"]["fwd"], 1)
 
 
 if __name__ == "__main__":

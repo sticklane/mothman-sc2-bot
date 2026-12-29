@@ -4688,6 +4688,307 @@ def build_fortified_disengage_suite(
     }
 
 
+def build_detect_dev_v28_suite(maps_dir: Path) -> dict[str, Any]:
+    """Build 12 leak-free detection, early PvT Reaper mineral-defense, and Tank FF drills (4P/4T/4Z)."""
+    arena_mod = load_arena_module()
+    available_maps = discover_maps(maps_dir)
+
+    def _pick_map(idx: int) -> str:
+        return available_maps[idx % len(available_maps)]
+
+    def _open_detect(
+        sid: str,
+        our_race: str,
+        enemy_race: str,
+        p1_mob: dict[str, int],
+        p2_mob: dict[str, int],
+        *,
+        p1_structs: list[list[Any]] | None = None,
+        p1_upgs: list[str] | None = None,
+        p2_upgs: list[str] | None = None,
+        p1_energy: dict[str, float] | None = None,
+        p2_energy: dict[str, float] | None = None,
+        p2_pre_cloaked: bool = False,
+        category: str = "detection-snipe",
+        extra_patterns: list[str] | None = None,
+        map_idx: int = 0,
+        desc: str = "",
+    ) -> dict[str, Any]:
+        p1_e = list(p1_structs or []) + build_concave_entries(
+            p1_mob, side=1, base_x=3.9, layer_step=1.7, row_step=1.15, spacing=1.1
+        )
+        p2_e = build_concave_entries(
+            p2_mob, side=2, base_x=3.9, layer_step=1.7, row_step=1.15, spacing=1.1
+        )
+        sc: dict[str, Any] = {
+            "id": sid,
+            "our_race": our_race,
+            "enemy_race": enemy_race,
+            "description": desc,
+            "source": "detect-dev-v2.8",
+            "tier": "canonical",
+            "category": category,
+            "terrain": "open",
+            "scoring_mode": "combat",
+            "map": _pick_map(map_idx),
+            "duel_seed": _seed_for_id(sid),
+            "max_loops": 960,
+            "stalemate_no_damage_loops": 336,
+            "disperse_spawns": True,
+            "p1_upgrades": list(p1_upgs or []),
+            "p2_upgrades": list(p2_upgs or []),
+            "p1_units": p1_e,
+            "p2_units": p2_e,
+            "patterns": ["detection-dev-v28", *(extra_patterns or [])],
+        }
+        e1 = dict(caster_energy_map(p1_mob) or {})
+        e1.update(p1_energy or {})
+        e2 = dict(caster_energy_map(p2_mob) or {})
+        e2.update(p2_energy or {})
+        if e1:
+            sc["p1_energy"] = e1
+        if e2:
+            sc["p2_energy"] = e2
+        if p2_pre_cloaked:
+            sc["p2_pre_cloaked"] = True
+        sc["base75689_compat"] = arena_mod.classify_base75689_compat(sc)
+        return sc
+
+    def _mineral_detect(
+        sid: str,
+        our_race: str,
+        enemy_race: str,
+        worker: str,
+        p1_def: dict[str, int],
+        p2_raid: dict[str, int],
+        *,
+        p1_structs: list[list[Any]] | None = None,
+        p1_upgs: list[str] | None = None,
+        p2_upgs: list[str] | None = None,
+        p1_energy: dict[str, float] | None = None,
+        p2_energy: dict[str, float] | None = None,
+        p2_pre_cloaked: bool = False,
+        extra_patterns: list[str] | None = None,
+        pass_min: float = 250.0,
+        map_idx: int = 0,
+        desc: str = "",
+    ) -> dict[str, Any]:
+        p1_e = (
+            [[worker, 16, -3.2, 0.0]]
+            + list(p1_structs or [])
+            + build_mineral_line_entries(p1_def, anchor_x=4.5, depth_dir=-1.0)
+        )
+        p2_e = build_mineral_line_entries(p2_raid, anchor_x=12.2, depth_dir=1.0)
+        sc: dict[str, Any] = {
+            "id": sid,
+            "our_race": our_race,
+            "enemy_race": enemy_race,
+            "description": desc,
+            "source": "detect-dev-v2.8",
+            "tier": "econ-harass",
+            "category": "runby-defense",
+            "terrain": "mineral-line-harass",
+            "scoring_mode": "mineral-defense",
+            "use_main_base": True,
+            "pass_net_econ_min": pass_min,
+            "post_clear_tail_loops": 135,
+            "map": _pick_map(map_idx),
+            "duel_seed": _seed_for_id(sid),
+            "max_loops": 960,
+            "stalemate_no_damage_loops": 336,
+            "disperse_spawns": True,
+            "p1_upgrades": list(p1_upgs or []),
+            "p2_upgrades": list(p2_upgs or []),
+            "p1_units": p1_e,
+            "p2_units": p2_e,
+            "patterns": ["detection-dev-v28", "mineral-defense", *(extra_patterns or [])],
+        }
+        e1 = dict(caster_energy_map(p1_def) or {})
+        e1.update(p1_energy or {})
+        e2 = dict(caster_energy_map(p2_raid) or {})
+        e2.update(p2_energy or {})
+        if e1:
+            sc["p1_energy"] = e1
+        if e2:
+            sc["p2_energy"] = e2
+        if p2_pre_cloaked:
+            sc["p2_pre_cloaked"] = True
+        sc["base75689_compat"] = arena_mod.classify_base75689_compat(sc)
+        return sc
+
+    scenarios: list[dict[str, Any]] = [
+        _open_detect(
+            "det28-01-pvt-widow-mine-field",
+            "Protoss",
+            "Terran",
+            {"stalker": 6, "zealot": 4, "immortal": 1, "observer": 2},
+            {"marine": 14, "marauder": 5, "medivac": 1, "widow-mine-burrowed": 3},
+            p1_upgs=["Blink", "Charge"],
+            p2_upgs=["Stim", "CombatShield", "DrillingClaws"],
+            extra_patterns=["widow-mine-detect"],
+            map_idx=0,
+            desc="PvT open-field Widow Mine detection: 6 Stalkers, 4 Zealots, 1 Immortal, 2 Observers vs Bio + 3 burrowed Widow Mines.",
+        ),
+        _mineral_detect(
+            "det28-02-pvt-reaper-mineral-stalker",
+            "Protoss",
+            "Terran",
+            "probe",
+            {"stalker": 1, "adept": 1},
+            {"reaper": 3},
+            extra_patterns=["pvt-reaper-defense"],
+            map_idx=1,
+            desc="Early PvT Reaper mineral-line hold: 16 Probes + 1 Stalker, 1 Adept anchored vs 3 Reapers.",
+        ),
+        _mineral_detect(
+            "det28-03-pvt-reaper-mineral-battery",
+            "Protoss",
+            "Terran",
+            "probe",
+            {"stalker": 2},
+            {"reaper": 4},
+            p1_structs=[["shield-battery", 1, 3.6, 2.2], ["pylon", 1, 3.6, 4.4]],
+            p1_energy={"shield-battery": 100.0},
+            extra_patterns=["pvt-reaper-defense"],
+            map_idx=2,
+            desc="Early PvT Reaper mineral-line hold with Shield Battery: 16 Probes + 2 Stalkers + Battery vs 4 Reapers.",
+        ),
+        _open_detect(
+            "det28-04-pvz-lurker-detection-push",
+            "Protoss",
+            "Zerg",
+            {"stalker": 6, "immortal": 3, "archon": 1, "observer": 2},
+            {"roach": 7, "hydralisk": 5, "lurker-mp-burrowed": 3},
+            p1_upgs=["Blink"],
+            p2_upgs=["GlialReconstitution", "GroovedSpines", "LurkerRange"],
+            extra_patterns=["lurker-detect"],
+            map_idx=3,
+            desc="PvZ Burrowed Lurker detection: 6 Stalkers, 3 Immortals, 1 Archon, 2 Observers vs Roach/Hydra + 3 burrowed Lurkers.",
+        ),
+        _mineral_detect(
+            "det28-05-zvt-cloak-banshee-mineral",
+            "Zerg",
+            "Terran",
+            "drone",
+            {"queen": 3, "hydralisk": 4, "overseer": 1},
+            {"banshee": 2, "hellion": 4},
+            p1_upgs=["GroovedSpines"],
+            p2_upgs=["BansheeCloak"],
+            p2_energy={"banshee": 100.0},
+            p2_pre_cloaked=True,
+            extra_patterns=["cloak-banshee-detect"],
+            map_idx=4,
+            desc="ZvT Cloak Banshee mineral-line hold: 16 Drones + 3 Queens, 4 Hydralisks, 1 Overseer vs 2 Cloaked Banshees + 4 Hellions.",
+        ),
+        _open_detect(
+            "det28-06-zvt-cloak-banshee-field",
+            "Zerg",
+            "Terran",
+            {"hydralisk": 6, "roach": 6, "queen": 2, "overseer": 2},
+            {"marine": 14, "marauder": 4, "medivac": 1, "banshee": 3},
+            p1_upgs=["GlialReconstitution", "GroovedSpines", "MuscularAugments"],
+            p2_upgs=["Stim", "CombatShield", "BansheeCloak"],
+            p2_energy={"banshee": 100.0},
+            p2_pre_cloaked=True,
+            extra_patterns=["cloak-banshee-detect"],
+            map_idx=5,
+            desc="ZvT open-field Cloak Banshee detection: 6 Hydralisks, 6 Roaches, 2 Queens, 2 Overseers vs Bio/Medivac + 3 Cloaked Banshees.",
+        ),
+        _open_detect(
+            "det28-07-zvt-widow-mine-field",
+            "Zerg",
+            "Terran",
+            {"hydralisk": 5, "roach": 6, "zergling": 10, "overseer": 2},
+            {"marine": 14, "marauder": 5, "medivac": 1, "widow-mine-burrowed": 3},
+            p1_upgs=["MetabolicBoost", "GlialReconstitution", "GroovedSpines"],
+            p2_upgs=["Stim", "CombatShield", "DrillingClaws"],
+            extra_patterns=["widow-mine-detect"],
+            map_idx=6,
+            desc="ZvT Burrowed Widow Mine detection: 5 Hydralisks, 6 Roaches, 10 Lings, 2 Overseers vs Bio/Medivac + 3 burrowed Widow Mines.",
+        ),
+        _mineral_detect(
+            "det28-08-zvp-dark-templar-mineral",
+            "Zerg",
+            "Protoss",
+            "drone",
+            {"roach": 6, "queen": 2, "zergling": 6, "overseer": 2},
+            {"dark-templar": 3, "stalker": 4},
+            p1_upgs=["MetabolicBoost", "GlialReconstitution"],
+            p2_upgs=["Blink"],
+            extra_patterns=["dark-templar-detect"],
+            map_idx=7,
+            desc="ZvP Dark Templar mineral-line hold: 16 Drones + 6 Roaches, 2 Queens, 6 Lings, 2 Overseers vs 3 Dark Templar + 4 Stalkers.",
+        ),
+        _open_detect(
+            "det28-09-tvp-dark-templar-turret",
+            "Terran",
+            "Protoss",
+            {"marine": 12, "marauder": 5, "medivac": 1},
+            {"dark-templar": 3, "stalker": 5, "zealot": 4},
+            p1_structs=[["missile-turret", 1, -4.4, -2.0], ["missile-turret", 1, -4.4, 2.0]],
+            p1_upgs=["Stim", "CombatShield", "ConcussiveShells"],
+            p2_upgs=["Blink", "Charge"],
+            extra_patterns=["dark-templar-detect", "fortified-line"],
+            map_idx=8,
+            desc="TvP Dark Templar detection behind Missile Turrets: Bio/Medivac + 2 Turrets vs 3 Dark Templar + Stalker/Zealot.",
+        ),
+        _open_detect(
+            "det28-10-tvp-dark-templar-scan",
+            "Terran",
+            "Protoss",
+            {"marine": 12, "marauder": 5, "medivac": 1},
+            {"dark-templar": 3, "stalker": 5, "zealot": 4},
+            p1_structs=[["orbital-command", 1, -7.2, 0.0]],
+            p1_upgs=["Stim", "CombatShield", "ConcussiveShells"],
+            p2_upgs=["Blink", "Charge"],
+            p1_energy={"orbital-command": 100.0},
+            extra_patterns=["dark-templar-detect", "scanner-sweep"],
+            map_idx=9,
+            desc="TvP Dark Templar Orbital Scan detection: Bio/Medivac + 100-energy Orbital Command vs 3 Dark Templar + Stalker/Zealot.",
+        ),
+        _mineral_detect(
+            "det28-11-tvt-cloak-banshee-mineral",
+            "Terran",
+            "Terran",
+            "scv",
+            {"marine": 6, "viking-fighter": 2},
+            {"banshee": 2, "hellion": 4},
+            p1_structs=[["missile-turret", 1, 3.6, 2.0]],
+            p1_upgs=["Stim", "CombatShield"],
+            p2_upgs=["BansheeCloak"],
+            p2_energy={"banshee": 100.0},
+            p2_pre_cloaked=True,
+            extra_patterns=["cloak-banshee-detect"],
+            map_idx=10,
+            desc="TvT Cloak Banshee mineral-line hold: 16 SCVs + 6 Marines, 2 Vikings, 1 Missile Turret vs 2 Cloaked Banshees + 4 Hellions.",
+        ),
+        _open_detect(
+            "det28-12-tvz-lurker-tank-ff",
+            "Terran",
+            "Zerg",
+            {"marine": 12, "marauder": 4, "siege-tank": 2, "medivac": 1},
+            {"zergling": 12, "baneling": 4, "roach": 6, "lurker-mp-burrowed": 2},
+            p1_structs=[["missile-turret", 1, -4.4, -2.0], ["missile-turret", 1, -4.4, 2.0]],
+            p1_upgs=["Stim", "CombatShield", "ConcussiveShells"],
+            p2_upgs=["MetabolicBoost", "CentrifugalHooks", "GlialReconstitution", "LurkerRange"],
+            category="kiting-concave",
+            extra_patterns=["lurker-detect", "tank-pre-siege-ff", "fortified-line"],
+            map_idx=11,
+            desc="TvZ Burrowed Lurker detection + Siege Tank pre-siege/FF test: Bio + 2 unsieged Tanks + Medivac + 2 Turrets vs Ling/Bane/Roach + 2 Lurkers.",
+        ),
+    ]
+
+    lint_errs = lint_suite_construct_validity(scenarios, arena_mod=arena_mod)
+    if lint_errs:
+        raise ValueError(f"detect-dev-v2.8 failed construct-validity lint: {lint_errs}")
+    return {
+        "schema_version": 3,
+        "suite_name": "detect-dev-v2.8",
+        "splits_used": ["synthetic-dev"],
+        "scenarios": scenarios,
+    }
+
+
 def validate_catalog_file(catalog_path: Path, arena_script: Path = ARENA_SCRIPT) -> list[str]:
     """Load and validate a generated catalog with sc2-tactics-arena.py."""
     arena_mod = load_arena_module(arena_script)
@@ -4732,6 +5033,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--noncombat-out", type=Path, default=None, help="Optional output JSON path for v2.5 Base75689-clean non-combat & repair suite")
     parser.add_argument("--fortified-train-out", type=Path, default=None, help="Optional output JSON path for strictly train-only v2.7 fortified-line & outnumbered suite")
     parser.add_argument("--fortified-dev-out", type=Path, default=None, help="Optional output JSON path for strictly validation-only v2.7 fortified-line & outnumbered suite")
+    parser.add_argument("--detect-dev-out", type=Path, default=None, help="Optional output JSON path for leak-free v2.8 detection, PvT Reaper mineral-defense, and Tank FF suite")
     parser.add_argument("--completed-catalog", type=Path, default=None, help="Path to full-live-1421/completed-catalog.json (required with --legacy-excluded-out)")
     parser.add_argument("--drill-results-csv", type=Path, default=None, help="Path to drill-results.csv (required with --legacy-excluded-out)")
     args = parser.parse_args(argv)
@@ -4745,8 +5047,9 @@ def main(argv: list[str] | None = None) -> int:
         and args.noncombat_out is None
         and args.fortified_train_out is None
         and args.fortified_dev_out is None
+        and args.detect_dev_out is None
     ):
-        parser.error("Specify --out-dir, --train-out, --blind-out, --legacy-excluded-out, --worker-rush-out, --noncombat-out, --fortified-train-out, and/or --fortified-dev-out")
+        parser.error("Specify --out-dir, --train-out, --blind-out, --legacy-excluded-out, --worker-rush-out, --noncombat-out, --fortified-train-out, --fortified-dev-out, and/or --detect-dev-out")
     if args.blind_out is not None and args.test_replays_dir is None:
         parser.error("--blind-out requires --test-replays-dir")
     if args.legacy_excluded_out is not None and (args.completed_catalog is None or args.drill_results_csv is None):
@@ -5009,6 +5312,22 @@ def main(argv: list[str] | None = None) -> int:
             "outnumbered_count": sum(1 for s in fd_sc if "outnumbered-disengage" in (s.get("patterns") or [])),
             "by_compat": dict(Counter(s["base75689_compat"]["tier"] for s in fd_sc)),
             "geometry": suite_gap_summary(fd_sc),
+        }
+
+    if args.detect_dev_out is not None:
+        args.detect_dev_out.parent.mkdir(parents=True, exist_ok=True)
+        dd_suite = build_detect_dev_v28_suite(args.maps_dir)
+        args.detect_dev_out.write_text(json.dumps(dd_suite, indent=2) + "\n", encoding="utf-8")
+        to_validate.append(("detect-dev-v2.8", args.detect_dev_out))
+        dd_sc = dd_suite["scenarios"]
+        summary["detect_dev_v28"] = {
+            "path": str(args.detect_dev_out),
+            "count": len(dd_sc),
+            "by_p1_race": dict(Counter(s["our_race"] for s in dd_sc)),
+            "by_matchup": dict(Counter(f"{s['our_race'][0]}v{s['enemy_race'][0]}" for s in dd_sc)),
+            "by_scoring_mode": dict(Counter(s["scoring_mode"] for s in dd_sc)),
+            "by_compat": dict(Counter(s["base75689_compat"]["tier"] for s in dd_sc)),
+            "geometry": suite_gap_summary(dd_sc),
         }
 
     for label, path in to_validate:

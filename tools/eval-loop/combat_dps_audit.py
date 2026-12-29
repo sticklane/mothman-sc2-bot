@@ -29,6 +29,30 @@ WORKER_UIDS: frozenset[int] = frozenset({45, 84, 104})
 BLINK_ABILS: frozenset[int] = frozenset({1442, 3687})
 MOVE_ABILS: frozenset[int] = frozenset({16, 3794})
 ATTACK_ABILS: frozenset[int] = frozenset({23, 3674})
+AOE_POINT_ABILS: frozenset[int] = frozenset({
+    74,    # Fungal Growth
+    1036,  # Psi Storm
+    1628,  # EMP Round
+    2063,  # Blinding Cloud
+    2338,  # Corrosive Bile
+    2346,  # Purification Nova
+    2542,  # Parasitic Bomb
+    2558,  # Liberator AG Zone
+    2588,  # KD8 Charge
+    3753,  # Anti-Armor Missile
+})
+AOE_OVERLAP_RADIUS: float = 2.5
+AOE_OVERLAP_WINDOW_LOOPS: int = 44
+KITE_DIR_NAMES: tuple[str, ...] = (
+    "fwd",
+    "fwd_left",
+    "left",
+    "back_left",
+    "back",
+    "back_right",
+    "right",
+    "fwd_right",
+)
 DISRUPTOR_PHASED_UID: int = 733
 BLINK_COOLDOWN_LOOPS: int = 157
 NOVA_HIT_RADIUS: float = 2.2
@@ -66,6 +90,23 @@ def max_weapon_range_for(
         ):
             best = wrange
     return best
+
+
+def max_weapon_damage_for(
+    weapons: list[tuple[int, float, float, float]],
+    target_flying: bool,
+) -> float:
+    """Return max applicable single-shot base damage for ground (1), air (2), or any (3) targets."""
+    best = 0.0
+    for wtype, _, _, wdmg in weapons:
+        if (wtype == 3 or (wtype == 2 and target_flying) or (wtype == 1 and not target_flying)) and wdmg > best:
+            best = float(wdmg)
+    return best
+
+
+def kite_direction_bin(rel_angle_rad: float) -> int:
+    """Map relative move angle (-pi, pi] (0=toward enemy, pi=away) to 8 45-degree sectors."""
+    return math.floor((rel_angle_rad + math.pi / 8.0) / (math.pi / 4.0)) % 8
 
 
 def load_weapon_table(
@@ -164,6 +205,13 @@ def analyze_p1_frames(
 
     blink_events: list[dict[str, Any]] = []
     orb_tracks: dict[int, dict[str, Any]] = {}
+    aoe_casts: list[tuple[int, int, float, float]] = []
+    aoe_overlaps = 0
+    overkill_total_shots = 0
+    overkill_wasted_shots = 0
+    overkill_multi_volleys = 0
+    overkill_wasted_volleys = 0
+    kite_dir_counts: list[int] = [0] * 8
 
     prev_cd: dict[int, float] = {}
     prev_pos: dict[int, tuple[float, float]] = {}
@@ -215,8 +263,10 @@ def analyze_p1_frames(
 
         sent_mv: dict[int, tuple[float, float]] = {}
         sent_atk_tgt: set[int] = set()
+        sent_atk_tgt_map: dict[int, int] = {}
         sent_atk_pt: set[int] = set()
         sent_blinks: list[tuple[int, float, float]] = []
+        sent_aoe: list[tuple[int, float, float, int]] = []
         for cmd in sent_raw.get(str(tick), ()):
             if cmd.get("result") != 1 or cmd.get("queued"):
                 continue
@@ -229,14 +279,22 @@ def analyze_p1_frames(
                     if ut in orb_tracks:
                         orb_tracks[ut]["steer_cmds"] += 1
             elif ab in ATTACK_ABILS:
-                if int(cmd.get("target") or 0) > 0:
+                tgt = int(cmd.get("target") or 0)
+                if tgt > 0:
                     sent_atk_tgt.update(utags)
+                    for ut in utags:
+                        sent_atk_tgt_map[ut] = tgt
                 else:
                     sent_atk_pt.update(utags)
             elif ab in BLINK_ABILS:
                 bx, by = float(cmd.get("x") or 0.0), float(cmd.get("y") or 0.0)
                 for ut in utags:
                     sent_blinks.append((ut, bx, by))
+            elif ab in AOE_POINT_ABILS:
+                ax, ay = float(cmd.get("x") or 0.0), float(cmd.get("y") or 0.0)
+                atgt = int(cmd.get("target") or 0)
+                for _ in utags or [0]:
+                    sent_aoe.append((ab, ax, ay, atgt))
 
         enemy_by_tag = {int(e.tag): e for e in enemies}
         tick_targets: list[int] = []
@@ -395,6 +453,72 @@ def analyze_p1_frames(
             focus_ticks += 1
 
         own_map = {int(u.tag): u for u in own_combat}
+
+        # (1) Overkill / wasted-lethal-shot tracking on same-tick direct-target volleys
+        volley_by_tgt: dict[int, list[float]] = defaultdict(list)
+        for utag, tgt in sent_atk_tgt_map.items():
+            u = own_map.get(utag)
+            e = enemy_by_tag.get(tgt)
+            if u is None or e is None:
+                continue
+            dmg = max_weapon_damage_for(
+                weapon_table.get(int(u.unit_type), []), bool(getattr(e, "is_flying", False))
+            )
+            if dmg > 0.0:
+                volley_by_tgt[tgt].append(dmg)
+        for tgt, dmgs in volley_by_tgt.items():
+            e = enemy_by_tag[tgt]
+            e_ehp = float(e.health + getattr(e, "shield", 0.0))
+            overkill_total_shots += len(dmgs)
+            if len(dmgs) >= 2:
+                overkill_multi_volleys += 1
+                cum = 0.0
+                wasted = 0
+                for d in sorted(dmgs, reverse=True):
+                    if cum >= e_ehp:
+                        wasted += 1
+                    cum += d
+                if wasted > 0:
+                    overkill_wasted_shots += wasted
+                    overkill_wasted_volleys += 1
+
+        # (2) AoE spell overlap tracking (same ability within 2.5t and <= 44 loops)
+        for ab, ax, ay, atgt in sent_aoe:
+            if atgt > 0 and ax == 0.0 and ay == 0.0 and atgt in enemy_by_tag:
+                te = enemy_by_tag[atgt]
+                ax, ay = float(te.pos.x), float(te.pos.y)
+            if any(
+                pab == ab
+                and 0 <= tick - pt <= AOE_OVERLAP_WINDOW_LOOPS
+                and math.hypot(ax - px, ay - py) <= AOE_OVERLAP_RADIUS
+                for pt, pab, px, py in aoe_casts
+            ):
+                aoe_overlaps += 1
+            aoe_casts.append((tick, ab, ax, ay))
+
+        # (3) Multimodal directional kite/flank binning relative to local enemy axis
+        if enemies and sent_mv:
+            for utag, (mx, my) in sent_mv.items():
+                u = own_map.get(utag)
+                if u is None:
+                    continue
+                ux, uy = float(u.pos.x), float(u.pos.y)
+                if math.hypot(mx - ux, my - uy) < 0.5:
+                    continue
+                near_e = [
+                    e for e in enemies if math.hypot(ux - float(e.pos.x), uy - float(e.pos.y)) <= 14.0
+                ]
+                if near_e:
+                    ex = sum(float(e.pos.x) for e in near_e) / len(near_e)
+                    ey = sum(float(e.pos.y) for e in near_e) / len(near_e)
+                else:
+                    ne = min(enemies, key=lambda e: math.hypot(ux - float(e.pos.x), uy - float(e.pos.y)))
+                    ex, ey = float(ne.pos.x), float(ne.pos.y)
+                enemy_ang = math.atan2(ey - uy, ex - ux)
+                move_ang = math.atan2(my - uy, mx - ux)
+                rel_ang = math.atan2(math.sin(move_ang - enemy_ang), math.cos(move_ang - enemy_ang))
+                kite_dir_counts[kite_direction_bin(rel_ang)] += 1
+
         for btag, bx, by in sent_blinks:
             u = own_map.get(btag)
             if u is None or not enemies:
@@ -497,6 +621,13 @@ def analyze_p1_frames(
         "damaged_enemy_ticks": damaged_enemy_ticks,
         "blink_events": blink_events,
         "orb_results": orb_results,
+        "overkill_total_shots": overkill_total_shots,
+        "overkill_wasted_shots": overkill_wasted_shots,
+        "overkill_multi_volleys": overkill_multi_volleys,
+        "overkill_wasted_volleys": overkill_wasted_volleys,
+        "aoe_casts_total": len(aoe_casts),
+        "aoe_overlaps": aoe_overlaps,
+        "kite_dir_counts": kite_dir_counts,
     }
 
 
@@ -634,6 +765,51 @@ def summarize_orb_results(orbs: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
+def summarize_coordination_and_multimodality(
+    overkill_total_shots: int,
+    overkill_wasted_shots: int,
+    overkill_multi_volleys: int,
+    overkill_wasted_volleys: int,
+    aoe_casts_total: int,
+    aoe_overlaps: int,
+    kite_dir_counts: list[int],
+) -> dict[str, Any]:
+    """Summarize shot overkill, AoE overlap, and 8-sector directional kite/flank entropy."""
+    bins = list(kite_dir_counts) if len(kite_dir_counts) == 8 else [0] * 8
+    tot_mv = sum(bins)
+    entropy = 0.0
+    if tot_mv > 0:
+        for cnt in bins:
+            if cnt > 0:
+                p = cnt / tot_mv
+                entropy -= p * math.log2(p)
+    left_cnt = bins[1] + bins[2] + bins[3]
+    right_cnt = bins[5] + bins[6] + bins[7]
+    lat_cnt = left_cnt + right_cnt
+    bimodality = (2.0 * min(left_cnt, right_cnt) / lat_cnt) if lat_cnt > 0 else 0.0
+    return {
+        "total_direct_shots": int(overkill_total_shots),
+        "wasted_lethal_shots": int(overkill_wasted_shots),
+        "overkill_rate_pct": round(
+            100.0 * overkill_wasted_shots / max(1, overkill_total_shots), 2
+        ),
+        "multi_shooter_volleys": int(overkill_multi_volleys),
+        "wasted_volleys": int(overkill_wasted_volleys),
+        "aoe_casts_total": int(aoe_casts_total),
+        "aoe_overlaps": int(aoe_overlaps),
+        "aoe_overlap_rate_pct": round(
+            100.0 * aoe_overlaps / max(1, aoe_casts_total), 2
+        ),
+        "kite_move_cmds": int(tot_mv),
+        "kite_dir_entropy_bits": round(entropy, 3),
+        "lateral_flank_pct": round(100.0 * lat_cnt / max(1, tot_mv), 1),
+        "flank_bimodality": round(bimodality, 3),
+        "kite_dir_bins": {
+            KITE_DIR_NAMES[i]: int(bins[i]) for i in range(8)
+        },
+    }
+
+
 def summarize_arm(
     records: dict[str, dict[str, Any]],
     uid_names: dict[int, str],
@@ -650,6 +826,13 @@ def summarize_arm(
     rel_mv: list[float] = []
     blinks: list[dict[str, Any]] = []
     orbs: list[dict[str, Any]] = []
+    ok_shots = 0
+    ok_wasted = 0
+    ok_mvol = 0
+    ok_wvol = 0
+    aoe_tot = 0
+    aoe_ov = 0
+    kite_bins = [0] * 8
 
     focus_by_race: dict[str, dict[str, float]] = defaultdict(lambda: defaultdict(float))
     p1_wire: Counter[str] = Counter()
@@ -661,6 +844,15 @@ def summarize_arm(
         rel_mv.extend(rec["reload_mv_dists"])
         blinks.extend(rec["blink_events"])
         orbs.extend(rec["orb_results"])
+        ok_shots += int(rec.get("overkill_total_shots", 0))
+        ok_wasted += int(rec.get("overkill_wasted_shots", 0))
+        ok_mvol += int(rec.get("overkill_multi_volleys", 0))
+        ok_wvol += int(rec.get("overkill_wasted_volleys", 0))
+        aoe_tot += int(rec.get("aoe_casts_total", 0))
+        aoe_ov += int(rec.get("aoe_overlaps", 0))
+        rec_bins = rec.get("kite_dir_counts") or [0] * 8
+        for idx_b in range(min(8, len(rec_bins))):
+            kite_bins[idx_b] += int(rec_bins[idx_b])
         p1_wire.update(rec.get("p1_cmd_mix") or {})
 
         for r, ls in rec["race_streaks"].items():
@@ -734,6 +926,9 @@ def summarize_arm(
         "p1_wire_cmd_mix": wire_out,
         "blink": summarize_blink_events(blinks),
         "disruptor_orbs": summarize_orb_results(orbs),
+        "coordination": summarize_coordination_and_multimodality(
+            ok_shots, ok_wasted, ok_mvol, ok_wvol, aoe_tot, aoe_ov, kite_bins
+        ),
     }
 
 
@@ -895,6 +1090,23 @@ def render_markdown(report: dict[str, Any], top_units: int = 12) -> str:
         o_ht = f"{ob.get('hit_rate_pct', 0.0):.1f}%" if o_tot else "-"
         o_dt = f"{ob.get('mean_detonation_nearest_enemy_dist', 0.0):.2f}t" if o_tot else "-"
         lines.append(f"| {label} | {b_tot} | {b_res} | {b_hlth} | {b_cd} | {b_fm} | {o_tot} | {o_st} | {o_ht} | {o_dt} |")
+    lines.append("")
+
+    lines.append("## Coordination & Multimodal Movement Summary")
+    lines.append("")
+    lines.append(
+        "| Arm | Direct Shots | Wasted Lethal | Overkill % | AoE Casts | AoE Overlaps | Overlap % | Kite Moves | Dir Entropy (bits) | Lateral % | Flank Bimodality |"
+    )
+    lines.append("| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
+    for label, arm in arms.items():
+        co = arm.get("coordination") or {}
+        lines.append(
+            f"| {label} | {co.get('total_direct_shots', 0)} | {co.get('wasted_lethal_shots', 0)} "
+            f"| {co.get('overkill_rate_pct', 0.0):.2f}% | {co.get('aoe_casts_total', 0)} "
+            f"| {co.get('aoe_overlaps', 0)} | {co.get('aoe_overlap_rate_pct', 0.0):.2f}% "
+            f"| {co.get('kite_move_cmds', 0)} | {co.get('kite_dir_entropy_bits', 0.0):.3f} "
+            f"| {co.get('lateral_flank_pct', 0.0):.1f}% | {co.get('flank_bimodality', 0.0):.3f} |"
+        )
     lines.append("")
 
     # Per-unit table for the primary arm (or all arms side-by-side)

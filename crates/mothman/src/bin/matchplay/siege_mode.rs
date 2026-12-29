@@ -88,7 +88,46 @@ impl SiegeMode {
         for tank in tanks {
             let state = self.tanks.entry(tank.tag).or_default();
             let in_range = targets.iter().any(|enemy| can_hit(tank, enemy, range));
-            if in_range || (tank.kind == SIEGED_TANK && state.contact.is_none()) {
+            // Pre-siege approaching ground army (>= 2 non-worker combat units at 10.5..=range+2t)
+            // ONLY when screened by >= 4 nearby allied combat units (within 9.0t), so isolated
+            // rallying tanks never siege up alone in the open and get sniped.
+            let allied_screen = if tank.kind == TANK && !in_range {
+                world
+                    .allies
+                    .values()
+                    .filter(|ally| {
+                        ally.tag != tank.tag
+                            && ally.health > 0.
+                            && !ally.hallucination
+                            && !world.dead_units.contains(&ally.tag)
+                            && (ally.x - tank.x).hypot(ally.y - tank.y) <= 9.0
+                            && !mothman::perception::worker(ally)
+                            && data.units.get(&ally.kind).is_some_and(|k| {
+                                !k.structure && (k.ground_range > 0.0 || k.air_range > 0.0)
+                            })
+                    })
+                    .count()
+            } else {
+                0
+            };
+            let pre_siege = tank.kind == TANK
+                && !in_range
+                && allied_screen >= 4
+                && targets
+                    .iter()
+                    .filter(|enemy| {
+                        let e = edges(tank, enemy);
+                        e >= 10.5
+                            && e <= range + 2.0
+                            && !mothman::perception::worker(enemy)
+                            && data
+                                .units
+                                .get(&enemy.kind)
+                                .is_some_and(|k| !k.structure && k.ground_range > 0.0)
+                    })
+                    .count()
+                    >= 2;
+            if in_range || pre_siege || (tank.kind == SIEGED_TANK && state.contact.is_none()) {
                 state.contact = Some(world.tick);
             }
 
@@ -146,7 +185,7 @@ impl SiegeMode {
                     events: NonZeroU32::MIN,
                 });
             }
-            if tank.kind == TANK && in_range && !exposed && !closing {
+            if tank.kind == TANK && (in_range || pre_siege) && !exposed && !closing {
                 excluded.push(tank.tag);
                 siege.push(tank.tag);
             } else if tank.kind == SIEGED_TANK
@@ -640,5 +679,42 @@ mod tests {
             [1]
         );
         assert!(external.is_empty());
+    }
+
+    #[test]
+    fn pre_sieges_approaching_ground_combat_group_before_they_close() {
+        let (mut world, mut data) = fixture();
+        world.allies.get_mut(&3).unwrap().x = 40.;
+        data.units.insert(
+            48,
+            UnitType {
+                ground_range: 5.0,
+                ..UnitType::default()
+            },
+        );
+        data.units.insert(
+            110,
+            UnitType {
+                ground_range: 4.0,
+                ..UnitType::default()
+            },
+        );
+        // Unscreened Tank (only 1 fixture Marine `2` nearby) must NOT pre-siege at 14.5t.
+        world.enemies.insert(10, unit(10, 110, 14.5));
+        world.enemies.insert(11, unit(11, 110, 14.8));
+        let mut controller = SiegeMode::default();
+        let mut external = Vec::new();
+        assert!(controller.propose(&world, &data, &mut external).is_empty());
+        // With 2 more Marines (total 3 nearby Marines < 4 screen), still does not pre-siege.
+        for i in 0..2u64 {
+            world
+                .allies
+                .insert(20 + i, unit(20 + i, 48, 2.0 + i as f32 * 0.5));
+        }
+        assert!(controller.propose(&world, &data, &mut external).is_empty());
+        // With 4th nearby Marine within 9.0t screen, Tank pre-sieges cleanly!
+        world.allies.insert(22, unit(22, 48, 4.0));
+        assert_eq!(controller.propose(&world, &data, &mut external), [1]);
+        assert_eq!(external[0].ability, SIEGE);
     }
 }

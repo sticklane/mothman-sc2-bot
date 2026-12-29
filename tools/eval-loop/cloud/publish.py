@@ -16,6 +16,7 @@ from objects import API, MEDIA, Conflict, put, read
 LOCAL = "http://127.0.0.1:8794"
 LIMIT = 30 * 1024**3
 ELO_LIMIT = 256 * 1024
+STATE_LIMIT = 256 * 1024
 LOCK = threading.Lock()
 TOKEN = ["", 0]
 
@@ -110,9 +111,59 @@ def publish_elo(session=None, *, arena_root=None, use_local=False):
     raise RuntimeError("Concurrent elo.json updates. Will retry.")
 
 
+def build_state_snapshot(repo_root=None, *, use_local=False):
+    """Build a sanitized mothman-state/v1 + recent wave/decision digest for MEDIA/state.json."""
+    import sys
+
+    parent = str(Path(__file__).resolve().parent.parent)
+    if parent not in sys.path:
+        sys.path.insert(0, parent)
+    import mem
+
+    if use_local:
+        try:
+            data = mem.sanitize_web_state(local("/state.json").json())
+            if data:
+                return data
+        except (requests.RequestException, ValueError):
+            pass
+    target = mem.REPO_ROOT_DEFAULT if repo_root is None else Path(repo_root)
+    return mem.web_state_snapshot(target)
+
+
+def publish_state(session=None, *, repo_root=None, use_local=False):
+    """Upload sanitized memory/state.json + recent wave/decision digest to MEDIA/state.json."""
+    data = build_state_snapshot(repo_root=repo_root, use_local=use_local)
+    if not data:
+        print("No verified memory state snapshot available; skipping state.json publish")
+        return False
+    encoded = json.dumps(data, separators=(",", ":"), ensure_ascii=True, allow_nan=False).encode("ascii")
+    if len(encoded) > STATE_LIMIT:
+        raise ValueError(f"State snapshot too large ({len(encoded)} bytes)")
+    s = client() if session is None else session
+    for _ in range(5):
+        existing, gen = read(s, MEDIA, "state.json", {})
+        if existing == data:
+            print(f"state.json already up to date ({len(encoded)} bytes)")
+            return True
+        try:
+            put(s, MEDIA, "state.json", gen, data)
+            print(
+                f"Published state.json ({len(encoded)} bytes, "
+                f"live={(data.get('live_production') or {}).get('wave_id') or '-'})"
+            )
+            return True
+        except Conflict:
+            continue
+    raise RuntimeError("Concurrent state.json updates. Will retry.")
+
+
 def publish(mode, jobs, limit=LIMIT, *, pairs=None):
     if mode == "elo":
         publish_elo(client(), use_local=True)
+        return set()
+    if mode == "state":
+        publish_state(client(), use_local=True)
         return set()
     index = local("/index").json()
     state = local("/state").json()
@@ -202,12 +253,13 @@ def publish(mode, jobs, limit=LIMIT, *, pairs=None):
     )
     if mode in ("playlist", "all"):
         publish_elo(client(), use_local=True)
+        publish_state(client(), use_local=True)
     return {row["key"] for row in rows}
 
 
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("selection", choices=("playlist", "all", "followup", "elo"))
+    p.add_argument("selection", choices=("playlist", "all", "followup", "elo", "state"))
     p.add_argument("--jobs", type=int, choices=range(1, 17), default=6)
     args = p.parse_args()
     publish(args.selection, args.jobs)

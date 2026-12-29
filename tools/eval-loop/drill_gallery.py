@@ -747,7 +747,15 @@ def elo_snapshot(arena_root=ARENA):
     )
 
 
-def handler(root, arena_root=ARENA):
+def state_snapshot(repo_root=None):
+    """Build sanitized mothman-state/v1 + recent wave/decision digest for /atlas."""
+    import mem
+
+    target = TOOLS.parent if repo_root is None else Path(repo_root)
+    return mem.web_state_snapshot(target)
+
+
+def handler(root, arena_root=ARENA, repo_root=None):
     requests = FilmRequests(root)
     index = json.loads((root / "index.json").read_text())
     rows = film_media.library(root, index)
@@ -867,6 +875,8 @@ def handler(root, arena_root=ARENA):
                 )
             if url == "/elo.json":
                 return self.send(elo_snapshot(arena_root))
+            if url == "/state.json":
+                return self.send(state_snapshot(repo_root))
             if url == "/index":
                 refresh()
                 return self.send(

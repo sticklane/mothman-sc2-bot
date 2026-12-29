@@ -22,6 +22,10 @@ const MARAUDER: u32 = 51;
 const MEDIVAC: u32 = 54;
 const ROBOTICS_FACILITY: u32 = 71;
 const IMMORTAL: u32 = 83;
+pub const OBSERVER: u32 = 82;
+const OVERLORD: u32 = 106;
+const OVERLORD_COCOON: u32 = 128;
+pub const OVERSEER: u32 = 129;
 const HYDRALISK: u32 = 107;
 const ROACH: u32 = 110;
 const RAVAGER: u32 = 688;
@@ -93,6 +97,91 @@ impl CombatProduction {
 
     pub fn observe_hydralisk(world: &World, data: &UnitData) -> Option<Self> {
         Self::observe_unit(world, data, HYDRALISK, 151, WorkerRace::Zerg)
+    }
+
+    pub fn observe_observer(world: &World, data: &UnitData) -> Option<Self> {
+        Self::observe_unit(
+            world,
+            data,
+            OBSERVER,
+            ROBOTICS_FACILITY,
+            WorkerRace::Protoss,
+        )
+    }
+
+    /// Morph a safe, completed Overlord (106) into a mobile detector Overseer (129) once Lair or
+    /// Hive is complete, using the exact morph delta cost (`Overseer - Overlord = 50m / 50g / 0f`).
+    pub fn observe_overseer_morph(world: &World, data: &UnitData) -> Option<Self> {
+        let overseer = data.units.get(&OVERSEER)?;
+        let overlord = data.units.get(&OVERLORD)?;
+        if overseer.ability == 0 || overseer.ability > i32::MAX as u32 {
+            return None;
+        }
+        let price = Resources {
+            minerals: overseer.mineral_cost.saturating_sub(overlord.mineral_cost),
+            gas: overseer.vespene_cost.saturating_sub(overlord.vespene_cost),
+            supply_halves: 0,
+        };
+        let mut prerequisites_ready = false;
+        let mut observed_pending = false;
+        let mut completed_tags = Vec::new();
+        let mut producers = Vec::new();
+        let mut occupied = Vec::new();
+        let mut enemies: Vec<(f32, f32)> = Vec::new();
+        for e in world.enemies.values() {
+            if e.health > 0.0 && !e.hallucination && !world.dead_units.contains(&e.tag) {
+                enemies.push((e.x, e.y));
+            }
+        }
+        for (&tag, unit) in &world.allies {
+            if !alive(world, tag, unit) {
+                continue;
+            }
+            if matches!(unit.kind, 100 | 101) && complete(unit) {
+                prerequisites_ready = true;
+            }
+            if unit.kind == OVERSEER {
+                if complete(unit) {
+                    completed_tags.push(tag);
+                } else {
+                    observed_pending = true;
+                }
+            } else if unit.kind == OVERLORD_COCOON {
+                observed_pending = true;
+            } else if unit.kind == OVERLORD && complete(unit) {
+                if unit.orders.iter().any(|o| o.ability == overseer.ability) {
+                    observed_pending = true;
+                    occupied.push(ProducerTag(tag));
+                } else if unit.health >= unit.health_max * 0.75
+                    && !enemies
+                        .iter()
+                        .any(|&(ex, ey)| (ex - unit.x).hypot(ey - unit.y) <= 10.0)
+                {
+                    producers.push(ProductionSlot {
+                        producer: ProducerTag(tag),
+                        index: 0,
+                    });
+                }
+            }
+        }
+        if !prerequisites_ready {
+            producers.clear();
+        }
+        completed_tags.sort_unstable();
+        producers.sort_unstable_by_key(|slot| slot.producer.0);
+        occupied.sort_unstable_by_key(|tag| tag.0);
+        Some(Self {
+            kind: OVERSEER,
+            ability: overseer.ability,
+            price,
+            prerequisites_ready,
+            observed_pending,
+            completed_tags,
+            producers,
+            occupied,
+            warp: None,
+            claim: Claim::Producer,
+        })
     }
 
     /// Morph a healthy, completed, out-of-immediate-danger Roach into a Ravager using the
@@ -1130,5 +1219,63 @@ mod tests {
         let hydra = CombatProduction::observe_hydralisk(&w_z, &data).unwrap();
         assert!(hydra.prerequisites_ready());
         assert_eq!(hydra.open_slots().count(), 1);
+    }
+
+    #[test]
+    fn v28_observer_and_overseer_morph_production() {
+        let mut data = UnitData::default();
+        for &(id, ab, m, g, food, structure) in &[
+            (71u32, 885u32, 150u32, 100u32, 0.0f32, true),
+            (82, 977, 25, 75, 1.0, false),
+            (100, 1216, 500, 100, 0.0, true),
+            (106, 1344, 100, 0, 0.0, false),
+            (129, 1448, 150, 50, 0.0, false),
+        ] {
+            data.units.insert(
+                id,
+                UnitType {
+                    ability: ab,
+                    mineral_cost: m,
+                    vespene_cost: g,
+                    food_required: food,
+                    structure,
+                    ..Default::default()
+                },
+            );
+        }
+        let mut wp = World::default();
+        let mut robo = unit(1, 71);
+        robo.powered = true;
+        wp.allies.insert(1, robo);
+        let obs = CombatProduction::observe_observer(&wp, &data).unwrap();
+        assert!(obs.prerequisites_ready());
+        assert_eq!(obs.price().minerals, 25);
+        assert_eq!(obs.price().gas, 75);
+        assert_eq!(obs.open_slots().count(), 1);
+
+        let mut wz = World::default();
+        wz.allies.insert(10, unit(10, 100)); // Lair
+        let mut safe_ov = unit(11, 106);
+        safe_ov.x = 5.0;
+        safe_ov.health = 200.0;
+        safe_ov.health_max = 200.0;
+        let mut danger_ov = unit(12, 106);
+        danger_ov.x = 25.0;
+        danger_ov.health = 200.0;
+        danger_ov.health_max = 200.0;
+        let mut enemy = unit(99, 55);
+        enemy.x = 28.0;
+        wz.allies.insert(11, safe_ov);
+        wz.allies.insert(12, danger_ov);
+        wz.enemies.insert(99, enemy);
+        let ovs = CombatProduction::observe_overseer_morph(&wz, &data).unwrap();
+        assert!(ovs.prerequisites_ready());
+        assert_eq!(ovs.price().minerals, 50);
+        assert_eq!(ovs.price().gas, 50);
+        assert_eq!(ovs.price().supply_halves, 0);
+        assert_eq!(
+            ovs.open_slots().map(|s| s.producer.0).collect::<Vec<_>>(),
+            vec![11]
+        );
     }
 }

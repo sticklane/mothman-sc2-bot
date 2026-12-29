@@ -1,5 +1,6 @@
 """Authenticated film room. No user-provided storage names or redirects."""
 
+import json
 import re
 import secrets
 import threading
@@ -77,6 +78,35 @@ def library():
 
 def elo_snapshot():
     return cached("elo", 30, lambda: read(api(), MEDIA, "elo.json", {})[0])
+
+
+def _local_state_fallback():
+    try:
+        candidates = (
+            HOME / "state.json",
+            HOME.parents[2] / "memory" / "state.json",
+        )
+    except IndexError:
+        candidates = (HOME / "state.json",)
+    for path in candidates:
+        if path.is_file():
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+                if isinstance(data, dict) and data.get("schema") == "mothman-state/v1":
+                    return data
+            except (OSError, ValueError):
+                continue
+    return {}
+
+
+def state_snapshot():
+    def load():
+        data = read(api(), MEDIA, "state.json", {})[0]
+        if isinstance(data, dict) and data:
+            return data
+        return _local_state_fallback()
+
+    return cached("state_snapshot", 30, load)
 
 
 def identity(token, challenge=None):
@@ -197,6 +227,12 @@ def atlas():
 @app.get("/elo.json")
 def elo():
     data = elo_snapshot()
+    return jsonify(data if isinstance(data, dict) else {})
+
+
+@app.get("/state.json")
+def memory_state():
+    data = state_snapshot()
     return jsonify(data if isinstance(data, dict) else {})
 
 

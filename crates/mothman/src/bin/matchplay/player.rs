@@ -521,6 +521,7 @@ pub fn play(
     let mut deferred = vec![];
     let mut final_score = None;
     let mut last_buffs = std::collections::HashSet::new();
+    let mut seen_cloak_burrow = false;
     let (result, end_tick, results) = loop {
         let mut world = match game.observe_match()? {
             MatchObservation::Playing(w) => w,
@@ -570,7 +571,7 @@ pub fn play(
                     research::Site::Structure(OpeningBuilding::SpawningPool),
                     game.upgrade(research::METABOLIC_BOOST)?,
                 ));
-                if research_glial || (use_gas && expand && !rush_goal && !fixed_pool) {
+                if research_glial || (use_gas && expand && !fixed_pool) {
                     glial = Some(research::Project::new(
                         research::Site::Structure(OpeningBuilding::RoachWarren),
                         game.upgrade(research::GLIAL)?,
@@ -588,7 +589,9 @@ pub fn play(
                         ));
                     }
                 }
-            } else if own == WorkerRace::Terran && (research_stim || support_tech) {
+            } else if own == WorkerRace::Terran
+                && (research_stim || support_tech || (rush_goal && use_gas && expand))
+            {
                 mobility = Some(research::Project::new(
                     research::Site::BarracksLab,
                     game.upgrade(research::STIM)?,
@@ -596,7 +599,9 @@ pub fn play(
                 if let Ok(u) = game.upgrade(research::COMBAT_SHIELD) {
                     combat_shield = Some(research::Project::new(research::Site::BarracksLab, u));
                 }
-            } else if own == WorkerRace::Protoss && support_tech {
+            } else if own == WorkerRace::Protoss
+                && (support_tech || (rush_goal && use_gas && expand))
+            {
                 mobility = Some(research::Project::new(
                     research::Site::Structure(OpeningBuilding::TwilightCouncil),
                     game.upgrade(research::CHARGE)?,
@@ -634,8 +639,36 @@ pub fn play(
         let twelve_pool = pool.is_some();
         let rush_commit = rush.as_mut().and_then(|state| state.observe(world.tick));
         let macro_gas = use_gas && rush_commit.is_none();
-        let support_tech =
-            support_tech || rush.as_ref().is_some_and(|s| s.plan_factory(race, use_gas));
+        let rush_transition = rush
+            .as_ref()
+            .is_some_and(|s| s.plan_transition(race, use_gas, world.tick));
+        let support_tech = support_tech || rush_transition;
+        if !seen_cloak_burrow
+            && (!world.hidden_enemies.is_empty()
+                || world.enemies.values().any(|e| {
+                    !e.hallucination
+                        && !world.dead_units.contains(&e.tag)
+                        && (matches!(e.cloak, 1 | 2)
+                            || e.is_burrowed
+                            || matches!(
+                                e.kind,
+                                50 | 55
+                                    | 69
+                                    | 76
+                                    | 117
+                                    | 118
+                                    | 498
+                                    | 499
+                                    | 500
+                                    | 502
+                                    | 503
+                                    | 504
+                                    | 911
+                            ))
+                }))
+        {
+            seen_cloak_burrow = true;
+        }
         if !world.enemies.is_empty() {
             stats.first_contact.get_or_insert(world.tick);
             // Default comparisons end before the first contested decision.
@@ -798,6 +831,7 @@ pub fn play(
         }
         if rush_commit.is_none()
             && research == Some(research::Status::Available)
+            && (race == WorkerRace::Zerg || !rush_goal || world.tick >= rush::TRANSITION_TICK)
             && (frame
                 .opening
                 .is_some_and(|o| world.food_used >= o.book.speed_supply)
@@ -815,7 +849,8 @@ pub fn play(
         {
             frame.blink = research::blink_step(project.goal, &world, &data, stalkers);
         }
-        if let Some(project) = glial.as_mut()
+        if (!rush_goal || world.tick >= rush::TRANSITION_TICK)
+            && let Some(project) = glial.as_mut()
             && project.observe(&world, &mut stats) == research::Status::Available
         {
             frame.roach_tech = macro_plan::roach_tech::Plan::observe(
@@ -914,6 +949,15 @@ pub fn play(
                     frame.extra_lab =
                         mothman::economy::CombatProduction::observe_barracks_lab(&world, &data);
                 }
+            } else if race == WorkerRace::Protoss
+                && seen_cloak_burrow
+                && let Some(obs) =
+                    mothman::economy::CombatProduction::observe_observer(&world, &data)
+            {
+                let obs_total = obs.completed_units() + u32::from(obs.observed_pending());
+                if obs_total < 2 {
+                    frame.detector = Some(obs);
+                }
             }
             frame.support = Some(tech);
         } else if rush_commit.is_none()
@@ -921,6 +965,7 @@ pub fn play(
             && use_gas
             && expand
             && frame.opening.is_none()
+            && (!rush_goal || world.tick >= rush::TRANSITION_TICK)
         {
             frame.threatened = threatened;
             // Zerg Hydralisk Den (91) -> Hydralisks (107) once Lair/Hive completes (unless
@@ -932,6 +977,20 @@ pub fn play(
                     && !u.hallucination
                     && !world.dead_units.contains(&u.tag)
             });
+            if seen_cloak_burrow {
+                if has_lair
+                    && let Some(ovs) =
+                        mothman::economy::CombatProduction::observe_overseer_morph(&world, &data)
+                {
+                    let ovs_total = ovs.completed_units() + u32::from(ovs.observed_pending());
+                    if ovs_total < 2 {
+                        frame.detector = Some(ovs);
+                    }
+                } else if !has_lair && frame.roach_tech.is_none() {
+                    frame.roach_tech =
+                        macro_plan::roach_tech::Plan::lair(&frame, &world, &data, stats.lair_order);
+                }
+            }
             let has_hydra_den = world.allies.values().any(|u| {
                 u.kind == 91
                     && u.health > 0.
@@ -1393,6 +1452,10 @@ pub fn play(
             );
         }
         rallies.propose(&world, &data, &map, Some(&routes), &mut external);
+        let recent_scan = stats
+            .scans
+            .last()
+            .is_some_and(|t| world.tick.saturating_sub(*t) <= 24);
         if support_tech && race == WorkerRace::Terran {
             if stats
                 .scans
@@ -1400,7 +1463,14 @@ pub fn play(
                 .max(stats.mules.last())
                 .is_none_or(|t| world.tick.saturating_sub(*t) > 4)
             {
-                scanner::propose(&world, previous.as_deref(), &data, &mut external);
+                scanner::propose_with_cloak(
+                    &world,
+                    previous.as_deref(),
+                    &data,
+                    seen_cloak_burrow,
+                    recent_scan,
+                    &mut external,
+                );
             }
             let start_ext = external.len();
             let excluded = siege.propose(&world, &data, &mut external);
@@ -1415,6 +1485,8 @@ pub fn play(
             army.retain(|tag| {
                 excluded.binary_search(tag).is_err() || active_front_tags.contains(tag)
             });
+        } else if race == WorkerRace::Terran && !world.hidden_enemies.is_empty() {
+            scanner::propose_cloak_scan_only(&world, &data, recent_scan, &mut external);
         }
         operations.protect_growth = !twelve_pool
             && !guard_expansion
@@ -1515,6 +1587,115 @@ pub fn play(
         }
         if guard_step && groups.iter().any(|g| g.id == operations::GUARDS) {
             directives.push((operations::GUARDS, Directive::Yield));
+        }
+        // Mobile detector escort (Observer 82 / Overseer 129): keep friendly detectors safely
+        // ~5.5t behind the active front (or main army centroid toward home) so cloaked/burrowed
+        // units are illuminated continuously without diving into anti-air fire.
+        if active {
+            let detectors: Vec<&mothman::world::Unit> = world
+                .allies
+                .values()
+                .filter(|u| {
+                    matches!(
+                        u.kind,
+                        mothman::economy::OBSERVER | mothman::economy::OVERSEER
+                    ) && u.health > 0.0
+                        && u.progress >= 1.0
+                        && !u.hallucination
+                        && !world.dead_units.contains(&u.tag)
+                        && !active_front_tags.contains(&u.tag)
+                        && !slots.iter().any(|s| s.producer.0 == u.tag)
+                })
+                .collect();
+            if !detectors.is_empty() {
+                let home_pt = mothman::local::building::home_hall(&world).map(|h| (h.x, h.y));
+                let army_center = (!army.is_empty()).then(|| {
+                    let (sx, sy, n) = army
+                        .iter()
+                        .filter_map(|t| world.allies.get(t))
+                        .fold((0.0_f32, 0.0_f32, 0usize), |(ax, ay, c), u| {
+                            (ax + u.x, ay + u.y, c + 1)
+                        });
+                    (sx / n.max(1) as f32, sy / n.max(1) as f32)
+                });
+                let ((lo_x, lo_y), (hi_x, hi_y)) = map.playable;
+                let hidden_threats: Vec<(f32, f32)> = world
+                    .hidden_enemies
+                    .values()
+                    .filter(|e| {
+                        !e.hallucination
+                            && !world.dead_units.contains(&e.tag)
+                            && world.allies.values().any(|a| {
+                                a.health > 0.0
+                                    && !a.hallucination
+                                    && !world.dead_units.contains(&a.tag)
+                                    && (a.x - e.x).hypot(a.y - e.y) <= 24.0
+                                    && (mothman::perception::town_hall(a, &world)
+                                        || data.units.get(&a.kind).is_some_and(|k| {
+                                            !k.structure
+                                                && (k.ground_range > 0.0 || k.air_range > 0.0)
+                                        }))
+                            })
+                    })
+                    .map(|e| (e.x, e.y))
+                    .collect();
+                for det in detectors {
+                    let hidden_anchor = hidden_threats.iter().copied().min_by(|a, b| {
+                        let da = (a.0 - det.x).hypot(a.1 - det.y);
+                        let db = (b.0 - det.x).hypot(b.1 - det.y);
+                        da.total_cmp(&db)
+                    });
+                    let (anchor, standoff) = if let Some(pt) = hidden_anchor {
+                        (Some(pt), 3.0_f32)
+                    } else {
+                        (
+                            front_clusters
+                                .iter()
+                                .map(|c| c.center)
+                                .min_by(|a, b| {
+                                    let da = (a.0 - det.x).hypot(a.1 - det.y);
+                                    let db = (b.0 - det.x).hypot(b.1 - det.y);
+                                    da.total_cmp(&db)
+                                })
+                                .or(army_center),
+                            5.5_f32,
+                        )
+                    };
+                    if let Some((ax, ay)) = anchor {
+                        let (tx, ty) = if let Some((hx, hy)) = home_pt {
+                            let dx = hx - ax;
+                            let dy = hy - ay;
+                            let d = dx.hypot(dy);
+                            if d > 1.0 {
+                                (ax + dx / d * standoff, ay + dy / d * standoff)
+                            } else {
+                                (ax, ay)
+                            }
+                        } else {
+                            (ax, ay)
+                        };
+                        let gx = tx.clamp(lo_x as f32 + 1.0, hi_x as f32 - 1.0);
+                        let gy = ty.clamp(lo_y as f32 + 1.0, hi_y as f32 - 1.0);
+                        let far = (det.x - gx).hypot(det.y - gy) > 5.0;
+                        let already_heading = det.orders.first().is_some_and(|o| {
+                            o.ability == 16
+                                && o.point
+                                    .is_some_and(|(px, py)| (px - gx).hypot(py - gy) <= 3.5)
+                        });
+                        if far && !already_heading {
+                            external.push(Candidate {
+                                source: operations::ESCORT,
+                                intent: mothman::arbitration::Intent::Routine,
+                                ability: 16,
+                                target: Target::Point { x: gx, y: gy },
+                                tags: vec![det.tag],
+                                value: 1,
+                                events: std::num::NonZeroU32::MIN,
+                            });
+                        }
+                    }
+                }
+            }
         }
         if let Some(policy) = directive.filter(|_| active) {
             directives.push((operations::ARMY, policy));

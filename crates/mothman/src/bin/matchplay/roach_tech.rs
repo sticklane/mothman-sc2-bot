@@ -62,7 +62,7 @@ impl Plan {
         .then_some(plan)
     }
 
-    pub(super) fn lair(
+    pub(in super::super) fn lair(
         frame: &Frame,
         world: &World,
         data: &UnitData,

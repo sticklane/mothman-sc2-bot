@@ -286,8 +286,12 @@ class GalleryTests(TestCase):
         self.assertNotIn("https://", atlas_html)
         elo_body = json.loads(urllib.request.urlopen(base + "/elo.json", timeout=5).read())
         self.assertEqual(elo_body, snap)
+        state_body = json.loads(urllib.request.urlopen(base + "/state.json", timeout=5).read())
+        self.assertEqual(state_body["schema"], "mothman-state/v1")
+        self.assertEqual(state_body["sealed_budgets"]["hsc28_virgin_2026"]["remaining"], 9)
+        self.assertNotIn("/home/", json.dumps(state_body))
 
-        # Verify cloud/publish.py publish_elo uploads sanitized elo.json idempotently.
+        # Verify cloud/publish.py publish_elo & publish_state upload sanitized payloads idempotently.
         cloud_dir = str(Path(gallery.__file__).with_name("cloud"))
         if cloud_dir not in sys.path:
             sys.path.insert(0, cloud_dir)
@@ -303,12 +307,21 @@ class GalleryTests(TestCase):
             ),
         ):
             self.assertTrue(cloud_publish.publish_elo(session=object(), arena_root=arena_root))
-        self.assertEqual(len(uploaded), 1)
+            self.assertTrue(cloud_publish.publish_state(session=object()))
+        self.assertEqual(len(uploaded), 2)
         self.assertEqual(uploaded[0][1], "elo.json")
         self.assertEqual(uploaded[0][3], snap)
+        self.assertEqual(uploaded[1][1], "state.json")
+        self.assertEqual(uploaded[1][3], state_body)
         with (
             patch.object(cloud_publish, "read", return_value=(snap, "7")),
             patch.object(cloud_publish, "put") as put_mock,
         ):
             self.assertTrue(cloud_publish.publish_elo(session=object(), arena_root=arena_root))
+            put_mock.assert_not_called()
+        with (
+            patch.object(cloud_publish, "read", return_value=(state_body, "8")),
+            patch.object(cloud_publish, "put") as put_mock,
+        ):
+            self.assertTrue(cloud_publish.publish_state(session=object()))
             put_mock.assert_not_called()

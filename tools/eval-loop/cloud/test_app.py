@@ -46,6 +46,12 @@ class AccessTests(unittest.TestCase):
                 "by_bot": {"Mothman-P": {"Z": {"count": 15, "scores": {"15": 1620}}}},
             },
         }
+        self.mem_state = {
+            "schema": "mothman-state/v1",
+            "rebuilt_at": "2026-12-29T06:10:00Z",
+            "live_production": {"wave_id": "W07-v2.7c", "controls_untouched": True},
+            "sealed_budgets": {"hsc28_virgin_2026": {"initial": 124, "spent": 115, "remaining": 9}},
+        }
         for target, kw in [
             (
                 app,
@@ -53,6 +59,7 @@ class AccessTests(unittest.TestCase):
                     "api": lambda: None,
                     "library": lambda: self.library,
                     "elo_snapshot": lambda: copy.deepcopy(self.elo),
+                    "state_snapshot": lambda: copy.deepcopy(self.mem_state),
                     "policy": lambda: ("web-id", {"a@example.com"}),
                     "read": lambda *_: (copy.deepcopy(self.data), "2"),
                     "put": self.save,
@@ -95,6 +102,7 @@ class AccessTests(unittest.TestCase):
             "/comments.json",
             "/atlas",
             "/elo.json",
+            "/state.json",
             "/media/demo.jpg",
             "/media/demo.mp4",
             "/media/demo.SC2Replay",
@@ -109,16 +117,19 @@ class AccessTests(unittest.TestCase):
         self.assertEqual(self.client.get("/index").status_code, 401)
         self.assertEqual(self.client.get("/atlas").status_code, 401)
         self.assertEqual(self.client.get("/elo.json").status_code, 401)
+        self.assertEqual(self.client.get("/state.json").status_code, 401)
         self.claims.update(email="a@example.com", email_verified=False)
         self.assertEqual(self.client.get("/state").status_code, 401)
         self.assertEqual(self.client.get("/atlas").status_code, 401)
         self.assertEqual(self.client.get("/elo.json").status_code, 401)
+        self.assertEqual(self.client.get("/state.json").status_code, 401)
 
     def test_atlas_and_elo_auth_strict_csp_and_zero_external_cdns(self):
         import re
 
         self.assertEqual(self.client.get("/atlas").status_code, 401)
         self.assertEqual(self.client.get("/elo.json").status_code, 401)
+        self.assertEqual(self.client.get("/state.json").status_code, 401)
         self.sign()
         res = self.client.get("/atlas")
         self.assertEqual(res.status_code, 200)
@@ -133,19 +144,32 @@ class AccessTests(unittest.TestCase):
         self.assertNotIn("https://", body)
         self.assertNotIn("http://", body)
         self.assertIn('href="/"', body)
+        self.assertIn("Wave &amp; Decision Memory", body)
+        self.assertIn("'/state.json'", body)
 
         elo_res = self.client.get("/elo.json")
         self.assertEqual(elo_res.status_code, 200)
         self.assertEqual(elo_res.json["rolling_matchups"]["cohorts"]["rust"]["PvZ"]["scores"]["25"], 1631)
+
+        st_res = self.client.get("/state.json")
+        self.assertEqual(st_res.status_code, 200)
+        self.assertEqual(st_res.json["live_production"]["wave_id"], "W07-v2.7c")
+        self.assertEqual(st_res.json["sealed_budgets"]["hsc28_virgin_2026"]["remaining"], 9)
 
         with patch.object(app, "elo_snapshot", return_value={}):
             empty_res = self.client.get("/elo.json")
             self.assertEqual(empty_res.status_code, 200)
             self.assertEqual(empty_res.json, {})
 
+        with patch.object(app, "state_snapshot", return_value={}):
+            empty_st = self.client.get("/state.json")
+            self.assertEqual(empty_st.status_code, 200)
+            self.assertEqual(empty_st.json, {})
+
         with patch.object(app, "policy", return_value=("web-id", {"other@example.com"})):
             self.assertEqual(self.client.get("/atlas").status_code, 401)
             self.assertEqual(self.client.get("/elo.json").status_code, 401)
+            self.assertEqual(self.client.get("/state.json").status_code, 401)
 
     def test_revocation_and_expiration_apply_to_every_request(self):
         self.sign()

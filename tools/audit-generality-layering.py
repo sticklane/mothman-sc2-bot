@@ -61,6 +61,7 @@ invariants plus ABI & hygiene checks:
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
 import os
 import posixpath
@@ -1344,6 +1345,48 @@ def audit_hygiene_and_abi(
     }
 
 
+def audit_memory_log(repo_root: Path) -> dict[str, object]:
+    """Check 7: Validate repo-tracked memory/*.jsonl + state.json + STATE.md when present."""
+    dec_path = repo_root / "memory" / "decisions.jsonl"
+    wav_path = repo_root / "memory" / "waves.jsonl"
+    if not dec_path.is_file() and not wav_path.is_file():
+        return {"present": False, "passed": True, "errors": [], "summary": {}}
+
+    mem_script = repo_root / "tools" / "eval-loop" / "mem.py"
+    if not mem_script.is_file():
+        mem_script = Path(__file__).resolve().parent / "eval-loop" / "mem.py"
+    if not mem_script.is_file():
+        return {
+            "present": True,
+            "passed": False,
+            "errors": ["memory/ logs present but tools/eval-loop/mem.py not found"],
+            "summary": {},
+        }
+
+    mod_name = "_mothman_audit_mem"
+    mod = sys.modules.get(mod_name)
+    if mod is None:
+        spec = importlib.util.spec_from_file_location(mod_name, mem_script)
+        if spec is None or spec.loader is None:
+            return {
+                "present": True,
+                "passed": False,
+                "errors": [f"failed to load validator module {mem_script}"],
+                "summary": {},
+            }
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[mod_name] = mod
+        spec.loader.exec_module(mod)
+
+    ok, errors, summary = mod.validate_repo(repo_root)
+    return {
+        "present": True,
+        "passed": bool(ok),
+        "errors": list(errors),
+        "summary": dict(summary),
+    }
+
+
 def run_audit(
     repo_root: Path,
     diff_text: str,
@@ -1369,6 +1412,7 @@ def run_audit(
     perception_wiring = audit_perception_wiring(repo_root, prod_files)
     complexity = audit_complexity_budget(repo_root, diff_changes)
     hygiene = audit_hygiene_and_abi(repo_root, diff_changes)
+    memory_log = audit_memory_log(repo_root)
 
     owm_unwired = [dim for dim, info in owm_wiring.items() if not info["wired"]]
 
@@ -1389,6 +1433,8 @@ def run_audit(
         hard_failures.append(f"STRAY_ZO={len(hygiene['stray_zo'])}")
     if hygiene["abi_mismatches"] > 0:
         hard_failures.append(f"ABI_MISMATCHES={hygiene['abi_mismatches']}")
+    if memory_log["present"] and not memory_log["passed"]:
+        hard_failures.append(f"MEMORY_LOG_ERRORS={len(memory_log['errors'])}")
     if strict_pro_constants and pro_flags:
         hard_failures.append(f"PRO_DATA_CONSTANT_FLAGS={len(pro_flags)}")
     if require_all_owm_dims and owm_unwired:
@@ -1419,6 +1465,7 @@ def run_audit(
         "perception_wiring": perception_wiring,
         "complexity_budget": complexity,
         "hygiene_and_abi": hygiene,
+        "memory_log": memory_log,
     }
 
 
@@ -1439,6 +1486,12 @@ def format_report(report: Dict[str, object]) -> str:
         str(h["abi"][k]["actual"])
         for k in ("live-bot-runtime", "opponent-world-summary", "bot-mind-log-snapshot", "cheese-build-spec")
     )
+    ml = report.get("memory_log") or {"present": False, "passed": True, "errors": []}
+    if ml.get("present"):
+        ml_err_cnt = len(ml["errors"])
+        ml_tok = f" | MEMORY_LOG={'OK' if ml['passed'] else f'FAIL({ml_err_cnt})'}"
+    else:
+        ml_tok = ""
     lines.append(
         f"GENERALITY_HITS={len(report['generality_hits'])} | "
         f"HARDCODED_APM_TIERS={len(report['apm_hardcoded_hits'])} | "
@@ -1448,7 +1501,7 @@ def format_report(report: Dict[str, object]) -> str:
         f"OWM_WIRED={report['owm_wired_count']}/{report['owm_total_dims']} | "
         f"PERCEPTION_WIRED={pw_tok} | "
         f"EM_DASH={len(h['em_dash_hits'])} EN_DASH={len(h['en_dash_hits'])} | "
-        f"STRAY_ZO={len(h['stray_zo'])} | ABI={abi_str}"
+        f"STRAY_ZO={len(h['stray_zo'])} | ABI={abi_str}{ml_tok}"
     )
 
     if report["generality_hits"]:
@@ -1513,6 +1566,11 @@ def format_report(report: Dict[str, object]) -> str:
                 lines.append(
                     f"  - {sname} ({ainfo['file']}): expected={ainfo['expected']} actual={ainfo['actual']}"
                 )
+
+    if ml.get("present") and not ml.get("passed"):
+        lines.append("\n[FAIL] Memory Log Validation Errors:")
+        for err in ml["errors"][:15]:
+            lines.append(f"  - {err}")
 
     if report["hard_failures"]:
         lines.append("\nHard Failures: " + ", ".join(report["hard_failures"]))

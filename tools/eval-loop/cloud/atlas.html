@@ -112,6 +112,33 @@
       background: var(--primary); color: var(--primary-fg); border-color: var(--primary);
     }
     .tab-btn { padding: 8px 14px; font-size: 13px; background: var(--card); }
+    .search-input {
+      font: inherit; font-size: 12px; padding: 6px 10px; border-radius: 7px;
+      border: 1px solid var(--border); background: var(--bg); color: var(--fg); min-width: 220px;
+    }
+    .badge {
+      display: inline-block; padding: 2px 7px; border-radius: 999px;
+      font-size: 11px; font-weight: 700; border: 1px solid var(--border); background: var(--card);
+    }
+    .badge.ok { color: var(--success); border-color: var(--success); }
+    .badge.warn { color: var(--warning); border-color: var(--warning); }
+    .badge.err { color: var(--error); border-color: var(--error); }
+    .mem-card {
+      background: var(--bg); border: 1px solid var(--border);
+      border-radius: 8px; padding: 10px 12px; display: flex; flex-direction: column; gap: 5px;
+    }
+    .mem-card.dead { border-left: 3px solid var(--error); }
+    .mem-card.open-q { border-left: 3px solid var(--warning); }
+    .mem-card.dec { border-left: 3px solid var(--primary); }
+    .mem-tags { display: flex; flex-wrap: wrap; gap: 4px; }
+    .mem-tag {
+      font-size: 11px; padding: 1px 6px; border-radius: 4px;
+      background: var(--code-bg); color: var(--code-fg);
+    }
+    .era-banner {
+      padding: 8px 11px; border-radius: 7px; border: 1px solid var(--warning);
+      background: var(--bg); font-size: 12px; color: var(--warning);
+    }
     .card {
       background: var(--card); border: 1px solid var(--border);
       border-radius: 12px; padding: 16px; min-width: 0;
@@ -204,7 +231,7 @@
       </div>
       <div class="row">
         <a class="nav-link" href="/">&larr; Film Room</a>
-        <span class="pill" id="badge-release">Live: ProHybrid v2.6b</span>
+        <span class="pill" id="badge-release">Live: ProHybrid v2.7c</span>
         <span class="pill ok" id="badge-elo">Rust: 1507 Ladder / 1543 Syn25</span>
       </div>
     </header>
@@ -214,6 +241,7 @@
       <button class="btn tab-btn" role="tab" aria-selected="false" data-tab="tactics">2. Micro Policy &amp; Tactics Lab</button>
       <button class="btn tab-btn" role="tab" aria-selected="false" data-tab="strategy">3. Race Strategies &amp; Matchup Elo</button>
       <button class="btn tab-btn" role="tab" aria-selected="false" data-tab="gcp">4. Hosted Film Room &amp; Feedback</button>
+      <button class="btn tab-btn" role="tab" aria-selected="false" data-tab="memory">5. Wave &amp; Decision Memory</button>
     </nav>
 
     <!-- TAB 1: SYSTEM ARCHITECTURE -->
@@ -611,12 +639,12 @@
             <rect x="406" y="32" width="170" height="106" rx="10" fill="var(--bg)" stroke="var(--primary)" stroke-width="2.5" />
             <text x="491" y="56" text-anchor="middle" font-size="13" font-weight="700" fill="var(--fg)">mothman-film</text>
             <text x="491" y="76" text-anchor="middle" font-size="12" fill="var(--muted)">/ (Film Room)</text>
-            <text x="491" y="94" text-anchor="middle" font-size="12" fill="var(--muted)">/atlas &amp; /elo.json</text>
+            <text x="491" y="94" text-anchor="middle" font-size="12" fill="var(--muted)">/atlas, /elo, /state</text>
             <text x="491" y="112" text-anchor="middle" font-size="12" fill="var(--muted)">CSP nonce + Range</text>
 
             <rect x="610" y="32" width="134" height="72" rx="10" fill="var(--bg)" stroke="var(--chart-3)" stroke-width="2" />
             <text x="677" y="58" text-anchor="middle" font-size="13" font-weight="700" fill="var(--fg)">mothman-film</text>
-            <text x="677" y="77" text-anchor="middle" font-size="12" fill="var(--muted)">library + elo.json</text>
+            <text x="677" y="77" text-anchor="middle" font-size="12" fill="var(--muted)">library+elo+state</text>
             <text x="677" y="93" text-anchor="middle" font-size="12" fill="var(--muted)">media/sha256.*</text>
 
             <rect x="610" y="132" width="134" height="64" rx="10" fill="var(--bg)" stroke="var(--chart-4)" stroke-width="2" />
@@ -640,11 +668,117 @@
           </div>
           <div class="subcard">
             <strong style="color:var(--primary)">Clean Publish Boundary</strong>
-            <p class="muted" style="margin-top:4px"><code>publish.py</code> uploads content-addressed clips (<code>media/&lt;sha256&gt;.*</code>), <code>library.json</code>, and sanitized <code>elo.json</code> to <code>gs://fooszone-mothman-film</code>. Local filesystem paths, raw <code>.SC2Replay</code> archives, and private SQLite notes never cross the boundary.</p>
+            <p class="muted" style="margin-top:4px"><code>publish.py</code> uploads content-addressed clips (<code>media/&lt;sha256&gt;.*</code>), <code>library.json</code>, sanitized <code>elo.json</code>, and <code>state.json</code> to <code>gs://fooszone-mothman-film</code>. Local filesystem paths, raw <code>.SC2Replay</code> archives, and private SQLite notes never cross the boundary.</p>
           </div>
           <div class="subcard">
             <strong class="warn-txt">Round-Trip Feedback Bridge</strong>
             <p class="muted" style="margin-top:4px">Hosted notes write generation-checked <code>notes.json</code> in <code>gs://fooszone-mothman-notes</code>. <code>bridge.py</code> pulls Pub/Sub subscription <code>mothman-feedback-arena</code>, merges notes into local <code>comments.sqlite</code>, and returns paired drill outcomes.</p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 5: WAVE & DECISION MEMORY -->
+    <section id="panel-memory" class="stack hidden">
+      <div class="card stack-sm">
+        <div class="between">
+          <div>
+            <h2>Wave &amp; Decision Memory (<code>mothman-log/v1</code>)</h2>
+            <p class="small muted" id="mem-status-line">Loading live /state.json snapshot...</p>
+          </div>
+          <div class="row">
+            <input id="mem-filter" class="search-input" type="search" placeholder="Filter decisions, dead ends, tags..." aria-label="Filter memory records">
+            <span class="pill" id="mem-schema-pill">mothman-state/v1</span>
+          </div>
+        </div>
+
+        <div id="mem-empty" class="subcard small muted hidden">
+          No published <code>/state.json</code> snapshot is available yet. Run <code>tools/eval-loop/mem.py rebuild</code> and <code>tools/eval-loop/cloud/publish.py state</code> to populate live wave receipts, sealed budgets, and decision history.
+        </div>
+
+        <div id="mem-content" class="stack">
+          <div class="grid-4 small" id="mem-kpi-grid">
+            <div class="subcard stack-sm" id="mem-live-card"></div>
+            <div class="subcard stack-sm" id="mem-active-card"></div>
+            <div class="subcard stack-sm" id="mem-budget-card"></div>
+            <div class="subcard stack-sm" id="mem-counts-card"></div>
+          </div>
+
+          <div class="card stack-sm">
+            <div class="between">
+              <div>
+                <h3>Comparable Wave Frontier &amp; History</h3>
+                <p class="small muted">Grouped strictly by <code>comparable_group</code> so pre-audit (<code>pre-d1d2-v2</code>) and post-audit (<code>v3-d3-d6</code>) metrics are never conflated.</p>
+              </div>
+              <select id="mem-group-select" aria-label="Comparable metric group"></select>
+            </div>
+            <div id="mem-era-warning" class="era-banner hidden"></div>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Wave</th><th>Status</th><th>Record</th><th>Trade Net</th>
+                    <th>H2H Prev</th><th>Per-Ctx JSD</th><th>ActionMix JSD</th>
+                    <th>Red Casters</th><th>Rejects</th><th>Model SHA</th>
+                  </tr>
+                </thead>
+                <tbody id="mem-history-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="grid-2">
+            <div class="card stack-sm">
+              <div class="between">
+                <h3>Open Questions &amp; Active Directives</h3>
+                <span class="small muted" id="mem-open-count">0 items</span>
+              </div>
+              <div id="mem-questions-list" class="stack-sm small"></div>
+              <div class="divider stack-sm">
+                <strong class="small">Standing Directives</strong>
+                <div id="mem-directives-list" class="stack-sm small"></div>
+              </div>
+            </div>
+
+            <div class="card stack-sm">
+              <div class="between">
+                <h3>Rejected Dead Ends (Do Not Repeat)</h3>
+                <span class="small muted" id="mem-dead-count">0 items</span>
+              </div>
+              <div id="mem-dead-list" class="stack-sm small"></div>
+            </div>
+          </div>
+
+          <div class="card stack-sm">
+            <div class="between">
+              <h3>Active Architectural &amp; Model Decisions</h3>
+              <span class="small muted" id="mem-dec-count">0 items</span>
+            </div>
+            <div id="mem-decisions-list" class="grid-2 small"></div>
+          </div>
+
+          <div class="card">
+            <details>
+              <summary>Sealed Virgin-Origin Spend Ledger &amp; Wave Lineage</summary>
+              <div class="grid-2" style="margin-top:10px">
+                <div class="table-wrap">
+                  <table>
+                    <thead>
+                      <tr><th>Wave</th><th>Suite</th><th>Pool</th><th>Origins Spent</th><th>Date (UTC)</th></tr>
+                    </thead>
+                    <tbody id="mem-ledger-tbody"></tbody>
+                  </table>
+                </div>
+                <div class="table-wrap">
+                  <table>
+                    <thead>
+                      <tr><th>Wave</th><th>Status</th><th>Scorecard</th><th>Source SHA</th><th>Model SHA</th></tr>
+                    </thead>
+                    <tbody id="mem-waves-tbody"></tbody>
+                  </table>
+                </div>
+              </div>
+            </details>
           </div>
         </div>
       </div>
@@ -659,6 +793,7 @@
       tactics: document.getElementById('panel-tactics'),
       strategy: document.getElementById('panel-strategy'),
       gcp: document.getElementById('panel-gcp'),
+      memory: document.getElementById('panel-memory'),
     };
     tabs.forEach(btn => {
       btn.addEventListener('click', () => {
@@ -1385,6 +1520,309 @@
           eloState = data;
           eloLive = true;
           renderElo();
+        }
+      })
+      .catch(() => {});
+
+    // ---------- Tab 5: Wave & Decision Memory (/state.json) ----------
+    let memState = null;
+
+    function mkEl(tag, cls, text) {
+      const el = document.createElement(tag);
+      if (cls) el.className = cls;
+      if (text !== undefined && text !== null) el.textContent = String(text);
+      return el;
+    }
+
+    function shortSha(s) {
+      return typeof s === 'string' && s.length ? s.slice(0, 12) : '-';
+    }
+
+    function fmtNum(v, signed, digits) {
+      if (typeof v !== 'number' || Number.isNaN(v)) return '-';
+      const fixed = digits > 0 ? v.toFixed(digits) : String(Math.round(v));
+      return signed && v > 0 ? '+' + fixed : fixed;
+    }
+
+    function matchesQuery(item, q) {
+      if (!q) return true;
+      const hay = [
+        item.id, item.wave_id, item.kind, item.status, item.summary,
+        item.reopen_if, item.owner, ...(item.tags || []), ...(item.entities || []),
+      ].filter(Boolean).join(' ').toLowerCase();
+      return hay.includes(q);
+    }
+
+    function renderDecisionCards(container, items, variant, emptyMsg) {
+      container.textContent = '';
+      if (!items.length) {
+        container.appendChild(mkEl('div', 'muted', emptyMsg));
+        return;
+      }
+      items.forEach(item => {
+        const card = mkEl('div', 'mem-card ' + variant);
+        const top = mkEl('div', 'between');
+        const left = mkEl('div', 'row');
+        left.appendChild(mkEl('code', '', item.id || '-'));
+        if (item.priority) left.appendChild(mkEl('span', 'badge warn', item.priority));
+        if (item.wave_id) left.appendChild(mkEl('span', 'badge', item.wave_id));
+        top.appendChild(left);
+        top.appendChild(mkEl('span', 'muted mono', item.status || item.kind || ''));
+        card.appendChild(top);
+        card.appendChild(mkEl('p', '', item.summary || ''));
+        if (Array.isArray(item.why_failed) && item.why_failed.length) {
+          card.appendChild(mkEl('div', 'muted', 'Why failed: ' + item.why_failed.join('; ')));
+        }
+        if (item.reopen_if) {
+          card.appendChild(mkEl('div', 'warn-txt', 'Reopen only if: ' + item.reopen_if));
+        }
+        if (item.owner) {
+          card.appendChild(mkEl('div', 'muted', 'Owner: ' + item.owner));
+        }
+        if (Array.isArray(item.tags) && item.tags.length) {
+          const tagsRow = mkEl('div', 'mem-tags');
+          item.tags.slice(0, 6).forEach(t => tagsRow.appendChild(mkEl('span', 'mem-tag', t)));
+          card.appendChild(tagsRow);
+        }
+        container.appendChild(card);
+      });
+    }
+
+    function renderMemoryHistory() {
+      const sel = document.getElementById('mem-group-select');
+      const tbody = document.getElementById('mem-history-tbody');
+      const warn = document.getElementById('mem-era-warning');
+      tbody.textContent = '';
+      if (!memState) return;
+      const digest = memState.digest || {};
+      const histMap = digest.comparable_history || {};
+      const group = sel.value;
+      let rows = histMap[group];
+      if (!Array.isArray(rows) || !rows.length) {
+        const mf = (memState.metric_frontier || {})[group];
+        rows = mf ? [mf] : [];
+      }
+      if (!rows.length) {
+        const tr = mkEl('tr');
+        const td = mkEl('td', 'muted', 'No gate records for this comparable group.');
+        td.colSpan = 10;
+        tr.appendChild(td);
+        tbody.appendChild(tr);
+        warn.classList.add('hidden');
+        return;
+      }
+      const scVer = rows[0].scorecard_version || '';
+      if (scVer && scVer !== 'v3-d3-d6') {
+        warn.textContent = 'Era boundary notice: ' + group + ' uses archived scorecard_version=' + scVer + '. Do not compare raw numbers directly against v3-d3-d6 gates.';
+        warn.classList.remove('hidden');
+      } else {
+        warn.textContent = 'Comparable group locked to scorecard_version=' + (scVer || 'v3-d3-d6') + ' (pre-audit pre-d1d2-v2 waves kept separate).';
+        warn.classList.remove('hidden');
+      }
+      rows.forEach(r => {
+        const tr = mkEl('tr');
+        const recStr = typeof r.wins === 'number'
+          ? (r.wins + 'W-' + (r.losses || 0) + 'L-' + (r.draws || 0) + 'D')
+          : '-';
+        const vals = [
+          r.wave_id || '-',
+          r.status || '-',
+          recStr,
+          fmtNum(r.trade_net, true, 1),
+          fmtNum(r.h2h_vs_prev_trade, true, 1),
+          fmtNum(r.per_ctx_jsd_bits, false, 4),
+          fmtNum(r.action_mix_jsd_bits, false, 4),
+          r.red_casters !== undefined && r.red_casters !== null ? String(r.red_casters) : '-',
+          r.ability_rejects !== undefined && r.ability_rejects !== null ? String(r.ability_rejects) : '-',
+          shortSha(r.model_sha),
+        ];
+        vals.forEach((v, idx) => {
+          const cell = mkEl(idx === 0 ? 'th' : 'td', idx >= 3 ? 'tabular mono' : '');
+          cell.textContent = v;
+          tr.appendChild(cell);
+        });
+        tbody.appendChild(tr);
+      });
+    }
+
+    function renderMemoryState() {
+      const emptyEl = document.getElementById('mem-empty');
+      const contentEl = document.getElementById('mem-content');
+      const statusEl = document.getElementById('mem-status-line');
+      if (!memState || memState.schema !== 'mothman-state/v1') {
+        emptyEl.classList.remove('hidden');
+        contentEl.classList.add('hidden');
+        statusEl.textContent = 'No live /state.json snapshot uploaded yet (graceful fallback active).';
+        return;
+      }
+      emptyEl.classList.add('hidden');
+      contentEl.classList.remove('hidden');
+
+      const stamp = String(memState.rebuilt_at || '').slice(0, 19).replace('T', ' ');
+      const counts = memState.record_counts || {};
+      statusEl.textContent = 'Live /state.json rebuilt ' + stamp + ' UTC (' + (counts.decisions || 0) + ' decisions, ' + (counts.waves || 0) + ' wave events).';
+
+      // Live Production card + header badge
+      const lp = memState.live_production;
+      const liveCard = document.getElementById('mem-live-card');
+      liveCard.textContent = '';
+      liveCard.appendChild(mkEl('div', 'muted', 'Live AI Arena Production'));
+      if (lp) {
+        liveCard.appendChild(mkEl('div', 'metric-val ok-txt', lp.wave_id || '-'));
+        liveCard.appendChild(mkEl('div', 'mono', 'src ' + shortSha(lp.source_sha) + ' | mdl ' + shortSha(lp.model_sha)));
+        liveCard.appendChild(mkEl('div', 'muted', 'Deploy ' + (lp.deploy_run_id || '-') + ' / Readback ' + (lp.readback_run_id || '-')));
+        liveCard.appendChild(mkEl('div', lp.controls_untouched ? 'ok-txt' : 'err-txt', 'Controls untouched: ' + String(Boolean(lp.controls_untouched))));
+        const relBadge = document.getElementById('badge-release');
+        if (relBadge && lp.wave_id) relBadge.textContent = 'Live: ' + lp.wave_id;
+      } else {
+        liveCard.appendChild(mkEl('div', 'metric-val muted', 'None'));
+      }
+
+      // Active Wave card
+      const aw = memState.active_wave;
+      const actCard = document.getElementById('mem-active-card');
+      actCard.textContent = '';
+      actCard.appendChild(mkEl('div', 'muted', 'Active Iteration Wave'));
+      if (aw) {
+        actCard.appendChild(mkEl('div', 'metric-val', aw.wave_id || '-'));
+        actCard.appendChild(mkEl('div', 'muted', 'Status: ' + (aw.status || '-') + ' | Era: ' + (aw.scorecard_version || '-')));
+        const gateRow = mkEl('div', 'mem-tags');
+        Object.entries(aw.gates || {}).forEach(([g, st]) => {
+          const cls = st === 'passed' || st === 'live' ? 'badge ok' : (st === 'failed' ? 'badge err' : 'badge');
+          gateRow.appendChild(mkEl('span', cls, g + ':' + st));
+        });
+        actCard.appendChild(gateRow);
+      } else {
+        actCard.appendChild(mkEl('div', 'metric-val muted', 'Idle'));
+      }
+
+      // Sealed Budget card
+      const bCard = document.getElementById('mem-budget-card');
+      bCard.textContent = '';
+      bCard.appendChild(mkEl('div', 'muted', 'Sealed Virgin 2026 Budget'));
+      const pool = (memState.sealed_budgets || {}).hsc28_virgin_2026;
+      if (pool) {
+        const pct = pool.initial > 0 ? Math.max(0, Math.min(100, (pool.remaining / pool.initial) * 100)) : 0;
+        bCard.appendChild(mkEl('div', 'metric-val ' + (pool.remaining > 0 ? 'warn-txt' : 'err-txt'), pool.remaining + ' / ' + pool.initial + ' remaining'));
+        bCard.appendChild(mkEl('div', 'muted', pool.spent + ' spent across Blind-v1..v6 (hsc28_virgin_2026)'));
+        const track = mkEl('div', 'bar-track');
+        const fill = mkEl('div', 'bar-fill-27');
+        fill.style.width = pct.toFixed(1) + '%';
+        track.appendChild(fill);
+        bCard.appendChild(track);
+      } else {
+        bCard.appendChild(mkEl('div', 'metric-val muted', '-'));
+      }
+
+      // Counts card
+      const cCard = document.getElementById('mem-counts-card');
+      cCard.textContent = '';
+      cCard.appendChild(mkEl('div', 'muted', 'Tracked Memory Index'));
+      const oqN = (memState.open_questions || []).length;
+      const decN = (memState.active_decision_ids || []).length;
+      const dirN = (memState.active_directive_ids || []).length;
+      const deN = (memState.recent_dead_end_ids || []).length;
+      cCard.appendChild(mkEl('div', 'metric-val', decN + ' Decisions / ' + oqN + ' Open'));
+      cCard.appendChild(mkEl('div', 'muted', dirN + ' standing directives, ' + deN + ' rejected dead ends'));
+      cCard.appendChild(mkEl('div', 'mono muted', 'Head: ' + ((memState.head_record_ids || {}).waves || '-')));
+
+      // Populate comparable group selector
+      const digest = memState.digest || {};
+      const histMap = digest.comparable_history || {};
+      const groupKeys = Array.from(new Set([
+        ...Object.keys(histMap),
+        ...Object.keys(memState.metric_frontier || {}),
+      ])).sort((a, b) => {
+        const av = a.includes('/sc-v3') ? 0 : 1;
+        const bv = b.includes('/sc-v3') ? 0 : 1;
+        return av !== bv ? av - bv : a.localeCompare(b);
+      });
+      const sel = document.getElementById('mem-group-select');
+      const prevSel = sel.value;
+      sel.textContent = '';
+      groupKeys.forEach(k => {
+        const opt = mkEl('option', '', k);
+        opt.value = k;
+        sel.appendChild(opt);
+      });
+      if (prevSel && groupKeys.includes(prevSel)) {
+        sel.value = prevSel;
+      } else if (groupKeys.includes('dev27-v2.5b/sc-v3')) {
+        sel.value = 'dev27-v2.5b/sc-v3';
+      }
+      renderMemoryHistory();
+
+      // Filtered decision lists
+      const q = (document.getElementById('mem-filter').value || '').trim().toLowerCase();
+      const questions = (digest.open_questions || []).filter(i => matchesQuery(i, q));
+      const directives = (digest.active_directives || []).filter(i => matchesQuery(i, q));
+      const deadEnds = (digest.recent_dead_ends || []).filter(i => matchesQuery(i, q));
+      const decisions = (digest.active_decisions || []).filter(i => matchesQuery(i, q));
+
+      document.getElementById('mem-open-count').textContent = questions.length + ' open';
+      document.getElementById('mem-dead-count').textContent = deadEnds.length + ' rejected';
+      document.getElementById('mem-dec-count').textContent = decisions.length + ' active';
+
+      renderDecisionCards(
+        document.getElementById('mem-questions-list'),
+        questions,
+        'open-q',
+        'No open questions match the current filter.'
+      );
+      renderDecisionCards(
+        document.getElementById('mem-directives-list'),
+        directives,
+        'dec',
+        'No directives match the current filter.'
+      );
+      renderDecisionCards(
+        document.getElementById('mem-dead-list'),
+        deadEnds,
+        'dead',
+        'No rejected dead ends match the current filter.'
+      );
+      renderDecisionCards(
+        document.getElementById('mem-decisions-list'),
+        decisions,
+        'dec',
+        'No active decisions match the current filter.'
+      );
+
+      // Sealed spend ledger + Wave table
+      const lBody = document.getElementById('mem-ledger-tbody');
+      lBody.textContent = '';
+      (digest.sealed_ledger || []).forEach(row => {
+        const tr = mkEl('tr');
+        [row.wave_id, row.suite_id, row.pool, String(row.origins_spent), String(row.valid_from || '').slice(0, 16).replace('T', ' ')].forEach((val, idx) => {
+          const cell = mkEl(idx === 0 ? 'th' : 'td', idx === 3 ? 'tabular mono' : '');
+          cell.textContent = val || '-';
+          tr.appendChild(cell);
+        });
+        lBody.appendChild(tr);
+      });
+      const wBody = document.getElementById('mem-waves-tbody');
+      wBody.textContent = '';
+      (digest.waves || []).forEach(row => {
+        const tr = mkEl('tr');
+        [row.wave_id, row.status, row.scorecard_version || '-', shortSha(row.source_sha), shortSha(row.model_sha)].forEach((val, idx) => {
+          const cell = mkEl(idx === 0 ? 'th' : 'td', idx >= 3 ? 'mono' : '');
+          cell.textContent = val || '-';
+          tr.appendChild(cell);
+        });
+        wBody.appendChild(tr);
+      });
+    }
+
+    document.getElementById('mem-group-select').addEventListener('change', renderMemoryHistory);
+    document.getElementById('mem-filter').addEventListener('input', renderMemoryState);
+    renderMemoryState();
+
+    fetch('/state.json', { credentials: 'same-origin' })
+      .then(r => r.ok ? r.json() : null)
+      .then(data => {
+        if (data && data.schema === 'mothman-state/v1') {
+          memState = data;
+          renderMemoryState();
         }
       })
       .catch(() => {});

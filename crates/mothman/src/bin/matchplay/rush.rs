@@ -4,6 +4,9 @@ use serde::Serialize;
 
 // Three minutes and thirty seconds on the SC2 game clock.
 const DEADLINE: u32 = 4704;
+// Six minutes on the SC2 game clock: rush profiles transition seamlessly into full mid-game tech
+// past 6:00 without touching any certified 0-5m opening pair.
+pub(super) const TRANSITION_TICK: u32 = 8064;
 
 #[derive(Clone, Copy, Serialize)]
 pub(super) struct Goal {
@@ -78,6 +81,12 @@ impl State {
         self.exit.is_some() && gas && race == WorkerRace::Terran
     }
 
+    // Past 6:00 (after the rush wave has already exited), unlock full mid-game support tech and
+    // upgrades for all rush profiles (PR/TR/ZR/XR) so rush games never stall on Tier-1 past 6m.
+    pub fn plan_transition(&self, race: WorkerRace, gas: bool, tick: u32) -> bool {
+        self.plan_factory(race, gas) || (self.exit.is_some() && gas && tick >= TRANSITION_TICK)
+    }
+
     pub fn launch_accepted(&mut self, tick: u32, live_units: u32, ordered_units: usize) {
         if self.exit.is_none() {
             self.exit = Some(Exit::Launched {
@@ -121,6 +130,12 @@ mod tests {
             rush.launch_accepted(DEADLINE - 4, wave_units, 1);
             assert!(!rush.plan_factory(race, false));
             assert_eq!(rush.plan_factory(race, true), race == WorkerRace::Terran);
+            assert_eq!(
+                rush.plan_transition(race, true, TRANSITION_TICK - 4),
+                race == WorkerRace::Terran
+            );
+            assert!(rush.plan_transition(race, true, TRANSITION_TICK));
+            assert!(!rush.plan_transition(race, false, TRANSITION_TICK));
             assert!(rush.observe(DEADLINE).is_none());
             assert_eq!(
                 rush.exit,

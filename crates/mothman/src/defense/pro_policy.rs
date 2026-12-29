@@ -1096,6 +1096,67 @@ struct WorkerPolicyV2Weights {
 }
 
 #[derive(Clone, Debug, Deserialize)]
+struct QHeadWeights {
+    fc1: LinearLayer,
+    q_bins: LinearLayer,
+    #[serde(default)]
+    v_bins: Option<LinearLayer>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+struct QCriticWeights {
+    hidden_dim: usize,
+    n_bins: usize,
+    v_min: f32,
+    v_max: f32,
+    heads: [QHeadWeights; 3],
+}
+
+fn default_min_pro_prob() -> f32 {
+    0.03
+}
+
+fn default_q_clip() -> f32 {
+    1.0
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Clone, Copy, Debug, Deserialize)]
+pub struct QRerankConfig {
+    pub beta: f32,
+    #[serde(default)]
+    pub beta_by_race: Option<[f32; 3]>,
+    #[serde(default = "default_min_pro_prob")]
+    pub min_pro_prob: f32,
+    #[serde(default = "default_q_clip")]
+    pub q_clip: f32,
+    #[serde(default = "default_true")]
+    pub active_only: bool,
+}
+
+impl QRerankConfig {
+    pub fn beta_for_race(&self, race_idx: usize) -> f32 {
+        self.beta_by_race
+            .map_or(self.beta, |by_race| by_race[race_idx.min(2)])
+    }
+}
+
+impl Default for QRerankConfig {
+    fn default() -> Self {
+        Self {
+            beta: 0.0,
+            beta_by_race: None,
+            min_pro_prob: default_min_pro_prob(),
+            q_clip: default_q_clip(),
+            active_only: default_true(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
 pub struct ProCombatBundle {
     pub schema: u32,
     pub name: String,
@@ -1113,6 +1174,10 @@ pub struct ProCombatBundle {
     worker_policy: Option<WorkerPolicyWeights>,
     #[serde(default)]
     worker_policy_v2: Option<WorkerPolicyV2Weights>,
+    #[serde(default)]
+    q_critic: Option<QCriticWeights>,
+    #[serde(default)]
+    pub q_rerank: Option<QRerankConfig>,
 }
 
 fn default_ln_eps() -> f32 {
@@ -1176,6 +1241,8 @@ pub struct ForwardOutput {
     pub move_params: [f32; 3],
     pub target_logits: [f32; K_ENEMIES],
     pub ability_logits: Vec<f32>,
+    pub q_values: Option<[f32; NUM_ACTIONS]>,
+    pub v_value: Option<f32>,
 }
 
 impl ProCombatBundle {
@@ -1237,6 +1304,37 @@ impl ProCombatBundle {
                     .is_none_or(|r| r.len() != UNIT_EMB_DIM + WORKER_V2_FEAT_DIM))
         {
             return Err("worker_policy_v2 dimension mismatch".into());
+        }
+        if let Some(qc) = &self.q_critic {
+            if qc.hidden_dim == 0 || qc.n_bins == 0 {
+                return Err("q_critic hidden_dim and n_bins must be >= 1".into());
+            }
+            if qc.n_bins > 1
+                && (!qc.v_min.is_finite() || !qc.v_max.is_finite() || qc.v_max <= qc.v_min)
+            {
+                return Err("q_critic v_min/v_max invalid for distributional bins".into());
+            }
+            for head in &qc.heads {
+                if head.fc1.w.len() != qc.hidden_dim
+                    || head.fc1.b.len() != qc.hidden_dim
+                    || head.fc1.w.iter().any(|r| r.len() != HEAD_HIDDEN_DIM)
+                {
+                    return Err("q_critic fc1 shape mismatch".into());
+                }
+                if head.q_bins.w.len() != NUM_ACTIONS * qc.n_bins
+                    || head.q_bins.b.len() != NUM_ACTIONS * qc.n_bins
+                    || head.q_bins.w.iter().any(|r| r.len() != qc.hidden_dim)
+                {
+                    return Err("q_critic q_bins shape mismatch".into());
+                }
+                if let Some(vb) = &head.v_bins
+                    && (vb.w.len() != qc.n_bins
+                        || vb.b.len() != qc.n_bins
+                        || vb.w.iter().any(|r| r.len() != qc.hidden_dim))
+                {
+                    return Err("q_critic v_bins shape mismatch".into());
+                }
+            }
         }
         Ok(())
     }
@@ -1435,11 +1533,46 @@ impl ProCombatBundle {
         let mut ability_logits = vec![0.0_f32; self.abilities.len()];
         w.ability_head.apply_into(&h2, &mut ability_logits);
 
+        let (q_values, v_value) = if let Some(qc) = &self.q_critic {
+            let head = &qc.heads[race];
+            let mut qh = head.fc1.apply(&h2);
+            for v in &mut qh {
+                *v = v.max(0.0);
+            }
+            let q_raw = head.q_bins.apply(&qh);
+            let mut q_vals = [0.0_f32; NUM_ACTIONS];
+            if qc.n_bins == 1 {
+                for (dst, &val) in q_vals.iter_mut().zip(&q_raw) {
+                    *dst = val;
+                }
+            } else {
+                let nb = qc.n_bins;
+                let dz = (qc.v_max - qc.v_min) / nb as f32;
+                for (a, dst) in q_vals.iter_mut().enumerate() {
+                    *dst = hl_gauss_expected(&q_raw[a * nb..(a + 1) * nb], qc.v_min, dz);
+                }
+            }
+            let v_val = head.v_bins.as_ref().map(|vb| {
+                let v_raw = vb.apply(&qh);
+                if qc.n_bins == 1 {
+                    v_raw[0]
+                } else {
+                    let dz = (qc.v_max - qc.v_min) / qc.n_bins as f32;
+                    hl_gauss_expected(&v_raw, qc.v_min, dz)
+                }
+            });
+            (Some(q_vals), v_val)
+        } else {
+            (None, None)
+        };
+
         ForwardOutput {
             action_logits,
             move_params,
             target_logits,
             ability_logits,
+            q_values,
+            v_value,
         }
     }
 
@@ -1597,6 +1730,7 @@ struct WorkerV2LogRecord<'a> {
 #[derive(Default)]
 pub struct ProPolicyState {
     config: ProPolicyConfig,
+    q_beta_override: Option<[f32; 3]>,
     model: Option<Arc<ProCombatBundle>>,
     weights_sha256: Option<String>,
     logger: Option<Mutex<BufWriter<File>>>,
@@ -1674,7 +1808,41 @@ impl ProPolicyState {
         } else {
             None
         };
+        let q_beta_override = match env::var("MOTHMAN_PRO_Q_BETA") {
+            Ok(raw) if !raw.trim().is_empty() => {
+                let parts: Vec<&str> = raw.trim().split(',').map(str::trim).collect();
+                let parsed = match parts.as_slice() {
+                    [single] => {
+                        let v = single
+                            .parse::<f32>()
+                            .map_err(|_| format!("invalid MOTHMAN_PRO_Q_BETA: {raw}"))?;
+                        [v, v, v]
+                    }
+                    [t, p, z] => [
+                        t.parse::<f32>()
+                            .map_err(|_| format!("invalid MOTHMAN_PRO_Q_BETA: {raw}"))?,
+                        p.parse::<f32>()
+                            .map_err(|_| format!("invalid MOTHMAN_PRO_Q_BETA: {raw}"))?,
+                        z.parse::<f32>()
+                            .map_err(|_| format!("invalid MOTHMAN_PRO_Q_BETA: {raw}"))?,
+                    ],
+                    _ => {
+                        return Err(format!(
+                            "MOTHMAN_PRO_Q_BETA expects 1 float or 3 comma-separated [T,P,Z] floats, got {raw}"
+                        ));
+                    }
+                };
+                if parsed.iter().any(|&v| !v.is_finite() || v < 0.0) {
+                    return Err(format!(
+                        "MOTHMAN_PRO_Q_BETA values must be finite and >= 0, got {raw}"
+                    ));
+                }
+                Some(parsed)
+            }
+            _ => None,
+        };
         self.config = config;
+        self.q_beta_override = q_beta_override;
         self.model = model;
         self.weights_sha256 = weights_sha256;
         self.logger = logger;
@@ -2107,6 +2275,16 @@ impl ProPolicyState {
                     decode_logits[0] = -1e9; // ContinueMine
                     decode_logits[1] = -1e9; // MineralWalkEscape
                     decode_logits[5] = -1e9; // FleeAway
+                }
+                // Early PvT Reaper cliff-chase guard: keep Probes from chasing a kiting Reaper
+                // away from their mineral line / across cliffs where they take free shots.
+                if w.kind == 84
+                    && nearest.kind == 49
+                    && !attacking_worker_rush
+                    && (nd > 3.0 || home_dist > 9.5)
+                {
+                    decode_logits[3] = -1e9; // FocusLowHpWorker
+                    decode_logits[4] = -1e9; // AttackMoveCluster
                 }
                 let cls = deterministic_sample(
                     &decode_logits,
@@ -2822,7 +3000,17 @@ impl ProPolicyState {
                 let has_target_in_reach = !zero_weapon
                     && unit.kind != 734
                     && local_enemies.iter().take(K_ENEMIES).any(|e| {
-                        targetable(e) && in_reach(unit, kind, e) && sieged_tank_in_range(unit, e)
+                        targetable(e)
+                            && in_reach(unit, kind, e)
+                            && sieged_tank_in_range(unit, e)
+                            && !sieged_tank_friendly_splash_unsafe(
+                                world,
+                                data,
+                                unit,
+                                e,
+                                &local_allies,
+                                &local_enemies,
+                            )
                     });
                 if !has_target_in_reach {
                     action_logits[3] = -1e9;
@@ -2921,6 +3109,14 @@ impl ProPolicyState {
                         *slot = -1e9;
                     }
                     if active_logits[1..11].iter().any(|&v| v > -1e8) {
+                        if let Some(q_vals) = &output.q_values {
+                            let cfg = bundle.q_rerank.unwrap_or_default();
+                            let beta = self.q_beta_override.map_or_else(
+                                || cfg.beta_for_race(race_idx),
+                                |ov| ov[race_idx.min(2)],
+                            );
+                            apply_q_rerank(&mut active_logits, q_vals, output.v_value, beta, &cfg);
+                        }
                         let picked = deterministic_sample(
                             &active_logits,
                             self.config.temperature,
@@ -4601,6 +4797,125 @@ fn sieged_tank_in_range(unit: &Unit, enemy: &Unit) -> bool {
     let dist = (enemy.x - unit.x).hypot(enemy.y - unit.y);
     let edge = dist - unit.radius - enemy.radius;
     edge >= 2.25 && dist <= 13.0
+}
+
+fn sieged_tank_friendly_splash_unsafe(
+    world: &World,
+    data: &UnitData,
+    unit: &Unit,
+    enemy: &Unit,
+    local_allies: &[&Unit],
+    local_enemies: &[&Unit],
+) -> bool {
+    if unit.kind != 32 || enemy.flying {
+        return false;
+    }
+    let unit_val = |kind: u32| -> f32 {
+        data.units.get(&kind).map_or(50.0, |k| {
+            (k.mineral_cost.saturating_add(k.vespene_cost)).max(25) as f32
+        })
+    };
+    let splash_r = 1.25_f32;
+    let ep = (enemy.x, enemy.y);
+    let mut ally_val = 0.0_f32;
+    for &a in local_allies {
+        if a.flying || a.health <= 0.0 || a.hallucination || world.dead_units.contains(&a.tag) {
+            continue;
+        }
+        let d = (a.x - ep.0).hypot(a.y - ep.1);
+        if d <= splash_r + a.radius + enemy.radius {
+            ally_val += unit_val(a.kind);
+        }
+    }
+    if ally_val <= 0.0 {
+        return false;
+    }
+    let mut enemy_val = 0.0_f32;
+    for &e in local_enemies {
+        if e.flying || e.health <= 0.0 || e.hallucination || world.dead_units.contains(&e.tag) {
+            continue;
+        }
+        let d = (e.x - ep.0).hypot(e.y - ep.1);
+        if d <= splash_r + e.radius + enemy.radius {
+            enemy_val += unit_val(e.kind);
+        }
+    }
+    ally_val > enemy_val
+}
+
+fn hl_gauss_expected(logits: &[f32], v_min: f32, dz: f32) -> f32 {
+    let max_l = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let mut sum_exp = 0.0_f32;
+    let mut weighted = 0.0_f32;
+    for (i, &l) in logits.iter().enumerate() {
+        let e = (l - max_l).exp();
+        sum_exp += e;
+        let z = v_min + (i as f32 + 0.5) * dz;
+        weighted += e * z;
+    }
+    if sum_exp > 0.0 && sum_exp.is_finite() {
+        weighted / sum_exp
+    } else {
+        0.0
+    }
+}
+
+/// Apply IQL + HL-Gauss Q-reranking to active combat action logits (`1..=10` when `active_only`).
+/// Leaves `NoOp (0)` and all three Cast classes (`11, 12, 13`) untouched when `active_only == true`,
+/// gates by `pi_pro(a|s) >= min_pro_prob` to block OOD critic hallucinations, and is an exact no-op
+/// when `beta <= 0.0`.
+pub fn apply_q_rerank(
+    logits: &mut [f32; NUM_ACTIONS],
+    q_values: &[f32; NUM_ACTIONS],
+    v_value: Option<f32>,
+    beta: f32,
+    cfg: &QRerankConfig,
+) {
+    if !beta.is_finite() || beta <= 0.0 {
+        return;
+    }
+    let (lo, hi) = if cfg.active_only {
+        (1usize, 11usize)
+    } else {
+        (0usize, NUM_ACTIONS)
+    };
+    let mut max_l = f32::NEG_INFINITY;
+    for &l in &logits[lo..hi] {
+        if l > -1e8 {
+            max_l = max_l.max(l);
+        }
+    }
+    if !max_l.is_finite() {
+        return;
+    }
+    let mut pi = [0.0_f32; NUM_ACTIONS];
+    let mut sum_exp = 0.0_f32;
+    for a in lo..hi {
+        if logits[a] > -1e8 {
+            let e = (logits[a] - max_l).exp();
+            pi[a] = e;
+            sum_exp += e;
+        }
+    }
+    if sum_exp <= 0.0 || !sum_exp.is_finite() {
+        return;
+    }
+    for v in &mut pi[lo..hi] {
+        *v /= sum_exp;
+    }
+    let v_base = v_value.unwrap_or_else(|| {
+        (lo..hi)
+            .filter(|&a| logits[a] > -1e8)
+            .map(|a| pi[a] * q_values[a])
+            .sum::<f32>()
+    });
+    let clip = cfg.q_clip.max(0.0);
+    for a in lo..hi {
+        if logits[a] > -1e8 && pi[a] >= cfg.min_pro_prob && q_values[a].is_finite() {
+            let adv = (q_values[a] - v_base).clamp(-clip, clip);
+            logits[a] += beta * adv;
+        }
+    }
 }
 
 fn is_immobile_deployed(unit: &Unit, kind: &crate::world::UnitType) -> bool {
@@ -6298,7 +6613,17 @@ fn execute_action(
                 .take(K_ENEMIES)
                 .enumerate()
                 .filter(|(_, e)| {
-                    targetable(e) && in_reach(unit, kind, e) && sieged_tank_in_range(unit, e)
+                    targetable(e)
+                        && in_reach(unit, kind, e)
+                        && sieged_tank_in_range(unit, e)
+                        && !sieged_tank_friendly_splash_unsafe(
+                            world,
+                            data,
+                            unit,
+                            e,
+                            local_allies,
+                            local_enemies,
+                        )
                 })
                 .max_by(|(ia, ea), (ib, eb)| {
                     output.target_logits[*ia]
@@ -6907,6 +7232,10 @@ mod tests {
             move_params: Vec<f32>,
             target_logits: Vec<f32>,
             ability_logits: Vec<f32>,
+            #[serde(default)]
+            q_values: Option<Vec<f32>>,
+            #[serde(default)]
+            v_value: Option<f32>,
         }
         #[derive(Deserialize)]
         struct CombatCase {
@@ -7041,6 +7370,19 @@ mod tests {
                     &raw.ability_logits,
                     &case.expected_raw.ability_logits,
                 );
+                if let Some(exp_q) = &case.expected_raw.q_values {
+                    let act_q = raw
+                        .q_values
+                        .as_ref()
+                        .expect("expected_raw.q_values present but model lacks q_critic");
+                    check_slice(&case.name, "raw.q_values", act_q, exp_q);
+                }
+                if let Some(exp_v) = case.expected_raw.v_value {
+                    let act_v = raw
+                        .v_value
+                        .expect("expected_raw.v_value present but model lacks q_critic v_bins");
+                    check_slice(&case.name, "raw.v_value", &[act_v], &[exp_v]);
+                }
                 let cal = bundle.forward(&input, true);
                 check_slice(
                     &case.name,
@@ -7066,6 +7408,19 @@ mod tests {
                     &cal.ability_logits,
                     &case.expected_calibrated.ability_logits,
                 );
+                if let Some(exp_q) = &case.expected_calibrated.q_values {
+                    let act_q = cal
+                        .q_values
+                        .as_ref()
+                        .expect("expected_calibrated.q_values present but model lacks q_critic");
+                    check_slice(&case.name, "cal.q_values", act_q, exp_q);
+                }
+                if let Some(exp_v) = case.expected_calibrated.v_value {
+                    let act_v = cal.v_value.expect(
+                        "expected_calibrated.v_value present but model lacks q_critic v_bins",
+                    );
+                    check_slice(&case.name, "cal.v_value", &[act_v], &[exp_v]);
+                }
             }
             for wcase in &golden.worker_cases {
                 let actual = bundle
@@ -7636,6 +7991,8 @@ mod tests {
             weights,
             worker_policy,
             worker_policy_v2,
+            q_critic: None,
+            q_rerank: None,
         };
         bundle.validate().expect("synthetic bundle valid");
         bundle
@@ -7664,6 +8021,7 @@ mod tests {
                 temperature: 0.0,
                 seed,
             },
+            q_beta_override: None,
             model: Some(Arc::new(synthetic_test_bundle(action_bias, worker_v2_bias))),
             weights_sha256: Some(sha256_hex(b"synthetic-test-bundle")),
             logger,
@@ -8011,6 +8369,8 @@ mod tests {
             move_params: [-1.0, 0.0, 1.5], // backward vector
             target_logits: [1.0; K_ENEMIES],
             ability_logits: vec![0.0; NUM_ABILITIES],
+            q_values: None,
+            v_value: None,
         };
         let cadence = Cadence::for_temperature(0.0);
         let mut front_ctx = FrontContext {
@@ -8620,6 +8980,8 @@ mod tests {
             move_params: [1.0, 0.0, 1.5],
             target_logits: [0.0; K_ENEMIES],
             ability_logits: vec![0.0; NUM_ABILITIES],
+            q_values: None,
+            v_value: None,
         };
         let cadence = Cadence::for_temperature(0.0);
         let mut front_ctx = FrontContext {
@@ -8753,6 +9115,8 @@ mod tests {
             move_params: [1.0, 0.0, 1.0],
             target_logits: [0.0; K_ENEMIES],
             ability_logits: vec![0.0; bundle.abilities.len()],
+            q_values: None,
+            v_value: None,
         };
         let triggered = try_trigger_calibrated_spell(
             &bundle,
@@ -8871,6 +9235,8 @@ mod tests {
             move_params: [1.0, 0.0, 1.5],
             target_logits: [0.0; K_ENEMIES],
             ability_logits: vec![0.0; NUM_ABILITIES],
+            q_values: None,
+            v_value: None,
         };
         let dec_standoff = execute_action(
             &world,
@@ -9335,6 +9701,8 @@ mod tests {
             move_params: [1.0, 0.0, 1.0],
             target_logits: [5.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], // prefers slot 0 (Stalker) unless filtered!
             ability_logits: vec![0.0; NUM_ABILITIES],
+            q_values: None,
+            v_value: None,
         };
         let mut ctx2 = FrontContext {
             ranged_center: None,
@@ -10759,6 +11127,112 @@ mod tests {
                 .iter()
                 .any(|p| p.order.ability == MOVE && p.intent == Intent::Escape),
             "crushed away-from-home vanguard in full game with >=12 workers & >=8 supply home reinforcements must disengage toward home, got {dis_props:?}"
+        );
+    }
+
+    #[test]
+    fn v28_q_critic_hl_gauss_rerank_and_tank_ff_guard() {
+        // 1. apply_q_rerank: beta == 0.0 -> exact zero delta; active_only leaves 0,11,12,13 untouched;
+        //    min_pro_prob blocks OOD actions even with huge Q; in-support actions rerank cleanly.
+        let base_logits = [
+            2.0_f32, 1.0, 0.9, 0.2, -10.0, 0.8, 0.1, 0.0, 0.0, -5.0, -5.0, 1.5, 1.2, 0.9,
+        ];
+        let q_vals = [
+            5.0_f32, -0.5, 0.8, 0.2, 10.0, 0.9, -0.4, 0.0, 0.0, 0.0, 0.0, 5.0, 5.0, 5.0,
+        ];
+        let cfg = QRerankConfig {
+            beta: 0.5,
+            beta_by_race: Some([2.5, 3.5, 4.0]),
+            min_pro_prob: 0.03,
+            q_clip: 1.0,
+            active_only: true,
+        };
+        assert_eq!(cfg.beta_for_race(0), 2.5);
+        assert_eq!(cfg.beta_for_race(1), 3.5);
+        assert_eq!(cfg.beta_for_race(2), 4.0);
+        let cfg_fallback = QRerankConfig {
+            beta_by_race: None,
+            ..cfg
+        };
+        assert_eq!(cfg_fallback.beta_for_race(0), 0.5);
+        let mut l_zero = base_logits;
+        apply_q_rerank(&mut l_zero, &q_vals, Some(0.1), 0.0, &cfg);
+        assert_eq!(l_zero, base_logits, "beta=0.0 must be exact zero delta");
+
+        let mut l_rerank = base_logits;
+        apply_q_rerank(&mut l_rerank, &q_vals, Some(0.1), 0.5, &cfg);
+        assert_eq!(l_rerank[0], base_logits[0], "NoOp (0) must stay unshifted");
+        assert_eq!(
+            l_rerank[11], base_logits[11],
+            "CastSelf (11) must stay unshifted"
+        );
+        assert_eq!(
+            l_rerank[12], base_logits[12],
+            "CastPoint (12) must stay unshifted"
+        );
+        assert_eq!(
+            l_rerank[13], base_logits[13],
+            "CastUnit (13) must stay unshifted"
+        );
+        assert_eq!(
+            l_rerank[4], base_logits[4],
+            "OOD action below min_pro_prob must stay unshifted despite Q=10"
+        );
+        assert!(
+            l_rerank[2] > l_rerank[1],
+            "higher-Q in-support action 2 should overtake action 1"
+        );
+
+        // 2. HL-Gauss mid-bin expectation (51 bins on [-1, 1]): sharp peak on bin 50 -> +0.9804.
+        let mut peak = vec![-100.0_f32; 51];
+        peak[50] = 0.0;
+        let expected_top = hl_gauss_expected(&peak, -1.0, 2.0 / 51.0);
+        assert!(
+            (expected_top - (-1.0 + 50.5 * 2.0 / 51.0)).abs() < 1e-5,
+            "unexpected HL-Gauss top bin expectation: {expected_top}"
+        );
+
+        // 3. SiegeTankSieged friendly-fire guard skips enemy surrounded by friendly melee clump.
+        let mut data_ff = UnitData::default();
+        data_ff.units.insert(
+            48,
+            UnitType {
+                mineral_cost: 50,
+                ..Default::default()
+            },
+        );
+        data_ff.units.insert(
+            105,
+            UnitType {
+                mineral_cost: 25,
+                ..Default::default()
+            },
+        );
+        let mut w_ff = World::default();
+        let tank = unit(1, 32, 0.0, 0.0);
+        let ling = unit(10, 105, 8.0, 0.0);
+        let m1 = unit(2, 48, 8.4, 0.2);
+        let m2 = unit(3, 48, 8.4, -0.2);
+        let m3 = unit(4, 48, 7.6, 0.0);
+        w_ff.allies.insert(1, tank.clone());
+        w_ff.allies.insert(2, m1.clone());
+        w_ff.allies.insert(3, m2.clone());
+        w_ff.allies.insert(4, m3.clone());
+        w_ff.enemies.insert(10, ling.clone());
+        assert!(
+            sieged_tank_friendly_splash_unsafe(
+                &w_ff,
+                &data_ff,
+                &tank,
+                &ling,
+                &[&m1, &m2, &m3],
+                &[&ling]
+            ),
+            "SiegeTankSieged must avoid shelling lone Zergling surrounded by 3 Marines"
+        );
+        assert!(
+            !sieged_tank_friendly_splash_unsafe(&w_ff, &data_ff, &tank, &ling, &[], &[&ling]),
+            "SiegeTankSieged should target isolated Zergling freely"
         );
     }
 }

@@ -260,8 +260,10 @@ pub struct Frame {
     pub(super) medivac: Option<super::support_tech::Plan>,
     pub(super) hydra: Option<super::support_tech::Plan>,
     pub(super) ravager: Option<CombatProduction>,
+    pub(super) detector: Option<CombatProduction>,
     pub(super) extra_lab: Option<CombatProduction>,
     reaper_capped: bool,
+    midgame: bool,
     builder_en_route: bool,
     incomplete_sites: u32,
     hunt: bool,
@@ -575,11 +577,21 @@ impl Frame {
         }
         .ok_or("missing production data")?;
         let (gas, research, advanced, reaper_capped) = if use_gas {
-            let target = if expand {
+            let mut target = if expand {
                 gas_goal(income::observe(world, race))
             } else {
                 1
             };
+            if expand && world.tick >= super::rush::TRANSITION_TICK {
+                let inc = income::observe(world, race);
+                if inc.ready_bases >= 2
+                    && inc.ready_geysers == 1
+                    && inc.mineral_workers >= IDEAL_MINERAL_LINE + GasProduction::WORKERS_PER_SITE
+                    && inc.gas_workers >= GasProduction::WORKERS_PER_SITE
+                {
+                    target = target.max(2);
+                }
+            }
             let gas = GasProduction::observe_goal(world, data, race, target, |site| {
                 !structures.under_fire(data, site)
             })
@@ -671,8 +683,10 @@ impl Frame {
             medivac: None,
             hydra: None,
             ravager: None,
+            detector: None,
             extra_lab: None,
             reaper_capped,
+            midgame: world.tick >= super::rush::TRANSITION_TICK,
             builder_en_route,
             incomplete_sites,
             hunt: false,
@@ -894,6 +908,7 @@ impl Frame {
                 .chain(self.book_site.iter().flat_map(|(_, b)| b.open_slots()))
                 .chain(self.advanced.iter().flat_map(CombatProduction::open_slots))
                 .chain(self.ravager.iter().flat_map(CombatProduction::open_slots))
+                .chain(self.detector.iter().flat_map(CombatProduction::open_slots))
                 .chain(self.extra_lab.iter().flat_map(CombatProduction::open_slots))
                 .chain(
                     self.book_product
@@ -958,6 +973,11 @@ impl Frame {
                 )
                 .chain(
                     self.ravager
+                        .iter()
+                        .flat_map(CombatProduction::occupied_producers),
+                )
+                .chain(
+                    self.detector
                         .iter()
                         .flat_map(CombatProduction::occupied_producers),
                 )
@@ -1646,7 +1666,8 @@ impl Frame {
     ) -> bool {
         if self.opening.is_some()
             || self.rush.is_some()
-            || self.threatened
+            || (self.threatened
+                && !(self.midgame && self.race != WorkerRace::Zerg && bank.minerals >= 200))
             || self.shelter
             || self.worker_raid
             || natural != super::natural::Action::Wait
@@ -1664,6 +1685,11 @@ impl Frame {
             .map(|army| army.price().gas)
             .max()
             .unwrap_or_default();
+        if self.midgame {
+            // Past 6:00, mid-game tech (Lair, Hydra Den, Glial, Stim, Starport) requires >= 100 gas;
+            // do not wait for a full town-hall mineral escrow once gas_goal already approved a site.
+            return bank.gas < next.max(100) && bank.minerals >= price.minerals + 150;
+        }
         // A temporary gas shortage must not spend the next town hall's minerals.
         bank.gas < next
             && self
@@ -2137,6 +2163,22 @@ impl Frame {
             }
             floor = floor.max(price.gas);
         }
+        // Urgent 1st mobile detector (Observer 82 / Overseer 129) when cloak/burrow was observed.
+        if let Some(det) = &self.detector
+            && det.completed_units() == 0
+            && !det.observed_pending()
+            && det.open_slots().next().is_some()
+            && bank.minerals >= det.price().minerals
+            && bank.gas >= det.price().gas
+            && bank.supply_halves >= det.price().supply_halves
+        {
+            return Ok(det.reserve_idle(ledger).map(PurchasePlan::Army));
+        }
+        let midgame_tech_ready = self.midgame
+            && self
+                .support
+                .as_ref()
+                .is_some_and(|p| p.unit.completed_units() >= 2);
         if let Some(plan) = &self.support
             && build_natural != super::natural::Action::Save
             && !need_first
@@ -2158,13 +2200,13 @@ impl Frame {
                             .is_some_and(|a| a.completed_units() > 0),
                     self.threatened,
                 );
-            if safe
+            if (safe || midgame_tech_ready)
                 && !counter_air
                 && plan.committed()
                 && let Some(step) = &self.mobility
                 && {
                     let mut research_bank = bank;
-                    if self.race == WorkerRace::Terran {
+                    if self.race == WorkerRace::Terran && !midgame_tech_ready {
                         research_bank.gas = research_bank
                             .gas
                             .saturating_sub(tank_gas_reserve(world, data, &plan.unit));
@@ -2445,14 +2487,20 @@ impl Frame {
         }
         // Secondary mid/late-game tech funded from surplus without starving core production:
         // Terran Starport -> Medivacs (54), Combat Shield / Zerg Evo +1 upgrades, 2nd Rax TechLab,
-        // and Zerg Ravager (688) morphs.
+        // and Zerg Ravager (688) morphs. Once past 6:00 with >= 2 support units (e.g. Tanks) live,
+        // do not let ongoing map pressure freeze Terran out of Starport/Medivacs/Shield/Labs.
         if !counter_air
-            && !self.threatened
+            && (!self.threatened || midgame_tech_ready)
             && build_natural == super::natural::Action::Wait
             && let Some(plan) = &self.medivac
         {
             let mut med_bank = ledger.available();
-            if let Some(tank_plan) = &self.support {
+            let need_starport = !plan.building.goal_already_complete()
+                && !plan.building.observed_pending()
+                && plan.building.needs_site();
+            if !(midgame_tech_ready && need_starport)
+                && let Some(tank_plan) = &self.support
+            {
                 med_bank.gas =
                     med_bank
                         .gas
@@ -2463,9 +2511,7 @@ impl Frame {
                 plan.decide(game, world, data, med_bank, false, self.shelter)?
             {
                 return Ok(product.reserve_idle(ledger).map(PurchasePlan::Army));
-            } else if !plan.building.goal_already_complete()
-                && !plan.building.observed_pending()
-                && plan.building.needs_site()
+            } else if need_starport
                 && plan.building.prerequisites_ready()
                 && plan.building.open_slots().next().is_some()
                 && med_bank.minerals >= plan.building.price().minerals
@@ -2478,6 +2524,17 @@ impl Frame {
                     .reserve(ledger, site)
                     .map(|r| PurchasePlan::Building(OpeningBuilding::Starport, r)));
             }
+        }
+        if !counter_air
+            && !self.threatened
+            && build_natural == super::natural::Action::Wait
+            && let Some(det) = &self.detector
+            && det.open_slots().next().is_some()
+            && ledger.available().minerals >= det.price().minerals
+            && ledger.available().gas >= det.price().gas + floor
+            && bank.supply_halves >= det.price().supply_halves
+        {
+            return Ok(det.reserve_idle(ledger).map(PurchasePlan::Army));
         }
         if !counter_air
             && !self.threatened
@@ -2507,12 +2564,13 @@ impl Frame {
             }
         }
         if !counter_air
-            && !self.threatened
+            && (!self.threatened || midgame_tech_ready)
             && build_natural == super::natural::Action::Wait
             && let Some(step) = &self.extra_upgrade
         {
             let mut upg_bank = ledger.available();
             if self.race == WorkerRace::Terran
+                && !midgame_tech_ready
                 && let Some(tank_plan) = &self.support
             {
                 upg_bank.gas =
@@ -2535,7 +2593,7 @@ impl Frame {
             }
         }
         if !counter_air
-            && !self.threatened
+            && (!self.threatened || midgame_tech_ready)
             && build_natural == super::natural::Action::Wait
             && let Some(lab) = &self.extra_lab
             && self.allows_fallback_addon(lab)
@@ -3235,5 +3293,155 @@ mod tests {
         .unwrap();
         assert_eq!(f3.advanced.as_ref().unwrap().kind(), 51);
         assert!(!f3.reaper_capped);
+    }
+
+    #[test]
+    fn midgame_unlocks_second_gas_on_two_bases_even_when_threatened() {
+        let unit = |tag, kind, x| Unit {
+            tag,
+            kind,
+            x,
+            health: 100.,
+            progress: 1.,
+            ..Default::default()
+        };
+        let mut data = UnitData::default();
+        for (kind, ab, minerals, gas, food, provided, structure) in [
+            (86, 1152, 350, 0, 0., 6., true),  // Hatchery (incl. Drone)
+            (88, 1154, 75, 0, 0., 0., true),   // Extractor (incl. Drone)
+            (89, 1155, 250, 0, 0., 0., true),  // SpawningPool (incl. Drone)
+            (97, 1165, 200, 0, 0., 0., true),  // RoachWarren (incl. Drone)
+            (104, 1342, 50, 0, 1., 0., false), // Drone
+            (105, 1343, 25, 0, 0.5, 0., false),
+            (106, 1344, 100, 0, 0., 8., false), // Overlord
+            (110, 1351, 75, 25, 2., 0., false), // Roach
+            (126, 1632, 150, 0, 2., 0., false), // Queen
+            (151, 0, 0, 0, 0., 0., false),      // Larva
+        ] {
+            data.units.insert(
+                kind,
+                mothman::world::UnitType {
+                    ability: ab,
+                    mineral_cost: minerals,
+                    vespene_cost: gas,
+                    food_required: food,
+                    food_provided: provided,
+                    structure,
+                    ..Default::default()
+                },
+            );
+        }
+        let mut world = World {
+            tick: super::super::rush::TRANSITION_TICK - 4,
+            minerals: 300,
+            vespene: 20,
+            food_cap: 44,
+            food_used: 32,
+            allies: [
+                (
+                    1,
+                    Unit {
+                        assigned_harvesters: 12,
+                        ..unit(1, 86, 0.)
+                    },
+                ),
+                (
+                    2,
+                    Unit {
+                        assigned_harvesters: 8,
+                        ..unit(2, 86, 30.)
+                    },
+                ),
+                (3, unit(3, 89, 4.)),
+                (4, unit(4, 97, 6.)),
+                (
+                    5,
+                    Unit {
+                        vespene_contents: 1500,
+                        assigned_harvesters: 3,
+                        ..unit(5, 88, 5.)
+                    },
+                ),
+                (6, unit(6, 104, 2.)),
+                (7, unit(7, 104, 32.)),
+            ]
+            .into(),
+            neutral: [(
+                50,
+                Unit {
+                    kind: 342,
+                    vespene_contents: 2250,
+                    ..unit(50, 342, 34.)
+                },
+            )]
+            .into(),
+            ..Default::default()
+        };
+        let structures = mothman::owm::EnemyStructureHistory::default();
+
+        // Before 6:00 (tick 8064), 2 bases with 20 mineral workers stays on 1 Extractor (openings unchanged).
+        let mut f_early =
+            Frame::observe(&world, &data, WorkerRace::Zerg, true, true, 0, &structures).unwrap();
+        assert!(!f_early.midgame);
+        assert!(f_early.gas.as_ref().unwrap().open_slots().next().is_none());
+        f_early.threatened = true;
+        assert!(!f_early.needs_more_gas(
+            Resources {
+                minerals: 300,
+                ..Default::default()
+            },
+            super::super::natural::Action::Wait,
+            Resources {
+                minerals: 25,
+                ..Default::default()
+            },
+        ));
+
+        // Past 6:00 (tick >= 8064), 2 bases with 20 mineral workers unlocks 2nd Extractor when safe,
+        // while Zerg refuses extra Extractor builds/rebuilds while threatened (no air/home gas loop).
+        world.tick = super::super::rush::TRANSITION_TICK;
+        let mut f_mid =
+            Frame::observe(&world, &data, WorkerRace::Zerg, true, true, 0, &structures).unwrap();
+        assert!(f_mid.midgame);
+        assert!(f_mid.gas.as_ref().unwrap().open_slots().next().is_some());
+        assert!(f_mid.needs_more_gas(
+            Resources {
+                minerals: 300,
+                ..Default::default()
+            },
+            super::super::natural::Action::Wait,
+            Resources {
+                minerals: 25,
+                ..Default::default()
+            },
+        ));
+        f_mid.threatened = true;
+        assert!(
+            !f_mid.needs_more_gas(
+                Resources {
+                    minerals: 300,
+                    ..Default::default()
+                },
+                super::super::natural::Action::Wait,
+                Resources {
+                    minerals: 25,
+                    ..Default::default()
+                },
+            ),
+            "Zerg must not rebuild Extractors while threatened"
+        );
+        // Non-Zerg (e.g. Terran) past 6:00 with surplus minerals still unlocks mid-game gas under pressure.
+        f_mid.race = WorkerRace::Terran;
+        assert!(f_mid.needs_more_gas(
+            Resources {
+                minerals: 300,
+                ..Default::default()
+            },
+            super::super::natural::Action::Wait,
+            Resources {
+                minerals: 75,
+                ..Default::default()
+            },
+        ));
     }
 }

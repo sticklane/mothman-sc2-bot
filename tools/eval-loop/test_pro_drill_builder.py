@@ -1578,6 +1578,25 @@ class TestFortifiedAndOutnumberedDrills(unittest.TestCase):
                     battles_p, orders_p, splits_p, maps_dir, ec_p, split="test"
                 )
 
+    def test_detect_dev_v28_suite_balanced_and_construct_valid(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            maps_dir = Path(tmp) / "maps"
+            maps_dir.mkdir()
+            (maps_dir / "AcropolisAIE.SC2Map").write_bytes(b"")
+            suite = pdb.build_detect_dev_v28_suite(maps_dir)
+            scens = suite["scenarios"]
+            self.assertEqual(len(scens), 12)
+            by_race = {"Protoss": 0, "Terran": 0, "Zerg": 0}
+            for s in scens:
+                by_race[s["our_race"]] += 1
+                self.assertNotIn("origin_match_id", s)
+                self.assertTrue(s["base75689_compat"]["compatible"])
+            self.assertEqual(by_race, {"Protoss": 4, "Terran": 4, "Zerg": 4})
+            self.assertEqual(pdb.lint_suite_construct_validity(scens, arena_mod=ARENA), [])
+            cat_p = Path(tmp) / "detect-dev-v2.8.json"
+            cat_p.write_text(json.dumps(suite), encoding="utf-8")
+            self.assertEqual(pdb.validate_catalog_file(cat_p), [])
+
 
 if __name__ == "__main__":
     unittest.main()

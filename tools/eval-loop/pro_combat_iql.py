@@ -1,0 +1,2320 @@
+"""Experiment 8A: Implicit Q-Learning (IQL) + HL-Gauss Distributional Critic trainer.
+
+Trains twin 51-bin HL-Gauss distributional Q-critics and an IQL expectile V-network
+on frozen ProCombatV2Net h2 (128d) embeddings using:
+  1. Pure-physics telescoping per-step local trade rewards from live SC2 rollouts
+     (zero hand-tuned micro shaping bonuses).
+  2. Causal 7-second (H=160 loops) local SUnitDiedEvent trade returns from canonical
+     Stage-1 Pro train replays (50/50 mix, strictly zero validation/test/RESERVED leakage).
+
+Exports backward-compatible schema=2 pro_combat_v2.json bundles matching the locked
+#309/#313 q_critic + q_rerank contract:
+  - v2.8a-qrerank: bit-for-bit preserved base actor + distilled scalar q_critic + q_rerank
+  - v2.8a-awr: gentle pure-IQL-AWR actor polish (A = Q - V, zero manual shaping) + q_critic
+"""
+
+from __future__ import annotations
+
+import argparse
+import copy
+import hashlib
+import itertools
+import json
+import math
+import time
+from collections import defaultdict
+from concurrent.futures import ProcessPoolExecutor
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import torch
+from clips import ReplayCueError, _streams
+from pro_combat_extract import DEFAULT_MANIFEST, DEFAULT_PACKS, resolve_replay_paths
+from pro_combat_schema import (
+    ENGAGEMENT_RADIUS,
+    HEAD_HIDDEN_DIM,
+    K_ENEMIES,
+    NUM_ACTIONS,
+    Q_CRITIC_HIDDEN_DIM,
+    UNIT_IDS,
+    UNIT_VOCAB_SIZE,
+    load_bundle,
+    reference_q_forward,
+    unit_spec,
+    validate_bundle,
+)
+from pro_combat_stage2 import (
+    DEFAULT_BASE_MODEL,
+    DEFAULT_OFFLINE_DATA,
+    ECON_CATEGORIES,
+    ECON_SCORING_MODES,
+    TAG32_MASK,
+    Stage2Config,
+    _clean_name,
+    _load_duel_outcomes,
+    _sha256_file,
+    _unit_id_from_name,
+    align_offline_static_defense_features,
+    build_stage2_golden_vectors,
+    discover_duels,
+    evaluate_spell_preservation,
+    export_stage2_bundle,
+    kl_categorical,
+    kl_spell_and_target_guard,
+    live_column_norms,
+    load_bundle_into_net,
+    load_split_guard,
+    parse_traj_jsonl,
+    probe_live_sensitivity,
+    register_live_grad_hooks,
+    stage2_live_awr_loss,
+)
+from torch import nn
+from torch.nn import functional as F
+from train_pro_combat_v2 import (
+    DEFAULT_SPLITS,
+    RESERVED_PATH,
+    ProCombatV2Net,
+    _batch_loss,
+    _export_linear,
+    calibrate_on_validation,
+    evaluate_predictions,
+    load_combat_tensors,
+    predict_dataset,
+    verify_zero_leakage,
+)
+
+HALL_TO_RACE_IDX: dict[str, int] = {
+    "commandcenter": 0,
+    "orbitalcommand": 0,
+    "planetaryfortress": 0,
+    "nexus": 1,
+    "hatchery": 2,
+    "lair": 2,
+    "hive": 2,
+}
+
+
+@dataclass
+class IQLConfig:
+    """Hyperparameters for HL-Gauss distributional IQL critic & pure-IQL AWR polish."""
+
+    # Transition & reward physics
+    gamma: float = 0.96
+    n_step: int = 8
+    max_step_gap: int = 16
+    trade_radius: float = ENGAGEMENT_RADIUS
+    team_reward_weight: float = 0.65
+    self_loss_weight: float = 0.35
+    death_loss_share: float = 0.50
+    reward_scale: float = 1.50
+    econ_worker_mult: float = 1.5
+    pro_return_horizon: int = 160
+    pro_quiet_weight: float = 0.25
+
+    # Distributional HL-Gauss critic + IQL expectile
+    n_bins: int = 51
+    v_min: float = -1.0
+    v_max: float = 1.0
+    hl_sigma_ratio: float = 0.75
+    hidden_dim: int = Q_CRITIC_HIDDEN_DIM
+    expectile_tau: float = 0.70
+    polyak: float = 0.005
+    cql_ood_alpha: float = 0.02
+    cql_ood_prob_thresh: float = 0.01
+    cql_ood_margin: float = 0.10
+    offline_critic_weight: float = 0.50
+    critic_epochs: int = 25
+    critic_batch_size: int = 1024
+    critic_lr: float = 1e-3
+    critic_weight_decay: float = 1e-4
+
+    # Scalar distillation for compact Rust export (n_bins=1)
+    distill_epochs: int = 24
+    distill_batch_size: int = 2048
+    distill_lr: float = 2e-3
+    distill_adv_weight: float = 4.0
+    distill_unsupported_weight: float = 0.15
+
+    # Test-time Rust Q-rerank config written into bundle["q_rerank"]
+    rerank_beta: float = 0.50
+    rerank_min_pro_prob: float = 0.03
+    rerank_q_clip: float = 1.0
+    rerank_active_only: bool = True
+
+    # Optional gentle pure-IQL AWR actor polish (zero manual shaping constants)
+    awr_epochs: int = 5
+    awr_batch_size: int = 1024
+    awr_offline_batch_size: int = 2048
+    awr_lr: float = 1.5e-4
+    awr_live_lr_mult: float = 2.0
+    awr_beta: float = 1.0
+    awr_min_weight: float = 0.05
+    awr_max_weight: float = 10.0
+    awr_adv_clip: float = 4.0
+    awr_noop_weight_share: float = 0.32
+    awr_bc_weight: float = 1.0
+    awr_kl_weight: float = 0.35
+    awr_cast_kl_mult: float = 4.0
+    awr_dt_kl_mult: float = 1.5
+    awr_max_val_jsd: float = 0.005
+    awr_max_val_ll_drift_pct: float = 1.5
+    awr_min_live_cast_ratio: float = 0.70
+    awr_min_live_archetype_cast_ratio: float = 0.70
+    align_offline_static_defenses: bool = True
+    seed: int = 2026
+
+
+def hl_gauss_probs(
+    targets: torch.Tensor,
+    *,
+    v_min: float = -1.0,
+    v_max: float = 1.0,
+    n_bins: int = 51,
+    sigma_ratio: float = 0.75,
+) -> torch.Tensor:
+    """Exact Farebrother et al. (2024) HL-Gauss Gaussian-smoothed categorical targets."""
+    dz = (v_max - v_min) / float(n_bins)
+    sigma = max(sigma_ratio * dz, 1e-6)
+    edges = torch.linspace(v_min, v_max, n_bins + 1, device=targets.device, dtype=torch.float32)
+    y = targets.to(torch.float32).clamp(v_min, v_max).unsqueeze(-1)
+    cdf = 0.5 * (1.0 + torch.erf((edges.unsqueeze(0) - y) / (math.sqrt(2.0) * sigma)))
+    probs = (cdf[:, 1:] - cdf[:, :-1]).clamp_min(1e-7)
+    return probs / probs.sum(dim=-1, keepdim=True)
+
+
+def hl_gauss_centers(
+    *,
+    v_min: float = -1.0,
+    v_max: float = 1.0,
+    n_bins: int = 51,
+    device: torch.device | None = None,
+) -> torch.Tensor:
+    """Mid-bin support centers z_i = v_min + (i + 0.5) * (v_max - v_min) / n_bins."""
+    dz = (v_max - v_min) / float(n_bins)
+    idx = torch.arange(n_bins, device=device, dtype=torch.float32)
+    return v_min + (idx + 0.5) * dz
+
+
+def expectile_loss(diff: torch.Tensor, tau: float = 0.70) -> torch.Tensor:
+    """Asymmetric IQL expectile regression loss: E[|tau - I(diff < 0)| * diff^2]."""
+    weight = torch.where(diff < 0.0, 1.0 - tau, tau)
+    return (weight * diff.square()).mean()
+
+
+@torch.no_grad()
+def extract_h2_backbone(
+    net: ProCombatV2Net,
+    data: dict[str, torch.Tensor],
+    device: torch.device,
+    *,
+    batch_size: int = 4096,
+    return_action_logits: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Compute exact post-ReLU h2 (128d) embeddings matching ProCombatV2Net.forward."""
+    net.eval()
+    n = len(data["race_idx"])
+    h2_chunks: list[torch.Tensor] = []
+    act_chunks: list[torch.Tensor] = []
+    for start in range(0, n, batch_size):
+        sl = slice(start, min(n, start + batch_size))
+        race = data["race_idx"][sl].to(device, non_blocking=True)
+        ak = data["actor_kind_idx"][sl].to(device, non_blocking=True)
+        prev = data["prev_orders"][sl].to(device, non_blocking=True)
+        af = data["actor_feats"][sl].to(device, non_blocking=True)
+        ek = data["enemy_kind_idx"][sl].to(device, non_blocking=True)
+        em = data["enemy_mask"][sl].to(device, non_blocking=True)
+        ef = data["enemy_feats"][sl].to(device, non_blocking=True)
+        fk = data["ally_kind_idx"][sl].to(device, non_blocking=True)
+        fm = data["ally_mask"][sl].to(device, non_blocking=True)
+        ff = data["ally_feats"][sl].to(device, non_blocking=True)
+
+        e_emb = net.unit_emb(ek)
+        e_in = torch.cat([e_emb, ef], dim=-1)
+        e1 = F.relu(net.enemy_fc1(e_in))
+        e2 = F.relu(net.enemy_fc2(e1)) * em.unsqueeze(-1)
+        e_cnt = em.sum(dim=1, keepdim=True).clamp_min(1.0)
+        e_mean = e2.sum(dim=1) / e_cnt
+        e_max = e2.masked_fill(em.unsqueeze(-1) <= 0.5, -1e9).max(dim=1).values
+        e_max = torch.where(em.sum(dim=1, keepdim=True) > 0.5, e_max, torch.zeros_like(e_max))
+
+        f_emb = net.unit_emb(fk)
+        f_in = torch.cat([f_emb, ff], dim=-1)
+        a1 = F.relu(net.ally_fc1(f_in)) * fm.unsqueeze(-1)
+        f_cnt = fm.sum(dim=1, keepdim=True).clamp_min(1.0)
+        a_mean = a1.sum(dim=1) / f_cnt
+        a_max = a1.masked_fill(fm.unsqueeze(-1) <= 0.5, -1e9).max(dim=1).values
+        a_max = torch.where(fm.sum(dim=1, keepdim=True) > 0.5, a_max, torch.zeros_like(a_max))
+
+        a_emb = net.unit_emb(ak)
+        p_emb = net.prev_emb(prev).flatten(1)
+        fused = torch.cat([a_emb, p_emb, af, e_max, e_mean, a_max, a_mean], dim=-1)
+
+        h0 = F.relu(net.ln0(net.fc0(fused)))
+        h1 = F.relu(net.ln1(net.fc1(h0) + h0))
+        h2 = F.relu(net.fc2(h1))
+        h2_chunks.append(h2.cpu())
+
+        if return_action_logits:
+            act_stack = torch.stack([head(h2) for head in net.action_heads], dim=1)
+            b_idx = torch.arange(h2.size(0), device=device)
+            act_chunks.append(act_stack[b_idx, race].cpu())
+
+    h2_all = torch.cat(h2_chunks, dim=0)
+    act_all = torch.cat(act_chunks, dim=0) if return_action_logits else None
+    return h2_all, act_all
+
+
+class DistributionalRaceQNet(nn.Module):
+    """Per-race 2-layer distributional Q head over frozen 128d h2 embeddings."""
+
+    def __init__(self, hidden_dim: int = 64, n_bins: int = 51) -> None:
+        super().__init__()
+        self.hidden_dim = hidden_dim
+        self.n_bins = n_bins
+        self.fc1 = nn.ModuleList([nn.Linear(HEAD_HIDDEN_DIM, hidden_dim) for _ in range(3)])
+        self.q_bins = nn.ModuleList(
+            [nn.Linear(hidden_dim, NUM_ACTIONS * n_bins) for _ in range(3)]
+        )
+
+    def forward(self, h2: torch.Tensor, race_idx: torch.Tensor) -> torch.Tensor:
+        """Return (B, NUM_ACTIONS, n_bins) distributional logits selected by race_idx."""
+        b = h2.size(0)
+        out = h2.new_empty((b, NUM_ACTIONS, self.n_bins))
+        for r in range(3):
+            m = race_idx == r
+            if m.any():
+                hq = F.relu(self.fc1[r](h2[m]))
+                out[m] = self.q_bins[r](hq).view(-1, NUM_ACTIONS, self.n_bins)
+        return out
+
+
+class ScalarRaceVNet(nn.Module):
+    """Per-race 2-layer scalar expectile V(s) head over frozen 128d h2 embeddings."""
+
+    def __init__(self, hidden_dim: int = 64) -> None:
+        super().__init__()
+        self.fc1 = nn.ModuleList([nn.Linear(HEAD_HIDDEN_DIM, hidden_dim) for _ in range(3)])
+        self.out = nn.ModuleList([nn.Linear(hidden_dim, 1) for _ in range(3)])
+
+    def forward(self, h2: torch.Tensor, race_idx: torch.Tensor) -> torch.Tensor:
+        b = h2.size(0)
+        out = h2.new_empty((b,))
+        for r in range(3):
+            m = race_idx == r
+            if m.any():
+                hq = F.relu(self.fc1[r](h2[m]))
+                out[m] = self.out[r](hq).squeeze(-1)
+        return out
+
+
+class ExportQCriticNet(nn.Module):
+    """Exact #309/#313 exportable q_critic module (per-race fc1 -> q_bins, v_bins)."""
+
+    def __init__(
+        self,
+        *,
+        hidden_dim: int = Q_CRITIC_HIDDEN_DIM,
+        n_bins: int = 1,
+        v_min: float = -1.0,
+        v_max: float = 1.0,
+    ) -> None:
+        super().__init__()
+        self.hidden_dim = hidden_dim
+        self.n_bins = n_bins
+        self.v_min = float(v_min)
+        self.v_max = float(v_max)
+        self.fc1 = nn.ModuleList([nn.Linear(HEAD_HIDDEN_DIM, hidden_dim) for _ in range(3)])
+        self.q_bins = nn.ModuleList(
+            [nn.Linear(hidden_dim, NUM_ACTIONS * n_bins) for _ in range(3)]
+        )
+        self.v_bins = nn.ModuleList([nn.Linear(hidden_dim, n_bins) for _ in range(3)])
+
+    def forward(
+        self, h2: torch.Tensor, race_idx: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return (q_values: (B, 14), v_value: (B,)) matching Rust pro_policy.rs bit-for-bit."""
+        b = h2.size(0)
+        q_out = h2.new_empty((b, NUM_ACTIONS))
+        v_out = h2.new_empty((b,))
+        z = (
+            hl_gauss_centers(
+                v_min=self.v_min, v_max=self.v_max, n_bins=self.n_bins, device=h2.device
+            )
+            if self.n_bins > 1
+            else None
+        )
+        for r in range(3):
+            m = race_idx == r
+            if not m.any():
+                continue
+            hq = F.relu(self.fc1[r](h2[m]))
+            qr = self.q_bins[r](hq)
+            vr = self.v_bins[r](hq)
+            if self.n_bins == 1:
+                q_out[m] = qr
+                v_out[m] = vr.squeeze(-1)
+            else:
+                assert z is not None
+                qp = F.softmax(qr.view(-1, NUM_ACTIONS, self.n_bins), dim=-1)
+                q_out[m] = (qp * z.view(1, 1, -1)).sum(dim=-1)
+                vp = F.softmax(vr, dim=-1)
+                v_out[m] = (vp * z.view(1, -1)).sum(dim=-1)
+        return q_out, v_out
+
+    def export_dict(self) -> dict[str, Any]:
+        """Export exact #309/#313 JSON structure using existing LinearLayer {w, b} format."""
+        return {
+            "hidden_dim": self.hidden_dim,
+            "n_bins": self.n_bins,
+            "v_min": self.v_min,
+            "v_max": self.v_max,
+            "heads": [
+                {
+                    "fc1": _export_linear(self.fc1[r]),
+                    "q_bins": _export_linear(self.q_bins[r]),
+                    "v_bins": _export_linear(self.v_bins[r]),
+                }
+                for r in range(3)
+            ],
+        }
+
+
+def load_q_critic_into_net(bundle: dict[str, Any]) -> ExportQCriticNet:
+    """Hydrate ExportQCriticNet from bundle['q_critic']."""
+    qc = bundle["q_critic"]
+    net = ExportQCriticNet(
+        hidden_dim=int(qc["hidden_dim"]),
+        n_bins=int(qc["n_bins"]),
+        v_min=float(qc["v_min"]),
+        v_max=float(qc["v_max"]),
+    )
+    with torch.no_grad():
+        for r in range(3):
+            head = qc["heads"][r]
+            net.fc1[r].weight.copy_(torch.tensor(head["fc1"]["w"], dtype=torch.float32))
+            net.fc1[r].bias.copy_(torch.tensor(head["fc1"]["b"], dtype=torch.float32))
+            net.q_bins[r].weight.copy_(torch.tensor(head["q_bins"]["w"], dtype=torch.float32))
+            net.q_bins[r].bias.copy_(torch.tensor(head["q_bins"]["b"], dtype=torch.float32))
+            if head.get("v_bins") is not None:
+                net.v_bins[r].weight.copy_(
+                    torch.tensor(head["v_bins"]["w"], dtype=torch.float32)
+                )
+                net.v_bins[r].bias.copy_(
+                    torch.tensor(head["v_bins"]["b"], dtype=torch.float32)
+                )
+    return net
+
+
+def _decode_replay_death_timeline(args: tuple[str, str]) -> tuple[str, dict[int, int], list[tuple[int, int, float]]]:
+    """Decode player races and combat/worker death timeline from one replay's tracker events."""
+    sha, path_str = args
+    replay_path = Path(path_str)
+    units: dict[int, tuple[int, float]] = {}
+    player_races: dict[int, int] = {}
+    deaths: list[tuple[int, int, float]] = []
+
+    try:
+        with _streams(replay_path) as (archive, _header, protocol):
+            raw_tracker = archive.read_file("replay.tracker.events")
+            for ev in protocol.decode_replay_tracker_events(raw_tracker):
+                kind = ev["_event"].rsplit(".", 1)[-1]
+                tick = int(ev.get("_gameloop", 0))
+                if kind in ("SUnitBornEvent", "SUnitInitEvent"):
+                    ti = ev.get("m_unitTagIndex")
+                    tr = ev.get("m_unitTagRecycle")
+                    owner = int(ev.get("m_controlPlayerId") or 0)
+                    if ti is None or tr is None or owner not in (1, 2):
+                        continue
+                    name = _clean_name(ev.get("m_unitTypeName"))
+                    lname = name.strip().lower()
+                    if owner not in player_races and lname in HALL_TO_RACE_IDX:
+                        player_races[owner] = HALL_TO_RACE_IDX[lname]
+                    uid = _unit_id_from_name(name)
+                    if uid != 0:
+                        val = float(unit_spec(uid).value_k)
+                        units[((int(ti) << 18) | int(tr)) & TAG32_MASK] = (owner, val)
+                elif kind == "SUnitTypeChangeEvent":
+                    ti = ev.get("m_unitTagIndex")
+                    tr = ev.get("m_unitTagRecycle")
+                    if ti is None or tr is None:
+                        continue
+                    tag32 = ((int(ti) << 18) | int(tr)) & TAG32_MASK
+                    if tag32 in units:
+                        name = _clean_name(ev.get("m_unitTypeName"))
+                        uid = _unit_id_from_name(name)
+                        if uid != 0:
+                            units[tag32] = (units[tag32][0], float(unit_spec(uid).value_k))
+                elif kind == "SUnitDiedEvent":
+                    ti = ev.get("m_unitTagIndex")
+                    tr = ev.get("m_unitTagRecycle")
+                    if ti is None or tr is None:
+                        continue
+                    tag32 = ((int(ti) << 18) | int(tr)) & TAG32_MASK
+                    meta = units.pop(tag32, None)
+                    if meta is not None:
+                        deaths.append((tick, meta[0], meta[1]))
+    except (OSError, ValueError, KeyError, IndexError, EOFError, ReplayCueError):
+        return sha, {}, []
+
+    deaths.sort(key=lambda item: item[0])
+    return sha, player_races, deaths
+
+
+def extract_offline_pro_returns(
+    offline_data_dir: Path,
+    out_path: Path,
+    *,
+    splits_path: Path = DEFAULT_SPLITS,
+    reserved_path: Path = RESERVED_PATH,
+    packs_dir: Path = DEFAULT_PACKS,
+    manifest_path: Path = DEFAULT_MANIFEST,
+    horizon_loops: int = 160,
+    quiet_weight: float = 0.25,
+    workers: int = 8,
+) -> tuple[np.ndarray, np.ndarray, dict[str, Any]]:
+    """Extract causal H-loop local trade returns strictly for canonical train replays."""
+    splits, reserved, split_meta = load_split_guard(splits_path, reserved_path)
+    tr = np.load(offline_data_dir / "train_combat.npz", allow_pickle=False)
+    game_shas = [str(s) for s in tr["game_shas"].tolist()]
+    for sha in game_shas:
+        if sha in reserved:
+            raise ValueError(f"Leakage guard: RESERVED origin in train_combat.npz: {sha[:16]}")
+        if splits.get(sha) != "train":
+            raise ValueError(
+                f"Leakage guard: non-train origin in train_combat.npz: {sha[:16]} "
+                f"(fold={splits.get(sha)!r})"
+            )
+
+    replay_paths = resolve_replay_paths(splits, packs_dir, manifest_path)
+    tasks = [(sha, str(replay_paths[sha])) for sha in game_shas if sha in replay_paths]
+    timelines: dict[str, tuple[dict[int, int], list[tuple[int, int, float]]]] = {}
+    if workers > 1 and len(tasks) > 1:
+        with ProcessPoolExecutor(max_workers=workers) as pool:
+            for sha, races, deaths in pool.map(_decode_replay_death_timeline, tasks, chunksize=8):
+                timelines[sha] = (races, deaths)
+    else:
+        for item in tasks:
+            sha, races, deaths = _decode_replay_death_timeline(item)
+            timelines[sha] = (races, deaths)
+
+    game_idx = tr["game_idx"].astype(np.int64)
+    tick = tr["tick"].astype(np.int64)
+    race_idx = tr["race_idx"].astype(np.int64)
+    n = len(game_idx)
+    pro_ret = np.zeros(n, dtype=np.float32)
+    pro_val = np.zeros(n, dtype=np.float32)
+
+    non_mirror_games = 0
+    mirror_games = 0
+    missing_games = 0
+    for gi, sha in enumerate(game_shas):
+        entry = timelines.get(sha)
+        if entry is None:
+            missing_games += 1
+            continue
+        races, deaths = entry
+        if 1 not in races or 2 not in races or races[1] == races[2]:
+            mirror_games += 1
+            continue
+        non_mirror_games += 1
+        row_mask = np.flatnonzero(game_idx == gi)
+        if len(row_mask) == 0:
+            continue
+        if not deaths:
+            pro_val[row_mask] = quiet_weight
+            continue
+
+        d_loops = np.asarray([d[0] for d in deaths], dtype=np.int64)
+        p1_vals = np.asarray([d[2] if d[1] == 1 else 0.0 for d in deaths], dtype=np.float64)
+        p2_vals = np.asarray([d[2] if d[1] == 2 else 0.0 for d in deaths], dtype=np.float64)
+        p1_cs = np.concatenate([[0.0], np.cumsum(p1_vals)])
+        p2_cs = np.concatenate([[0.0], np.cumsum(p2_vals)])
+
+        t_rows = tick[row_mask]
+        lo = np.searchsorted(d_loops, t_rows, side="right")
+        hi = np.searchsorted(d_loops, t_rows + horizon_loops, side="right")
+        p1_lost = p1_cs[hi] - p1_cs[lo]
+        p2_lost = p2_cs[hi] - p2_cs[lo]
+
+        r_rows = race_idx[row_mask]
+        is_p1 = r_rows == races[1]
+        is_p2 = r_rows == races[2]
+        known = is_p1 | is_p2
+        ally_lost = np.where(is_p1, p1_lost, p2_lost)
+        enemy_lost = np.where(is_p1, p2_lost, p1_lost)
+        tot_lost = ally_lost + enemy_lost
+        ret = (enemy_lost - ally_lost) / (tot_lost + 0.35)
+        w_valid = np.where(tot_lost > 1e-6, 1.0, quiet_weight)
+        pro_ret[row_mask] = np.where(known, np.clip(ret, -1.0, 1.0), 0.0).astype(np.float32)
+        pro_val[row_mask] = np.where(known, w_valid, 0.0).astype(np.float32)
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    summary = {
+        "leakage_audit": {
+            **split_meta,
+            "train_games": len(game_shas),
+            "validation_origins_used": 0,
+            "test_origins_used": 0,
+            "reserved_origins_used": 0,
+        },
+        "horizon_loops": horizon_loops,
+        "non_mirror_games": non_mirror_games,
+        "mirror_games_skipped": mirror_games,
+        "missing_games": missing_games,
+        "rows_total": n,
+        "rows_valid": int((pro_val > 0.0).sum()),
+        "rows_active_trade": int((pro_val >= 0.99).sum()),
+        "mean_return_active": (
+            round(float(pro_ret[pro_val >= 0.99].mean()), 5)
+            if (pro_val >= 0.99).any()
+            else 0.0
+        ),
+        "std_return_active": (
+            round(float(pro_ret[pro_val >= 0.99].std()), 5)
+            if (pro_val >= 0.99).any()
+            else 0.0
+        ),
+    }
+    np.savez_compressed(
+        out_path,
+        pro_return=pro_ret,
+        pro_valid=pro_val,
+        game_shas=np.asarray(game_shas),
+    )
+    out_path.with_suffix(".summary.json").write_text(
+        json.dumps(summary, indent=2, allow_nan=False) + "\n"
+    )
+    return pro_ret, pro_val, summary
+
+
+def build_live_transitions(
+    rollout_dirs: list[Path],
+    *,
+    splits_path: Path = DEFAULT_SPLITS,
+    reserved_path: Path = RESERVED_PATH,
+    config: IQLConfig | None = None,
+) -> tuple[dict[str, torch.Tensor], dict[str, Any]]:
+    """Build pure-physics telescoping transition tuples (s_t, a_t, r_t, s_{t+1}, done).
+
+    Reward uses strictly per-step local HP/shield/death trade delta and unit self-survival
+    with ZERO hand-tuned micro shaping bonuses.
+    """
+    cfg = config or IQLConfig()
+    splits, reserved, split_meta = load_split_guard(splits_path, reserved_path)
+    duels = discover_duels(rollout_dirs, splits, reserved)
+
+    all_rows: list[dict[str, Any]] = []
+    duel_ids: list[int] = []
+    rewards: list[float] = []
+    next_indices: list[int] = []
+    dones: list[float] = []
+    gamma_steps: list[float] = []
+    n_step_returns: list[float] = []
+    n_step_next_indices: list[int] = []
+    n_step_dones: list[float] = []
+    n_step_gammas: list[float] = []
+    mc_returns: list[float] = []
+    parse_totals: dict[str, int] = defaultdict(int)
+    unique_origins: set[str] = set()
+    unique_scenarios: set[str] = set()
+    unique_arms: set[str] = set()
+    r2_trade = cfg.trade_radius * cfg.trade_radius
+    death_share = float(np.clip(cfg.death_loss_share, 0.0, 1.0))
+    hp_share = 1.0 - death_share
+    n_k = max(1, int(cfg.n_step))
+
+    for d_idx, duel in enumerate(duels):
+        unique_origins.add(duel["origin_match_id"])
+        unique_origins.update(duel.get("secondary_origins") or ())
+        unique_scenarios.add(duel["scenario_id"])
+        unique_arms.add(duel["arm"])
+
+        arena = duel.get("arena") or {}
+        case = duel.get("case") or {}
+        start_loop = int(arena.get("start_loop") or 0)
+        scoring_mode = str(
+            arena.get("scoring_mode") or case.get("scoring_mode") or "combat"
+        ).lower()
+        category = str(arena.get("category") or case.get("category") or "").lower()
+        is_econ = (
+            scoring_mode in ECON_SCORING_MODES
+            or category in ECON_CATEGORIES
+            or arena.get("pass_net_econ_min") is not None
+        )
+
+        outcomes = _load_duel_outcomes(duel["dir"], start_loop=start_loop)
+        deaths = outcomes["deaths"]
+        p1_rows, st1 = parse_traj_jsonl(duel["dir"] / "p1_pro_traj.jsonl", side=1)
+        p2_rows, st2 = parse_traj_jsonl(duel["dir"] / "p2_pro_traj.jsonl", side=2)
+        for st in (st1, st2):
+            for k, v in st.items():
+                parse_totals[k] += v
+
+        # Build exact telescoping loss events: (event_tick, owner, x, y, val_lost)
+        loss_events: list[tuple[int, int, float, float, float]] = []
+        logged_tags: set[int] = set()
+        side_unit_seqs: dict[int, dict[int, list[dict[str, Any]]]] = {1: defaultdict(list), 2: defaultdict(list)}
+
+        for side, s_rows in ((1, p1_rows), (2, p2_rows)):
+            for r in s_rows:
+                logged_tags.add(r["tag32"])
+                side_unit_seqs[side][r["tag32"]].append(r)
+            for tag32, seq in side_unit_seqs[side].items():
+                seq.sort(key=lambda item: item["tick"])
+                u_val = max(float(unit_spec(seq[0]["unit_kind"]).value_k), 0.025)
+                for cur, nxt in itertools.pairwise(seq):
+                    dt = nxt["tick"] - cur["tick"]
+                    if 1 <= dt <= cfg.max_step_gap:
+                        hp0 = float(cur["actor_feats"][38]) if float(cur["actor_feats"][37]) > 0.5 else 1.0
+                        hp1 = float(nxt["actor_feats"][38]) if float(nxt["actor_feats"][37]) > 0.5 else 1.0
+                        dhp = max(0.0, hp0 - hp1)
+                        if dhp > 1e-6 and hp_share > 0.0:
+                            loss_events.append(
+                                (nxt["tick"], side, nxt["x"], nxt["y"], dhp * hp_share * u_val)
+                            )
+                last_r = seq[-1]
+                d_info = deaths.get(tag32)
+                if d_info is not None and last_r["tick"] <= int(d_info["loop"]) <= last_r["tick"] + 24:
+                    hp_last = (
+                        float(last_r["actor_feats"][38])
+                        if float(last_r["actor_feats"][37]) > 0.5
+                        else 1.0
+                    )
+                    death_val = (hp_last * hp_share + death_share) * u_val
+                    if death_val > 1e-6:
+                        loss_events.append(
+                            (int(d_info["loop"]), side, float(d_info["x"]), float(d_info["y"]), death_val)
+                        )
+
+        # Recover enemy damage from P1 observations if P2 has no trajectory file (e.g. vs default).
+        obs_enemy_tags: set[int] = set()
+        if p1_rows and not p2_rows:
+            enemy_obs: dict[int, dict[int, tuple[float, float, float, float]]] = defaultdict(dict)
+            for r in p1_rows:
+                etags = r.get("enemy_tags")
+                if not etags:
+                    continue
+                tk = r["tick"]
+                ef = r["enemy_feats"]
+                em = r["enemy_mask"]
+                ek = r["enemy_idx"]
+                for k in range(K_ENEMIES):
+                    if em[k] <= 0.5 or float(ef[k, 13]) <= 0.5:
+                        continue
+                    et = int(etags[k]) & TAG32_MASK
+                    if et == 0 or et in logged_tags:
+                        continue
+                    obs_enemy_tags.add(et)
+                    ehp = float(ef[k, 14])
+                    e_uid = UNIT_IDS[ek[k]] if 0 <= ek[k] < UNIT_VOCAB_SIZE else 0
+                    ev_k = max(float(unit_spec(e_uid).value_k), 0.025)
+                    prev_o = enemy_obs[et].get(tk)
+                    if prev_o is None or ehp < prev_o[0]:
+                        enemy_obs[et][tk] = (ehp, r["x"], r["y"], ev_k)
+            for et, tk_map in enemy_obs.items():
+                pts = sorted(tk_map.items())
+                for (t0, (hp0, _, _, ev_k)), (t1, (hp1, x1, y1, _)) in itertools.pairwise(pts):
+                    if 1 <= t1 - t0 <= cfg.max_step_gap:
+                        dhp = max(0.0, hp0 - hp1)
+                        if dhp > 1e-6 and hp_share > 0.0:
+                            loss_events.append((t1, 2, x1, y1, dhp * hp_share * ev_k))
+                t_last, (hp_last, _xl, _yl, ev_k) = pts[-1]
+                d_info = deaths.get(et)
+                if d_info is not None and t_last <= int(d_info["loop"]) <= t_last + 24:
+                    death_val = (hp_last * hp_share + death_share) * ev_k
+                    if death_val > 1e-6:
+                        loss_events.append(
+                            (int(d_info["loop"]), 2, float(d_info["x"]), float(d_info["y"]), death_val)
+                        )
+
+        # Add deaths of unlogged units (workers, static defenses, default units not observed).
+        for tag32, d_info in deaths.items():
+            owner = int(d_info["owner"])
+            if owner not in (1, 2) or tag32 in logged_tags or tag32 in obs_enemy_tags:
+                continue
+            val_k = max(float(d_info["value"]) / 1000.0, 0.025)
+            if is_econ and d_info["is_worker"]:
+                val_k *= cfg.econ_worker_mult
+            loss_events.append(
+                (int(d_info["loop"]), owner, float(d_info["x"]), float(d_info["y"]), val_k)
+            )
+
+        loss_events.sort(key=lambda item: item[0])
+        ev_ticks = np.asarray([e[0] for e in loss_events], dtype=np.int64) if loss_events else np.empty(0, dtype=np.int64)
+
+        # Assemble transitions per unit sequence.
+        for side in (1, 2):
+            for tag32, seq in side_unit_seqs[side].items():
+                if not seq:
+                    continue
+                d_self = deaths.get(tag32)
+                d_self_loop = int(d_self["loop"]) if d_self is not None else None
+                base_idx = len(all_rows)
+                seq_rewards: list[float] = []
+                seq_gammas: list[float] = []
+                seq_dones: list[float] = []
+
+                for j, r in enumerate(seq):
+                    tk = r["tick"]
+                    hp0 = float(r["actor_feats"][38]) if float(r["actor_feats"][37]) > 0.5 else 1.0
+                    has_next = (j + 1 < len(seq)) and (1 <= seq[j + 1]["tick"] - tk <= cfg.max_step_gap)
+                    if has_next:
+                        nxt = seq[j + 1]
+                        t_end = nxt["tick"]
+                        dt = t_end - tk
+                        hp1 = float(nxt["actor_feats"][38]) if float(nxt["actor_feats"][37]) > 0.5 else 1.0
+                        self_loss_frac = hp_share * max(0.0, hp0 - hp1)
+                        nxt_global = base_idx + j + 1
+                        done_f = 0.0
+                        g_step = cfg.gamma ** (dt / 4.0)
+                    else:
+                        if d_self_loop is not None and tk <= d_self_loop <= tk + 24:
+                            t_end = max(tk + 4, d_self_loop)
+                            self_loss_frac = hp_share * hp0 + death_share
+                        else:
+                            t_end = tk + 4
+                            self_loss_frac = 0.0
+                        nxt_global = base_idx + j
+                        done_f = 1.0
+                        g_step = 0.0
+
+                    # Local enemy & ally value losses in (tk, t_end] within trade_radius.
+                    e_loss = 0.0
+                    a_loss = 0.0
+                    if len(ev_ticks) > 0:
+                        lo = int(np.searchsorted(ev_ticks, tk, side="right"))
+                        hi = int(np.searchsorted(ev_ticks, t_end, side="right"))
+                        ux, uy = r["x"], r["y"]
+                        for ei in range(lo, hi):
+                            _, own, ex, ey, dv = loss_events[ei]
+                            if (ex - ux) * (ex - ux) + (ey - uy) * (ey - uy) <= r2_trade:
+                                if own == side:
+                                    a_loss += dv
+                                else:
+                                    e_loss += dv
+
+                    # Estimate local value scale from actor + visible allies + visible enemies.
+                    a_vis = float(unit_spec(r["unit_kind"]).value_k) + sum(
+                        float(unit_spec(UNIT_IDS[r["ally_idx"][k]]).value_k)
+                        for k in range(len(r["ally_idx"]))
+                        if r["ally_mask"][k] > 0.5 and 0 <= r["ally_idx"][k] < UNIT_VOCAB_SIZE
+                    )
+                    e_vis = sum(
+                        float(unit_spec(UNIT_IDS[r["enemy_idx"][k]]).value_k)
+                        for k in range(len(r["enemy_idx"]))
+                        if r["enemy_mask"][k] > 0.5 and 0 <= r["enemy_idx"][k] < UNIT_VOCAB_SIZE
+                    )
+                    local_scale = max(a_vis + e_vis, 0.50)
+
+                    rew = float(
+                        np.clip(
+                            cfg.reward_scale
+                            * (
+                                cfg.team_reward_weight * (e_loss - a_loss) / local_scale
+                                - cfg.self_loss_weight * self_loss_frac
+                            ),
+                            -1.0,
+                            1.0,
+                        )
+                    )
+
+                    all_rows.append(r)
+                    duel_ids.append(d_idx)
+                    rewards.append(rew)
+                    next_indices.append(nxt_global)
+                    dones.append(done_f)
+                    gamma_steps.append(g_step)
+                    seq_rewards.append(rew)
+                    seq_gammas.append(g_step)
+                    seq_dones.append(done_f)
+
+                # Compute exact n-step truncated pure-physics returns (stopping at terminal/gap).
+                seq_len = len(seq_rewards)
+                for j in range(seq_len):
+                    r_acc = 0.0
+                    g_acc_n = 1.0
+                    cur_done = 0.0
+                    end_j = j
+                    for step in range(n_k):
+                        idx_s = j + step
+                        r_acc += g_acc_n * seq_rewards[idx_s]
+                        if seq_dones[idx_s] > 0.5 or idx_s + 1 >= seq_len:
+                            cur_done = 1.0
+                            g_acc_n = 0.0
+                            end_j = idx_s
+                            break
+                        g_acc_n *= seq_gammas[idx_s]
+                        end_j = idx_s + 1
+                    n_step_returns.append(float(np.clip(r_acc, -2.0, 2.0)))
+                    n_step_next_indices.append(base_idx + end_j)
+                    n_step_dones.append(cur_done)
+                    n_step_gammas.append(g_acc_n)
+
+                # Back-propagate realized discounted MC return G_t for critic correlation audits.
+                g_acc = 0.0
+                seq_mc = [0.0] * len(seq_rewards)
+                for j in range(len(seq_rewards) - 1, -1, -1):
+                    if seq_dones[j] > 0.5:
+                        g_acc = seq_rewards[j]
+                    else:
+                        g_acc = seq_rewards[j] + seq_gammas[j] * g_acc
+                    seq_mc[j] = float(np.clip(g_acc, -1.0, 1.0))
+                mc_returns.extend(seq_mc)
+
+    n = len(all_rows)
+    if n == 0:
+        raise ValueError("No valid live transition rows discovered in rollout_dirs")
+
+    emitted_arr = np.asarray(
+        [1.0 if (r["chosen_action"] == 0 or r["emitted"]) else 0.0 for r in all_rows],
+        dtype=np.float32,
+    )
+    rew_arr = np.asarray(rewards, dtype=np.float32)
+    mc_arr = np.asarray(mc_returns, dtype=np.float32)
+    done_arr = np.asarray(dones, dtype=np.float32)
+
+    tensors = {
+        "race_idx": torch.tensor([r["race_idx"] for r in all_rows], dtype=torch.int64),
+        "actor_kind_idx": torch.tensor([r["actor_idx"] for r in all_rows], dtype=torch.int64),
+        "prev_orders": torch.tensor([r["prev_orders"] for r in all_rows], dtype=torch.int64),
+        "actor_feats": torch.from_numpy(
+            np.stack([r["actor_feats"] for r in all_rows], axis=0).astype(np.float32)
+        ),
+        "enemy_kind_idx": torch.tensor([r["enemy_idx"] for r in all_rows], dtype=torch.int64),
+        "enemy_mask": torch.tensor([r["enemy_mask"] for r in all_rows], dtype=torch.float32),
+        "enemy_feats": torch.from_numpy(
+            np.stack([r["enemy_feats"] for r in all_rows], axis=0).astype(np.float32)
+        ),
+        "ally_kind_idx": torch.tensor([r["ally_idx"] for r in all_rows], dtype=torch.int64),
+        "ally_mask": torch.tensor([r["ally_mask"] for r in all_rows], dtype=torch.float32),
+        "ally_feats": torch.from_numpy(
+            np.stack([r["ally_feats"] for r in all_rows], axis=0).astype(np.float32)
+        ),
+        "action_label": torch.tensor([r["chosen_action"] for r in all_rows], dtype=torch.int64),
+        "move_target": torch.tensor([r["move_target"] for r in all_rows], dtype=torch.float32),
+        "move_mask": torch.tensor([r["move_mask"] for r in all_rows], dtype=torch.float32),
+        "target_slot": torch.tensor([r["target_slot"] for r in all_rows], dtype=torch.int64),
+        "ability_label": torch.tensor([r["ability_idx"] for r in all_rows], dtype=torch.int64),
+        "awr_eligible": torch.from_numpy(emitted_arr),
+        "duel_id": torch.tensor(duel_ids, dtype=torch.int64),
+        "reward": torch.from_numpy(rew_arr),
+        "next_idx": torch.tensor(next_indices, dtype=torch.int64),
+        "done": torch.from_numpy(done_arr),
+        "gamma_step": torch.tensor(gamma_steps, dtype=torch.float32),
+        "n_step_return": torch.tensor(n_step_returns, dtype=torch.float32),
+        "n_step_next_idx": torch.tensor(n_step_next_indices, dtype=torch.int64),
+        "n_step_done": torch.tensor(n_step_dones, dtype=torch.float32),
+        "n_step_gamma": torch.tensor(n_step_gammas, dtype=torch.float32),
+        "mc_return": torch.from_numpy(mc_arr),
+    }
+
+    summary = {
+        "leakage_audit": {
+            **split_meta,
+            "duels_loaded": len(duels),
+            "unique_train_origins": len(unique_origins),
+            "unique_scenarios": len(unique_scenarios),
+            "arms": sorted(unique_arms),
+            "validation_origins_used": 0,
+            "test_origins_used": 0,
+            "reserved_origins_used": 0,
+        },
+        "parse_stats": dict(parse_totals),
+        "rows_total": n,
+        "rows_awr_eligible": int((emitted_arr > 0.5).sum()),
+        "terminal_frac": round(float(done_arr.mean()), 5),
+        "reward_stats": {
+            "mean": round(float(rew_arr.mean()), 5),
+            "std": round(float(rew_arr.std()), 5),
+            "nonzero_frac": round(float((np.abs(rew_arr) > 1e-6).mean()), 5),
+            "p05": round(float(np.percentile(rew_arr, 5)), 5),
+            "p95": round(float(np.percentile(rew_arr, 95)), 5),
+        },
+        "mc_return_stats": {
+            "mean": round(float(mc_arr.mean()), 5),
+            "std": round(float(mc_arr.std()), 5),
+            "p10": round(float(np.percentile(mc_arr, 10)), 5),
+            "p50": round(float(np.percentile(mc_arr, 50)), 5),
+            "p90": round(float(np.percentile(mc_arr, 90)), 5),
+        },
+    }
+    return tensors, summary
+
+
+def save_transitions_cache(
+    cache_path: Path,
+    tensors: dict[str, torch.Tensor],
+    summary: dict[str, Any],
+) -> None:
+    cache_path.parent.mkdir(parents=True, exist_ok=True)
+    np.savez_compressed(cache_path, **{k: v.cpu().numpy() for k, v in tensors.items()})
+    cache_path.with_suffix(".summary.json").write_text(
+        json.dumps(summary, indent=2, allow_nan=False) + "\n"
+    )
+
+
+def load_transitions_cache(cache_path: Path) -> tuple[dict[str, torch.Tensor], dict[str, Any]]:
+    summary = json.loads(cache_path.with_suffix(".summary.json").read_bytes())
+    audit = summary.get("leakage_audit") or {}
+    if (
+        audit.get("validation_origins_used") != 0
+        or audit.get("test_origins_used") != 0
+        or audit.get("reserved_origins_used") != 0
+    ):
+        raise ValueError(f"Refusing transitions cache with invalid leakage_audit: {audit}")
+    raw = np.load(cache_path, allow_pickle=False)
+    tensors = {k: torch.from_numpy(raw[k]) for k in raw.files}
+    return tensors, summary
+
+
+def train_iql_hl_gauss_critic(
+    live_h2: torch.Tensor,
+    live_act_logits: torch.Tensor,
+    live_trans: dict[str, torch.Tensor],
+    *,
+    off_h2: torch.Tensor | None = None,
+    off_race: torch.Tensor | None = None,
+    off_act: torch.Tensor | None = None,
+    off_ret: torch.Tensor | None = None,
+    off_valid: torch.Tensor | None = None,
+    cfg: IQLConfig,
+    device: torch.device,
+) -> tuple[DistributionalRaceQNet, DistributionalRaceQNet, ScalarRaceVNet, dict[str, Any]]:
+    """Train twin 51-bin HL-Gauss Q-critics and expectile V(s) on frozen h2 embeddings."""
+    torch.manual_seed(cfg.seed)
+    np.random.seed(cfg.seed)
+
+    q1 = DistributionalRaceQNet(cfg.hidden_dim, cfg.n_bins).to(device)
+    q2 = DistributionalRaceQNet(cfg.hidden_dim, cfg.n_bins).to(device)
+    q1_tgt = copy.deepcopy(q1).to(device).eval()
+    q2_tgt = copy.deepcopy(q2).to(device).eval()
+    for p in q1_tgt.parameters():
+        p.requires_grad_(False)
+    for p in q2_tgt.parameters():
+        p.requires_grad_(False)
+    v_net = ScalarRaceVNet(cfg.hidden_dim).to(device)
+
+    centers = hl_gauss_centers(
+        v_min=cfg.v_min, v_max=cfg.v_max, n_bins=cfg.n_bins, device=device
+    )
+
+    # Split live duels 85/15 (strictly within canonical train) for held-out critic diagnostics.
+    duel_np = live_trans["duel_id"].numpy()
+    uniq_duels = np.unique(duel_np)
+    rng = np.random.default_rng(cfg.seed)
+    perm_duels = rng.permutation(uniq_duels)
+    n_val_d = max(1, round(0.15 * len(uniq_duels))) if len(uniq_duels) >= 4 else 0
+    val_duel_set = set(perm_duels[:n_val_d].tolist())
+    val_mask = np.isin(duel_np, list(val_duel_set)) if n_val_d > 0 else np.zeros(len(duel_np), dtype=bool)
+    tr_idx_np = np.flatnonzero(~val_mask)
+    va_idx_np = np.flatnonzero(val_mask) if val_mask.any() else tr_idx_np[: min(4096, len(tr_idx_np))]
+
+    h2_dev = live_h2.to(device)
+    race_dev = live_trans["race_idx"].to(device)
+    act_dev = live_trans["action_label"].to(device)
+    rew_dev = live_trans.get("n_step_return", live_trans["reward"]).to(device)
+    nxt_dev = live_trans.get("n_step_next_idx", live_trans["next_idx"]).to(device)
+    done_dev = live_trans.get("n_step_done", live_trans["done"]).to(device)
+    gam_dev = live_trans.get("n_step_gamma", live_trans["gamma_step"]).to(device)
+    mc_dev = live_trans["mc_return"].to(device)
+    pi_dev = F.softmax(live_act_logits.to(device), dim=-1)
+    tr_idx = torch.from_numpy(tr_idx_np).to(device)
+    va_idx = torch.from_numpy(va_idx_np).to(device)
+
+    has_off = (
+        off_h2 is not None
+        and off_race is not None
+        and off_act is not None
+        and off_ret is not None
+        and off_valid is not None
+        and bool((off_valid > 0.0).any().item())
+    )
+    if has_off:
+        assert off_h2 is not None and off_race is not None and off_act is not None
+        assert off_ret is not None and off_valid is not None
+        valid_sel = torch.nonzero(off_valid > 0.0, as_tuple=False).squeeze(-1)
+        off_h2_d = off_h2[valid_sel].to(device)
+        off_race_d = off_race[valid_sel].to(device)
+        off_act_d = off_act[valid_sel].to(device)
+        off_ret_d = off_ret[valid_sel].to(device)
+        off_w_d = off_valid[valid_sel].to(device)
+        n_off = len(off_act_d)
+    else:
+        off_h2_d = off_race_d = off_act_d = off_ret_d = off_w_d = None
+        n_off = 0
+
+    q_opt = torch.optim.AdamW(
+        list(q1.parameters()) + list(q2.parameters()),
+        lr=cfg.critic_lr,
+        weight_decay=cfg.critic_weight_decay,
+    )
+    v_opt = torch.optim.AdamW(
+        v_net.parameters(), lr=cfg.critic_lr, weight_decay=cfg.critic_weight_decay
+    )
+    q_sched = torch.optim.lr_scheduler.CosineAnnealingLR(
+        q_opt, T_max=max(1, cfg.critic_epochs), eta_min=cfg.critic_lr * 0.1
+    )
+    v_sched = torch.optim.lr_scheduler.CosineAnnealingLR(
+        v_opt, T_max=max(1, cfg.critic_epochs), eta_min=cfg.critic_lr * 0.1
+    )
+
+    n_tr = len(tr_idx)
+    bs = min(cfg.critic_batch_size, max(32, n_tr))
+    off_bs = min(cfg.critic_batch_size, max(32, n_off)) if has_off else 0
+    off_perm = torch.randperm(n_off, device=device) if has_off else None
+    off_cur = 0
+    curve: list[dict[str, float]] = []
+
+    def _expected_q(q_logits: torch.Tensor) -> torch.Tensor:
+        return (F.softmax(q_logits, dim=-1) * centers.view(1, 1, -1)).sum(dim=-1)
+
+    for ep in range(1, cfg.critic_epochs + 1):
+        q1.train()
+        q2.train()
+        v_net.train()
+        perm = tr_idx[torch.randperm(n_tr, device=device)]
+        acc = defaultdict(float)
+        steps = 0
+
+        for b_idx in perm.split(bs):
+            b_h2 = h2_dev[b_idx]
+            b_r = race_dev[b_idx]
+            b_a = act_dev[b_idx]
+            b_rew = rew_dev[b_idx]
+            b_nxt = nxt_dev[b_idx]
+            b_done = done_dev[b_idx]
+            b_gam = gam_dev[b_idx]
+            b_pi = pi_dev[b_idx]
+            ar = torch.arange(len(b_idx), device=device)
+
+            # 1. V expectile update against twin target Q_min(s, a)
+            with torch.no_grad():
+                qt1 = _expected_q(q1_tgt(b_h2, b_r))[ar, b_a]
+                qt2 = _expected_q(q2_tgt(b_h2, b_r))[ar, b_a]
+                q_targ_live = torch.minimum(qt1, qt2)
+            v_pred_live = v_net(b_h2, b_r)
+            loss_v = expectile_loss(q_targ_live - v_pred_live, tau=cfg.expectile_tau)
+
+            # 2. Twin HL-Gauss Q update targeting r_t + gamma * (1 - done) * V(s_{t+1})
+            with torch.no_grad():
+                v_next = v_net(h2_dev[b_nxt], b_r).clamp(cfg.v_min, cfg.v_max)
+                y_live = (b_rew + b_gam * (1.0 - b_done) * v_next).clamp(cfg.v_min, cfg.v_max)
+                p_live = hl_gauss_probs(
+                    y_live,
+                    v_min=cfg.v_min,
+                    v_max=cfg.v_max,
+                    n_bins=cfg.n_bins,
+                    sigma_ratio=cfg.hl_sigma_ratio,
+                )
+
+            q1_all = q1(b_h2, b_r)
+            q2_all = q2(b_h2, b_r)
+            loss_q1 = -(p_live * F.log_softmax(q1_all[ar, b_a], dim=-1)).sum(dim=-1).mean()
+            loss_q2 = -(p_live * F.log_softmax(q2_all[ar, b_a], dim=-1)).sum(dim=-1).mean()
+            loss_q = loss_q1 + loss_q2
+
+            # Small OOD conservative safeguard on zero/tiny-support actions
+            if cfg.cql_ood_alpha > 0.0:
+                ood_m = b_pi < cfg.cql_ood_prob_thresh
+                if ood_m.any():
+                    q1_ev = _expected_q(q1_all)
+                    q2_ev = _expected_q(q2_all)
+                    v_floor = (v_pred_live.detach() - cfg.cql_ood_margin).clamp(
+                        cfg.v_min, cfg.v_max
+                    ).unsqueeze(-1)
+                    ood_pen = (
+                        F.relu(q1_ev - v_floor).square()[ood_m].mean()
+                        + F.relu(q2_ev - v_floor).square()[ood_m].mean()
+                    )
+                    loss_q = loss_q + cfg.cql_ood_alpha * ood_pen
+
+            # 3. 50/50 Offline Pro MC regularizer (strictly train split)
+            if has_off and cfg.offline_critic_weight > 0.0:
+                assert off_perm is not None and off_h2_d is not None and off_race_d is not None
+                assert off_act_d is not None and off_ret_d is not None and off_w_d is not None
+                if off_cur + off_bs > n_off:
+                    off_perm = torch.randperm(n_off, device=device)
+                    off_cur = 0
+                ob = off_perm[off_cur : off_cur + off_bs]
+                off_cur += off_bs
+
+                oh2 = off_h2_d[ob]
+                orace = off_race_d[ob]
+                oact = off_act_d[ob]
+                oret = off_ret_d[ob]
+                ow = off_w_d[ob]
+                ow_s = ow.sum().clamp_min(1e-6)
+                oar = torch.arange(len(ob), device=device)
+
+                with torch.no_grad():
+                    oqt = torch.minimum(
+                        _expected_q(q1_tgt(oh2, orace))[oar, oact],
+                        _expected_q(q2_tgt(oh2, orace))[oar, oact],
+                    )
+                    p_off = hl_gauss_probs(
+                        oret,
+                        v_min=cfg.v_min,
+                        v_max=cfg.v_max,
+                        n_bins=cfg.n_bins,
+                        sigma_ratio=cfg.hl_sigma_ratio,
+                    )
+                ov_pred = v_net(oh2, orace)
+                ov_diff = oqt - ov_pred
+                ov_w = torch.where(ov_diff < 0.0, 1.0 - cfg.expectile_tau, cfg.expectile_tau)
+                loss_v_off = (ov_w * ov_diff.square() * ow).sum() / ow_s
+
+                oq1 = q1(oh2, orace)[oar, oact]
+                oq2 = q2(oh2, orace)[oar, oact]
+                loss_q_off = (
+                    (-(p_off * F.log_softmax(oq1, dim=-1)).sum(dim=-1) * ow).sum() / ow_s
+                    + (-(p_off * F.log_softmax(oq2, dim=-1)).sum(dim=-1) * ow).sum() / ow_s
+                )
+                loss_v = loss_v + cfg.offline_critic_weight * loss_v_off
+                loss_q = loss_q + cfg.offline_critic_weight * loss_q_off
+
+            v_opt.zero_grad(set_to_none=True)
+            loss_v.backward()
+            torch.nn.utils.clip_grad_norm_(v_net.parameters(), 2.0)
+            v_opt.step()
+
+            q_opt.zero_grad(set_to_none=True)
+            loss_q.backward()
+            torch.nn.utils.clip_grad_norm_(list(q1.parameters()) + list(q2.parameters()), 2.0)
+            q_opt.step()
+
+            # Polyak update target critics
+            with torch.no_grad():
+                for p, pt in zip(q1.parameters(), q1_tgt.parameters()):
+                    pt.data.lerp_(p.data, cfg.polyak)
+                for p, pt in zip(q2.parameters(), q2_tgt.parameters()):
+                    pt.data.lerp_(p.data, cfg.polyak)
+
+            acc["loss_q"] += float(loss_q.detach())
+            acc["loss_v"] += float(loss_v.detach())
+            steps += 1
+
+        q_sched.step()
+        v_sched.step()
+        if ep in (1, 5, 10, 15, 20, cfg.critic_epochs):
+            curve.append(
+                {
+                    "epoch": ep,
+                    "loss_q": round(acc["loss_q"] / max(1, steps), 5),
+                    "loss_v": round(acc["loss_v"] / max(1, steps), 5),
+                }
+            )
+
+    # Evaluate held-out live duel Bellman error & realized MC return correlation.
+    q1.eval()
+    q2.eval()
+    v_net.eval()
+    with torch.no_grad():
+        vh2 = h2_dev[va_idx]
+        vr = race_dev[va_idx]
+        va = act_dev[va_idx]
+        vrew = rew_dev[va_idx]
+        vnxt = nxt_dev[va_idx]
+        vdone = done_dev[va_idx]
+        vgam = gam_dev[va_idx]
+        vmc = mc_dev[va_idx]
+        var = torch.arange(len(va_idx), device=device)
+
+        q_min_all = torch.minimum(_expected_q(q1(vh2, vr)), _expected_q(q2(vh2, vr)))
+        q_taken = q_min_all[var, va]
+        v_pred = v_net(vh2, vr)
+        v_nxt = v_net(h2_dev[vnxt], vr).clamp(cfg.v_min, cfg.v_max)
+        td_target = (vrew + vgam * (1.0 - vdone) * v_nxt).clamp(cfg.v_min, cfg.v_max)
+        td_rmse = float(torch.sqrt((q_taken - td_target).square().mean()).item())
+        mc_rmse_q = float(torch.sqrt((q_taken - vmc).square().mean()).item())
+        mc_rmse_v = float(torch.sqrt((v_pred - vmc).square().mean()).item())
+
+        def _corr(a: torch.Tensor, b: torch.Tensor) -> float:
+            an = a.cpu().numpy().astype(np.float64)
+            bn = b.cpu().numpy().astype(np.float64)
+            if an.std() < 1e-8 or bn.std() < 1e-8:
+                return 0.0
+            return round(float(np.corrcoef(an, bn)[0, 1]), 5)
+
+        adv_val = (q_taken - v_pred).cpu().numpy()
+        v_pi = pi_dev[va_idx]
+        sup_m = v_pi >= cfg.rerank_min_pro_prob
+        sup_m[:, 0] = False
+        adv_all = (q_min_all - v_pred.unsqueeze(-1)).cpu()
+        sup_m_cpu = sup_m.cpu()
+        multi_idx = torch.nonzero(sup_m_cpu.sum(dim=-1) >= 2, as_tuple=False).squeeze(-1)
+        if len(multi_idx) > 0:
+            sample_idx = multi_idx[:8192].tolist()
+            spreads = [
+                float(adv_all[i][sup_m_cpu[i]].max() - adv_all[i][sup_m_cpu[i]].min())
+                for i in sample_idx
+            ]
+            val_sup_spread_med = float(np.median(spreads))
+            val_sup_spread_p90 = float(np.percentile(spreads, 90))
+        else:
+            val_sup_spread_med = 0.0
+            val_sup_spread_p90 = 0.0
+        metrics = {
+            "val_live_rows": len(va_idx),
+            "n_step": int(cfg.n_step),
+            "td_rmse": round(td_rmse, 5),
+            "mc_rmse_q": round(mc_rmse_q, 5),
+            "mc_rmse_v": round(mc_rmse_v, 5),
+            "corr_q_mc_return": _corr(q_taken, vmc),
+            "corr_v_mc_return": _corr(v_pred, vmc),
+            "val_adv_mean": round(float(adv_val.mean()), 5),
+            "val_adv_std": round(float(adv_val.std()), 5),
+            "val_sup_adv_spread_med": round(val_sup_spread_med, 5),
+            "val_sup_adv_spread_p90": round(val_sup_spread_p90, 5),
+            "curve": curve,
+        }
+    return q1, q2, v_net, metrics
+
+
+def distill_q_critic(
+    q1: DistributionalRaceQNet,
+    q2: DistributionalRaceQNet,
+    v_net: ScalarRaceVNet,
+    h2_sources: list[tuple[Any, ...]],
+    cfg: IQLConfig,
+    device: torch.device,
+) -> tuple[ExportQCriticNet, dict[str, float]]:
+    """Distill twin 51-bin HL-Gauss min(E[Q1], E[Q2]) + V into compact n_bins=1 ExportQCriticNet.
+
+    Prioritizes supported actions (pi >= 0.01) and explicitly preserves Q(s, a) - V(s) advantage
+    differences used by Rust test-time Q-reranking.
+    """
+    q1.eval()
+    q2.eval()
+    v_net.eval()
+    centers = hl_gauss_centers(
+        v_min=cfg.v_min, v_max=cfg.v_max, n_bins=cfg.n_bins, device=device
+    )
+
+    h2_list: list[torch.Tensor] = []
+    r_list: list[torch.Tensor] = []
+    qt_list: list[torch.Tensor] = []
+    vt_list: list[torch.Tensor] = []
+    w_list: list[torch.Tensor] = []
+    sup_list: list[torch.Tensor] = []
+    with torch.no_grad():
+        for src in h2_sources:
+            h2_src = src[0]
+            r_src = src[1]
+            logits_src = src[2] if len(src) >= 3 else None
+            for start in range(0, len(r_src), 4096):
+                sl = slice(start, min(len(r_src), start + 4096))
+                bh = h2_src[sl].to(device)
+                br = r_src[sl].to(device)
+                eq1 = (F.softmax(q1(bh, br), dim=-1) * centers.view(1, 1, -1)).sum(dim=-1)
+                eq2 = (F.softmax(q2(bh, br), dim=-1) * centers.view(1, 1, -1)).sum(dim=-1)
+                q_min = torch.minimum(eq1, eq2)
+                vp = v_net(bh, br)
+                if logits_src is not None:
+                    probs = F.softmax(logits_src[sl].to(device), dim=-1)
+                    bw = torch.where(
+                        probs >= cfg.cql_ood_prob_thresh,
+                        torch.ones_like(probs),
+                        torch.full_like(probs, cfg.distill_unsupported_weight),
+                    )
+                    bsup = probs >= cfg.rerank_min_pro_prob
+                else:
+                    bw = torch.ones_like(q_min)
+                    bsup = torch.ones_like(q_min, dtype=torch.bool)
+                h2_list.append(bh.cpu())
+                r_list.append(br.cpu())
+                qt_list.append(q_min.cpu())
+                vt_list.append(vp.cpu())
+                w_list.append(bw.cpu())
+                sup_list.append(bsup.cpu())
+
+    all_h2 = torch.cat(h2_list, dim=0).to(device)
+    all_r = torch.cat(r_list, dim=0).to(device)
+    all_qt = torch.cat(qt_list, dim=0).to(device)
+    all_vt = torch.cat(vt_list, dim=0).to(device)
+    all_w = torch.cat(w_list, dim=0).to(device)
+    all_sup = torch.cat(sup_list, dim=0).to(device)
+
+    torch.manual_seed(cfg.seed + 17)
+    exp_net = ExportQCriticNet(
+        hidden_dim=cfg.hidden_dim, n_bins=1, v_min=cfg.v_min, v_max=cfg.v_max
+    ).to(device)
+    opt = torch.optim.AdamW(exp_net.parameters(), lr=cfg.distill_lr, weight_decay=1e-5)
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(
+        opt, T_max=max(1, cfg.distill_epochs), eta_min=cfg.distill_lr * 0.05
+    )
+
+    n = len(all_r)
+    bs = min(cfg.distill_batch_size, max(32, n))
+    for _ in range(cfg.distill_epochs):
+        exp_net.train()
+        perm = torch.randperm(n, device=device)
+        for bi in perm.split(bs):
+            qp, vp = exp_net(all_h2[bi], all_r[bi])
+            qt = all_qt[bi]
+            vt = all_vt[bi]
+            bw = all_w[bi]
+            bw_s = bw.sum().clamp_min(1.0)
+            q_loss = ((qp - qt).square() * bw).sum() / bw_s
+            v_loss = F.mse_loss(vp, vt)
+            adv_p = qp - vp.unsqueeze(-1)
+            adv_t = qt - vt.unsqueeze(-1)
+            adv_loss = ((adv_p - adv_t).square() * bw).sum() / bw_s
+            loss = q_loss + 2.0 * v_loss + cfg.distill_adv_weight * adv_loss
+            opt.zero_grad(set_to_none=True)
+            loss.backward()
+            opt.step()
+        sched.step()
+
+    exp_net.eval()
+    with torch.no_grad():
+        qp_all, vp_all = exp_net(all_h2, all_r)
+        q_mse = float(F.mse_loss(qp_all, all_qt).item())
+        v_mse = float(F.mse_loss(vp_all, all_vt).item())
+        q_max_err = float((qp_all - all_qt).abs().max().item())
+        v_max_err = float((vp_all - all_vt).abs().max().item())
+        if all_sup.any():
+            sup_q_mse = float((qp_all - all_qt).square()[all_sup].mean().item())
+            sup_adv_err = ((qp_all - vp_all.unsqueeze(-1)) - (all_qt - all_vt.unsqueeze(-1)))
+            sup_adv_mse = float(sup_adv_err.square()[all_sup].mean().item())
+        else:
+            sup_q_mse = q_mse
+            sup_adv_mse = q_mse
+    return exp_net, {
+        "rows_distilled": n,
+        "q_mse": round(q_mse, 7),
+        "q_rmse": round(math.sqrt(q_mse), 5),
+        "supported_q_mse": round(sup_q_mse, 7),
+        "supported_q_rmse": round(math.sqrt(sup_q_mse), 5),
+        "supported_adv_rmse": round(math.sqrt(sup_adv_mse), 5),
+        "v_mse": round(v_mse, 7),
+        "v_rmse": round(math.sqrt(v_mse), 5),
+        "q_max_abs_err": round(q_max_err, 5),
+        "v_max_abs_err": round(v_max_err, 5),
+    }
+
+
+@torch.no_grad()
+def probe_q_critic_behavior(
+    actor_net: ProCombatV2Net,
+    q_net: ExportQCriticNet,
+    live_data: dict[str, torch.Tensor],
+    device: torch.device,
+    max_rows: int = 8192,
+) -> dict[str, float]:
+    """Counterfactual checks verifying learned Q(s, a) prefers retreat when wounded/crushed and fire when ready."""
+    actor_net.eval()
+    q_net.eval()
+    n = min(len(live_data["race_idx"]), max_rows)
+    if n == 0:
+        return {}
+    sl = slice(0, n)
+    sub = {k: v[sl] for k, v in live_data.items() if isinstance(v, torch.Tensor) and len(v) >= n}
+
+    def _eval_q(af_mod: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        d = dict(sub)
+        d["actor_feats"] = af_mod
+        h2, _ = extract_h2_backbone(actor_net, d, device, batch_size=2048)
+        qv, vv = q_net(h2.to(device), d["race_idx"].to(device))
+        return qv.cpu(), vv.cpu()
+
+    # 1. Wounded (hp=0.20) vs Healthy (hp=0.95): Q(Retreat) - Q(Attack) should rise when wounded!
+    af_hi = sub["actor_feats"].clone()
+    af_hi[:, 37] = 1.0
+    af_hi[:, 38] = 0.95
+    af_hi[:, 40] = 1.0
+    af_lo = af_hi.clone()
+    af_lo[:, 38] = 0.20
+    q_hi, v_hi = _eval_q(af_hi)
+    q_lo, v_lo = _eval_q(af_lo)
+
+    atk_hi = q_hi[:, 1:4].mean(dim=-1)
+    ret_hi = q_hi[:, 5:7].mean(dim=-1)
+    atk_lo = q_lo[:, 1:4].mean(dim=-1)
+    ret_lo = q_lo[:, 5:7].mean(dim=-1)
+
+    # 2. Crushed away-from-home (val_adv=-0.65, home_dist=0.70) vs Winning (val_adv=+0.50)
+    af_cr = af_hi.clone()
+    af_cr[:, 17] = -0.60
+    af_cr[:, 18] = -0.65
+    af_cr[:, 25] = 0.70
+    af_win = af_hi.clone()
+    af_win[:, 17] = 0.50
+    af_win[:, 18] = 0.50
+    q_cr, v_cr = _eval_q(af_cr)
+    q_win, v_win = _eval_q(af_win)
+
+    return {
+        "v_healthy_mean": round(float(v_hi.mean()), 5),
+        "v_wounded_mean": round(float(v_lo.mean()), 5),
+        "v_winning_mean": round(float(v_win.mean()), 5),
+        "v_crushed_mean": round(float(v_cr.mean()), 5),
+        "q_ret_minus_atk_healthy": round(float((ret_hi - atk_hi).mean()), 5),
+        "q_ret_minus_atk_wounded": round(float((ret_lo - atk_lo).mean()), 5),
+        "q_ret_minus_atk_wounded_delta": round(
+            float(((ret_lo - atk_lo) - (ret_hi - atk_hi)).mean()), 5
+        ),
+        "q_ret_minus_atk_winning": round(
+            float((q_win[:, 5:7].mean(dim=-1) - q_win[:, 1:4].mean(dim=-1)).mean()), 5
+        ),
+        "q_ret_minus_atk_crushed": round(
+            float((q_cr[:, 5:7].mean(dim=-1) - q_cr[:, 1:4].mean(dim=-1)).mean()), 5
+        ),
+        "q_ret_minus_atk_crushed_delta": round(
+            float(
+                (
+                    (q_cr[:, 5:7].mean(dim=-1) - q_cr[:, 1:4].mean(dim=-1))
+                    - (q_win[:, 5:7].mean(dim=-1) - q_win[:, 1:4].mean(dim=-1))
+                ).mean()
+            ),
+            5,
+        ),
+    }
+
+
+def attach_q_golden_vectors(
+    bundle: dict[str, Any],
+    net: ProCombatV2Net,
+    val_off: dict[str, torch.Tensor],
+    live_data: dict[str, torch.Tensor] | None,
+    val_worker: Path | None,
+) -> dict[str, Any]:
+    """Build golden_vectors.json attaching #309/#313 q_values & v_value with <1e-4 parity."""
+    golden = build_stage2_golden_vectors(
+        bundle, net, val_off, live_data=live_data, val_worker=val_worker
+    )
+    if bundle.get("q_critic") is None:
+        return golden
+
+    b_net, _, _ = load_bundle_into_net(bundle, dropout=0.0)
+    b_net.cpu().eval()
+    q_net = load_q_critic_into_net(bundle).cpu().eval()
+    q_max_diff = 0.0
+
+    for case in golden["combat_cases"]:
+        res = reference_q_forward(
+            bundle,
+            case["race_idx"],
+            case["actor_kind_idx"],
+            case["prev_orders"],
+            case["actor_feats"],
+            case["enemy_kind_idx"],
+            case["enemy_mask"],
+            case["enemy_feats"],
+            case["ally_kind_idx"],
+            case["ally_mask"],
+            case["ally_feats"],
+        )
+        assert res is not None
+        q_ref, v_ref = res
+
+        single = {
+            "race_idx": torch.tensor([case["race_idx"]], dtype=torch.int64),
+            "actor_kind_idx": torch.tensor([case["actor_kind_idx"]], dtype=torch.int64),
+            "prev_orders": torch.tensor([case["prev_orders"]], dtype=torch.int64),
+            "actor_feats": torch.tensor([case["actor_feats"]], dtype=torch.float32),
+            "enemy_kind_idx": torch.tensor([case["enemy_kind_idx"]], dtype=torch.int64),
+            "enemy_mask": torch.tensor([case["enemy_mask"]], dtype=torch.float32),
+            "enemy_feats": torch.tensor([case["enemy_feats"]], dtype=torch.float32),
+            "ally_kind_idx": torch.tensor([case["ally_kind_idx"]], dtype=torch.int64),
+            "ally_mask": torch.tensor([case["ally_mask"]], dtype=torch.float32),
+            "ally_feats": torch.tensor([case["ally_feats"]], dtype=torch.float32),
+        }
+        with torch.no_grad():
+            h2, _ = extract_h2_backbone(b_net, single, torch.device("cpu"), batch_size=1)
+            q_pt, v_pt = q_net(h2, single["race_idx"])
+        q_max_diff = max(q_max_diff, float(np.max(np.abs(np.asarray(q_ref) - q_pt[0].numpy()))))
+        if v_ref is not None:
+            q_max_diff = max(q_max_diff, abs(float(v_ref) - float(v_pt[0].item())))
+
+        for key in ("expected_raw", "expected_calibrated"):
+            case[key]["q_values"] = [round(float(v), 6) for v in q_ref]
+            if v_ref is not None:
+                case[key]["v_value"] = round(float(v_ref), 6)
+
+    if q_max_diff > 1e-4:
+        raise RuntimeError(f"q_critic PyTorch vs NumPy parity exceeded 1e-4: {q_max_diff}")
+    golden["q_critic_pytorch_numpy_max_abs_diff"] = q_max_diff
+    golden["pytorch_numpy_max_abs_diff"] = max(
+        float(golden["pytorch_numpy_max_abs_diff"]), q_max_diff
+    )
+    return golden
+
+
+def _write_bundle_artifacts(
+    out_dir: Path,
+    bundle: dict[str, Any],
+    net: ProCombatV2Net,
+    val_off: dict[str, torch.Tensor],
+    live_data: dict[str, torch.Tensor],
+    offline_data_dir: Path,
+    report_extra: dict[str, Any],
+) -> dict[str, Any]:
+    validate_bundle(bundle)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    model_path = out_dir / "pro_combat_v2.json"
+    model_bytes = (
+        json.dumps(bundle, separators=(",", ":"), allow_nan=False) + "\n"
+    ).encode("utf-8")
+    model_path.write_bytes(model_bytes)
+
+    golden = attach_q_golden_vectors(
+        bundle,
+        net,
+        val_off,
+        live_data=live_data,
+        val_worker=offline_data_dir / "validation_worker.npz",
+    )
+    (out_dir / "golden_vectors.json").write_text(
+        json.dumps(golden, indent=2, allow_nan=False) + "\n"
+    )
+    if golden.get("worker_v2_cases"):
+        (out_dir / "worker_v2_golden_vectors.json").write_text(
+            json.dumps(
+                {
+                    "worker_v2_cases": golden["worker_v2_cases"],
+                    "max_abs_diff": golden["pytorch_numpy_max_abs_diff"],
+                },
+                indent=2,
+                allow_nan=False,
+            )
+            + "\n"
+        )
+
+    report = {
+        "schema": bundle["schema"],
+        "name": bundle["name"],
+        "model_size_bytes": len(model_bytes),
+        "model_sha256": hashlib.sha256(model_bytes).hexdigest(),
+        "unit_vocab_size": len(bundle["unit_ids"]),
+        "golden_parity_max_abs_diff": golden["pytorch_numpy_max_abs_diff"],
+        "q_critic_golden_max_abs_diff": golden.get("q_critic_pytorch_numpy_max_abs_diff", 0.0),
+        **report_extra,
+    }
+    (out_dir / "evaluation.json").write_text(
+        json.dumps(report, indent=2, allow_nan=False) + "\n"
+    )
+    return report
+
+
+def run_iql_pipeline(
+    rollout_dirs: list[Path],
+    qrerank_out_dir: Path,
+    *,
+    awr_out_dir: Path | None = None,
+    init_weights_path: Path,
+    kl_anchor_path: Path = DEFAULT_BASE_MODEL,
+    offline_data_dir: Path = DEFAULT_OFFLINE_DATA,
+    splits_path: Path = DEFAULT_SPLITS,
+    reserved_path: Path = RESERVED_PATH,
+    packs_dir: Path = DEFAULT_PACKS,
+    manifest_path: Path = DEFAULT_MANIFEST,
+    transitions_cache_path: Path | None = None,
+    pro_returns_cache_path: Path | None = None,
+    config: IQLConfig | None = None,
+    device_str: str = "auto",
+) -> dict[str, Any]:
+    """End-to-end Experiment 8A pipeline: HL-Gauss IQL critic -> v2.8a-qrerank + v2.8a-awr."""
+    t0 = time.monotonic()
+    cfg = config or IQLConfig()
+    device = (
+        torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        if device_str == "auto"
+        else torch.device(device_str)
+    )
+    print(f"Experiment 8A IQL + HL-Gauss using device: {device}", flush=True)
+
+    # 1. Load or build verified train-only live transitions (zero heuristic shaping).
+    if transitions_cache_path is not None and transitions_cache_path.is_file():
+        live_trans, live_summary = load_transitions_cache(transitions_cache_path)
+        print(f"Loaded verified live transitions cache: {transitions_cache_path}", flush=True)
+    else:
+        live_trans, live_summary = build_live_transitions(
+            rollout_dirs,
+            splits_path=splits_path,
+            reserved_path=reserved_path,
+            config=cfg,
+        )
+        if transitions_cache_path is not None:
+            save_transitions_cache(transitions_cache_path, live_trans, live_summary)
+            print(f"Saved verified live transitions cache: {transitions_cache_path}", flush=True)
+    print(
+        f"Live transitions: {live_summary['rows_total']:,} rows, "
+        f"duels={live_summary['leakage_audit']['duels_loaded']}, "
+        f"reward_std={live_summary['reward_stats']['std']:.4f}, "
+        f"mc_std={live_summary['mc_return_stats']['std']:.4f}",
+        flush=True,
+    )
+
+    # 2. Load & verify offline Stage-1 train + validation sets.
+    train_off, train_shas = load_combat_tensors(offline_data_dir / "train_combat.npz")
+    val_off, val_shas = load_combat_tensors(offline_data_dir / "validation_combat.npz")
+    offline_audit = verify_zero_leakage(
+        set(train_shas), set(val_shas), splits_path, reserved_path
+    )
+    if cfg.align_offline_static_defenses:
+        train_off, _ = align_offline_static_defense_features(train_off)
+        val_off, _ = align_offline_static_defense_features(val_off)
+
+    # 3. Load or extract causal 7s offline pro returns (strictly train replays only).
+    pro_ret_t: torch.Tensor | None = None
+    pro_val_t: torch.Tensor | None = None
+    pro_ret_summary: dict[str, Any] = {}
+    if pro_returns_cache_path is not None and pro_returns_cache_path.is_file():
+        pr_npz = np.load(pro_returns_cache_path, allow_pickle=False)
+        pro_ret_t = torch.from_numpy(pr_npz["pro_return"].astype(np.float32))
+        pro_val_t = torch.from_numpy(pr_npz["pro_valid"].astype(np.float32))
+        pro_ret_summary = json.loads(
+            pro_returns_cache_path.with_suffix(".summary.json").read_bytes()
+        )
+        print(f"Loaded verified pro returns cache: {pro_returns_cache_path}", flush=True)
+    elif pro_returns_cache_path is not None:
+        pr_np, pv_np, pro_ret_summary = extract_offline_pro_returns(
+            offline_data_dir,
+            pro_returns_cache_path,
+            splits_path=splits_path,
+            reserved_path=reserved_path,
+            packs_dir=packs_dir,
+            manifest_path=manifest_path,
+            horizon_loops=cfg.pro_return_horizon,
+            quiet_weight=cfg.pro_quiet_weight,
+        )
+        pro_ret_t = torch.from_numpy(pr_np)
+        pro_val_t = torch.from_numpy(pv_np)
+        print(
+            f"Extracted pro returns: valid={pro_ret_summary['rows_valid']:,}, "
+            f"active={pro_ret_summary['rows_active_trade']:,}",
+            flush=True,
+        )
+
+    # 4. Load base init bundle (v2.7c) and Stage-1 KL anchor (v2.1).
+    init_bundle = load_bundle(init_weights_path)
+    init_sha256 = _sha256_file(init_weights_path)
+    n_u = len(init_bundle["unit_ids"])
+
+    anchor_bundle = load_bundle(kl_anchor_path)
+    anchor_sha256 = _sha256_file(kl_anchor_path)
+    anchor_net, _, base_cal = load_bundle_into_net(
+        anchor_bundle, dropout=0.0, target_unit_vocab_size=n_u
+    )
+    anchor_net = anchor_net.to(device).eval()
+    for p in anchor_net.parameters():
+        p.requires_grad_(False)
+
+    base_net, _worker_net, _init_cal = load_bundle_into_net(
+        init_bundle, dropout=0.0, target_unit_vocab_size=n_u
+    )
+    base_net = base_net.to(device).eval()
+
+    # 5. Precompute frozen h2 (128d) embeddings on live transitions + sampled offline pro rows.
+    live_h2, live_act_logits = extract_h2_backbone(
+        base_net, live_trans, device, return_action_logits=True
+    )
+    assert live_act_logits is not None
+
+    off_h2_sub: torch.Tensor | None = None
+    off_logits_sub: torch.Tensor | None = None
+    off_race_sub: torch.Tensor | None = None
+    off_act_sub: torch.Tensor | None = None
+    off_ret_sub: torch.Tensor | None = None
+    off_val_sub: torch.Tensor | None = None
+    if pro_ret_t is not None and pro_val_t is not None and bool((pro_val_t > 0.0).any().item()):
+        valid_off_idx = torch.nonzero(pro_val_t > 0.0, as_tuple=False).squeeze(-1)
+        max_off_critic = min(len(valid_off_idx), max(len(live_h2), 650_000))
+        gen = torch.Generator().manual_seed(cfg.seed)
+        sel = valid_off_idx[torch.randperm(len(valid_off_idx), generator=gen)[:max_off_critic]]
+        off_sub = {k: v[sel] for k, v in train_off.items() if isinstance(v, torch.Tensor) and len(v) == len(pro_ret_t)}
+        off_h2_sub, off_logits_sub = extract_h2_backbone(
+            base_net, off_sub, device, return_action_logits=True
+        )
+        off_race_sub = off_sub["race_idx"]
+        off_act_sub = off_sub["action_label"]
+        off_ret_sub = pro_ret_t[sel]
+        off_val_sub = pro_val_t[sel]
+        print(f"Precomputed frozen h2: live={len(live_h2):,}, off_pro={len(off_h2_sub):,}", flush=True)
+
+    # 6. Train twin 51-bin HL-Gauss Q-critics + expectile V(s).
+    q1, q2, v_net, critic_metrics = train_iql_hl_gauss_critic(
+        live_h2,
+        live_act_logits,
+        live_trans,
+        off_h2=off_h2_sub,
+        off_race=off_race_sub,
+        off_act=off_act_sub,
+        off_ret=off_ret_sub,
+        off_valid=off_val_sub,
+        cfg=cfg,
+        device=device,
+    )
+    print(
+        f"IQL+HL-Gauss critic trained: n_step={cfg.n_step} td_rmse={critic_metrics['td_rmse']:.4f} "
+        f"corr(Q,MC)={critic_metrics['corr_q_mc_return']:.4f} "
+        f"corr(V,MC)={critic_metrics['corr_v_mc_return']:.4f} "
+        f"adv_spread_med={critic_metrics['val_sup_adv_spread_med']:.4f}",
+        flush=True,
+    )
+
+    # 7. Distill into compact scalar n_bins=1 ExportQCriticNet matching #309/#313.
+    distill_sources: list[tuple[Any, ...]] = [
+        (live_h2, live_trans["race_idx"], live_act_logits)
+    ]
+    if off_h2_sub is not None and off_race_sub is not None:
+        distill_sources.append((off_h2_sub, off_race_sub, off_logits_sub))
+    q_export, distill_metrics = distill_q_critic(q1, q2, v_net, distill_sources, cfg, device)
+    q_probes = probe_q_critic_behavior(base_net, q_export, live_trans, device)
+    print(
+        f"Distilled q_critic: sup_q_rmse={distill_metrics['supported_q_rmse']:.5f} "
+        f"sup_adv_rmse={distill_metrics['supported_adv_rmse']:.5f} "
+        f"v_rmse={distill_metrics['v_rmse']:.5f} "
+        f"wounded_dQ={q_probes.get('q_ret_minus_atk_wounded_delta', 0.0):+.4f} "
+        f"crushed_dQ={q_probes.get('q_ret_minus_atk_crushed_delta', 0.0):+.4f}",
+        flush=True,
+    )
+
+    q_rerank_cfg = {
+        "beta": float(cfg.rerank_beta),
+        "min_pro_prob": float(cfg.rerank_min_pro_prob),
+        "q_clip": float(cfg.rerank_q_clip),
+        "active_only": bool(cfg.rerank_active_only),
+    }
+
+    # 8. Export Candidate 1: v2.8a-qrerank (bit-for-bit v2.7c actor + q_critic + q_rerank).
+    qrerank_bundle = copy.deepcopy(init_bundle)
+    qrerank_bundle["q_critic"] = q_export.export_dict()
+    qrerank_bundle["q_rerank"] = dict(q_rerank_cfg)
+    qrerank_report = _write_bundle_artifacts(
+        qrerank_out_dir,
+        qrerank_bundle,
+        base_net,
+        val_off,
+        live_trans,
+        offline_data_dir,
+        {
+            "variant": "v2.8a-qrerank",
+            "elapsed_sec": round(time.monotonic() - t0, 2),
+            "init_weights_path": str(init_weights_path),
+            "init_weights_sha256": init_sha256,
+            "kl_anchor_path": str(kl_anchor_path),
+            "kl_anchor_sha256": anchor_sha256,
+            "actor_weights_identical_to_init": True,
+            "config": asdict(cfg),
+            "offline_split_audit": offline_audit,
+            "live_transitions_summary": live_summary,
+            "pro_returns_summary": pro_ret_summary,
+            "critic_metrics": critic_metrics,
+            "distill_metrics": distill_metrics,
+            "q_behavior_probes": q_probes,
+        },
+    )
+    print(
+        f"Saved v2.8a-qrerank ({qrerank_report['model_size_bytes'] / 1024:.1f} KB, "
+        f"sha={qrerank_report['model_sha256'][:12]}, "
+        f"golden_diff={qrerank_report['golden_parity_max_abs_diff']:.2e})",
+        flush=True,
+    )
+
+    awr_report: dict[str, Any] | None = None
+    if awr_out_dir is not None:
+        awr_report = _train_iql_awr_actor(
+            init_bundle=init_bundle,
+            init_weights_path=init_weights_path,
+            init_sha256=init_sha256,
+            anchor_net=anchor_net,
+            anchor_sha256=anchor_sha256,
+            kl_anchor_path=kl_anchor_path,
+            base_cal=base_cal,
+            q1=q1,
+            q2=q2,
+            v_net=v_net,
+            live_h2=live_h2,
+            live_trans=live_trans,
+            live_summary=live_summary,
+            train_off=train_off,
+            val_off=val_off,
+            offline_audit=offline_audit,
+            offline_data_dir=offline_data_dir,
+            pro_ret_t=pro_ret_t,
+            pro_val_t=pro_val_t,
+            pro_ret_summary=pro_ret_summary,
+            q_rerank_cfg=q_rerank_cfg,
+            out_dir=awr_out_dir,
+            cfg=cfg,
+            device=device,
+        )
+
+    return {"qrerank": qrerank_report, "awr": awr_report}
+
+
+def _train_iql_awr_actor(
+    *,
+    init_bundle: dict[str, Any],
+    init_weights_path: Path,
+    init_sha256: str,
+    anchor_net: ProCombatV2Net,
+    anchor_sha256: str,
+    kl_anchor_path: Path,
+    base_cal: dict[str, dict[str, float]],
+    q1: DistributionalRaceQNet,
+    q2: DistributionalRaceQNet,
+    v_net: ScalarRaceVNet,
+    live_h2: torch.Tensor,
+    live_trans: dict[str, torch.Tensor],
+    live_summary: dict[str, Any],
+    train_off: dict[str, torch.Tensor],
+    val_off: dict[str, torch.Tensor],
+    offline_audit: dict[str, Any],
+    offline_data_dir: Path,
+    pro_ret_t: torch.Tensor | None,
+    pro_val_t: torch.Tensor | None,
+    pro_ret_summary: dict[str, Any],
+    q_rerank_cfg: dict[str, Any],
+    out_dir: Path,
+    cfg: IQLConfig,
+    device: torch.device,
+) -> dict[str, Any]:
+    """Candidate 2: gentle pure-IQL AWR actor polish (A = Q - V, zero manual shaping) + q_critic."""
+    t0 = time.monotonic()
+    n_u = len(init_bundle["unit_ids"])
+    centers = hl_gauss_centers(
+        v_min=cfg.v_min, v_max=cfg.v_max, n_bins=cfg.n_bins, device=device
+    )
+
+    # 1. Compute pure learned IQL advantages A(s, a) = min(E[Q1], E[Q2]) - V(s).
+    adv_chunks: list[np.ndarray] = []
+    q1.eval()
+    q2.eval()
+    v_net.eval()
+    with torch.no_grad():
+        for start in range(0, len(live_h2), 4096):
+            sl = slice(start, min(len(live_h2), start + 4096))
+            bh = live_h2[sl].to(device)
+            br = live_trans["race_idx"][sl].to(device)
+            ba = live_trans["action_label"][sl].to(device)
+            ar = torch.arange(len(ba), device=device)
+            eq1 = (F.softmax(q1(bh, br), dim=-1) * centers.view(1, 1, -1)).sum(dim=-1)[ar, ba]
+            eq2 = (F.softmax(q2(bh, br), dim=-1) * centers.view(1, 1, -1)).sum(dim=-1)[ar, ba]
+            vp = v_net(bh, br)
+            adv_chunks.append((torch.minimum(eq1, eq2) - vp).cpu().numpy())
+    adv_arr = np.concatenate(adv_chunks, axis=0).astype(np.float32)
+
+    elig_arr = live_trans["awr_eligible"].numpy()
+    elig_mask = elig_arr > 0.5
+    act_arr = live_trans["action_label"].numpy()
+    adv_mu = float(adv_arr[elig_mask].mean())
+    adv_sd = max(float(adv_arr[elig_mask].std()), 1e-4)
+    adv_std = np.clip((adv_arr - adv_mu) / adv_sd, -cfg.awr_adv_clip, cfg.awr_adv_clip)
+    raw_w = np.clip(
+        np.exp(adv_std / max(cfg.awr_beta, 1e-3)),
+        cfg.awr_min_weight,
+        cfg.awr_max_weight,
+    ).astype(np.float32)
+
+    # Emission IPW + NoOp balance (no heuristic shaping!)
+    ipw_vec = np.ones(len(act_arr), dtype=np.float32)
+    for c in range(1, NUM_ACTIONS):
+        n_all_c = int((act_arr == c).sum())
+        n_elig_c = int(((act_arr == c) & elig_mask).sum())
+        if n_all_c > 0 and n_elig_c > 0:
+            ipw_vec[act_arr == c] = min(2.5, max(1.0, float(n_all_c) / float(n_elig_c)))
+    raw_w *= ipw_vec
+    if 0.0 < cfg.awr_noop_weight_share < 1.0:
+        nm = (act_arr == 0) & elig_mask
+        am = (act_arr > 0) & elig_mask
+        if nm.any() and am.any():
+            ns = float(raw_w[nm].sum())
+            as_ = float(raw_w[am].sum())
+            tot = ns + as_
+            if ns > 1e-6 and as_ > 1e-6:
+                raw_w[nm] *= (cfg.awr_noop_weight_share * tot) / ns
+                raw_w[am] *= ((1.0 - cfg.awr_noop_weight_share) * tot) / as_
+    awr_w = np.where(elig_mask, raw_w / max(float(raw_w[elig_mask].mean()), 1e-6), 0.0).astype(
+        np.float32
+    )
+
+    live_for_awr = dict(live_trans)
+    live_for_awr["awr_weight"] = torch.from_numpy(awr_w)
+
+    # 2. Gentle Stage-2 actor polish preserving unit_emb[0..86] bit-for-bit!
+    net, worker_net, _ = load_bundle_into_net(
+        init_bundle, dropout=0.05, target_unit_vocab_size=n_u
+    )
+    net = net.to(device)
+    net.unit_emb.weight.requires_grad_(False)
+    hooks = register_live_grad_hooks(net, cfg.awr_live_lr_mult)
+
+    base_val_act, base_val_mv, base_val_tgt, base_val_ab = predict_dataset(
+        anchor_net, val_off, device
+    )
+    base_val_eval = evaluate_predictions(
+        val_off, base_val_act, base_val_mv, base_val_tgt, base_val_ab, base_cal
+    )
+    base_val_ll = float(base_val_eval["overall_14"]["log_loss"])
+    base_val_jsd = float(base_val_eval["overall_14"]["jsd_14_bits"])
+
+    s2_cfg = Stage2Config(
+        kl_weight=cfg.awr_kl_weight,
+        cast_kl_mult=cfg.awr_cast_kl_mult,
+        dt_kl_mult=cfg.awr_dt_kl_mult,
+        aux_in_range_target_weight=0.0,  # purely IQL-driven, zero manual aux!
+        max_val_jsd=cfg.awr_max_val_jsd,
+        max_val_ll_drift_pct=cfg.awr_max_val_ll_drift_pct,
+        min_live_cast_ratio=cfg.awr_min_live_cast_ratio,
+        min_live_archetype_cast_ratio=cfg.awr_min_live_archetype_cast_ratio,
+    )
+
+    live_gpu = (
+        {
+            k: v.to(device)
+            for k, v in live_for_awr.items()
+            if k
+            not in (
+                "duel_id",
+                "reward",
+                "next_idx",
+                "done",
+                "gamma_step",
+                "n_step_return",
+                "n_step_next_idx",
+                "n_step_done",
+                "n_step_gamma",
+                "mc_return",
+            )
+        }
+        if device.type == "cuda"
+        else live_for_awr
+    )
+    off_gpu = (
+        {k: v.to(device) for k, v in train_off.items() if k not in ("game_idx", "tracker_lag")}
+        if device.type == "cuda"
+        else train_off
+    )
+
+    trainable = [p for p in net.parameters() if p.requires_grad]
+    opt = torch.optim.AdamW(trainable, lr=cfg.awr_lr, weight_decay=1e-2)
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(
+        opt, T_max=max(1, cfg.awr_epochs), eta_min=cfg.awr_lr * 0.1
+    )
+    n_live = len(act_arr)
+    n_off = len(train_off["action_label"])
+    eff_off_bs = min(cfg.awr_offline_batch_size, n_off)
+    idx_dev = device if device.type == "cuda" else torch.device("cpu")
+
+    best_obj = float("inf")
+    best_state: dict[str, torch.Tensor] | None = None
+    best_epoch = 0
+    fallback_viol = float("inf")
+    fallback_state = copy.deepcopy(net.state_dict())
+    fallback_epoch = 0
+    history: list[dict[str, Any]] = []
+
+    try:
+        off_perm = torch.randperm(n_off, device=idx_dev)
+        off_cur = 0
+        for epoch in range(1, cfg.awr_epochs + 1):
+            ep_t0 = time.monotonic()
+            net.train()
+            live_perm = torch.randperm(n_live, device=idx_dev)
+            acc = defaultdict(float)
+            steps = 0
+            for l_batch in live_perm.split(cfg.awr_batch_size):
+                if off_cur + eff_off_bs > n_off:
+                    off_perm = torch.randperm(n_off, device=idx_dev)
+                    off_cur = 0
+                o_batch = off_perm[off_cur : off_cur + eff_off_bs]
+                off_cur += eff_off_bs
+
+                loss_awr, kl_live, parts = stage2_live_awr_loss(
+                    net, anchor_net, live_gpu, l_batch, device, s2_cfg
+                )
+                loss_bc, _ = _batch_loss(net, off_gpu, o_batch, device, history_drop=0.50)
+
+                o_in = [
+                    off_gpu[k][o_batch].to(device, non_blocking=True)
+                    for k in (
+                        "race_idx",
+                        "actor_kind_idx",
+                        "prev_orders",
+                        "actor_feats",
+                        "enemy_kind_idx",
+                        "enemy_mask",
+                        "enemy_feats",
+                        "ally_kind_idx",
+                        "ally_mask",
+                        "ally_feats",
+                    )
+                ]
+                o_act_p = net(*o_in)[0]
+                with torch.no_grad():
+                    o_act_q = anchor_net(*o_in)[0]
+                kl_off_act = kl_categorical(o_act_p, o_act_q)
+                kl_off_cast, kl_off_dt = kl_spell_and_target_guard(o_act_p, o_act_q, s2_cfg)
+                kl_off = (
+                    kl_off_act
+                    + cfg.awr_cast_kl_mult * kl_off_cast
+                    + cfg.awr_dt_kl_mult * kl_off_dt
+                )
+                loss = (
+                    loss_awr
+                    + cfg.awr_bc_weight * loss_bc
+                    + cfg.awr_kl_weight * (0.70 * kl_live + 0.30 * kl_off)
+                )
+
+                opt.zero_grad(set_to_none=True)
+                loss.backward()
+                torch.nn.utils.clip_grad_norm_(trainable, 2.0)
+                opt.step()
+
+                acc["awr"] += parts["awr"]
+                acc["kl_live"] += parts["kl_live_act_nats"]
+                steps += 1
+
+            sched.step()
+            v_act, v_mv, v_tgt, v_ab = predict_dataset(net, val_off, device)
+            v_eval = evaluate_predictions(val_off, v_act, v_mv, v_tgt, v_ab, base_cal)
+            v_ll = float(v_eval["overall_14"]["log_loss"])
+            v_jsd = float(v_eval["overall_14"]["jsd_14_bits"])
+            ll_drift_pct = 100.0 * (v_ll - base_val_ll) / max(base_val_ll, 1e-6)
+            ep_sp = evaluate_spell_preservation(
+                net, anchor_net, live_for_awr, device, max_live_rows=8192
+            )["live"]
+            cast_r = float(ep_sp.get("live_cast_active13_ratio", 1.0))
+            min_arch_r = float(ep_sp.get("live_min_archetype_cast_ratio", 1.0))
+            feasible = (
+                v_jsd <= cfg.awr_max_val_jsd
+                and ll_drift_pct <= cfg.awr_max_val_ll_drift_pct
+                and cast_r >= cfg.awr_min_live_cast_ratio
+                and min_arch_r >= cfg.awr_min_live_archetype_cast_ratio
+            )
+            mean_awr = acc["awr"] / max(1, steps)
+            mean_kl = acc["kl_live"] / max(1, steps)
+            sel_obj = mean_awr + cfg.awr_kl_weight * mean_kl
+            viol = (
+                max(0.0, v_jsd - cfg.awr_max_val_jsd) * 100.0
+                + max(0.0, ll_drift_pct - cfg.awr_max_val_ll_drift_pct)
+                + max(0.0, cfg.awr_min_live_cast_ratio - cast_r) * 10.0
+                + max(0.0, cfg.awr_min_live_archetype_cast_ratio - min_arch_r) * 10.0
+            )
+            if feasible and sel_obj < best_obj:
+                best_obj = sel_obj
+                best_epoch = epoch
+                best_state = copy.deepcopy(net.state_dict())
+            if viol < fallback_viol:
+                fallback_viol = viol
+                fallback_epoch = epoch
+                fallback_state = copy.deepcopy(net.state_dict())
+
+            rec = {
+                "epoch": epoch,
+                "loss_awr": round(mean_awr, 5),
+                "kl_live_nats": round(mean_kl, 5),
+                "val_ll_14": round(v_ll, 5),
+                "val_ll_drift_pct": round(ll_drift_pct, 3),
+                "val_jsd_14_bits": round(v_jsd, 5),
+                "cast_r": round(cast_r, 4),
+                "min_arch_r": round(min_arch_r, 4),
+                "ok": feasible,
+                "sec": round(time.monotonic() - ep_t0, 2),
+            }
+            history.append(rec)
+            print(
+                f"IQL-AWR Epoch {epoch}/{cfg.awr_epochs} | awr={rec['loss_awr']:.4f} "
+                f"kl={rec['kl_live_nats']:.4f} val_ll={rec['val_ll_14']:.5f} "
+                f"({rec['val_ll_drift_pct']:+.2f}%) jsd={rec['val_jsd_14_bits']:.5f} "
+                f"cast_r={rec['cast_r']:.2f} ok={feasible}",
+                flush=True,
+            )
+    finally:
+        for h in hooks:
+            h.remove()
+
+    if best_state is not None:
+        net.load_state_dict(best_state)
+        chosen_epoch = best_epoch
+        val_guard_passed = True
+    else:
+        net.load_state_dict(fallback_state)
+        chosen_epoch = fallback_epoch
+        val_guard_passed = False
+
+    val_act, val_mv, val_tgt, val_ab = predict_dataset(net, val_off, device)
+    final_cal = calibrate_on_validation(
+        val_act,
+        val_off["race_idx"].numpy(),
+        val_off["action_label"].numpy(),
+        val_off["prev_orders"].numpy(),
+        val_off["weight"].numpy(),
+    )
+    final_val_eval = evaluate_predictions(val_off, val_act, val_mv, val_tgt, val_ab, final_cal)
+    final_val_ll = float(final_val_eval["overall_14"]["log_loss"])
+    final_val_jsd = float(final_val_eval["overall_14"]["jsd_14_bits"])
+    final_ll_drift_pct = 100.0 * (final_val_ll - base_val_ll) / max(base_val_ll, 1e-6)
+    live_probes = probe_live_sensitivity(net, live_for_awr, device, anchor_net=anchor_net)
+    spell_pres = evaluate_spell_preservation(
+        net,
+        anchor_net,
+        live_for_awr,
+        device,
+        val_off=val_off,
+        val_act_logits=val_act,
+        anchor_val_act_logits=base_val_act,
+        val_cal=final_cal,
+        anchor_cal=base_cal,
+    )
+
+    # 3. Re-fit & distill q_critic cleanly onto the polished actor's h2 embeddings!
+    pol_live_h2, pol_live_logits = extract_h2_backbone(
+        net, live_trans, device, return_action_logits=True
+    )
+    assert pol_live_logits is not None
+    pol_off_h2 = pol_off_logits = pol_off_r = pol_off_a = pol_off_ret = pol_off_val = None
+    if pro_ret_t is not None and pro_val_t is not None and bool((pro_val_t > 0.0).any().item()):
+        valid_off_idx = torch.nonzero(pro_val_t > 0.0, as_tuple=False).squeeze(-1)
+        max_off_critic = min(len(valid_off_idx), max(len(pol_live_h2), 650_000))
+        gen = torch.Generator().manual_seed(cfg.seed)
+        sel = valid_off_idx[torch.randperm(len(valid_off_idx), generator=gen)[:max_off_critic]]
+        off_sub = {k: v[sel] for k, v in train_off.items() if isinstance(v, torch.Tensor) and len(v) == len(pro_ret_t)}
+        pol_off_h2, pol_off_logits = extract_h2_backbone(
+            net, off_sub, device, return_action_logits=True
+        )
+        pol_off_r = off_sub["race_idx"]
+        pol_off_a = off_sub["action_label"]
+        pol_off_ret = pro_ret_t[sel]
+        pol_off_val = pro_val_t[sel]
+
+    pq1, pq2, pv_net, p_critic_metrics = train_iql_hl_gauss_critic(
+        pol_live_h2,
+        pol_live_logits,
+        live_trans,
+        off_h2=pol_off_h2,
+        off_race=pol_off_r,
+        off_act=pol_off_a,
+        off_ret=pol_off_ret,
+        off_valid=pol_off_val,
+        cfg=cfg,
+        device=device,
+    )
+    distill_sources: list[tuple[Any, ...]] = [
+        (pol_live_h2, live_trans["race_idx"], pol_live_logits)
+    ]
+    if pol_off_h2 is not None and pol_off_r is not None:
+        distill_sources.append((pol_off_h2, pol_off_r, pol_off_logits))
+    pq_export, p_distill_metrics = distill_q_critic(pq1, pq2, pv_net, distill_sources, cfg, device)
+    pq_probes = probe_q_critic_behavior(net, pq_export, live_trans, device)
+
+    awr_bundle = export_stage2_bundle(
+        net,
+        final_cal,
+        worker_net,
+        spell_thresholds=init_bundle.get("spell_thresholds"),
+        worker_v2_raw=init_bundle.get("worker_policy_v2"),
+    )
+    awr_bundle["q_critic"] = pq_export.export_dict()
+    awr_bundle["q_rerank"] = dict(q_rerank_cfg)
+
+    awr_report = _write_bundle_artifacts(
+        out_dir,
+        awr_bundle,
+        net,
+        val_off,
+        live_for_awr,
+        offline_data_dir,
+        {
+            "variant": "v2.8a-awr",
+            "elapsed_sec": round(time.monotonic() - t0, 2),
+            "init_weights_path": str(init_weights_path),
+            "init_weights_sha256": init_sha256,
+            "kl_anchor_path": str(kl_anchor_path),
+            "kl_anchor_sha256": anchor_sha256,
+            "best_epoch": chosen_epoch,
+            "val_guard_passed": val_guard_passed,
+            "live_weight_norms": live_column_norms(net),
+            "anchor_vs_stage2_validation": {
+                "anchor_val_ll_14": round(base_val_ll, 5),
+                "stage2_val_ll_14": round(final_val_ll, 5),
+                "val_ll_drift_pct": round(final_ll_drift_pct, 3),
+                "anchor_val_jsd_14_bits": round(base_val_jsd, 5),
+                "stage2_val_jsd_14_bits": round(final_val_jsd, 5),
+            },
+            "config": asdict(cfg),
+            "offline_split_audit": offline_audit,
+            "live_transitions_summary": live_summary,
+            "pro_returns_summary": pro_ret_summary,
+            "critic_metrics": p_critic_metrics,
+            "distill_metrics": p_distill_metrics,
+            "q_behavior_probes": pq_probes,
+            "live_sensitivity_probes": live_probes,
+            "spell_preservation": spell_pres,
+            "training_curve": history,
+        },
+    )
+    print(
+        f"Saved v2.8a-awr ({awr_report['model_size_bytes'] / 1024:.1f} KB, "
+        f"sha={awr_report['model_sha256'][:12]}, val_jsd={final_val_jsd:.5f}, "
+        f"ll_drift={final_ll_drift_pct:+.2f}%, "
+        f"golden_diff={awr_report['golden_parity_max_abs_diff']:.2e})",
+        flush=True,
+    )
+    return awr_report
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--rollout-dirs", type=Path, nargs="+", required=True)
+    parser.add_argument("--qrerank-out-dir", type=Path, required=True)
+    parser.add_argument("--awr-out-dir", type=Path, default=None)
+    parser.add_argument("--init-weights", type=Path, required=True)
+    parser.add_argument("--kl-anchor", type=Path, default=DEFAULT_BASE_MODEL)
+    parser.add_argument("--offline-data", type=Path, default=DEFAULT_OFFLINE_DATA)
+    parser.add_argument("--splits", type=Path, default=DEFAULT_SPLITS)
+    parser.add_argument("--reserved", type=Path, default=RESERVED_PATH)
+    parser.add_argument("--packs-dir", type=Path, default=DEFAULT_PACKS)
+    parser.add_argument("--manifest", type=Path, default=DEFAULT_MANIFEST)
+    parser.add_argument("--transitions-cache", type=Path, default=None)
+    parser.add_argument("--pro-returns-cache", type=Path, default=None)
+    parser.add_argument("--n-step", type=int, default=8)
+    parser.add_argument("--death-loss-share", type=float, default=0.50)
+    parser.add_argument("--reward-scale", type=float, default=1.50)
+    parser.add_argument("--critic-epochs", type=int, default=25)
+    parser.add_argument("--distill-epochs", type=int, default=24)
+    parser.add_argument("--awr-epochs", type=int, default=5)
+    parser.add_argument("--rerank-beta", type=float, default=0.50)
+    parser.add_argument("--expectile-tau", type=float, default=0.70)
+    parser.add_argument("--offline-critic-weight", type=float, default=0.50)
+    parser.add_argument("--seed", type=int, default=2026)
+    parser.add_argument("--device", default="auto")
+    args = parser.parse_args()
+
+    cfg = IQLConfig(
+        n_step=args.n_step,
+        death_loss_share=args.death_loss_share,
+        reward_scale=args.reward_scale,
+        critic_epochs=args.critic_epochs,
+        distill_epochs=args.distill_epochs,
+        awr_epochs=args.awr_epochs,
+        rerank_beta=args.rerank_beta,
+        expectile_tau=args.expectile_tau,
+        offline_critic_weight=args.offline_critic_weight,
+        seed=args.seed,
+    )
+    run_iql_pipeline(
+        args.rollout_dirs,
+        args.qrerank_out_dir,
+        awr_out_dir=args.awr_out_dir,
+        init_weights_path=args.init_weights,
+        kl_anchor_path=args.kl_anchor,
+        offline_data_dir=args.offline_data,
+        splits_path=args.splits,
+        reserved_path=args.reserved,
+        packs_dir=args.packs_dir,
+        manifest_path=args.manifest,
+        transitions_cache_path=args.transitions_cache,
+        pro_returns_cache_path=args.pro_returns_cache,
+        config=cfg,
+        device_str=args.device,
+    )
+
+
+if __name__ == "__main__":
+    main()

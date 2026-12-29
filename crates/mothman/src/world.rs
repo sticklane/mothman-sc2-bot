@@ -17,6 +17,7 @@ use std::collections::{HashMap, VecDeque};
 use std::fmt;
 
 const VISIBLE: i32 = 1;
+const HIDDEN: i32 = 3;
 const SELF: i32 = 1;
 const NEUTRAL: i32 = 3;
 const ENEMY: i32 = 4;
@@ -130,6 +131,8 @@ struct FailedApproach {
 }
 
 const SITE_RETRY_LOOPS: u32 = 224;
+const REPEAT_SITE_BLACKLIST_LOOPS: u32 = 672;
+const REPEAT_SITE_RADIUS: f32 = 2.0;
 const APPROACH_HISTORY_LIMIT: usize = 64;
 // Adjacent centers can feed the same short construction approach.
 const APPROACH_RADIUS: f32 = 2.5;
@@ -144,6 +147,7 @@ struct FailedSite {
     ability: u32,
     point: (f32, f32),
     delayed: bool,
+    repeated: bool,
 }
 
 /// Apply a recent refusal from this ability to a candidate build center.
@@ -164,7 +168,12 @@ impl PlacementFailures {
             path.repeated &= world.tick.saturating_sub(path.tick) < SITE_RETRY_LOOPS;
         }
         self.blocked.retain(|site| {
-            world.tick.saturating_sub(site.tick) < SITE_RETRY_LOOPS
+            let ttl = if site.repeated {
+                REPEAT_SITE_BLACKLIST_LOOPS
+            } else {
+                SITE_RETRY_LOOPS
+            };
+            world.tick.saturating_sub(site.tick) < ttl
                 || (site.delayed
                     && world.allies.values().any(|unit| {
                         !unit.flying
@@ -182,6 +191,7 @@ impl PlacementFailures {
                 ability,
                 point,
                 delayed: false,
+                repeated: false,
             },
             result,
         );
@@ -200,14 +210,24 @@ impl PlacementFailures {
                 ability,
                 point,
                 delayed: true,
+                repeated: false,
             },
             result,
         )
     }
 
-    fn remember(&mut self, site: FailedSite, result: ActionResult) -> bool {
+    fn remember(&mut self, mut site: FailedSite, result: ActionResult) -> bool {
         // A busy worker or a resource error says nothing about this site.
         if result.placement_error() {
+            // Repeated placement failures within 2.0t escalate to a 30s (672-loop) radius blacklist
+            // so permanently blocked tiles (e.g. rocks/debris/burrowed units) never stall placement.
+            let repeat = self.blocked.iter().any(|prev| {
+                prev.ability == site.ability
+                    && (prev.point.0 - site.point.0).hypot(prev.point.1 - site.point.1)
+                        <= REPEAT_SITE_RADIUS
+                    && site.tick.saturating_sub(prev.tick) < REPEAT_SITE_BLACKLIST_LOOPS
+            });
+            site.repeated = repeat;
             self.blocked.push(site);
             return true;
         }
@@ -245,9 +265,12 @@ impl PlacementFailures {
     }
 
     pub(crate) fn rejected(&self, ability: u32, point: (f32, f32)) -> bool {
-        self.blocked
-            .iter()
-            .any(|s| s.ability == ability && s.point == point)
+        self.blocked.iter().any(|s| {
+            s.ability == ability
+                && (s.point == point
+                    || (s.repeated
+                        && (s.point.0 - point.0).hypot(s.point.1 - point.1) <= REPEAT_SITE_RADIUS))
+        })
     }
 
     pub fn exclude(&self, ability: u32, sites: &mut Vec<(f32, f32)>) {
@@ -467,6 +490,9 @@ pub struct World {
     /// Only our own transports report their passengers.
     pub passengers: HashMap<u64, Vec<u64>>,
     pub enemies: HashMap<u64, Unit>,
+    /// Undetected cloaked/burrowed enemy shimmers (`display_type == 3`, `health == 0`).
+    /// Kept separate from `enemies` so combat targeting never attacks untargetable units.
+    pub hidden_enemies: HashMap<u64, Unit>,
     pub neutral: HashMap<u64, Unit>,
     pub effects: Vec<Effect>,
     pub upgrades: Vec<u32>,
@@ -565,6 +591,12 @@ impl World {
                 && !raw_unit.blip
             {
                 &mut world.enemies
+            } else if raw_unit.alliance == ENEMY
+                && raw_unit.display_type == HIDDEN
+                && !raw_unit.blip
+                && (raw_unit.cloak == 1 || raw_unit.is_burrowed)
+            {
+                &mut world.hidden_enemies
             } else {
                 continue;
             };
@@ -1250,6 +1282,38 @@ mod tests {
     }
 
     #[test]
+    fn repeated_placement_failure_blacklists_radius_for_30s() {
+        let mut f = PlacementFailures::default();
+        let blocked = (20.0, 20.0);
+        let nearby = (21.5, 20.0); // 1.5t <= 2.0t
+        let far = (25.0, 20.0);
+        // Single failure only blocks exact point for 224 loops.
+        f.record(100, 881, blocked, ActionResult(41));
+        let mut s1 = vec![blocked, nearby, far];
+        f.exclude(881, &mut s1);
+        assert_eq!(s1, [nearby, far]);
+        // Second failure within 2.0t escalates to 2.0t radius blacklist for 672 loops (30s).
+        f.record(120, 881, blocked, ActionResult(41));
+        let mut s2 = vec![blocked, nearby, far];
+        f.exclude(881, &mut s2);
+        assert_eq!(s2, [far]);
+        f.advance(&World {
+            tick: 120 + SITE_RETRY_LOOPS + 100,
+            ..Default::default()
+        });
+        let mut s3 = vec![blocked, nearby, far];
+        f.exclude(881, &mut s3);
+        assert_eq!(s3, [far]);
+        f.advance(&World {
+            tick: 120 + REPEAT_SITE_BLACKLIST_LOOPS,
+            ..Default::default()
+        });
+        let mut s4 = vec![blocked, nearby, far];
+        f.exclude(881, &mut s4);
+        assert_eq!(s4, [blocked, nearby, far]);
+    }
+
+    #[test]
     fn first_order_progress_is_separate_from_building_progress() {
         // SC2 UnitOrder.progress is field four, fixed32.
         let order = wire::Order::decode(&[0x25, 0, 0, 0, 0x3f][..]).unwrap();
@@ -1308,7 +1372,56 @@ mod tests {
         let world = World::decode(&observation.encode_to_vec(), 1).unwrap();
         assert_eq!(world.enemies.len(), 1);
         assert_eq!(world.enemies[&1].x, 3.5);
+        assert!(world.hidden_enemies.is_empty());
         assert_eq!(world.passengers, HashMap::from([(7, vec![107])]));
+    }
+
+    #[test]
+    fn hidden_cloaked_and_burrowed_enemies_decode_separately_from_visible() {
+        let mk = |tag, kind, display_type, cloak, is_burrowed, health, x, y| wire::Unit {
+            tag,
+            kind,
+            display_type,
+            alliance: ENEMY,
+            owner: 2,
+            cloak,
+            is_burrowed,
+            health,
+            pos: Some(wire::Point { x, y, z: 0.0 }),
+            ..wire::Unit::default()
+        };
+        let observation = wire::Response {
+            observation: Some(wire::ResponseObservation {
+                observation: Some(wire::Observation {
+                    raw: Some(wire::ObservationRaw {
+                        units: vec![
+                            mk(10, 76, HIDDEN, 1, false, 0.0, 20.0, 10.0), // DarkTemplar
+                            mk(11, 55, HIDDEN, 1, false, 0.0, 22.0, 11.0), // Cloaked Banshee
+                            mk(12, 500, HIDDEN, 0, true, 0.0, 24.0, 12.0), // WidowMineBurrowed
+                            mk(13, 48, VISIBLE, 3, false, 45.0, 30.0, 15.0), // Visible Marine
+                            wire::Unit {
+                                blip: true,
+                                ..mk(14, 76, HIDDEN, 1, false, 0.0, 26.0, 12.0)
+                            },
+                        ],
+                        ..wire::ObservationRaw::default()
+                    }),
+                    ..wire::Observation::default()
+                }),
+                ..wire::ResponseObservation::default()
+            }),
+            ..wire::Response::default()
+        };
+        let world = World::decode(&observation.encode_to_vec(), 1).unwrap();
+        assert_eq!(world.enemies.len(), 1);
+        assert!(world.enemies.contains_key(&13));
+        assert_eq!(world.hidden_enemies.len(), 3);
+        assert_eq!(world.hidden_enemies[&10].kind, 76);
+        assert_eq!(world.hidden_enemies[&10].cloak, 1);
+        assert_eq!(world.hidden_enemies[&11].kind, 55);
+        assert_eq!(world.hidden_enemies[&12].kind, 500);
+        assert!(world.hidden_enemies[&12].is_burrowed);
+        assert!(!world.hidden_enemies.contains_key(&14));
     }
 
     #[test]

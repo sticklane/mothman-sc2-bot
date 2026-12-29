@@ -15,13 +15,95 @@ const MULE: u32 = 268;
 const ORBITAL: u32 = 132;
 const ENERGY: f32 = 50.;
 
+#[cfg(test)]
 pub(super) fn propose(
     world: &World,
     previous: Option<&World>,
     data: &UnitData,
     external: &mut Vec<Candidate>,
 ) {
-    let Some(orbital) = world
+    propose_with_cloak(world, previous, data, false, false, external);
+}
+
+pub(super) fn propose_with_cloak(
+    world: &World,
+    previous: Option<&World>,
+    data: &UnitData,
+    cloak_threat: bool,
+    recent_scan: bool,
+    external: &mut Vec<Candidate>,
+) {
+    let Some(orbital) = ready_orbital(world, external) else {
+        return;
+    };
+    let (ability, target, value) =
+        if !recent_scan && let Some(enemy) = cloak_scan_target(world, data) {
+            (
+                SCAN,
+                Target::Point {
+                    x: enemy.x,
+                    y: enemy.y,
+                },
+                3,
+            )
+        } else if let Some(enemy) = scan_target(world, previous, data) {
+            (
+                SCAN,
+                Target::Point {
+                    x: enemy.x,
+                    y: enemy.y,
+                },
+                2,
+            )
+        } else if let Some(patch) = mineral_target(world, orbital, cloak_threat) {
+            (CALL_MULE, Target::Unit(patch), 1)
+        } else {
+            return;
+        };
+    external.push(Candidate {
+        source: 3,
+        intent: Intent::Routine,
+        ability,
+        tags: vec![orbital.tag],
+        target,
+        value,
+        events: NonZeroU32::MIN,
+    });
+}
+
+/// Emergency scan-only proposal for Terran profiles without `support_tech` (e.g. rush profiles)
+/// that still possess an Orbital Command when an undetected cloaked/burrowed unit attacks.
+pub(super) fn propose_cloak_scan_only(
+    world: &World,
+    data: &UnitData,
+    recent_scan: bool,
+    external: &mut Vec<Candidate>,
+) {
+    if recent_scan {
+        return;
+    }
+    let Some(orbital) = ready_orbital(world, external) else {
+        return;
+    };
+    let Some(enemy) = cloak_scan_target(world, data) else {
+        return;
+    };
+    external.push(Candidate {
+        source: 3,
+        intent: Intent::Routine,
+        ability: SCAN,
+        tags: vec![orbital.tag],
+        target: Target::Point {
+            x: enemy.x,
+            y: enemy.y,
+        },
+        value: 3,
+        events: NonZeroU32::MIN,
+    });
+}
+
+fn ready_orbital<'a>(world: &'a World, external: &[Candidate]) -> Option<&'a Unit> {
+    world
         .allies
         .values()
         .filter(|u| {
@@ -36,32 +118,40 @@ pub(super) fn propose(
                 && !external.iter().any(|c| c.tags.contains(&u.tag))
         })
         .max_by(|a, b| a.energy.total_cmp(&b.energy).then(b.tag.cmp(&a.tag)))
-    else {
-        return;
-    };
-    let (ability, target, value) = if let Some(enemy) = scan_target(world, previous, data) {
-        (
-            SCAN,
-            Target::Point {
-                x: enemy.x,
-                y: enemy.y,
-            },
-            2,
-        )
-    } else if let Some(patch) = mineral_target(world, orbital) {
-        (CALL_MULE, Target::Unit(patch), 1)
-    } else {
-        return;
-    };
-    external.push(Candidate {
-        source: 3,
-        intent: Intent::Routine,
-        ability,
-        tags: vec![orbital.tag],
-        target,
-        value,
-        events: NonZeroU32::MIN,
-    });
+}
+
+fn cloak_scan_target<'a>(world: &'a World, data: &UnitData) -> Option<&'a Unit> {
+    world
+        .hidden_enemies
+        .values()
+        .chain(world.enemies.values())
+        .filter(|e| {
+            let hidden_threat = e.cloak == 1
+                || (e.is_burrowed
+                    && e.cloak != 2
+                    && (e.cloak == 0 || matches!(e.kind, 498 | 499 | 500 | 502 | 503 | 504 | 911)));
+            hidden_threat
+                && !e.hallucination
+                && !world.dead_units.contains(&e.tag)
+                && !world.effects.iter().any(|eff| {
+                    eff.id == 6
+                        && eff
+                            .positions
+                            .iter()
+                            .any(|&(sx, sy)| (sx - e.x).hypot(sy - e.y) <= 10.0)
+                })
+                && world.allies.values().any(|a| {
+                    a.health > 0.0
+                        && !a.hallucination
+                        && !world.dead_units.contains(&a.tag)
+                        && (a.x - e.x).hypot(a.y - e.y) <= 14.0
+                        && (mothman::perception::town_hall(a, world)
+                            || data.units.get(&a.kind).is_some_and(|k| {
+                                !k.structure && (k.ground_range > 0.0 || k.air_range > 0.0)
+                            }))
+                })
+        })
+        .min_by_key(|e| e.tag)
 }
 
 fn scan_target<'a>(
@@ -106,9 +196,11 @@ fn scan_target<'a>(
         .map(|(_, target)| target)
 }
 
-fn mineral_target(world: &World, orbital: &Unit) -> Option<u64> {
-    // Preserve a scan when enemy artillery is in view.
-    if orbital.energy < 2. * ENERGY && world.enemies.values().any(|e| matches!(e.kind, 32 | 33)) {
+fn mineral_target(world: &World, orbital: &Unit, cloak_threat: bool) -> Option<u64> {
+    // Preserve a scan when enemy artillery is in view or cloak/burrow threats have been observed.
+    if orbital.energy < 2. * ENERGY
+        && (cloak_threat || world.enemies.values().any(|e| matches!(e.kind, 32 | 33)))
+    {
         return None;
     }
     let line = mothman::perception::MINERAL_RADIUS;
@@ -198,6 +290,23 @@ mod tests {
         assert!(external[0].intent.metered());
         assert_eq!(external[0].tags, [1]);
         assert_eq!(external[0].target, Target::Unit(4));
+
+        // When cloak_threat is active and Orbital has < 100 energy, reserve 50 energy over MULE,
+        // and immediately scan an active cloaked/burrowed threat near our army.
+        external.clear();
+        propose_with_cloak(&world, None, &data, true, false, &mut external);
+        assert!(
+            external.is_empty(),
+            "should hold >= 50 energy over MULE under cloak threat"
+        );
+        let mut dt = unit(99, 76, 3.);
+        dt.cloak = 1;
+        world.enemies.insert(99, dt);
+        propose_with_cloak(&world, None, &data, true, false, &mut external);
+        assert_eq!(external.len(), 1);
+        assert_eq!(external[0].ability, SCAN);
+        assert_eq!(external[0].target, Target::Point { x: 3., y: 0. });
+        world.enemies.remove(&99);
         world.allies.insert(
             10,
             Unit {
@@ -208,9 +317,9 @@ mod tests {
                 ..unit(10, MULE, 2.)
             },
         );
-        assert_eq!(mineral_target(&world, &world.allies[&1]), Some(5));
+        assert_eq!(mineral_target(&world, &world.allies[&1], false), Some(5));
         world.enemies.insert(11, unit(11, 48, 4.));
-        assert_eq!(mineral_target(&world, &world.allies[&1]), None);
+        assert_eq!(mineral_target(&world, &world.allies[&1], false), None);
         world.enemies.clear();
         world.allies.get_mut(&1).unwrap().energy = ENERGY - 1.;
         external.clear();
@@ -271,5 +380,173 @@ mod tests {
         assert_eq!(orders.len(), 1);
         assert_eq!(orders[0].ability, SCAN);
         assert_eq!(orders[0].target, Target::Point { x: 25., y: 0. });
+    }
+
+    #[test]
+    fn scans_hidden_display_type_3_dt_and_burrowed_widow_mine_end_to_end() {
+        use prost::Message;
+
+        #[derive(Message)]
+        struct PPoint {
+            #[prost(float, tag = "1")]
+            x: f32,
+            #[prost(float, tag = "2")]
+            y: f32,
+        }
+        #[derive(Message)]
+        struct PUnit {
+            #[prost(int32, tag = "1")]
+            display_type: i32,
+            #[prost(int32, tag = "2")]
+            alliance: i32,
+            #[prost(uint64, tag = "3")]
+            tag: u64,
+            #[prost(uint32, tag = "4")]
+            kind: u32,
+            #[prost(int32, tag = "5")]
+            owner: i32,
+            #[prost(message, optional, tag = "6")]
+            pos: Option<PPoint>,
+            #[prost(float, tag = "9")]
+            progress: f32,
+            #[prost(uint32, tag = "10")]
+            cloak: u32,
+            #[prost(float, tag = "14")]
+            health: f32,
+            #[prost(float, tag = "17")]
+            energy: f32,
+            #[prost(bool, tag = "21")]
+            is_burrowed: bool,
+        }
+        #[derive(Message)]
+        struct PRaw {
+            #[prost(message, repeated, tag = "2")]
+            units: Vec<PUnit>,
+        }
+        #[derive(Message)]
+        struct PObs {
+            #[prost(message, optional, tag = "5")]
+            raw: Option<PRaw>,
+            #[prost(uint32, tag = "9")]
+            tick: u32,
+        }
+        #[derive(Message)]
+        struct PRespObs {
+            #[prost(message, optional, tag = "3")]
+            observation: Option<PObs>,
+        }
+        #[derive(Message)]
+        struct PResp {
+            #[prost(message, optional, tag = "10")]
+            observation: Option<PRespObs>,
+        }
+
+        let encode_case = |enemy: PUnit| {
+            PResp {
+                observation: Some(PRespObs {
+                    observation: Some(PObs {
+                        tick: 200,
+                        raw: Some(PRaw {
+                            units: vec![
+                                PUnit {
+                                    display_type: 1,
+                                    alliance: 1,
+                                    tag: 1,
+                                    kind: ORBITAL,
+                                    owner: 1,
+                                    pos: Some(PPoint { x: 10.0, y: 10.0 }),
+                                    progress: 1.0,
+                                    cloak: 3,
+                                    is_burrowed: false,
+                                    health: 1500.0,
+                                    energy: 100.0,
+                                },
+                                PUnit {
+                                    display_type: 1,
+                                    alliance: 1,
+                                    tag: 2,
+                                    kind: 48,
+                                    owner: 1,
+                                    pos: Some(PPoint { x: 16.0, y: 10.0 }),
+                                    progress: 1.0,
+                                    cloak: 3,
+                                    is_burrowed: false,
+                                    health: 45.0,
+                                    energy: 0.0,
+                                },
+                                enemy,
+                            ],
+                        }),
+                    }),
+                }),
+            }
+            .encode_to_vec()
+        };
+
+        let mut data = UnitData::default();
+        data.units.insert(
+            48,
+            UnitType {
+                ground_range: 5.0,
+                ..Default::default()
+            },
+        );
+
+        // 1. Undetected Dark Templar (76): display_type=3, cloak=1, health=0.0
+        let w_dt = World::decode(
+            &encode_case(PUnit {
+                display_type: 3,
+                alliance: 4,
+                tag: 90,
+                kind: 76,
+                owner: 2,
+                pos: Some(PPoint { x: 18.5, y: 10.0 }),
+                progress: 1.0,
+                cloak: 1,
+                is_burrowed: false,
+                health: 0.0,
+                energy: 0.0,
+            }),
+            1,
+        )
+        .unwrap();
+        assert!(w_dt.enemies.is_empty());
+        assert_eq!(w_dt.hidden_enemies.len(), 1);
+        let mut orders = Vec::new();
+        propose_with_cloak(&w_dt, None, &data, true, false, &mut orders);
+        assert_eq!(orders.len(), 1);
+        assert_eq!(orders[0].ability, SCAN);
+        assert_eq!(orders[0].target, Target::Point { x: 18.5, y: 10.0 });
+
+        // Recent scan guard suppresses duplicate back-to-back scan.
+        orders.clear();
+        propose_with_cloak(&w_dt, None, &data, true, true, &mut orders);
+        assert!(orders.is_empty());
+
+        // 2. Undetected WidowMineBurrowed (500): display_type=3, cloak=0, is_burrowed=true, health=0.0
+        let w_wm = World::decode(
+            &encode_case(PUnit {
+                display_type: 3,
+                alliance: 4,
+                tag: 91,
+                kind: 500,
+                owner: 2,
+                pos: Some(PPoint { x: 20.0, y: 11.0 }),
+                progress: 1.0,
+                cloak: 0,
+                is_burrowed: true,
+                health: 0.0,
+                energy: 0.0,
+            }),
+            1,
+        )
+        .unwrap();
+        assert!(w_wm.enemies.is_empty());
+        assert_eq!(w_wm.hidden_enemies.len(), 1);
+        orders.clear();
+        propose_cloak_scan_only(&w_wm, &data, false, &mut orders);
+        assert_eq!(orders.len(), 1);
+        assert_eq!(orders[0].ability, SCAN);
+        assert_eq!(orders[0].target, Target::Point { x: 20.0, y: 11.0 });
     }
 }

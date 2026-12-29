@@ -170,6 +170,54 @@ impl Operations {
         });
         let threatened = !active.is_empty();
         self.reinforce(&active, data, visible, force, external);
+        // Early PvT Reaper mineral-line defense (< 5:00): if an enemy Reaper (49) is spotted
+        // within 20t of a working Protoss Nexus (59), anchor one nearby ranged defender
+        // (Stalker 74 / Adept 311) to the mineral line post so Probes are not kited freely.
+        if world.tick < 6720 {
+            let reapers: Vec<&Unit> = visible
+                .iter()
+                .copied()
+                .filter(|e| e.kind == 49 && !e.flying)
+                .collect();
+            if !reapers.is_empty() {
+                for &base in active.iter().chain(&quiet) {
+                    if base.kind != 59 {
+                        continue;
+                    }
+                    let center = xy(base);
+                    if !reapers.iter().any(|r| distance(center, xy(r)) <= 20.0) {
+                        continue;
+                    }
+                    let already_guarded = all_force
+                        .iter()
+                        .any(|u| matches!(u.kind, 74 | 311) && distance(center, xy(u)) <= 10.0);
+                    if already_guarded {
+                        continue;
+                    }
+                    let Some(goal) = post(world, map, base) else {
+                        continue;
+                    };
+                    if let Some(guard_tag) = force
+                        .iter()
+                        .filter(|u| {
+                            matches!(u.kind, 74 | 311)
+                                && !in_local_combat(u, data, visible)
+                                && distance(center, xy(u)) <= 2.5 * HOME_RADIUS
+                        })
+                        .min_by(|a, b| {
+                            distance(center, xy(a))
+                                .total_cmp(&distance(center, xy(b)))
+                                .then(a.tag.cmp(&b.tag))
+                        })
+                        .map(|u| u.tag)
+                    {
+                        force.retain(|u| u.tag != guard_tag);
+                        self.reserves.insert(guard_tag);
+                        attack_route(external, goal, vec![guard_tag]);
+                    }
+                }
+            }
+        }
         // Near-maxed armies (>= 170 supply) release quiet-base mineral guards so the full
         // army pushes out to close the game instead of stalling at 200/200.
         if world.food_used >= 170 {
