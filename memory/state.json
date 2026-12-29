@@ -1,64 +1,38 @@
 {
   "schema": "mothman-state/v1",
-  "rebuilt_at": "2026-12-29T14:02:55Z",
+  "rebuilt_at": "2026-12-29T14:16:40Z",
   "record_counts": {
     "decisions": 20,
-    "waves": 53
+    "waves": 55
   },
   "head_record_ids": {
     "decisions": "dec-20261229-1402-02",
-    "waves": "film-20261229-1402-01"
+    "waves": "wav-20261229-1416-01"
   },
   "live_production": {
-    "wave_id": "W07-v2.7c",
-    "deploy_id": "dep-20261229-0558-01",
-    "source_sha": "17408dc65bea125670fa0df73ea11952b7f1f029",
-    "package_sha": "eb0daba1bccd44158ef501ebd4b090a581fadb2a",
-    "model_sha": "8e29f8df8d5094da36d955e95db666ee4f2ef7efb775f911f5a609328493e030",
-    "binary_sha": "25b2b43e69ccc3b855e1407f9ccc05d2ae5ef3c470ee765f5935a36e79b8edd7",
+    "wave_id": "W08A-v2.8a",
+    "deploy_id": "dep-20261229-1416-01",
+    "source_sha": "dd174355f8ccf52f520687c22d529144bf40224b",
+    "package_sha": "3c5f25d05c2f7c536c92b88448bf1838495bac32",
+    "model_sha": "cdc3237a7320e5b84062050ece4b65de13620f0897580ecfe0ee55982a3302a4",
+    "binary_sha": "e23f38236739f880091dba4e26e52d5c7714380d2ee2d1050dfb3817f8d4a652",
     "competition_id": 38,
-    "deploy_run_id": 52460174872,
-    "readback_run_id": 52460445182,
+    "deploy_run_id": 52538737921,
+    "readback_run_id": 52539062164,
     "controls_untouched": true,
-    "deployed_at": "2026-12-29T05:56:54Z",
+    "deployed_at": "2026-12-29T14:14:58Z",
     "rust_accounts_md5": {
-      "Mothman-P": "74f9b88ca658bffe426fd2b16849e2b4",
-      "Mothman-PR": "c81ba6eab18af5d3a54389387ad248ef",
-      "Mothman-T": "c64bbb2a19db8b9784c273983bc37deb",
-      "Mothman-TR": "07dc0db62049715f25d6c2ceb1947d13",
-      "Mothman-X": "85d4e4a72cf86d17dbe87b30ffb25f51",
-      "Mothman-XR": "bd9d605cbce95602458803ed4a3fe195",
-      "Mothman-Z": "3f11db9c33ed85810477a29c1805be65",
-      "Mothman-ZR": "cea875b52eeafda96c17691f642c98ea"
+      "Mothman-P": "588de4178a1086b62cdb184dd9619ca8",
+      "Mothman-PR": "becf115b87975323f657dcbfb154fa05",
+      "Mothman-T": "8739f758e3da32eb31d00ea9023e3a42",
+      "Mothman-TR": "fc94f960feaac109b411d8cea4cdb184",
+      "Mothman-X": "b3ce06b51eff7de7dd622e3219677d33",
+      "Mothman-XR": "f3aa645e83b41d7984e945973e28c4d5",
+      "Mothman-Z": "083712d050dcee385d25cad5f70968a8",
+      "Mothman-ZR": "e77b19129abed7ecdcb7cc0c77dfd8b7"
     }
   },
-  "active_wave": {
-    "wave_id": "W08A-v2.8a",
-    "parent_wave_id": "W07-v2.7c",
-    "runtime_root": "eval-loop/runtime/checks/pro-combat-v2.8",
-    "status": "in_progress",
-    "scorecard_version": "v3-d3-d6",
-    "opened_at": "2026-12-29T06:05:00Z",
-    "owners": {
-      "bot-architect": "crates/mothman/**",
-      "drill-auditor": "tools/eval-loop/{combat_dps_audit,pro_drill_builder,pro_macro_extract,mem}.py",
-      "film-reviewer": "v2.8a visual film sign-off",
-      "model-researcher": "tools/eval-loop/pro_combat_iql.py",
-      "verifier": "v2.8a Phase 1 beta sweep + Gates A-E"
-    },
-    "gates": {
-      "parity": "passed",
-      "dev27-v2.5b": "passed",
-      "fortified-dev-v2.7": "passed",
-      "detect-dev-v2.8": "passed",
-      "ladder18": "passed",
-      "film": "passed",
-      "noncombat-v2.5b": "passed",
-      "blind-v5": "passed",
-      "blind-v6": "passed"
-    },
-    "summary": "Open Wave 8A (v2.8a): IQL + HL-Gauss Q-reranking, 5 live-replay Rust fixes, detect-dev-v2.8 suite, 8B audit metrics, and 8C macro dataset."
-  },
+  "active_wave": null,
   "sealed_budgets": {
     "hsc28_virgin_2026": {
       "initial": 124,
