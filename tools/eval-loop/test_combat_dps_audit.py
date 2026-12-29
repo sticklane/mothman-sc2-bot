@@ -292,6 +292,29 @@ class TestCombatDpsAudit(unittest.TestCase):
         self.assertEqual(co["kite_dir_bins"]["right"], 1)
         self.assertEqual(co["kite_dir_bins"]["fwd"], 1)
 
+    def test_remax_latency_and_bot_pid_inference(self) -> None:
+        # Army peaks at 120 supply at tick 20000, drops to 75 at tick 20336 (delta 45 >= 35) with 1800 minerals,
+        # rebounds +28 supply to 103 at tick 20896 (+560L = 25.0s).
+        series = [
+            (19800, 1200.0, 110.0, 180.0),
+            (20000, 1500.0, 120.0, 190.0),
+            (20336, 1800.0, 75.0, 145.0),
+            (20560, 900.0, 88.0, 158.0),
+            (20896, 600.0, 103.0, 173.0),
+        ]
+        lats = CDA._extract_remax_latencies(series)
+        self.assertEqual(len(lats), 1)
+        self.assertAlmostEqual(lats[0], 25.0, places=1)
+
+        details = {
+            "m_playerList": [
+                {"m_workingSetSlotId": None, "m_name": b"QueenBot", "m_race": b"Zerg", "m_result": 2},
+                {"m_workingSetSlotId": None, "m_name": b"Mothman-T", "m_race": b"Terran", "m_result": 1},
+            ]
+        }
+        pid, race, opp, res = CDA._infer_bot_pid_and_race(Path("001_Mothman-T_vs_QueenBot.SC2Replay"), details)
+        self.assertEqual((pid, race, opp, res), (2, "Terran", "QueenBot", "win"))
+
 
 if __name__ == "__main__":
     unittest.main()

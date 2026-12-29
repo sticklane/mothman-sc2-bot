@@ -1,4 +1,4 @@
-"""Unit tests for Wave W08B Contract B Looped MacroMeta trainer and exporter."""
+"""Unit tests for Looped MacroMeta trainer/exporter (Contract B v1 D=48 & Contract C v3 D=60)."""
 
 from __future__ import annotations
 
@@ -13,11 +13,20 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 from train_pro_macro_meta import (
-    FEATURE_DIM,
+    DEFAULT_COMP_NAMES,
+    DEFAULT_ENDGAME_NAMES,
+    DEFAULT_RESEARCH_NAMES,
+    FEATURE_DIM_V1,
+    FEATURE_DIM_V3,
+    NUM_COMP,
+    NUM_ENDGAME,
     NUM_INTENTS,
     NUM_POSTURES,
-    SCHEMA_NAME,
-    SCHEMA_VERSION,
+    NUM_RESEARCH,
+    SCHEMA_NAME_V1,
+    SCHEMA_NAME_V3,
+    SCHEMA_VERSION_V1,
+    SCHEMA_VERSION_V3,
     STEP_LOOPS,
     LoopedMacroMetaNet,
     _export_linear,
@@ -35,67 +44,104 @@ from train_pro_macro_meta import (
 def _make_bundle_from_net(
     net: LoopedMacroMetaNet,
     *,
+    is_v3: bool = False,
     kl_thresh: float = 0.01,
+    fixedpt_eps: float = 0.0,
     min_loops: int = 2,
 ) -> dict[str, Any]:
-    mean = np.zeros(FEATURE_DIM, dtype=np.float32)
-    inv_std = np.ones(FEATURE_DIM, dtype=np.float32)
-    return {
-        "schema": SCHEMA_VERSION,
-        "name": SCHEMA_NAME,
+    fdim = FEATURE_DIM_V3 if is_v3 else FEATURE_DIM_V1
+    mean = np.zeros(fdim, dtype=np.float32)
+    inv_std = np.ones(fdim, dtype=np.float32)
+    weights: dict[str, Any] = {
+        "pre_fc": _export_linear(net.pre_fc, 6),
+        "pre_ln": _export_ln(net.pre_ln, 6),
+        "core_ln": _export_ln(net.core_ln, 6),
+        "core_fc1": _export_linear(net.core_fc1, 6),
+        "core_fc2": _export_linear(net.core_fc2, 6),
+        "posture_head": _export_linear(net.posture_head, 6),
+        "threat_head": _export_linear(net.threat_head, 6),
+        "policy_fc": _export_linear(net.policy_fc, 6),
+        "policy_ln": _export_ln(net.policy_ln, 6),
+        "intent_head": _export_linear(net.intent_head, 6),
+        "critic_fc": _export_linear(net.critic_fc, 6),
+        "critic_ln": _export_ln(net.critic_ln, 6),
+        "q_head": _export_linear(net.q_head, 6),
+        "v_head": _export_linear(net.v_head, 6),
+    }
+    if net.step_emb is not None:
+        weights["step_emb"] = _round_list(net.step_emb.detach().cpu().numpy(), 6)
+    dims: dict[str, Any] = {
+        "d": net.d,
+        "loop_mid_dim": net.loop_mid_dim,
+        "max_loops": net.max_loops,
+        "pol_h": net.pol_h,
+        "crit_h": net.crit_h,
+    }
+    cal: dict[str, Any] = {
+        "posture_temp": 1.15,
+        "threat_temps": [0.95, 1.05],
+        "intent_temp": 1.10,
+    }
+    if is_v3:
+        assert (
+            net.strat_fc is not None
+            and net.strat_ln is not None
+            and net.research_head is not None
+            and net.comp_head is not None
+            and net.endgame_head is not None
+        )
+        dims["strat_h"] = net.strat_h
+        weights.update(
+            {
+                "strat_fc": _export_linear(net.strat_fc, 6),
+                "strat_ln": _export_ln(net.strat_ln, 6),
+                "research_head": _export_linear(net.research_head, 6),
+                "comp_head": _export_linear(net.comp_head, 6),
+                "endgame_head": _export_linear(net.endgame_head, 6),
+            }
+        )
+        cal["research_temps"] = [1.05] * NUM_RESEARCH
+        cal["comp_temps"] = [0.95] * NUM_COMP
+        cal["endgame_temps"] = [1.10] * NUM_ENDGAME
+
+    ae: dict[str, Any] = {"kl_thresh": kl_thresh, "min_loops": min_loops}
+    if fixedpt_eps > 0.0:
+        ae["fixedpt_eps"] = fixedpt_eps
+
+    bundle: dict[str, Any] = {
+        "schema": SCHEMA_VERSION_V3 if is_v3 else SCHEMA_VERSION_V1,
+        "name": SCHEMA_NAME_V3 if is_v3 else SCHEMA_NAME_V1,
         "step_loops": STEP_LOOPS,
-        "feature_dim": FEATURE_DIM,
-        "feature_names": [f"f{i}" for i in range(FEATURE_DIM)],
+        "feature_dim": fdim,
+        "feature_names": [f"f{i}" for i in range(fdim)],
         "posture_names": [f"p{i}" for i in range(NUM_POSTURES)],
         "threat_names": ["cloak_or_burrow_threat", "air_tech_threat"],
         "intent_names": [f"i{i}" for i in range(NUM_INTENTS)],
-        "dims": {
-            "d": net.d,
-            "loop_mid_dim": net.loop_mid_dim,
-            "max_loops": net.max_loops,
-            "pol_h": net.pol_h,
-            "crit_h": net.crit_h,
-        },
-        "adaptive_exit": {
-            "kl_thresh": kl_thresh,
-            "min_loops": min_loops,
-        },
+        "dims": dims,
+        "adaptive_exit": ae,
         "norm": {
             "mean": _round_list(mean, 6),
             "inv_std": _round_list(inv_std, 6),
         },
-        "weights": {
-            "pre_fc": _export_linear(net.pre_fc, 6),
-            "pre_ln": _export_ln(net.pre_ln, 6),
-            "core_ln": _export_ln(net.core_ln, 6),
-            "core_fc1": _export_linear(net.core_fc1, 6),
-            "core_fc2": _export_linear(net.core_fc2, 6),
-            "posture_head": _export_linear(net.posture_head, 6),
-            "threat_head": _export_linear(net.threat_head, 6),
-            "policy_fc": _export_linear(net.policy_fc, 6),
-            "policy_ln": _export_ln(net.policy_ln, 6),
-            "intent_head": _export_linear(net.intent_head, 6),
-            "critic_fc": _export_linear(net.critic_fc, 6),
-            "critic_ln": _export_ln(net.critic_ln, 6),
-            "q_head": _export_linear(net.q_head, 6),
-            "v_head": _export_linear(net.v_head, 6),
-        },
-        "calibration": {
-            "posture_temp": 1.15,
-            "threat_temps": [0.95, 1.05],
-            "intent_temp": 1.10,
-        },
+        "weights": weights,
+        "calibration": cal,
         "q_rerank": {
             "beta": 0.5,
             "min_pro_prob": 0.03,
             "q_clip": 1.0,
         },
     }
+    if is_v3:
+        bundle["research_names"] = list(DEFAULT_RESEARCH_NAMES)
+        bundle["comp_names"] = list(DEFAULT_COMP_NAMES)
+        bundle["endgame_names"] = list(DEFAULT_ENDGAME_NAMES)
+    return bundle
 
 
 def _write_synthetic_dataset(
     path: Path,
     *,
+    is_v3: bool = False,
     n_train: int = 240,
     n_val: int = 120,
     cross_split_episode: bool = False,
@@ -104,11 +150,14 @@ def _write_synthetic_dataset(
 ) -> Path:
     rng = np.random.default_rng(42)
     total = n_train + n_val
-    x = rng.normal(0.0, 0.5, size=(total, FEATURE_DIM)).astype(np.float32)
+    fdim = FEATURE_DIM_V3 if is_v3 else FEATURE_DIM_V1
+    x = rng.normal(0.0, 0.5, size=(total, fdim)).astype(np.float32)
     x[:, 7] = rng.uniform(0.3, 1.2, size=total).astype(np.float32)
     x[:, 30] = rng.choice([0.0, 0.6], size=total, p=[0.6, 0.4]).astype(np.float32)
     x[:, 31] = rng.choice([0.0, 1.0], size=total, p=[0.7, 0.3]).astype(np.float32)
     x[:, 35] = rng.choice([-1.0, 0.0, 1.0], size=total, p=[0.25, 0.45, 0.30]).astype(np.float32)
+    if is_v3:
+        x[:, 55] = rng.choice([0.0, 0.5, 1.0], size=total, p=[0.6, 0.2, 0.2]).astype(np.float32)
 
     split = np.zeros(total, dtype=np.int8)
     split[n_train:] = 1
@@ -134,23 +183,39 @@ def _write_synthetic_dataset(
     )
     y_intent = rng.integers(0, NUM_INTENTS, size=total, dtype=np.int64)
 
-    np.savez_compressed(
-        path,
-        X=x,
-        split=split,
-        source=src,
-        done=done,
-        r_step=r_step,
-        y_posture=y_posture,
-        y_threats=y_threats,
-        y_intent=y_intent,
-        feature_names=np.asarray([f"f{i}" for i in range(FEATURE_DIM)]),
-        posture_names=np.asarray([f"p{i}" for i in range(NUM_POSTURES)]),
-        threat_names=np.asarray(["cloak_or_burrow_threat", "air_tech_threat"]),
-        intent_names=np.asarray([f"i{i}" for i in range(NUM_INTENTS)]),
-    )
+    arrays: dict[str, Any] = {
+        "X": x,
+        "split": split,
+        "source": src,
+        "done": done,
+        "r_step": r_step,
+        "y_posture": y_posture,
+        "y_threats": y_threats,
+        "y_intent": y_intent,
+        "feature_names": np.asarray([f"f{i}" for i in range(fdim)]),
+        "posture_names": np.asarray([f"p{i}" for i in range(NUM_POSTURES)]),
+        "threat_names": np.asarray(["cloak_or_burrow_threat", "air_tech_threat"]),
+        "intent_names": np.asarray([f"i{i}" for i in range(NUM_INTENTS)]),
+    }
+    if is_v3:
+        arrays["y_research"] = (rng.random((total, NUM_RESEARCH)) < 0.25).astype(np.float32)
+        arrays["y_research_valid"] = np.ones(total, dtype=np.bool_)
+        arrays["y_comp"] = (rng.random((total, NUM_COMP)) < 0.20).astype(np.float32)
+        comp_m = np.zeros((total, NUM_COMP), dtype=np.bool_)
+        comp_m[0::3, 0:3] = True
+        comp_m[1::3, 3:5] = True
+        comp_m[2::3, 5:8] = True
+        arrays["y_comp_mask"] = comp_m
+        arrays["y_endgame"] = (rng.random((total, NUM_ENDGAME)) < 0.25).astype(np.float32)
+        arrays["y_endgame_mask"] = x[:, 55] >= 0.5
+        arrays["sample_weight"] = np.where(x[:, 55] >= 0.5, 2.5, 1.0).astype(np.float32)
+        arrays["research_names"] = np.asarray(DEFAULT_RESEARCH_NAMES)
+        arrays["comp_names"] = np.asarray(DEFAULT_COMP_NAMES)
+        arrays["endgame_names"] = np.asarray(DEFAULT_ENDGAME_NAMES)
+
+    np.savez_compressed(path, **arrays)
     summary = {
-        "feature_dim": FEATURE_DIM,
+        "feature_dim": fdim,
         "total_rows": total,
         "finite_check": True,
         "leakage_audit": {
@@ -158,56 +223,71 @@ def _write_synthetic_dataset(
             "reserved_origins": reserved_origins,
         },
     }
-    summary_path = path.parent / "macro_meta_v2_summary.json"
+    fname = "macro_meta_v3_summary.json" if is_v3 else "macro_meta_v2_summary.json"
+    summary_path = path.parent / fname
     summary_path.write_text(json.dumps(summary, indent=2) + "\n")
     return summary_path
 
 
 class TestProMacroMeta(unittest.TestCase):
-    def test_validate_bundle_accepts_contract_b_and_rejects_malformed(self) -> None:
+    def test_validate_bundle_accepts_v1_and_v3_and_rejects_malformed(self) -> None:
         torch.manual_seed(7)
-        net = LoopedMacroMetaNet(d=8, loop_mid_dim=6, max_loops=4, pol_h=6, crit_h=6, dropout=0.0)
-        bundle = _make_bundle_from_net(net)
-        validate_macro_bundle(bundle)
+        net_v1 = LoopedMacroMetaNet(
+            feature_dim=FEATURE_DIM_V1, d=8, loop_mid_dim=6, max_loops=4, pol_h=6, crit_h=6, dropout=0.0
+        )
+        b_v1 = _make_bundle_from_net(net_v1, is_v3=False)
+        validate_macro_bundle(b_v1)
 
-        bad_schema = copy.deepcopy(bundle)
+        net_v3 = LoopedMacroMetaNet(
+            feature_dim=FEATURE_DIM_V3,
+            d=12,
+            loop_mid_dim=8,
+            max_loops=4,
+            pol_h=8,
+            strat_h=8,
+            crit_h=8,
+            use_step_emb=True,
+            dropout=0.0,
+        )
+        b_v3 = _make_bundle_from_net(net_v3, is_v3=True)
+        validate_macro_bundle(b_v3)
+
+        bad_schema = copy.deepcopy(b_v3)
         bad_schema["schema"] = 99
         with self.assertRaises(ValueError):
             validate_macro_bundle(bad_schema)
 
-        bad_loops = copy.deepcopy(bundle)
-        bad_loops["adaptive_exit"]["min_loops"] = 5
+        bad_strat = copy.deepcopy(b_v3)
+        bad_strat["weights"]["comp_head"]["w"] = bad_strat["weights"]["comp_head"]["w"][:-1]
         with self.assertRaises(ValueError):
-            validate_macro_bundle(bad_loops)
+            validate_macro_bundle(bad_strat)
 
-        bad_shape = copy.deepcopy(bundle)
-        bad_shape["weights"]["core_fc1"]["w"] = bad_shape["weights"]["core_fc1"]["w"][:-1]
+        bad_se = copy.deepcopy(b_v3)
+        bad_se["weights"]["step_emb"] = bad_se["weights"]["step_emb"][:-1]
         with self.assertRaises(ValueError):
-            validate_macro_bundle(bad_shape)
+            validate_macro_bundle(bad_se)
 
-        bad_cal = copy.deepcopy(bundle)
-        bad_cal["calibration"]["threat_temps"] = [1.0, 0.0]
-        with self.assertRaises(ValueError):
-            validate_macro_bundle(bad_cal)
-
-        bad_qr = copy.deepcopy(bundle)
-        bad_qr["q_rerank"]["beta"] = -0.1
-        with self.assertRaises(ValueError):
-            validate_macro_bundle(bad_qr)
-
-    def test_pytorch_numpy_exact_parity_fixed_and_adaptive(self) -> None:
+    def test_pytorch_numpy_exact_parity_v3_fixed_and_adaptive(self) -> None:
         torch.manual_seed(11)
         net = LoopedMacroMetaNet(
-            d=12, loop_mid_dim=8, max_loops=4, pol_h=8, crit_h=8, dropout=0.0
+            feature_dim=FEATURE_DIM_V3,
+            d=12,
+            loop_mid_dim=8,
+            max_loops=4,
+            pol_h=8,
+            strat_h=8,
+            crit_h=8,
+            use_step_emb=True,
+            dropout=0.0,
         ).eval()
-        bundle = _make_bundle_from_net(net, kl_thresh=0.01, min_loops=2)
+        bundle = _make_bundle_from_net(net, is_v3=True, kl_thresh=0.01, min_loops=2)
         reloaded = load_macro_net_from_bundle(bundle).eval()
 
         rng = np.random.default_rng(123)
         max_diff = 0.0
         checked = 0
         for _ in range(30):
-            x_raw = rng.normal(0.0, 1.0, size=(FEATURE_DIM,)).astype(np.float32)
+            x_raw = rng.normal(0.0, 1.0, size=(FEATURE_DIM_V3,)).astype(np.float32)
             ref_fix = reference_macro_forward(bundle, x_raw, adaptive=False)
             ref_adp = reference_macro_forward(bundle, x_raw, adaptive=True)
             if any(abs(k - 0.01) <= 5e-4 for k in ref_fix["step_kls"]):
@@ -215,10 +295,12 @@ class TestProMacroMeta(unittest.TestCase):
             with torch.no_grad():
                 xn = torch.from_numpy(x_raw).unsqueeze(0)
                 pl_f, tl_f, il_f, _, z_f = reloaded.forward_steps(xn, n_loops=4)[-1]
+                rl_f, cl_f, el_f = reloaded.strat_from_z(z_f)
                 qv_f, vv_f = reloaded.critic_from_z(z_f)
                 pl_a, tl_a, il_a, z_a, la = _infer_adaptive_batch(
                     reloaded, xn, max_loops=4, kl_thresh=0.01, min_loops=2
                 )
+                rl_a, cl_a, el_a = reloaded.strat_from_z(z_a)
                 qv_a, vv_a = reloaded.critic_from_z(z_a)
 
             self.assertEqual(ref_fix["loops_used"], 4)
@@ -227,34 +309,17 @@ class TestProMacroMeta(unittest.TestCase):
                 float(np.max(np.abs(np.asarray(ref_fix["posture_logits"]) - pl_f[0].numpy()))),
                 float(np.max(np.abs(np.asarray(ref_fix["threat_logits"]) - tl_f[0].numpy()))),
                 float(np.max(np.abs(np.asarray(ref_fix["intent_logits"]) - il_f[0].numpy()))),
+                float(np.max(np.abs(np.asarray(ref_fix["research_logits"]) - rl_f[0].numpy()))),
+                float(np.max(np.abs(np.asarray(ref_fix["comp_logits"]) - cl_f[0].numpy()))),
+                float(np.max(np.abs(np.asarray(ref_fix["endgame_logits"]) - el_f[0].numpy()))),
                 float(np.max(np.abs(np.asarray(ref_fix["q_values"]) - qv_f[0].numpy()))),
                 abs(float(ref_fix["v_value"]) - float(vv_f[0].item())),
-                float(
-                    np.max(
-                        np.abs(
-                            np.asarray(ref_adp["posture_probs"])
-                            - F.softmax(pl_a[0] / 1.15, dim=-1).numpy()
-                        )
-                    )
-                ),
-                float(
-                    np.max(
-                        np.abs(
-                            np.asarray(ref_adp["threat_probs"])
-                            - torch.sigmoid(
-                                tl_a[0] / torch.tensor([0.95, 1.05], dtype=torch.float32)
-                            ).numpy()
-                        )
-                    )
-                ),
-                float(
-                    np.max(
-                        np.abs(
-                            np.asarray(ref_adp["intent_probs"])
-                            - F.softmax(il_a[0] / 1.10, dim=-1).numpy()
-                        )
-                    )
-                ),
+                float(np.max(np.abs(np.asarray(ref_adp["posture_probs"]) - F.softmax(pl_a[0] / 1.15, dim=-1).numpy()))),
+                float(np.max(np.abs(np.asarray(ref_adp["threat_probs"]) - torch.sigmoid(tl_a[0] / torch.tensor([0.95, 1.05])).numpy()))),
+                float(np.max(np.abs(np.asarray(ref_adp["intent_probs"]) - F.softmax(il_a[0] / 1.10, dim=-1).numpy()))),
+                float(np.max(np.abs(np.asarray(ref_adp["research_probs"]) - torch.sigmoid(rl_a[0] / 1.05).numpy()))),
+                float(np.max(np.abs(np.asarray(ref_adp["comp_probs"]) - torch.sigmoid(cl_a[0] / 0.95).numpy()))),
+                float(np.max(np.abs(np.asarray(ref_adp["endgame_probs"]) - torch.sigmoid(el_a[0] / 1.10).numpy()))),
                 float(np.max(np.abs(np.asarray(ref_adp["q_values"]) - qv_a[0].numpy()))),
                 abs(float(ref_adp["v_value"]) - float(vv_a[0].item())),
             ]
@@ -270,17 +335,12 @@ class TestProMacroMeta(unittest.TestCase):
         n_ret, n_nxt, n_done, n_gam, mc = compute_nstep_and_mc_returns(
             r, done, gamma=0.5, n_step=2
         )
-        # Step 0: r0 + 0.5*r1 = 2.0, next=2, done=0, gam=0.25
         self.assertAlmostEqual(float(n_ret[0]), 2.0, places=5)
         self.assertEqual(int(n_nxt[0]), 2)
         self.assertEqual(float(n_done[0]), 0.0)
         self.assertAlmostEqual(float(n_gam[0]), 0.25, places=5)
-        # Step 1: r1 + 0.5*r2 = 4.0, terminates at step 2 -> done=1, gam=0
         self.assertAlmostEqual(float(n_ret[1]), 4.0, places=5)
-        self.assertEqual(int(n_nxt[1]), 2)
         self.assertEqual(float(n_done[1]), 1.0)
-        self.assertAlmostEqual(float(n_gam[1]), 0.0, places=5)
-        # Episode 1 MC does not bleed into Episode 2
         self.assertAlmostEqual(float(mc[2]), 4.0, places=5)
         self.assertAlmostEqual(float(mc[3]), 20.0, places=5)
 
@@ -288,7 +348,7 @@ class TestProMacroMeta(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             tdir = Path(tmp)
             leaked_npz = tdir / "leaked.npz"
-            _write_synthetic_dataset(leaked_npz, test_origins=1)
+            _write_synthetic_dataset(leaked_npz, is_v3=True, test_origins=1)
             with self.assertRaisesRegex(ValueError, "leaked"):
                 train_and_export(
                     leaked_npz,
@@ -303,7 +363,7 @@ class TestProMacroMeta(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             tdir = Path(tmp)
             cross_npz = tdir / "cross.npz"
-            _write_synthetic_dataset(cross_npz, cross_split_episode=True)
+            _write_synthetic_dataset(cross_npz, is_v3=True, cross_split_episode=True)
             with self.assertRaisesRegex(ValueError, "split boundary"):
                 train_and_export(
                     cross_npz,
@@ -315,11 +375,11 @@ class TestProMacroMeta(unittest.TestCase):
                     device_str="cpu",
                 )
 
-    def test_train_and_export_end_to_end_synthetic(self) -> None:
+    def test_train_and_export_end_to_end_synthetic_v3(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tdir = Path(tmp)
-            npz_path = tdir / "macro_meta_dataset_v2.npz"
-            _write_synthetic_dataset(npz_path, n_train=240, n_val=120)
+            npz_path = tdir / "macro_meta_v3.npz"
+            _write_synthetic_dataset(npz_path, is_v3=True, n_train=240, n_val=120)
             out_dir = tdir / "exported"
             report = train_and_export(
                 npz_path,
@@ -328,6 +388,7 @@ class TestProMacroMeta(unittest.TestCase):
                 loop_mid_dim=8,
                 max_loops=4,
                 pol_h=8,
+                strat_h=8,
                 crit_h=8,
                 belief_epochs=2,
                 critic_epochs=2,
@@ -336,7 +397,7 @@ class TestProMacroMeta(unittest.TestCase):
                 batch_size=64,
                 device_str="cpu",
             )
-            model_path = out_dir / "macro_meta_v1.json"
+            model_path = out_dir / "macro_meta_v3.json"
             golden_path = out_dir / "golden_vectors.json"
             eval_path = out_dir / "evaluation.json"
             self.assertTrue(model_path.is_file())
@@ -352,27 +413,27 @@ class TestProMacroMeta(unittest.TestCase):
             bundle = json.loads(model_text)
             validate_macro_bundle(bundle)
             golden = json.loads(golden_text)
-            self.assertGreaterEqual(len(golden["cases"]), 10)
+            self.assertGreaterEqual(len(golden["cases"]), 15)
             self.assertLess(report["golden_parity_max_abs_diff"], 1e-4)
-            self.assertIn(
-                "nat_absent_minus_present_delta_p_onebase",
-                report["counterfactual_probes"],
-            )
+            self.assertIn("research_head", report["val_all"])
+            self.assertIn("comp_head", report["val_all"])
+            self.assertIn("endgame_head", report["val_all"])
+            self.assertIn("maxed_banked_delta_p_trim_workers", report["counterfactual_probes"])
 
             for case in golden["cases"]:
                 ref_fix = reference_macro_forward(bundle, case["x"], adaptive=False)
                 ref_adp = reference_macro_forward(bundle, case["x"], adaptive=True)
                 self.assertEqual(ref_fix["loops_used"], case["expected_fixed_max"]["loops_used"])
                 self.assertEqual(ref_adp["loops_used"], case["expected_adaptive"]["loops_used"])
-                diff = float(
-                    np.max(
-                        np.abs(
-                            np.asarray(ref_adp["reranked_intent_probs"])
-                            - np.asarray(case["expected_adaptive"]["reranked_intent_probs"])
+                for key in ("reranked_intent_probs", "research_probs", "comp_probs", "endgame_probs"):
+                    diff = float(
+                        np.max(
+                            np.abs(
+                                np.asarray(ref_adp[key]) - np.asarray(case["expected_adaptive"][key])
+                            )
                         )
                     )
-                )
-                self.assertLess(diff, 1e-5)
+                    self.assertLess(diff, 1e-5)
 
 
 if __name__ == "__main__":

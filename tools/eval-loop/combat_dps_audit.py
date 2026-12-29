@@ -9,12 +9,21 @@ orb steering/hit rate, and swapped-side trade breakdowns.
 from __future__ import annotations
 
 import argparse
+import bisect
 import json
 import math
+import os
 import sys
 from collections import Counter, defaultdict
+from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 from typing import Any
+
+HERE = Path(__file__).resolve().parent
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+
+import pro_macro_extract as PME
 
 PROTOSS_UIDS: frozenset[int] = frozenset({
     4, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 136, 141, 311, 495, 496, 694,
@@ -1135,6 +1144,587 @@ def render_markdown(report: dict[str, Any], top_units: int = 12) -> str:
     return "\n".join(lines)
 
 
+KEY_UPGRADES_BY_RACE: dict[str, tuple[str, ...]] = {
+    "Protoss": (
+        "BlinkTech",
+        "Charge",
+        "ResonatingGlaives",
+        "ExtendedThermalLance",
+        "PsiStormTech",
+        "ProtossGroundWeaponsLevel1",
+        "ProtossGroundWeaponsLevel2",
+        "ProtossGroundWeaponsLevel3",
+        "ProtossGroundArmorsLevel1",
+        "ProtossGroundArmorsLevel2",
+        "ProtossGroundArmorsLevel3",
+        "ProtossShieldsLevel1",
+        "ObserverGraviticBooster",
+    ),
+    "Terran": (
+        "Stimpack",
+        "ShieldWall",
+        "PunisherGrenades",
+        "TerranInfantryWeaponsLevel1",
+        "TerranInfantryWeaponsLevel2",
+        "TerranInfantryWeaponsLevel3",
+        "TerranInfantryArmorsLevel1",
+        "TerranInfantryArmorsLevel2",
+        "TerranInfantryArmorsLevel3",
+        "TerranVehicleWeaponsLevel1",
+        "TerranShipWeaponsLevel1",
+        "PersonalCloaking",
+        "BansheeCloak",
+        "DrillClaws",
+        "SmartServos",
+    ),
+    "Zerg": (
+        "zerglingmovementspeed",
+        "zerglingattackspeed",
+        "GlialReconstitution",
+        "CentrificalHooks",
+        "EvolveGroovedSpines",
+        "EvolveMuscularAugments",
+        "ZergMeleeWeaponsLevel1",
+        "ZergMeleeWeaponsLevel2",
+        "ZergMissileWeaponsLevel1",
+        "ZergMissileWeaponsLevel2",
+        "ZergGroundArmorsLevel1",
+        "ZergGroundArmorsLevel2",
+        "ChitinousPlating",
+        "LurkerRange",
+        "DiggingClaws",
+        "overlordspeed",
+    ),
+}
+
+RACE_LETTER_TO_NAME: dict[str, str] = {"P": "Protoss", "T": "Terran", "Z": "Zerg"}
+
+
+def _ensure_pylibs_on_path() -> None:
+    pylibs = Path.home() / "sc2-local-arena" / "pylibs"
+    if pylibs.is_dir() and str(pylibs) not in sys.path:
+        sys.path.insert(0, str(pylibs))
+
+
+def _decode_str(raw: Any) -> str:
+    if isinstance(raw, bytes):
+        return raw.decode("utf-8", errors="replace")
+    return str(raw or "")
+
+
+def _infer_bot_pid_and_race(
+    rpath: Path,
+    details: dict[str, Any] | None,
+    bot_prefix: str = "Mothman",
+) -> tuple[int, str, str, str]:
+    """Identify (our_pid, our_race, opp_name, result_str) from replay details or filename."""
+    players = (details or {}).get("m_playerList") or ()
+    our_pid = 0
+    our_race = ""
+    opp_name = ""
+    result_str = "unknown"
+
+    parsed_players: list[tuple[int, str, str, int]] = []
+    for idx, pl in enumerate(players, 1):
+        slot_raw = pl.get("m_workingSetSlotId")
+        pid = (int(slot_raw) if slot_raw is not None else (idx - 1)) + 1
+        pname = _decode_str(pl.get("m_name"))
+        prace = _decode_str(pl.get("m_race"))
+        pres = int(pl.get("m_result") or 0)
+        parsed_players.append((pid, pname, prace, pres))
+
+    for pid, pname, prace, pres in parsed_players:
+        if bot_prefix.lower() in pname.lower():
+            our_pid = pid
+            our_race = prace
+            result_str = "win" if pres == 1 else ("loss" if pres == 2 else "tie")
+            break
+    if our_pid == 0 and parsed_players:
+        # Fall back to filename prefix e.g. 001_Mothman-Z_vs_oberon_...
+        fname = rpath.name
+        if f"{bot_prefix}-" in fname:
+            our_pid = parsed_players[0][0]
+            our_race = parsed_players[0][2]
+            pres = parsed_players[0][3]
+            result_str = "win" if pres == 1 else ("loss" if pres == 2 else "tie")
+        else:
+            our_pid, _, our_race, pres = parsed_players[0]
+            result_str = "win" if pres == 1 else ("loss" if pres == 2 else "tie")
+    for pid, pname, _, _ in parsed_players:
+        if pid != our_pid:
+            opp_name = pname
+            break
+    if our_race not in ("Protoss", "Terran", "Zerg"):
+        for r_let, r_name in RACE_LETTER_TO_NAME.items():
+            if f"{bot_prefix}-{r_let}" in rpath.name:
+                our_race = r_name
+                break
+    return our_pid or 1, our_race or "Unknown", opp_name or "Unknown", result_str
+
+
+def _extract_remax_latencies(
+    econ_series: list[tuple[int, float, float, float]],
+) -> list[float]:
+    """Compute remax latency (seconds) after major army drops (>=35 supply) with >=1000m banked.
+
+    Each element of econ_series is (tick, minerals, army_supply, total_supply).
+    """
+    latencies: list[float] = []
+    n = len(econ_series)
+    i = 0
+    while i < n:
+        t_i, mins_i, army_i, _ = econ_series[i]
+        # Look back up to 30s (672L) for peak army supply before a big trade
+        peak_army = army_i
+        j = i - 1
+        while j >= 0 and t_i - econ_series[j][0] <= 672:
+            peak_army = max(peak_army, econ_series[j][2])
+            j -= 1
+        if (peak_army - army_i) >= 35.0 and mins_i >= 1000.0:
+            # Measure seconds until army rebounds >= 25 supply or total supply >= 175
+            rebound_sec: float | None = None
+            for k in range(i + 1, n):
+                t_k, _, army_k, tot_k = econ_series[k]
+                if t_k - t_i > 2688:  # 120s cap
+                    break
+                if (army_k - army_i) >= 25.0 or tot_k >= 175.0:
+                    rebound_sec = (t_k - t_i) / LOOPS_PER_SEC
+                    break
+            latencies.append(round(rebound_sec if rebound_sec is not None else 120.0, 2))
+            # Skip past this trade window (30s cooldown)
+            while i < n and econ_series[i][0] - t_i < 672:
+                i += 1
+            continue
+        i += 1
+    return latencies
+
+
+def parse_replay_upgrades_and_endgame(
+    rpath: Path,
+    bot_prefix: str = "Mothman",
+) -> dict[str, Any] | None:
+    """Parse one full-game SC2Replay for non-cosmetic upgrades and endgame health metrics."""
+    if not rpath.is_file():
+        return None
+    _ensure_pylibs_on_path()
+    try:
+        from clips import _streams
+
+        with _streams(rpath) as (archive, header, proto):
+            end_tick = int(header["m_elapsedGameLoops"])
+            details_raw = archive.read_file("replay.details")
+            details = proto.decode_replay_details(details_raw) if details_raw else None
+            our_pid, our_race, opp_name, result_str = _infer_bot_pid_and_race(rpath, details, bot_prefix)
+            tracker_raw = archive.read_file("replay.tracker.events")
+            if not tracker_raw:
+                return None
+
+            real_upgrades: list[tuple[int, float, str]] = []
+            seen_upg_names: set[str] = set()
+            econ_pts: list[tuple[int, float, float, float, float]] = []
+            own_workers_life: list[tuple[int, int | None]] = []
+            own_static_life: list[tuple[int, int | None]] = []
+            unit_types_by_tag: dict[int, tuple[int, str]] = {}
+            t3_built: Counter[str] = Counter()
+
+            for ev in proto.decode_replay_tracker_events(tracker_raw):
+                et = ev["_event"]
+                t = int(ev["_gameloop"])
+                if et == "NNet.Replay.Tracker.SUpgradeEvent":
+                    pid = int(ev.get("m_playerId") or 0)
+                    if pid == our_pid:
+                        uname = _decode_str(ev.get("m_upgradeTypeName"))
+                        if PME.is_real_upgrade(uname) and uname not in seen_upg_names:
+                            seen_upg_names.add(uname)
+                            real_upgrades.append((t, round(t / LOOPS_PER_SEC, 1), uname))
+                elif et == "NNet.Replay.Tracker.SPlayerStatsEvent":
+                    pid = int(ev.get("m_playerId") or 0)
+                    if pid == our_pid:
+                        st = ev.get("m_stats") or {}
+                        mins = float(st.get("m_scoreValueMineralsCurrent", 0))
+                        gas = float(st.get("m_scoreValueVespeneCurrent", 0))
+                        s_used = float(st.get("m_scoreValueFoodUsed", 0)) / 4096.0
+                        s_cap = float(st.get("m_scoreValueFoodMade", 0)) / 4096.0
+                        econ_pts.append((t, mins, gas, s_used, s_cap))
+                elif et in ("NNet.Replay.Tracker.SUnitBornEvent", "NNet.Replay.Tracker.SUnitInitEvent"):
+                    pid = int(ev.get("m_controlPlayerId") or 0)
+                    if pid != our_pid:
+                        continue
+                    tag = (int(ev["m_unitTagIndex"]) << 18) | int(ev["m_unitTagRecycle"])
+                    ut = _decode_str(ev.get("m_unitTypeName"))
+                    unit_types_by_tag[tag] = (len(own_workers_life) if ut in PME.WORKER_TYPES else -1, ut)
+                    if ut in PME.WORKER_TYPES:
+                        own_workers_life.append((t, None))
+                    if ut in PME.STATIC_DEF_TYPES:
+                        unit_types_by_tag[tag] = (len(own_static_life), f"STATIC:{ut}")
+                        own_static_life.append((t, None))
+                    if ut in PME.HIGH_TIER_SWITCH_UNITS:
+                        t3_built[ut] += 1
+                elif et == "NNet.Replay.Tracker.SUnitTypeChangeEvent":
+                    tag = (int(ev["m_unitTagIndex"]) << 18) | int(ev["m_unitTagRecycle"])
+                    if tag in unit_types_by_tag:
+                        ut = _decode_str(ev.get("m_unitTypeName"))
+                        if ut in PME.HIGH_TIER_SWITCH_UNITS:
+                            t3_built[ut] += 1
+                        if ut in PME.STATIC_DEF_TYPES and not unit_types_by_tag[tag][1].startswith("STATIC:"):
+                            unit_types_by_tag[tag] = (len(own_static_life), f"STATIC:{ut}")
+                            own_static_life.append((t, None))
+                elif et == "NNet.Replay.Tracker.SUnitDiedEvent":
+                    tag = (int(ev["m_unitTagIndex"]) << 18) | int(ev["m_unitTagRecycle"])
+                    info = unit_types_by_tag.get(tag)
+                    if info is not None:
+                        idx_l, kind_s = info
+                        if kind_s.startswith("STATIC:") and idx_l >= 0:
+                            b0, _ = own_static_life[idx_l]
+                            own_static_life[idx_l] = (b0, t)
+                        elif kind_s in PME.WORKER_TYPES and idx_l >= 0:
+                            b0, _ = own_workers_life[idx_l]
+                            own_workers_life[idx_l] = (b0, t)
+
+        def _workers_at(target_t: int) -> int | None:
+            if end_tick < target_t:
+                return None
+            return sum(1 for b, d in own_workers_life if b <= target_t and (d is None or d > target_t))
+
+        def _supply_at(target_t: int) -> float | None:
+            if end_tick < target_t or not econ_pts:
+                return None
+            ts = [e[0] for e in econ_pts]
+            idx = max(0, bisect.bisect_right(ts, target_t) - 1)
+            return econ_pts[idx][3]
+
+        w_10m = _workers_at(13440)
+        w_15m = _workers_at(20160)
+        w_20m = _workers_at(26880)
+        s_15m = _supply_at(20160)
+        s_20m = _supply_at(26880)
+        army_15m = round(max(0.0, s_15m - (w_15m or 0)), 1) if s_15m is not None else None
+        army_20m = round(max(0.0, s_20m - (w_20m or 0)), 1) if s_20m is not None else None
+
+        remax_series: list[tuple[int, float, float, float]] = []
+        post15_mins: list[float] = []
+        under185_steps = 0
+        float_gt2k_under185 = 0
+        for t, mins, _, s_used, _ in econ_pts:
+            w_t = sum(1 for b, d in own_workers_life if b <= t and (d is None or d > t))
+            remax_series.append((t, mins, max(0.0, s_used - w_t), s_used))
+            if t >= 20160:
+                post15_mins.append(mins)
+            if t >= 10752 and s_used < 185.0:
+                under185_steps += 1
+                if mins >= 2000.0:
+                    float_gt2k_under185 += 1
+
+        remax_lats = _extract_remax_latencies(remax_series)
+        late_static_peak = 0
+        if end_tick >= 16128:
+            for check_t in range(16128, end_tick + 1, 672):
+                cnt = sum(1 for b, d in own_static_life if b <= check_t and (d is None or d > check_t))
+                late_static_peak = max(late_static_peak, cnt)
+
+        return {
+            "replay": rpath.name,
+            "our_race": our_race,
+            "opponent": opp_name,
+            "result": result_str,
+            "end_tick": end_tick,
+            "duration_sec": round(end_tick / LOOPS_PER_SEC, 1),
+            "max_supply_used": round(max((e[3] for e in econ_pts), default=0.0), 1),
+            "workers_at_10m": w_10m,
+            "workers_at_15m": w_15m,
+            "workers_at_20m": w_20m,
+            "army_supply_at_15m": army_15m,
+            "army_supply_at_20m": army_20m,
+            "max_minerals_bank_after_15m": round(max(post15_mins), 1) if post15_mins else None,
+            "mean_minerals_bank_after_15m": round(sum(post15_mins) / len(post15_mins), 1) if post15_mins else None,
+            "floating_gt2k_under185_pct": round(100.0 * float_gt2k_under185 / max(1, under185_steps), 1),
+            "remax_latencies_sec": remax_lats,
+            "late_static_defense_peak": late_static_peak,
+            "t3_units_built": dict(t3_built),
+            "real_upgrades": [
+                {"tick": t, "sec": sec, "name": uname} for t, sec, uname in real_upgrades
+            ],
+        }
+    except (OSError, KeyError, ValueError, TypeError, RuntimeError):
+        return None
+
+
+def _pro_upgrade_worker(
+    job: tuple[str, list[tuple[int, str]]],
+) -> list[tuple[str, int, list[tuple[str, float]]]] | None:
+    rpath_str, sides_races = job
+    rpath = Path(rpath_str)
+    if not rpath.is_file():
+        return None
+    _ensure_pylibs_on_path()
+    try:
+        from clips import _streams
+
+        with _streams(rpath) as (archive, header, proto):
+            end_tick = int(header["m_elapsedGameLoops"])
+            raw = archive.read_file("replay.tracker.events")
+            if not raw:
+                return None
+            seen_by_side: dict[int, dict[str, float]] = {1: {}, 2: {}}
+            for ev in proto.decode_replay_tracker_events(raw):
+                if ev["_event"] != "NNet.Replay.Tracker.SUpgradeEvent":
+                    continue
+                pid = int(ev.get("m_playerId") or 0)
+                if pid not in (1, 2):
+                    continue
+                uname = _decode_str(ev.get("m_upgradeTypeName"))
+                if PME.is_real_upgrade(uname) and uname not in seen_by_side[pid]:
+                    seen_by_side[pid][uname] = int(ev["_gameloop"]) / LOOPS_PER_SEC
+        out: list[tuple[str, int, list[tuple[str, float]]]] = []
+        for pid, rname in sides_races:
+            out.append((rname, end_tick, list(seen_by_side[pid].items())))
+        return out
+    except (OSError, KeyError, ValueError, TypeError, RuntimeError):
+        return None
+
+
+def compute_pro_upgrade_benchmarks(
+    pro_manifest_path: Path,
+    splits_path: Path,
+    expansion_contacts_path: Path,
+    *,
+    workers: int = 8,
+) -> dict[str, Any]:
+    """Compute leak-free pro median/IQR upgrade timing benchmarks strictly on train/validation."""
+    splits_map = json.loads(splits_path.read_text(encoding="utf-8"))
+    reserved: set[str] = set()
+    if expansion_contacts_path.is_file():
+        ec = json.loads(expansion_contacts_path.read_text(encoding="utf-8"))
+        for sc in ec.get("scenarios") or ():
+            if sc.get("origin_match_id"):
+                reserved.add(str(sc["origin_match_id"]))
+
+    by_sha: dict[str, dict[str, Any]] = {}
+    with pro_manifest_path.open("r", encoding="utf-8") as fh:
+        for line in fh:
+            if not line.strip():
+                continue
+            row = json.loads(line)
+            sha = str(row.get("sha") or row.get("sha256") or "")
+            sp = splits_map.get(sha)
+            coh = str(row.get("cohort") or "")
+            rpath = str(row.get("path") or row.get("replay") or "")
+            if (
+                not sha
+                or sp not in ("train", "validation")
+                or sha in reserved
+                or "HSC28" in coh
+                or "HSC28" in rpath
+                or not rpath
+                or not Path(rpath).is_file()
+            ):
+                continue
+            pid = int(row.get("side") or 0)
+            rname = str(row.get("race") or "")
+            if pid in (1, 2) and rname in ("Protoss", "Terran", "Zerg"):
+                entry = by_sha.setdefault(sha, {"path": rpath, "sides": {}})
+                entry["sides"][pid] = rname
+
+    jobs = [
+        (entry["path"], sorted(entry["sides"].items()))
+        for _, entry in sorted(by_sha.items())
+        if entry["sides"]
+    ]
+    race_games: Counter[str] = Counter()
+    race_games_ge8m: Counter[str] = Counter()
+    upg_times: dict[str, dict[str, list[float]]] = {
+        r: defaultdict(list) for r in ("Protoss", "Terran", "Zerg")
+    }
+    upg_counts_per_game: dict[str, list[int]] = defaultdict(list)
+
+    def _consume(res: list[tuple[str, int, list[tuple[str, float]]]] | None) -> None:
+        if not res:
+            return
+        for rname, end_t, items in res:
+            race_games[rname] += 1
+            if end_t >= 10752:
+                race_games_ge8m[rname] += 1
+            upg_counts_per_game[rname].append(len(items))
+            for uname, sec in items:
+                upg_times[rname][uname].append(sec)
+
+    if workers > 1 and len(jobs) > 4:
+        with ProcessPoolExecutor(max_workers=min(workers, os.cpu_count() or 4)) as pool:
+            for res in pool.map(_pro_upgrade_worker, jobs, chunksize=8):
+                _consume(res)
+    else:
+        for job in jobs:
+            _consume(_pro_upgrade_worker(job))
+
+    by_race: dict[str, Any] = {}
+    for rname in ("Protoss", "Terran", "Zerg"):
+        g_tot = race_games[rname]
+        upgrades_summary: dict[str, Any] = {}
+        for uname in KEY_UPGRADES_BY_RACE[rname]:
+            vals = upg_times[rname].get(uname) or []
+            if not vals:
+                continue
+            upgrades_summary[uname] = {
+                "count": len(vals),
+                "rate_pct": round(100.0 * len(vals) / max(1, g_tot), 1),
+                "p25_sec": round(quantile(vals, 0.25), 1),
+                "median_sec": round(quantile(vals, 0.50), 1),
+                "p75_sec": round(quantile(vals, 0.75), 1),
+            }
+        cnts = upg_counts_per_game[rname]
+        by_race[rname] = {
+            "games": g_tot,
+            "games_ge_8m": race_games_ge8m[rname],
+            "mean_real_upgrades": round(sum(cnts) / max(1, len(cnts)), 2),
+            "upgrades": upgrades_summary,
+        }
+    return {
+        "pro_replays_parsed": len(jobs),
+        "leakage_audit": {"test_origins": 0, "reserved_origins": 0, "hsc28_origins": 0},
+        "by_race": by_race,
+    }
+
+
+def audit_ladder_replays(
+    replay_paths: list[Path],
+    *,
+    pro_benchmarks: dict[str, Any] | None = None,
+    bot_prefix: str = "Mothman",
+) -> dict[str, Any]:
+    """Audit full-game ladder replays for non-cosmetic upgrade timings vs pro IQR and endgame health."""
+    records: list[dict[str, Any]] = []
+    for rp in sorted(replay_paths):
+        rec = parse_replay_upgrades_and_endgame(rp, bot_prefix=bot_prefix)
+        if rec is not None:
+            records.append(rec)
+
+    by_race_recs: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for rec in records:
+        by_race_recs[rec["our_race"]].append(rec)
+
+    upgrade_audit: dict[str, Any] = {}
+    endgame_audit: dict[str, Any] = {}
+    pro_by_race = (pro_benchmarks or {}).get("by_race") or {}
+
+    for rname in ("Protoss", "Terran", "Zerg"):
+        recs = by_race_recs.get(rname) or []
+        if not recs:
+            continue
+        ge8 = [r for r in recs if r["end_tick"] >= 10752]
+        ge12 = [r for r in recs if r["end_tick"] >= 16128]
+        ge15 = [r for r in recs if r["end_tick"] >= 20160]
+        ge20 = [r for r in recs if r["end_tick"] >= 26880]
+        zero_upg_ge8 = sum(1 for r in ge8 if len(r["real_upgrades"]) == 0)
+
+        # Upgrade timings vs pro reference windows
+        bot_upg_secs: dict[str, list[float]] = defaultdict(list)
+        for r in recs:
+            for u in r["real_upgrades"]:
+                bot_upg_secs[u["name"]].append(float(u["sec"]))
+        pro_upgs = (pro_by_race.get(rname) or {}).get("upgrades") or {}
+        upg_table: dict[str, Any] = {}
+        for uname in KEY_UPGRADES_BY_RACE[rname]:
+            vals = bot_upg_secs.get(uname) or []
+            pinfo = pro_upgs.get(uname)
+            # Eligible games = games lasting at least to pro p75 (or >=8m if no pro benchmark)
+            elig_sec = float(pinfo["p75_sec"]) if pinfo else 480.0
+            elig_games = sum(1 for r in recs if r["duration_sec"] >= elig_sec)
+            entry: dict[str, Any] = {
+                "completed_count": len(vals),
+                "eligible_games": elig_games,
+                "completion_rate_pct": round(100.0 * len(vals) / max(1, elig_games), 1) if elig_games else None,
+                "bot_median_sec": round(quantile(vals, 0.50), 1) if vals else None,
+            }
+            if pinfo:
+                entry["pro_p25_sec"] = pinfo["p25_sec"]
+                entry["pro_median_sec"] = pinfo["median_sec"]
+                entry["pro_p75_sec"] = pinfo["p75_sec"]
+                entry["pro_rate_pct"] = pinfo["rate_pct"]
+                if vals:
+                    entry["delta_vs_pro_med_sec"] = round(quantile(vals, 0.50) - float(pinfo["median_sec"]), 1)
+            upg_table[uname] = entry
+
+        upgrade_audit[rname] = {
+            "games": len(recs),
+            "games_ge_8m": len(ge8),
+            "games_ge_12m": len(ge12),
+            "mean_real_upgrades": round(sum(len(r["real_upgrades"]) for r in recs) / len(recs), 2),
+            "zero_upgrade_games_ge_8m": zero_upg_ge8,
+            "upgrades": upg_table,
+        }
+
+        all_remax = [lat for r in recs for lat in r["remax_latencies_sec"]]
+        t3_totals: Counter[str] = Counter()
+        for r in recs:
+            t3_totals.update(r["t3_units_built"])
+        w15_vals = [r["workers_at_15m"] for r in recs if r["workers_at_15m"] is not None]
+        w20_vals = [r["workers_at_20m"] for r in recs if r["workers_at_20m"] is not None]
+        a15_vals = [r["army_supply_at_15m"] for r in recs if r["army_supply_at_15m"] is not None]
+        a20_vals = [r["army_supply_at_20m"] for r in recs if r["army_supply_at_20m"] is not None]
+        endgame_audit[rname] = {
+            "games": len(recs),
+            "games_ge_15m": len(ge15),
+            "games_ge_20m": len(ge20),
+            "mean_duration_min": round(sum(r["duration_sec"] for r in recs) / (60.0 * len(recs)), 2),
+            "mean_max_supply": round(sum(r["max_supply_used"] for r in recs) / len(recs), 1),
+            "mean_workers_15m": round(sum(w15_vals) / len(w15_vals), 1) if w15_vals else None,
+            "mean_workers_20m": round(sum(w20_vals) / len(w20_vals), 1) if w20_vals else None,
+            "mean_army_supply_15m": round(sum(a15_vals) / len(a15_vals), 1) if a15_vals else None,
+            "mean_army_supply_20m": round(sum(a20_vals) / len(a20_vals), 1) if a20_vals else None,
+            "remax_events": len(all_remax),
+            "median_remax_latency_sec": round(quantile(all_remax, 0.50), 1) if all_remax else None,
+            "mean_late_static_peak": round(sum(r["late_static_defense_peak"] for r in ge12) / len(ge12), 2) if ge12 else None,
+            "mean_floating_gt2k_under185_pct": round(sum(r["floating_gt2k_under185_pct"] for r in recs) / len(recs), 1),
+            "t3_units_built": dict(t3_totals),
+        }
+
+    return {
+        "replays_audited": len(records),
+        "upgrade_audit": upgrade_audit,
+        "endgame_audit": endgame_audit,
+        "replays": records,
+    }
+
+
+def render_upgrade_endgame_markdown(report: dict[str, Any]) -> str:
+    """Render concise Markdown summary of Pro Upgrade Timing and Endgame Replay Audit."""
+    lines: list[str] = [
+        f"# Ladder Pro Upgrade Timing & Endgame Audit ({report['replays_audited']} replays)",
+        "",
+    ]
+    for rname in ("Protoss", "Terran", "Zerg"):
+        ua = (report.get("upgrade_audit") or {}).get(rname)
+        ea = (report.get("endgame_audit") or {}).get(rname)
+        if not ua:
+            continue
+        lines.append(
+            f"## {rname} ({ua['games']} games, {ua['games_ge_8m']} >=8m, "
+            f"mean {ua['mean_real_upgrades']:.2f} real upgs/game, "
+            f"0-upg >=8m: {ua['zero_upgrade_games_ge_8m']})"
+        )
+        lines.append("")
+        lines.append("| Upgrade | Bot Done / Elig | Bot Med (s) | Pro IQR [p25..p75] (s) | Pro Med (s) | Delta (s) |")
+        lines.append("| :--- | :---: | ---: | :---: | ---: | ---: |")
+        for uname, u in ua["upgrades"].items():
+            if u["completed_count"] == 0 and (u.get("pro_rate_pct") or 0.0) < 15.0:
+                continue
+            b_med = f"{u['bot_median_sec']:.1f}" if u["bot_median_sec"] is not None else "-"
+            p_iqr = f"{u['pro_p25_sec']:.0f}..{u['pro_p75_sec']:.0f}" if "pro_p25_sec" in u else "-"
+            p_med = f"{u['pro_median_sec']:.1f}" if "pro_median_sec" in u else "-"
+            delta = f"{u['delta_vs_pro_med_sec']:+.1f}" if "delta_vs_pro_med_sec" in u else "-"
+            lines.append(f"| {uname} | {u['completed_count']}/{u['eligible_games']} | {b_med} | {p_iqr} | {p_med} | {delta} |")
+        lines.append("")
+        if ea:
+            lines.append(
+                f"Endgame ({rname}): >=15m={ea['games_ge_15m']}, >=20m={ea['games_ge_20m']}, "
+                f"meanMaxSup={ea['mean_max_supply']}, float>2k@<185={ea['mean_floating_gt2k_under185_pct']}%, "
+                f"remaxEvents={ea['remax_events']} (med={ea['median_remax_latency_sec']}s), "
+                f"lateStaticPeak={ea['mean_late_static_peak']}, T3={ea['t3_units_built']}"
+            )
+            lines.append("")
+    return "\n".join(lines)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -1161,7 +1751,42 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--top-units", type=int, default=12, help="Max unit types in Markdown table.")
     parser.add_argument("--json-out", type=Path, default=None, help="Optional JSON output path.")
     parser.add_argument("--md-out", type=Path, default=None, help="Optional Markdown output path.")
+    parser.add_argument("--ladder-replays-dir", type=Path, default=None, help="Directory of ladder SC2Replay files to audit for pro upgrade timing and endgame health.")
+    parser.add_argument("--pro-manifest", type=Path, default=None, help="Optional professional.jsonl path to compute leak-free pro upgrade timing benchmarks.")
+    parser.add_argument("--splits", type=Path, default=None, help="Path to splits.json (required with --pro-manifest).")
+    parser.add_argument("--expansion-contacts", type=Path, default=None, help="Path to expansion_contacts.json (required with --pro-manifest).")
+    parser.add_argument("--pro-benchmarks-cache", type=Path, default=None, help="Optional JSON cache path for computed pro upgrade benchmarks.")
+    parser.add_argument("--bot-prefix", default="Mothman", help="Bot player name prefix for ladder replay audit.")
+    parser.add_argument("--workers", type=int, default=8, help="Worker processes for pro upgrade benchmark computation.")
     args = parser.parse_args(argv)
+
+    if args.ladder_replays_dir is not None:
+        pro_bench: dict[str, Any] | None = None
+        if args.pro_benchmarks_cache is not None and args.pro_benchmarks_cache.is_file():
+            pro_bench = json.loads(args.pro_benchmarks_cache.read_text(encoding="utf-8"))
+        elif args.pro_manifest is not None:
+            if args.splits is None or args.expansion_contacts is None:
+                parser.error("--pro-manifest requires --splits and --expansion-contacts")
+            pro_bench = compute_pro_upgrade_benchmarks(
+                args.pro_manifest,
+                args.splits,
+                args.expansion_contacts,
+                workers=args.workers,
+            )
+            if args.pro_benchmarks_cache is not None:
+                args.pro_benchmarks_cache.parent.mkdir(parents=True, exist_ok=True)
+                args.pro_benchmarks_cache.write_text(json.dumps(pro_bench, indent=2) + "\n", encoding="utf-8")
+        replays = sorted(args.ladder_replays_dir.rglob("*.SC2Replay"))
+        report = audit_ladder_replays(replays, pro_benchmarks=pro_bench, bot_prefix=args.bot_prefix)
+        md = render_upgrade_endgame_markdown(report)
+        if args.json_out is not None:
+            args.json_out.parent.mkdir(parents=True, exist_ok=True)
+            args.json_out.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+        if args.md_out is not None:
+            args.md_out.parent.mkdir(parents=True, exist_ok=True)
+            args.md_out.write_text(md + "\n", encoding="utf-8")
+        print(md)
+        return 0
 
     arm_specs: list[tuple[str, Path]] = []
     if args.v_vs_base is not None:

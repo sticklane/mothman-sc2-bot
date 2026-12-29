@@ -34,8 +34,11 @@ if str(HERE) not in sys.path:
 
 STEP_LOOPS: int = 112          # 5.0 seconds at Faster (22.4 loops/sec)
 HORIZON_30S_LOOPS: int = 672   # 30.0 seconds causal intent / rolling delta window
-THREAT_60S_LOOPS: int = 1344   # 60.0 seconds privileged ROA-Star lookahead
+THREAT_60S_LOOPS: int = 1344   # 60.0 seconds privileged ROA-Star / research / endgame lookahead
+COMP_90S_LOOPS: int = 2016     # 90.0 seconds causal composition counter lookahead
 MIN_GAME_LOOPS: int = 2688     # >= 2.0 minutes to carry meaningful macro decisions
+ENDGAME_TICK_12M: int = 16128  # 12:00 endgame head supervision threshold
+ENDGAME_TICK_15M: int = 20160  # 15:00 endgame oversampling / late-flag threshold
 FOG_SIGHT_RADIUS: float = 11.5
 MOBILE_MEMORY_LOOPS: int = 672
 NAT_ABSENT_MIN_TICK: int = 3696       # 2:45 at 22.4 loops/sec
@@ -100,6 +103,186 @@ MACRO_FEATURE_NAMES: tuple[str, ...] = (
 )
 assert len(MACRO_FEATURE_NAMES) == 48
 
+ENDGAME_FEATURE_NAMES: tuple[str, ...] = (
+    # Endgame features appended in schema v3 (8: 48..55)
+    "map_remaining_res_ratio",
+    "worker_supply_share",
+    "army_val_per_supply",
+    "log_minerals_bank",
+    "log_gas_bank",
+    "own_static_def_cnt_norm",
+    "prod_cap_vs_supply",
+    "is_maxed_or_late_flag",
+    # Tactical structure & transit-tech features (4: 56..59)
+    "own_ground_sustain_static",
+    "own_aa_radar_static",
+    "seen_enemy_static_fort",
+    "seen_enemy_transit_tech",
+)
+MACRO_FEATURE_NAMES_V3: tuple[str, ...] = MACRO_FEATURE_NAMES + ENDGAME_FEATURE_NAMES
+assert len(MACRO_FEATURE_NAMES_V3) == 60
+
+RESEARCH_NAMES: tuple[str, ...] = (
+    "core_unit_upgrade",
+    "atk_arm_1",
+    "atk_arm_2_3",
+    "splash_tech",
+    "air_aa_tech",
+    "detect_tech",
+    "hive_t3_tech",
+)
+COMP_COUNTER_NAMES: tuple[str, ...] = (
+    "ghost_emp",
+    "viking_aa",
+    "widow_mine",
+    "ht_storm_archon",
+    "warp_prism",
+    "baneling",
+    "corruptor_aa",
+    "viper_ultra",
+)
+ENDGAME_INTENT_NAMES: tuple[str, ...] = (
+    "TRIM_WORKERS",
+    "REMAX_INFRA",
+    "STATIC_ANCHOR",
+    "TECH_SWITCH",
+    "STARVE_MAP_SPLIT",
+)
+
+COSMETIC_UPGRADE_PREFIXES: tuple[str, ...] = ("GameHeart", "RewardDance", "Spray", "Skin")
+
+CORE_UNIT_UPGRADES: frozenset[str] = frozenset({
+    "WarpGateResearch",
+    "Stimpack",
+    "ShieldWall",
+    "BlinkTech",
+    "Charge",
+    "PunisherGrenades",
+    "zerglingmovementspeed",
+    "GlialReconstitution",
+    "CentrificalHooks",
+    "CentrifugalHooks",
+    "EvolveMuscularAugments",
+    "EvolveGroovedSpines",
+    "AdeptPiercingAttack",
+    "DrillClaws",
+    "HighCapacityBarrels",
+    "SmartServos",
+    "CycloneLockOnDamageUpgrade",
+    "HurricaneThrusters",
+    "MedivacCaduceusReactor",
+    "InterferenceMatrix",
+    "GraviticDrive",
+    "overlordspeed",
+    "Burrow",
+    "TunnelingClaws",
+})
+SPLASH_UPGRADES: frozenset[str] = frozenset({
+    "PsiStormTech",
+    "ExtendedThermalLance",
+    "LurkerRange",
+    "DiggingClaws",
+    "EnhancedShockwaves",
+    "NeuralParasite",
+    "Frenzy",
+})
+SPLASH_STRUCTURES: frozenset[str] = frozenset({
+    "TemplarArchive",
+    "RoboticsBay",
+    "LurkerDenMP",
+    "InfestationPit",
+})
+AIR_AA_UPGRADES: frozenset[str] = frozenset({
+    "LiberatorAGRangeUpgrade",
+    "BansheeSpeed",
+    "PhoenixRangeUpgrade",
+    "VoidRaySpeedUpgrade",
+    "TempestGroundAttackUpgrade",
+    "BattlecruiserEnableSpecializations",
+    "HiSecAutoTracking",
+})
+DETECT_UPGRADES: frozenset[str] = frozenset({
+    "ObserverGraviticBooster",
+    "BansheeCloak",
+    "PersonalCloaking",
+    "DarkTemplarBlinkUpgrade",
+})
+HIVE_T3_UPGRADES: frozenset[str] = frozenset({
+    "zerglingattackspeed",
+    "ChitinousPlating",
+    "AnabolicSynthesis",
+    "TerranBuildingArmor",
+})
+HIVE_T3_STRUCTURES: frozenset[str] = frozenset({
+    "Hive",
+    "GreaterSpire",
+    "UltraliskCavern",
+    "FleetBeacon",
+    "FusionCore",
+    "GhostAcademy",
+})
+HIGH_TIER_SWITCH_UNITS: frozenset[str] = frozenset({
+    "Ghost",
+    "VikingFighter",
+    "VikingAssault",
+    "Battlecruiser",
+    "HighTemplar",
+    "Archon",
+    "Colossus",
+    "Tempest",
+    "Carrier",
+    "LurkerMP",
+    "LurkerMPBurrowed",
+    "BroodLord",
+    "Viper",
+    "Ultralisk",
+    "UltraliskBurrowed",
+    "Corruptor",
+})
+COMP_COUNTER_UNIT_SETS: tuple[frozenset[str], ...] = (
+    frozenset({"Ghost"}),
+    frozenset({"VikingFighter", "VikingAssault"}),
+    frozenset({"WidowMine", "WidowMineBurrowed"}),
+    frozenset({"HighTemplar", "Archon"}),
+    frozenset({"WarpPrism", "WarpPrismPhasing"}),
+    frozenset({"Baneling", "BanelingCocoon", "BanelingBurrowed"}),
+    frozenset({"Corruptor"}),
+    frozenset({"Viper", "Ultralisk", "UltraliskBurrowed"}),
+)
+COMP_RACE_MASKS: dict[str, tuple[bool, ...]] = {
+    "T": (True, True, True, False, False, False, False, False),
+    "P": (False, False, False, True, True, False, False, False),
+    "Z": (False, False, False, False, False, True, True, True),
+}
+
+
+def is_real_upgrade(name: str) -> bool:
+    return bool(name) and not name.startswith(COSMETIC_UPGRADE_PREFIXES)
+
+
+def _research_bucket_for_upgrade(name: str) -> int | None:
+    if not is_real_upgrade(name):
+        return None
+    if name in CORE_UNIT_UPGRADES:
+        return 0
+    if name.endswith("Level1") and any(k in name for k in ("Weapons", "Armors", "Shields")):
+        if any(k in name for k in ("Ship", "Air", "Flyer")):
+            return 4
+        return 1
+    if (name.endswith(("Level2", "Level3"))) and any(k in name for k in ("Weapons", "Armors", "Shields")):
+        if any(k in name for k in ("Ship", "Air", "Flyer")):
+            return 4
+        return 2
+    if name in SPLASH_UPGRADES:
+        return 3
+    if name in AIR_AA_UPGRADES:
+        return 4
+    if name in DETECT_UPGRADES:
+        return 5
+    if name in HIVE_T3_UPGRADES:
+        return 6
+    return None
+
 POSTURE_NAMES: tuple[str, ...] = (
     "one-base-pressure-or-cheese",
     "two-base-timing",
@@ -150,9 +333,35 @@ STATIC_DEF_TYPES: frozenset[str] = frozenset({
     "ShieldBattery",
     "Bunker",
     "MissileTurret",
+    "SensorTower",
     "PlanetaryFortress",
     "SpineCrawler",
+    "SpineCrawlerUprooted",
     "SporeCrawler",
+    "SporeCrawlerUprooted",
+})
+GROUND_SUSTAIN_STATIC_TYPES: frozenset[str] = frozenset({
+    "Bunker",
+    "PlanetaryFortress",
+    "PhotonCannon",
+    "ShieldBattery",
+    "SpineCrawler",
+})
+AA_RADAR_STATIC_TYPES: frozenset[str] = frozenset({
+    "MissileTurret",
+    "SporeCrawler",
+    "SensorTower",
+})
+TRANSIT_TECH_TYPES: frozenset[str] = frozenset({
+    "NydusNetwork",
+    "NydusCanal",
+    "NydusCanalAttacker",
+    "NydusCanalCreeper",
+    "WarpPrism",
+    "WarpPrismPhasing",
+    "Medivac",
+    "OverlordTransport",
+    "TransportOverlordCocoon",
 })
 DETECTOR_TYPES: frozenset[str] = frozenset({
     "Observer",
@@ -313,9 +522,22 @@ COMBAT_UNIT_VALUE: dict[str, float] = {
     "ShieldBattery": 100.0,
     "Bunker": 100.0,
     "MissileTurret": 100.0,
+    "SensorTower": 225.0,
     "PlanetaryFortress": 550.0,
     "SpineCrawler": 150.0,
+    "SpineCrawlerUprooted": 150.0,
     "SporeCrawler": 75.0,
+    "SporeCrawlerUprooted": 75.0,
+    "NydusNetwork": 300.0,
+    "NydusCanal": 150.0,
+    "WarpPrismPhasing": 250.0,
+    "OverlordTransport": 150.0,
+    "Mothership": 800.0,
+    "AutoTurret": 50.0,
+    "LocustMP": 25.0,
+    "LocustMPFlying": 25.0,
+    "Interceptor": 15.0,
+    "Broodling": 10.0,
 }
 UNIT_SUPPLY: dict[str, float] = {
     "Probe": 1.0,
@@ -429,15 +651,23 @@ def _extract_perspective_rows(
     is_rush_profile: bool,
     end_tick: int,
     step_loops: int = STEP_LOOPS,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    upgrade_events_by_side: dict[int, list[tuple[int, str]]] | None = None,
+    mineral_born_total: int = 0,
+    mineral_died_ticks: list[int] | None = None,
+    schema_version: int = 2,
+) -> tuple[Any, ...]:
     """Extract 5-second fog-of-war transition rows for one player perspective.
 
-    Returns (X[T,48], y_posture[T], y_threats[T,2], y_intent[T], r_step[T], done[T]).
+    When schema_version == 2 returns (X[T,48], y_posture[T], y_threats[T,2], y_intent[T], r_step[T], done[T]).
+    When schema_version == 3 returns those 6 plus
+    (y_research[T,7], y_research_valid[T], y_comp[T,8], y_comp_mask[T,8], y_endgame[T,5], y_endgame_mask[T], sample_weight[T])
+    with X shaped [T,56].
     """
     opp_side = 3 - our_side
+    feat_dim = 60 if schema_version >= 3 else 48
     if len(matchup) != 3 or matchup[0] not in "PTZ" or matchup[2] not in "PTZ":
-        empty = np.zeros((0, 48), dtype=np.float32)
-        return (
+        empty = np.zeros((0, feat_dim), dtype=np.float32)
+        base = (
             empty,
             np.zeros((0,), dtype=np.int64),
             np.zeros((0, 2), dtype=np.float32),
@@ -445,6 +675,18 @@ def _extract_perspective_rows(
             np.zeros((0,), dtype=np.float32),
             np.zeros((0,), dtype=np.bool_),
         )
+        if schema_version >= 3:
+            return (
+                *base,
+                np.zeros((0, len(RESEARCH_NAMES)), dtype=np.float32),
+                np.zeros((0,), dtype=np.bool_),
+                np.zeros((0, len(COMP_COUNTER_NAMES)), dtype=np.float32),
+                np.zeros((0, len(COMP_COUNTER_NAMES)), dtype=np.bool_),
+                np.zeros((0, len(ENDGAME_INTENT_NAMES)), dtype=np.float32),
+                np.zeros((0,), dtype=np.bool_),
+                np.zeros((0,), dtype=np.float32),
+            )
+        return base
 
     def _pos_at(tag: int, tick: int, bx: float, by: float) -> tuple[float, float]:
         ts = pos_ticks_by_tag.get(tag)
@@ -479,7 +721,18 @@ def _extract_perspective_rows(
     # Pre-index economy stats ticks if available (from SPlayerStatsEvent on SC2Replays)
     econ_rows = econ_by_side.get(our_side) or []
     econ_ticks = [r[0] for r in econ_rows]
-    upg_ticks = sorted(upgrades_by_side.get(our_side) or [])
+    upg_events_raw = sorted(
+        (t, uname)
+        for t, uname in ((upgrade_events_by_side or {}).get(our_side) or ())
+        if is_real_upgrade(uname)
+    )
+    has_upg_events = upgrade_events_by_side is not None
+    upg_ticks = (
+        [t for t, _ in upg_events_raw]
+        if has_upg_events
+        else sorted(upgrades_by_side.get(our_side) or [])
+    )
+    m_died_ticks = sorted(mineral_died_ticks or ())
 
     # Fog-of-war state persisted across ticks
     seen_struct_tags: set[int] = set()
@@ -489,12 +742,13 @@ def _extract_perspective_rows(
     scouted_nat_empty = False
     seen_third_by_6m = 0.0
     seen_cloak_ever = 0.0
+    seen_transit_ever = 0.0
 
     # Precompute tick list [step_loops .. end_tick]
     ticks = list(range(step_loops, max(step_loops + 1, end_tick + 1), step_loops))
     if len(ticks) < 4:
-        empty = np.zeros((0, 48), dtype=np.float32)
-        return (
+        empty = np.zeros((0, feat_dim), dtype=np.float32)
+        base = (
             empty,
             np.zeros((0,), dtype=np.int64),
             np.zeros((0, 2), dtype=np.float32),
@@ -502,6 +756,18 @@ def _extract_perspective_rows(
             np.zeros((0,), dtype=np.float32),
             np.zeros((0,), dtype=np.bool_),
         )
+        if schema_version >= 3:
+            return (
+                *base,
+                np.zeros((0, len(RESEARCH_NAMES)), dtype=np.float32),
+                np.zeros((0,), dtype=np.bool_),
+                np.zeros((0, len(COMP_COUNTER_NAMES)), dtype=np.float32),
+                np.zeros((0, len(COMP_COUNTER_NAMES)), dtype=np.bool_),
+                np.zeros((0, len(ENDGAME_INTENT_NAMES)), dtype=np.float32),
+                np.zeros((0,), dtype=np.bool_),
+                np.zeros((0,), dtype=np.float32),
+            )
+        return base
 
     # Rolling history buffers for 30s deltas and 5s step rewards
     hist_army: list[float] = []
@@ -514,10 +780,40 @@ def _extract_perspective_rows(
     threats_list: list[tuple[float, float]] = []
     intents_list: list[int] = []
     rewards_list: list[float] = []
+    research_list: list[list[float]] = []
+    research_valid_list: list[bool] = []
+    comp_list: list[list[float]] = []
+    endgame_list: list[list[float]] = []
+    endgame_mask_list: list[bool] = []
+    weight_list: list[float] = []
+    own_workers_by_step: list[int] = []
 
     own_r = matchup[0]
     opp_r = matchup[2]
     is_rush_f = 1.0 if is_rush_profile else 0.0
+    race_comp_mask = COMP_RACE_MASKS[own_r]
+
+    # Pre-index own unit birth/morph timestamps for O(log N) future lookaheads
+    own_events_sorted: list[tuple[int, str]] = []
+    for _, o, born, _, ut, _, _, morphs in units:
+        if o != our_side:
+            continue
+        own_events_sorted.append((born, ut))
+        for mt, mtype in morphs:
+            own_events_sorted.append((mt, mtype))
+    own_events_sorted.sort(key=lambda r: r[0])
+    own_event_ticks = [r[0] for r in own_events_sorted]
+
+    # Precompute own worker count per step for future TRIM_WORKERS lookahead
+    if schema_version >= 3:
+        for tick in ticks:
+            w_cnt = 0
+            for _, o, born, died, ut, _, _, morphs in units:
+                if o != our_side or born > tick or (died is not None and died <= tick):
+                    continue
+                if _unit_type_at(ut, morphs, tick) in WORKER_TYPES:
+                    w_cnt += 1
+            own_workers_by_step.append(w_cnt)
 
     for step_idx, tick in enumerate(ticks):
         # Gather live allied and enemy units at `tick`
@@ -529,9 +825,13 @@ def _extract_perspective_rows(
         opp_workers_true = 0
         own_prod_sites = 0
         own_detectors = 0
+        own_static_def_cnt = 0
+        own_ground_sustain_cnt = 0
+        own_aa_radar_cnt = 0
         own_tech_tier = 1
         own_army_val = 0.0
         own_aa_val = 0.0
+        own_high_tier_counts: dict[str, int] = defaultdict(int)
         own_supply_est = 0.0
         own_gas_sites = 0
         own_supply_cap_est = 15.0
@@ -559,6 +859,14 @@ def _extract_perspective_rows(
                     own_prod_sites += 1
                 if cur in DETECTOR_TYPES:
                     own_detectors += 1
+                if cur in STATIC_DEF_TYPES:
+                    own_static_def_cnt += 1
+                if cur in GROUND_SUSTAIN_STATIC_TYPES:
+                    own_ground_sustain_cnt += 1
+                if cur in AA_RADAR_STATIC_TYPES:
+                    own_aa_radar_cnt += 1
+                if cur in HIGH_TIER_SWITCH_UNITS:
+                    own_high_tier_counts[cur] += 1
                 if cur in TIER3_TECH_TYPES:
                     own_tech_tier = max(own_tech_tier, 3)
                 elif cur in TIER2_TECH_TYPES:
@@ -589,12 +897,20 @@ def _extract_perspective_rows(
             )
             if visible:
                 saw_any_now = True
-                if cur in TOWNHALL_TYPES or cur in PROD_STRUCT_TYPES or cur in TIER2_TECH_TYPES or cur in TIER3_TECH_TYPES or cur in STATIC_DEF_TYPES:
+                if cur in TOWNHALL_TYPES or cur in PROD_STRUCT_TYPES or cur in TIER2_TECH_TYPES or cur in TIER3_TECH_TYPES or cur in STATIC_DEF_TYPES or cur in TRANSIT_TECH_TYPES or cur == "Pylon":
                     seen_struct_tags.add(tag)
                 else:
                     seen_mobile_last[tag] = (tick, cur, ex, ey)
                 if cur in CLOAK_BURROW_THREAT_TYPES:
                     seen_cloak_ever = 1.0
+                if cur in TRANSIT_TECH_TYPES or (
+                    cur == "Pylon"
+                    and (
+                        math.hypot(ex - opp_x, ey - opp_y) > 45.0
+                        or math.hypot(ex - home_x, ey - home_y) < 55.0
+                    )
+                ):
+                    seen_transit_ever = 1.0
         if saw_any_now:
             last_scout_tick = tick
 
@@ -604,6 +920,7 @@ def _extract_perspective_rows(
         seen_e_workers = 0
         seen_e_air_val = 0.0
         seen_e_static_val = 0.0
+        seen_e_static_cnt = 0
         seen_e_tier = 1
         closest_e_home = 120.0
         home_threat_val = 0.0
@@ -621,6 +938,7 @@ def _extract_perspective_rows(
                     seen_e_outside_main = True
             if cur in STATIC_DEF_TYPES:
                 seen_e_static_val += COMBAT_UNIT_VALUE.get(cur, 100.0)
+                seen_e_static_cnt += 1
             if cur in AIR_COMBAT_TECH_TYPES:
                 seen_e_air_val += 150.0
             if cur in TIER3_TECH_TYPES:
@@ -800,6 +1118,11 @@ def _extract_perspective_rows(
         sup_free = max(0.0, s_cap - s_used)
         sup_block_proxy = 1.0 if (sup_free <= 0.0 and s_used < 196.0) else 0.0
         float_flag = 1.0 if (mins >= 800.0 and s_used < 190.0) else 0.0
+        idle_prod = (
+            0.0
+            if (schema_version >= 3 and s_used >= 190.0)
+            else min(1.0, max(0.0, 1.0 - (own_army_val - prev_army) / max(300.0, own_prod_sites * 120.0)))
+        )
 
         row = [
             1.0 if own_r == "P" else 0.0,
@@ -848,9 +1171,109 @@ def _extract_perspective_rows(
             1.0 if (is_rush_profile and tick >= 8064) else 0.0,
             float_flag,
             sup_block_proxy,
-            min(1.0, max(0.0, 1.0 - (own_army_val - prev_army) / max(300.0, own_prod_sites * 120.0))),
+            idle_prod,
             1.0 if (home_threat_val > 0.0 or own_w_lost_30s > 0) else 0.0,
         ]
+        if schema_version >= 3:
+            if mineral_born_total > 0:
+                m_died = bisect.bisect_right(m_died_ticks, tick)
+                rem_res = max(0.0, min(1.0, (mineral_born_total - m_died) / float(mineral_born_total)))
+            else:
+                rem_res = 1.0
+            worker_share = min(1.0, own_workers / max(1.0, s_used))
+            own_army_sup = max(1.0, s_used - own_workers)
+            army_val_per_sup = min(2.0, (own_army_val / own_army_sup) / 100.0)
+            log_m = min(1.5, math.log1p(max(0.0, mins) / 500.0) / 3.0)
+            log_g = min(1.5, math.log1p(max(0.0, gas) / 500.0) / 3.0)
+            static_norm = min(2.0, own_static_def_cnt / 12.0)
+            prod_vs_sup = min(2.0, own_prod_sites / max(4.0, (200.0 - min(195.0, s_used)) / 4.0))
+            maxed_flag = 1.0 if s_used >= 185.0 else (0.5 if tick >= ENDGAME_TICK_15M else 0.0)
+            row.extend([
+                rem_res,
+                worker_share,
+                army_val_per_sup,
+                log_m,
+                log_g,
+                static_norm,
+                prod_vs_sup,
+                maxed_flag,
+                min(2.0, own_ground_sustain_cnt / 8.0),
+                min(2.0, own_aa_radar_cnt / 8.0),
+                min(2.0, seen_e_static_cnt / 8.0),
+                seen_transit_ever,
+            ])
+
+            # Causal 60s Pro Research Priority multi-label targets (7)
+            res_vec = [0.0] * len(RESEARCH_NAMES)
+            u_lo = bisect.bisect_right(upg_ticks, tick)
+            u_hi = bisect.bisect_right(upg_ticks, tick + THREAT_60S_LOOPS)
+            for ui in range(u_lo, u_hi):
+                if has_upg_events:
+                    bkt = _research_bucket_for_upgrade(upg_events_raw[ui][1])
+                    if bkt is not None:
+                        res_vec[bkt] = 1.0
+            ev_lo = bisect.bisect_right(own_event_ticks, tick)
+            ev_hi_60 = bisect.bisect_right(own_event_ticks, tick + THREAT_60S_LOOPS)
+            ev_hi_90 = bisect.bisect_right(own_event_ticks, tick + COMP_90S_LOOPS)
+            remax_prod_60 = 0
+            remax_sup_60 = 0
+            static_60 = 0
+            built_hall_60 = False
+            t3_struct_60 = False
+            ht_new_60: dict[str, int] = defaultdict(int)
+            for ei in range(ev_lo, ev_hi_60):
+                tn = own_events_sorted[ei][1]
+                if tn in SPLASH_STRUCTURES:
+                    res_vec[3] = 1.0
+                if tn in DETECTOR_TYPES:
+                    res_vec[5] = 1.0
+                if tn in HIVE_T3_STRUCTURES:
+                    res_vec[6] = 1.0
+                    t3_struct_60 = True
+                if tn in PROD_STRUCT_TYPES:
+                    remax_prod_60 += 1
+                if tn in SUPPLY_STRUCT_TYPES:
+                    remax_sup_60 += 1
+                if tn in STATIC_DEF_TYPES:
+                    static_60 += 1
+                if tn in TOWNHALL_TYPES:
+                    built_hall_60 = True
+                if tn in HIGH_TIER_SWITCH_UNITS:
+                    ht_new_60[tn] += 1
+
+            # Causal 90s Pro Composition Counter multi-label targets (8)
+            comp_vec = [0.0] * len(COMP_COUNTER_NAMES)
+            for ei in range(ev_lo, ev_hi_90):
+                tn = own_events_sorted[ei][1]
+                for ci, cset in enumerate(COMP_COUNTER_UNIT_SETS):
+                    if tn in cset:
+                        comp_vec[ci] = 1.0
+
+            # Causal 60s Endgame Intent multi-label targets (5)
+            eg_mask = bool(s_used >= 175.0 or tick >= ENDGAME_TICK_12M)
+            eg_vec = [0.0] * len(ENDGAME_INTENT_NAMES)
+            if eg_mask:
+                fut_step = min(len(ticks) - 1, step_idx + (THREAT_60S_LOOPS // step_loops))
+                fut_w = own_workers_by_step[fut_step]
+                trim_cap = 45 if own_r == "T" else 55
+                if s_used >= 180.0 and ((own_workers - fut_w) >= 4 or (own_workers <= trim_cap and mins >= 1500.0)):
+                    eg_vec[0] = 1.0
+                if mins >= 1000.0 and (remax_prod_60 >= 2 or remax_sup_60 >= 2):
+                    eg_vec[1] = 1.0
+                if static_60 >= 2:
+                    eg_vec[2] = 1.0
+                if t3_struct_60 or any(cnt >= 3 and own_high_tier_counts[u] < 2 for u, cnt in ht_new_60.items()):
+                    eg_vec[3] = 1.0
+                if (tick >= 13440 and built_hall_60) or (rem_res <= 0.70 and push_deaths >= 2):
+                    eg_vec[4] = 1.0
+
+            research_list.append(res_vec)
+            research_valid_list.append(has_upg_events)
+            comp_list.append(comp_vec)
+            endgame_list.append(eg_vec)
+            endgame_mask_list.append(eg_mask)
+            weight_list.append(2.5 if (s_used >= 185.0 or tick >= ENDGAME_TICK_15M) else 1.0)
+
         feats_list.append(row)
         threats_list.append((true_cloak, true_air))
         intents_list.append(intent)
@@ -865,7 +1288,7 @@ def _extract_perspective_rows(
     n = len(feats_list)
     done = np.zeros((n,), dtype=np.bool_)
     done[-1] = True
-    return (
+    base_out = (
         np.asarray(feats_list, dtype=np.float32),
         np.full((n,), opp_posture_idx, dtype=np.int64),
         np.asarray(threats_list, dtype=np.float32),
@@ -873,12 +1296,25 @@ def _extract_perspective_rows(
         np.asarray(rewards_list, dtype=np.float32),
         done,
     )
+    if schema_version >= 3:
+        comp_mask_arr = np.tile(np.asarray(race_comp_mask, dtype=np.bool_), (n, 1))
+        return (
+            *base_out,
+            np.asarray(research_list, dtype=np.float32),
+            np.asarray(research_valid_list, dtype=np.bool_),
+            np.asarray(comp_list, dtype=np.float32),
+            comp_mask_arr,
+            np.asarray(endgame_list, dtype=np.float32),
+            np.asarray(endgame_mask_list, dtype=np.bool_),
+            np.asarray(weight_list, dtype=np.float32),
+        )
+    return base_out
 
 
 def _extract_pro_game_worker(
-    job: tuple[str, str, float, float],
+    job: tuple[str, str, float, float, int],
 ) -> tuple[str, str, list[tuple[Any, ...]]] | None:
-    line, sp, out1, out2 = job
+    line, sp, out1, out2, schema_version = job
     g = json.loads(line)
     sha = str(g.get("sha") or "")
     sides = g.get("sides") or ()
@@ -912,7 +1348,7 @@ def _extract_pro_game_worker(
         side_i = int(s[0])
         mu = str(s[1])
         opp_post = _infer_posture(units, 3 - side_i)
-        X, yp, yt, yi, rv, dv = _extract_perspective_rows(
+        ext = _extract_perspective_rows(
             units=units,
             pos_ticks_by_tag=pos_ticks,
             pos_xy_by_tag=pos_xy,
@@ -924,9 +1360,11 @@ def _extract_pro_game_worker(
             opp_posture_idx=opp_post,
             is_rush_profile=False,
             end_tick=end_tick,
+            schema_version=schema_version,
         )
-        if len(X) > 0:
-            perspectives.append((X, yp, yt, yi, rv, dv, np.full((len(X),), sp_id, dtype=np.int8)))
+        packed = _pack_perspective_result(ext, sp_id, schema_version)
+        if packed is not None:
+            perspectives.append(packed)
     if not perspectives:
         return None
     return sha, sp, perspectives
@@ -941,6 +1379,7 @@ def extract_pro_orders_macro(
     exclude_shas: set[str] | None = None,
     max_games: int = 0,
     workers: int = 8,
+    schema_version: int = 2,
 ) -> dict[str, Any]:
     """Extract 5s macro transitions strictly from train/validation pro replays in orders.gz."""
     splits_map = json.loads(splits_path.read_text(encoding="utf-8"))
@@ -962,7 +1401,7 @@ def extract_pro_orders_macro(
             if sha and side in (1, 2):
                 outcome_by_sha[(sha, side)] = 1.0 if res == "win" else (-1.0 if res == "loss" else 0.0)
 
-    jobs: list[tuple[str, str, float, float]] = []
+    jobs: list[tuple[str, str, float, float, int]] = []
     with gzip.open(orders_path, "rt", encoding="utf-8") as fh:
         for line in fh:
             # Fast pre-check on SHA field before queuing worker job
@@ -975,58 +1414,15 @@ def extract_pro_orders_macro(
             sp = splits_map.get(sha)
             if sp not in ("train", "validation") or sha in reserved:
                 continue
-            jobs.append((line, sp, outcome_by_sha.get((sha, 1), 0.0), outcome_by_sha.get((sha, 2), 0.0)))
+            jobs.append((line, sp, outcome_by_sha.get((sha, 1), 0.0), outcome_by_sha.get((sha, 2), 0.0), schema_version))
             if max_games > 0 and len(jobs) >= max_games:
                 break
 
-    X_parts, yp_parts, yt_parts, yi_parts, r_parts, d_parts, sp_parts = [], [], [], [], [], [], []
-    used_shas: dict[str, str] = {}
-    games_parsed = 0
-
-    def _consume(res: tuple[str, str, list[tuple[Any, ...]]] | None) -> None:
-        nonlocal games_parsed
-        if res is None:
-            return
-        sha_r, sp_r, persp = res
-        for X, yp, yt, yi, rv, dv, sv in persp:
-            X_parts.append(X)
-            yp_parts.append(yp)
-            yt_parts.append(yt)
-            yi_parts.append(yi)
-            r_parts.append(rv)
-            d_parts.append(dv)
-            sp_parts.append(sv)
-        used_shas[sha_r] = sp_r
-        games_parsed += 1
-
-    if workers > 1 and len(jobs) > 4:
-        with ProcessPoolExecutor(max_workers=min(workers, os.cpu_count() or 4)) as pool:
-            for out in pool.map(_extract_pro_game_worker, jobs, chunksize=4):
-                _consume(out)
-    else:
-        for job in jobs:
-            _consume(_extract_pro_game_worker(job))
-
-    if not X_parts:
-        return {"X": np.zeros((0, 48), dtype=np.float32), "used_shas": {}}
-    return {
-        "X": np.concatenate(X_parts, axis=0),
-        "y_posture": np.concatenate(yp_parts, axis=0),
-        "y_threats": np.concatenate(yt_parts, axis=0),
-        "y_intent": np.concatenate(yi_parts, axis=0),
-        "r_step": np.concatenate(r_parts, axis=0),
-        "done": np.concatenate(d_parts, axis=0),
-        "split": np.concatenate(sp_parts, axis=0),
-        "source": np.zeros((sum(len(a) for a in X_parts),), dtype=np.int8),
-        "used_shas": used_shas,
-        "games_parsed": games_parsed,
-    }
+    return _collect_macro_parts(jobs, _extract_pro_game_worker, schema_version, workers, source_id=0)
 
 
-def _parse_single_aiarena_replay(job: tuple[str, int, str, float, int, bool, int]) -> tuple[Any, ...] | None:
-    """Worker parsing one AI Arena .SC2Replay via clips._streams into 5s macro transitions."""
-    rpath_str, our_side, matchup, outcome, opp_posture_idx, is_rush, sp_id = job
-    rpath = Path(rpath_str)
+def _parse_tracker_replay(rpath: Path) -> dict[str, Any] | None:
+    """Parse one .SC2Replay via clips._streams into units, positions, econ, upgrades, and mineral depletion."""
     if not rpath.is_file():
         return None
     pylibs = Path.home() / "sc2-local-arena" / "pylibs"
@@ -1045,25 +1441,35 @@ def _parse_single_aiarena_replay(job: tuple[str, int, str, float, int, bool, int
 
             unit_map: dict[int, list[Any]] = {}
             tag_by_index: dict[int, int] = {}
+            mineral_tags: set[int] = set()
+            mineral_born_total = 0
+            mineral_died_ticks: list[int] = []
             raw_pos_by_tag: dict[int, list[tuple[int, float, float]]] = defaultdict(list)
             econ_by_side: dict[int, list[tuple[int, float, float, float, float, float, float]]] = defaultdict(list)
             upgrades_by_side: dict[int, list[int]] = defaultdict(list)
+            upgrade_events_by_side: dict[int, list[tuple[int, str]]] = defaultdict(list)
 
             for ev in proto.decode_replay_tracker_events(tracker_raw):
                 et = ev["_event"]
                 t = int(ev["_gameloop"])
                 if et in ("NNet.Replay.Tracker.SUnitBornEvent", "NNet.Replay.Tracker.SUnitInitEvent"):
                     pid = int(ev.get("m_controlPlayerId") or 0)
-                    if pid not in (1, 2):
-                        continue
                     idx_u = int(ev["m_unitTagIndex"])
                     tag = (idx_u << 18) | int(ev["m_unitTagRecycle"])
                     ut = ev["m_unitTypeName"].decode("utf-8", errors="replace")
+                    if pid == 0 and "MineralField" in ut:
+                        mineral_tags.add(tag)
+                        mineral_born_total += 1
+                        continue
+                    if pid not in (1, 2):
+                        continue
                     unit_map[tag] = [tag, pid, t, None, ut, float(ev["m_x"]), float(ev["m_y"]), []]
                     tag_by_index[idx_u] = tag
                 elif et == "NNet.Replay.Tracker.SUnitDiedEvent":
                     tag = (int(ev["m_unitTagIndex"]) << 18) | int(ev["m_unitTagRecycle"])
-                    if tag in unit_map:
+                    if tag in mineral_tags:
+                        mineral_died_ticks.append(t)
+                    elif tag in unit_map:
                         unit_map[tag][3] = t
                 elif et == "NNet.Replay.Tracker.SUnitTypeChangeEvent":
                     tag = (int(ev["m_unitTagIndex"]) << 18) | int(ev["m_unitTagRecycle"])
@@ -1082,7 +1488,10 @@ def _parse_single_aiarena_replay(job: tuple[str, int, str, float, int, bool, int
                 elif et == "NNet.Replay.Tracker.SUpgradeEvent":
                     pid = int(ev.get("m_playerId") or 0)
                     if pid in (1, 2):
-                        upgrades_by_side[pid].append(t)
+                        uname = ev["m_upgradeTypeName"].decode("utf-8", errors="replace")
+                        if is_real_upgrade(uname):
+                            upgrades_by_side[pid].append(t)
+                            upgrade_events_by_side[pid].append((t, uname))
                 elif et == "NNet.Replay.Tracker.SPlayerStatsEvent":
                     pid = int(ev.get("m_playerId") or 0)
                     if pid in (1, 2):
@@ -1104,25 +1513,258 @@ def _parse_single_aiarena_replay(job: tuple[str, int, str, float, int, bool, int
             pos_ticks[itag] = [r[0] for r in rows]
             pos_xy[itag] = [(r[1], r[2]) for r in rows]
 
-        units = [tuple(v) for v in unit_map.values()]
-        X, yp, yt, yi, rv, dv = _extract_perspective_rows(
-            units=units,
-            pos_ticks_by_tag=pos_ticks,
-            pos_xy_by_tag=pos_xy,
-            econ_by_side=econ_by_side,
-            upgrades_by_side=upgrades_by_side,
-            our_side=our_side,
-            matchup=matchup,
-            outcome=outcome,
-            opp_posture_idx=opp_posture_idx,
-            is_rush_profile=is_rush,
-            end_tick=end_tick,
-        )
-        if len(X) == 0:
-            return None
-        return X, yp, yt, yi, rv, dv, np.full((len(X),), sp_id, dtype=np.int8)
+        return {
+            "end_tick": end_tick,
+            "units": [tuple(v) for v in unit_map.values()],
+            "pos_ticks": pos_ticks,
+            "pos_xy": pos_xy,
+            "econ_by_side": dict(econ_by_side),
+            "upgrades_by_side": dict(upgrades_by_side),
+            "upgrade_events_by_side": dict(upgrade_events_by_side),
+            "mineral_born_total": mineral_born_total,
+            "mineral_died_ticks": mineral_died_ticks,
+        }
     except (OSError, KeyError, ValueError, TypeError, RuntimeError):
         return None
+
+
+def _pack_perspective_result(
+    extracted: tuple[Any, ...],
+    sp_id: int,
+    schema_version: int,
+) -> tuple[Any, ...] | None:
+    X = extracted[0]
+    if len(X) == 0:
+        return None
+    sp_arr = np.full((len(X),), sp_id, dtype=np.int8)
+    if schema_version >= 3:
+        (
+            X, yp, yt, yi, rv, dv,
+            y_res, y_res_v, y_comp, y_comp_m, y_eg, y_eg_m, sw,
+        ) = extracted
+        return (X, yp, yt, yi, rv, dv, sp_arr, y_res, y_res_v, y_comp, y_comp_m, y_eg, y_eg_m, sw)
+    X, yp, yt, yi, rv, dv = extracted
+    return (X, yp, yt, yi, rv, dv, sp_arr)
+
+
+def _parse_single_pro_replay(
+    job: tuple[str, str, str, list[tuple[int, str, float]], int],
+) -> tuple[str, str, list[tuple[Any, ...]]] | None:
+    """Worker parsing one leak-free pro .SC2Replay for both perspectives."""
+    sha, sp, rpath_str, sides_info, schema_version = job
+    parsed = _parse_tracker_replay(Path(rpath_str))
+    if parsed is None:
+        return None
+    sp_id = 0 if sp == "train" else 1
+    perspectives: list[tuple[Any, ...]] = []
+    for side_i, mu, outcome in sides_info:
+        if len(mu) != 3 or mu[0] not in ("P", "T", "Z") or mu[2] not in ("P", "T", "Z"):
+            continue
+        opp_post = _infer_posture(parsed["units"], 3 - side_i)
+        ext = _extract_perspective_rows(
+            units=parsed["units"],
+            pos_ticks_by_tag=parsed["pos_ticks"],
+            pos_xy_by_tag=parsed["pos_xy"],
+            econ_by_side=parsed["econ_by_side"],
+            upgrades_by_side=parsed["upgrades_by_side"],
+            our_side=side_i,
+            matchup=mu,
+            outcome=outcome,
+            opp_posture_idx=opp_post,
+            is_rush_profile=False,
+            end_tick=parsed["end_tick"],
+            upgrade_events_by_side=parsed["upgrade_events_by_side"],
+            mineral_born_total=parsed["mineral_born_total"],
+            mineral_died_ticks=parsed["mineral_died_ticks"],
+            schema_version=schema_version,
+        )
+        packed = _pack_perspective_result(ext, sp_id, schema_version)
+        if packed is not None:
+            perspectives.append(packed)
+    if not perspectives:
+        return None
+    return sha, sp, perspectives
+
+
+def extract_pro_replays_macro(
+    pro_manifest_path: Path,
+    battles_path: Path,
+    splits_path: Path,
+    expansion_contacts_path: Path,
+    *,
+    exclude_shas: set[str] | None = None,
+    max_games: int = 0,
+    workers: int = 8,
+    schema_version: int = 3,
+) -> dict[str, Any]:
+    """Extract 5s macro transitions directly from train/validation pro .SC2Replay files.
+
+    Strictly gated by splits.json (`train`/`validation` ONLY), excludes all RESERVED
+    expansion_contacts origins, and explicitly refuses any HSC28 cohort/path replay.
+    """
+    splits_map = json.loads(splits_path.read_text(encoding="utf-8"))
+    reserved: set[str] = set()
+    if expansion_contacts_path.is_file():
+        ec = json.loads(expansion_contacts_path.read_text(encoding="utf-8"))
+        for sc in ec.get("scenarios") or ():
+            if sc.get("origin_match_id"):
+                reserved.add(str(sc["origin_match_id"]))
+    if exclude_shas:
+        reserved |= set(exclude_shas)
+
+    outcome_by_sha: dict[tuple[str, int], float] = {}
+    if battles_path.is_file():
+        for row in json.loads(battles_path.read_text(encoding="utf-8")):
+            sha = str(row.get("sha") or "")
+            side = int(row.get("side") or 0)
+            res = str(row.get("result") or "").lower()
+            if sha and side in (1, 2):
+                outcome_by_sha[(sha, side)] = 1.0 if res == "win" else (-1.0 if res == "loss" else 0.0)
+
+    by_sha: dict[str, dict[str, Any]] = {}
+    with pro_manifest_path.open("r", encoding="utf-8") as fh:
+        for line in fh:
+            if not line.strip():
+                continue
+            row = json.loads(line)
+            sha = str(row.get("sha") or row.get("sha256") or "")
+            sp = splits_map.get(sha)
+            coh = str(row.get("cohort") or "")
+            rpath = str(row.get("path") or row.get("replay") or "")
+            if (
+                not sha
+                or sp not in ("train", "validation")
+                or sha in reserved
+                or "HSC28" in coh
+                or "HSC28" in rpath
+                or not rpath
+                or not Path(rpath).is_file()
+            ):
+                continue
+            side = int(row.get("side") or 0)
+            mu = str(row.get("matchup") or "")
+            res = str(row.get("outcome") or "").lower()
+            out_val = (
+                1.0
+                if res == "win"
+                else (-1.0 if res == "loss" else outcome_by_sha.get((sha, side), 0.0))
+            )
+            entry = by_sha.setdefault(sha, {"sp": sp, "path": rpath, "sides": {}})
+            if side in (1, 2) and len(mu) == 3:
+                entry["sides"][side] = (side, mu, out_val)
+
+    jobs: list[tuple[str, str, str, list[tuple[int, str, float]], int]] = []
+    for sha in sorted(by_sha.keys()):
+        entry = by_sha[sha]
+        sides_list = [entry["sides"][k] for k in sorted(entry["sides"].keys())]
+        if not sides_list:
+            continue
+        jobs.append((sha, entry["sp"], entry["path"], sides_list, schema_version))
+        if max_games > 0 and len(jobs) >= max_games:
+            break
+
+    return _collect_macro_parts(jobs, _parse_single_pro_replay, schema_version, workers, source_id=0)
+
+
+def _collect_macro_parts(
+    jobs: list[Any],
+    worker_fn: Any,
+    schema_version: int,
+    workers: int,
+    *,
+    source_id: int,
+) -> dict[str, Any]:
+    feat_dim = len(MACRO_FEATURE_NAMES_V3) if schema_version >= 3 else len(MACRO_FEATURE_NAMES)
+    X_parts, yp_parts, yt_parts, yi_parts, r_parts, d_parts, sp_parts = [], [], [], [], [], [], []
+    yr_parts, yrv_parts, yc_parts, ycm_parts, ye_parts, yem_parts, sw_parts = [], [], [], [], [], [], []
+    used_shas: dict[str, str] = {}
+    games_parsed = 0
+
+    def _consume(res: tuple[str, str, list[tuple[Any, ...]]] | None) -> None:
+        nonlocal games_parsed
+        if res is None:
+            return
+        sha_r, sp_r, persp = res
+        for item in persp:
+            X_parts.append(item[0])
+            yp_parts.append(item[1])
+            yt_parts.append(item[2])
+            yi_parts.append(item[3])
+            r_parts.append(item[4])
+            d_parts.append(item[5])
+            sp_parts.append(item[6])
+            if schema_version >= 3:
+                yr_parts.append(item[7])
+                yrv_parts.append(item[8])
+                yc_parts.append(item[9])
+                ycm_parts.append(item[10])
+                ye_parts.append(item[11])
+                yem_parts.append(item[12])
+                sw_parts.append(item[13])
+        used_shas[sha_r] = sp_r
+        games_parsed += 1
+
+    if workers > 1 and len(jobs) > 4:
+        with ProcessPoolExecutor(max_workers=min(workers, os.cpu_count() or 4)) as pool:
+            for out in pool.map(worker_fn, jobs, chunksize=4):
+                _consume(out)
+    else:
+        for job in jobs:
+            _consume(worker_fn(job))
+
+    if not X_parts:
+        return {"X": np.zeros((0, feat_dim), dtype=np.float32), "used_shas": {}, "games_parsed": 0}
+    out_dict: dict[str, Any] = {
+        "X": np.concatenate(X_parts, axis=0),
+        "y_posture": np.concatenate(yp_parts, axis=0),
+        "y_threats": np.concatenate(yt_parts, axis=0),
+        "y_intent": np.concatenate(yi_parts, axis=0),
+        "r_step": np.concatenate(r_parts, axis=0),
+        "done": np.concatenate(d_parts, axis=0),
+        "split": np.concatenate(sp_parts, axis=0),
+        "source": np.full((sum(len(a) for a in X_parts),), source_id, dtype=np.int8),
+        "used_shas": used_shas,
+        "games_parsed": games_parsed,
+    }
+    if schema_version >= 3:
+        out_dict.update({
+            "y_research": np.concatenate(yr_parts, axis=0),
+            "y_research_valid": np.concatenate(yrv_parts, axis=0),
+            "y_comp": np.concatenate(yc_parts, axis=0),
+            "y_comp_mask": np.concatenate(ycm_parts, axis=0),
+            "y_endgame": np.concatenate(ye_parts, axis=0),
+            "y_endgame_mask": np.concatenate(yem_parts, axis=0),
+            "sample_weight": np.concatenate(sw_parts, axis=0),
+        })
+    return out_dict
+
+
+def _parse_single_aiarena_replay(
+    job: tuple[str, int, str, float, int, bool, int, int],
+) -> tuple[Any, ...] | None:
+    """Worker parsing one AI Arena .SC2Replay via clips._streams into 5s macro transitions."""
+    rpath_str, our_side, matchup, outcome, opp_posture_idx, is_rush, sp_id, schema_version = job
+    parsed = _parse_tracker_replay(Path(rpath_str))
+    if parsed is None:
+        return None
+    ext = _extract_perspective_rows(
+        units=parsed["units"],
+        pos_ticks_by_tag=parsed["pos_ticks"],
+        pos_xy_by_tag=parsed["pos_xy"],
+        econ_by_side=parsed["econ_by_side"],
+        upgrades_by_side=parsed["upgrades_by_side"],
+        our_side=our_side,
+        matchup=matchup,
+        outcome=outcome,
+        opp_posture_idx=opp_posture_idx,
+        is_rush_profile=is_rush,
+        end_tick=parsed["end_tick"],
+        upgrade_events_by_side=parsed["upgrade_events_by_side"],
+        mineral_born_total=parsed["mineral_born_total"],
+        mineral_died_ticks=parsed["mineral_died_ticks"],
+        schema_version=schema_version,
+    )
+    return _pack_perspective_result(ext, sp_id, schema_version)
 
 
 def _aiarena_split_id(opp_name: str, is_recent_tail: bool) -> int:
@@ -1139,10 +1781,12 @@ def extract_aiarena_macro(
     sources: tuple[str, ...] = ("prod_aiarena", "aiarena_matches", "aiarena_latest"),
     max_replays: int = 400,
     workers: int = 8,
+    schema_version: int = 2,
 ) -> dict[str, Any]:
     """Extract 5s macro transitions from labeled external AI Arena replays."""
+    feat_dim = len(MACRO_FEATURE_NAMES_V3) if schema_version >= 3 else len(MACRO_FEATURE_NAMES)
     if not archetypes_path.is_file():
-        return {"X": np.zeros((0, 48), dtype=np.float32), "games_parsed": 0}
+        return {"X": np.zeros((0, feat_dim), dtype=np.float32), "games_parsed": 0}
     doc = json.loads(archetypes_path.read_text(encoding="utf-8"))
     candidates: list[dict[str, Any]] = []
     seen_shas: set[str] = set()
@@ -1198,6 +1842,7 @@ def extract_aiarena_macro(
             c["opp_posture_idx"],
             is_rush,
             sp_id,
+            schema_version,
         ))
 
     results = []
@@ -1213,9 +1858,9 @@ def extract_aiarena_macro(
                 results.append(out)
 
     if not results:
-        return {"X": np.zeros((0, 48), dtype=np.float32), "games_parsed": 0}
+        return {"X": np.zeros((0, feat_dim), dtype=np.float32), "games_parsed": 0}
     X_all = np.concatenate([r[0] for r in results], axis=0)
-    return {
+    out_dict: dict[str, Any] = {
         "X": X_all,
         "y_posture": np.concatenate([r[1] for r in results], axis=0),
         "y_threats": np.concatenate([r[2] for r in results], axis=0),
@@ -1226,16 +1871,29 @@ def extract_aiarena_macro(
         "source": np.ones((len(X_all),), dtype=np.int8),
         "games_parsed": len(results),
     }
+    if schema_version >= 3:
+        out_dict.update({
+            "y_research": np.concatenate([r[7] for r in results], axis=0),
+            "y_research_valid": np.concatenate([r[8] for r in results], axis=0),
+            "y_comp": np.concatenate([r[9] for r in results], axis=0),
+            "y_comp_mask": np.concatenate([r[10] for r in results], axis=0),
+            "y_endgame": np.concatenate([r[11] for r in results], axis=0),
+            "y_endgame_mask": np.concatenate([r[12] for r in results], axis=0),
+            "sample_weight": np.concatenate([r[13] for r in results], axis=0),
+        })
+    return out_dict
 
 
 def build_macro_dataset(
-    orders_path: Path,
+    orders_path: Path | None,
     battles_path: Path,
     splits_path: Path,
     expansion_contacts_path: Path,
     archetypes_path: Path | None,
     out_npz: Path,
     *,
+    pro_manifest_path: Path | None = None,
+    schema_version: int = 2,
     summary_out: Path | None = None,
     exclude_shas: set[str] | None = None,
     max_pro_games: int = 0,
@@ -1243,20 +1901,39 @@ def build_macro_dataset(
     workers: int = 8,
 ) -> dict[str, Any]:
     """Build combined pro + AI Arena 5s macro meta-controller NPZ dataset with strict split audit."""
-    pro = extract_pro_orders_macro(
-        orders_path,
-        battles_path,
-        splits_path,
-        expansion_contacts_path,
-        exclude_shas=exclude_shas,
-        max_games=max_pro_games,
-        workers=workers,
-    )
+    if pro_manifest_path is not None and pro_manifest_path.is_file():
+        pro = extract_pro_replays_macro(
+            pro_manifest_path,
+            battles_path,
+            splits_path,
+            expansion_contacts_path,
+            exclude_shas=exclude_shas,
+            max_games=max_pro_games,
+            workers=workers,
+            schema_version=schema_version,
+        )
+    elif orders_path is not None and orders_path.is_file():
+        pro = extract_pro_orders_macro(
+            orders_path,
+            battles_path,
+            splits_path,
+            expansion_contacts_path,
+            exclude_shas=exclude_shas,
+            max_games=max_pro_games,
+            workers=workers,
+            schema_version=schema_version,
+        )
+    else:
+        raise ValueError("Must supply either --pro-manifest or --orders")
+
     parts = [pro] if len(pro["X"]) > 0 else []
     ai_games = 0
     if archetypes_path is not None and archetypes_path.is_file() and max_aiarena_replays != 0:
         ai = extract_aiarena_macro(
-            archetypes_path, max_replays=max_aiarena_replays, workers=workers
+            archetypes_path,
+            max_replays=max_aiarena_replays,
+            workers=workers,
+            schema_version=schema_version,
         )
         ai_games = int(ai.get("games_parsed", 0))
         if len(ai["X"]) > 0:
@@ -1286,23 +1963,45 @@ def build_macro_dataset(
         if splits_map.get(sha) != sp or sp not in ("train", "validation"):
             raise ValueError(f"Split leakage detected on pro origin {sha}: {sp}")
 
+    feat_names = MACRO_FEATURE_NAMES_V3 if schema_version >= 3 else MACRO_FEATURE_NAMES
+    save_kwargs: dict[str, Any] = {
+        "X": X,
+        "y_posture": y_posture,
+        "y_threats": y_threats,
+        "y_intent": y_intent,
+        "r_step": r_step,
+        "done": done,
+        "next_idx": next_idx,
+        "split": split,
+        "source": source,
+        "feature_names": np.asarray(feat_names),
+        "posture_names": np.asarray(POSTURE_NAMES),
+        "threat_names": np.asarray(THREAT_NAMES),
+        "intent_names": np.asarray(INTENT_NAMES),
+    }
+    if schema_version >= 3:
+        y_research = np.concatenate([p["y_research"] for p in parts], axis=0)
+        y_research_valid = np.concatenate([p["y_research_valid"] for p in parts], axis=0)
+        y_comp = np.concatenate([p["y_comp"] for p in parts], axis=0)
+        y_comp_mask = np.concatenate([p["y_comp_mask"] for p in parts], axis=0)
+        y_endgame = np.concatenate([p["y_endgame"] for p in parts], axis=0)
+        y_endgame_mask = np.concatenate([p["y_endgame_mask"] for p in parts], axis=0)
+        sample_weight = np.concatenate([p["sample_weight"] for p in parts], axis=0)
+        save_kwargs.update({
+            "y_research": y_research,
+            "y_research_valid": y_research_valid,
+            "y_comp": y_comp,
+            "y_comp_mask": y_comp_mask,
+            "y_endgame": y_endgame,
+            "y_endgame_mask": y_endgame_mask,
+            "sample_weight": sample_weight,
+            "research_names": np.asarray(RESEARCH_NAMES),
+            "comp_names": np.asarray(COMP_COUNTER_NAMES),
+            "endgame_names": np.asarray(ENDGAME_INTENT_NAMES),
+        })
+
     out_npz.parent.mkdir(parents=True, exist_ok=True)
-    np.savez_compressed(
-        out_npz,
-        X=X,
-        y_posture=y_posture,
-        y_threats=y_threats,
-        y_intent=y_intent,
-        r_step=r_step,
-        done=done,
-        next_idx=next_idx,
-        split=split,
-        source=source,
-        feature_names=np.asarray(MACRO_FEATURE_NAMES),
-        posture_names=np.asarray(POSTURE_NAMES),
-        threat_names=np.asarray(THREAT_NAMES),
-        intent_names=np.asarray(INTENT_NAMES),
-    )
+    np.savez_compressed(out_npz, **save_kwargs)
 
     tr_mask = split == 0
     va_mask = split == 1
@@ -1320,6 +2019,7 @@ def build_macro_dataset(
 
     summary: dict[str, Any] = {
         "out_npz": str(out_npz),
+        "schema_version": int(schema_version),
         "feature_dim": int(X.shape[1]),
         "total_rows": int(n),
         "train_rows": int(tr_mask.sum()),
@@ -1348,6 +2048,32 @@ def build_macro_dataset(
             "reserved_origins": 0,
         },
     }
+    if schema_version >= 3:
+        rv_m = save_kwargs["y_research_valid"]
+        yr = save_kwargs["y_research"]
+        yc = save_kwargs["y_comp"]
+        ycm = save_kwargs["y_comp_mask"]
+        ye = save_kwargs["y_endgame"]
+        yem = save_kwargs["y_endgame_mask"]
+        sw = save_kwargs["sample_weight"]
+        summary["v3_heads"] = {
+            "research_valid_frac": round(float(rv_m.mean()), 4),
+            "research_pos_rate": {
+                RESEARCH_NAMES[i]: round(float(yr[rv_m, i].mean()), 4) if rv_m.any() else 0.0
+                for i in range(len(RESEARCH_NAMES))
+            },
+            "comp_pos_rate_in_race": {
+                COMP_COUNTER_NAMES[i]: round(float(yc[ycm[:, i], i].mean()), 4) if ycm[:, i].any() else 0.0
+                for i in range(len(COMP_COUNTER_NAMES))
+            },
+            "endgame_supervised_rows": int(yem.sum()),
+            "endgame_pos_rate": {
+                ENDGAME_INTENT_NAMES[i]: round(float(ye[yem, i].mean()), 4) if yem.any() else 0.0
+                for i in range(len(ENDGAME_INTENT_NAMES))
+            },
+            "high_weight_rows": int((sw > 1.5).sum()),
+            "pro_high_weight_rows": int(((sw > 1.5) & (source == 0)).sum()),
+        }
     if summary_out is not None:
         summary_out.parent.mkdir(parents=True, exist_ok=True)
         summary_out.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
@@ -1356,7 +2082,9 @@ def build_macro_dataset(
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--orders", type=Path, required=True, help="Path to verified orders.gz")
+    ap.add_argument("--orders", type=Path, default=None, help="Path to verified orders.gz (fallback if no --pro-manifest)")
+    ap.add_argument("--pro-manifest", type=Path, default=None, help="Path to professional.jsonl (preferred for schema v3)")
+    ap.add_argument("--schema-version", type=int, choices=(2, 3), default=2, help="Dataset feature/head schema version")
     ap.add_argument("--battles", type=Path, required=True, help="Path to battles.json")
     ap.add_argument("--splits", type=Path, required=True, help="Path to splits.json")
     ap.add_argument("--expansion-contacts", type=Path, required=True, help="Path to expansion_contacts.json")
@@ -1365,7 +2093,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--summary-out", type=Path, default=None, help="Optional JSON summary path")
     ap.add_argument("--max-pro-games", type=int, default=0, help="Optional cap on pro games (0 = all train/val)")
     ap.add_argument("--max-aiarena-replays", type=int, default=400, help="Max AI Arena replays to parse (0 = skip)")
-    ap.add_argument("--workers", type=int, default=8, help="Worker processes for AI Arena replay parsing")
+    ap.add_argument("--workers", type=int, default=8, help="Worker processes for replay parsing")
     args = ap.parse_args(argv)
 
     summary = build_macro_dataset(
@@ -1375,6 +2103,8 @@ def main(argv: list[str] | None = None) -> int:
         args.expansion_contacts,
         args.archetypes,
         args.out_npz,
+        pro_manifest_path=args.pro_manifest,
+        schema_version=args.schema_version,
         summary_out=args.summary_out,
         max_pro_games=args.max_pro_games,
         max_aiarena_replays=args.max_aiarena_replays,

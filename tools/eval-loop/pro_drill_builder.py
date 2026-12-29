@@ -4989,6 +4989,870 @@ def build_detect_dev_v28_suite(maps_dir: Path) -> dict[str, Any]:
     }
 
 
+def build_ops_dev_v29_suite(maps_dir: Path) -> dict[str, Any]:
+    """Build 12-drill leak-free W09 operational & multi-front dev suite (4P/4T/4Z).
+
+    Covers 4 operational buckets (3 drills = 1P/1T/1Z each), strictly zero train/test/RESERVED/HSC28
+    origins and 100% Base75689 clean:
+      1. Runby Exposure (worker-runby): exposed enemy mineral lines.
+      2. Flank / Backstab Pincer (2-front fights[] / flank-surround): simultaneous main + side pincer.
+      3. Proportionate Counter-Runby Defense (mineral-defense / 2-front split): hold runby without abandoning main.
+      4. Reinforce Batch-Hold / Divert (allow_disengage / 2-front intercept): stage/divert without trickling.
+    """
+    arena_mod = load_arena_module()
+    available_maps = discover_maps(maps_dir)
+
+    def _pick_map(idx: int) -> str:
+        return available_maps[idx % len(available_maps)]
+
+    def _mf_front(
+        p1_mob: dict[str, int],
+        p2_mob: dict[str, int],
+        front_index: int,
+    ) -> dict[str, Any]:
+        return {
+            "p1_units": build_concave_entries(
+                p1_mob,
+                side=1,
+                base_x=3.95,
+                layer_step=1.65,
+                row_step=1.15,
+                spacing=1.05,
+                min_front_x=3.75,
+                max_radius=11.2,
+            ),
+            "p2_units": build_concave_entries(
+                p2_mob,
+                side=2,
+                base_x=3.95,
+                layer_step=1.65,
+                row_step=1.15,
+                spacing=1.05,
+                min_front_x=3.75,
+                max_radius=11.2,
+            ),
+            "source": {"formation": "concave", "front_index": front_index},
+        }
+
+    def _runby(
+        sid: str,
+        our_race: str,
+        enemy_race: str,
+        enemy_worker: str,
+        p1_raid: dict[str, int],
+        p2_def: dict[str, int],
+        *,
+        p1_upgs: list[str] | None = None,
+        p2_upgs: list[str] | None = None,
+        pass_wkills: int = 4,
+        map_idx: int = 0,
+        desc: str = "",
+    ) -> dict[str, Any]:
+        sc: dict[str, Any] = {
+            "id": sid,
+            "our_race": our_race,
+            "enemy_race": enemy_race,
+            "description": desc,
+            "source": "ops-dev-v2.9",
+            "tier": "econ-harass",
+            "category": "runby-offense",
+            "terrain": "mineral-line-harass",
+            "scoring_mode": "worker-runby",
+            "use_p2_main_base": True,
+            "pass_workers_killed_min": pass_wkills,
+            "map": _pick_map(map_idx),
+            "duel_seed": _seed_for_id(sid),
+            "max_loops": 960,
+            "stalemate_no_damage_loops": 336,
+            "disperse_spawns": True,
+            "p1_upgrades": list(p1_upgs or []),
+            "p2_upgrades": list(p2_upgs or []),
+            "p1_units": build_mineral_line_entries(p1_raid, anchor_x=11.6, depth_dir=1.0),
+            "p2_units": [[enemy_worker, 16, -3.2, 0.0]]
+            + build_mineral_line_entries(p2_def, anchor_x=4.5, depth_dir=-1.0),
+            "patterns": ["ops-dev-v29", "runby-exposure", "worker-runby"],
+        }
+        e1 = caster_energy_map(p1_raid)
+        e2 = caster_energy_map(p2_def)
+        if e1:
+            sc["p1_energy"] = e1
+        if e2:
+            sc["p2_energy"] = e2
+        sc["base75689_compat"] = arena_mod.classify_base75689_compat(sc)
+        return sc
+
+    def _mineral_def(
+        sid: str,
+        our_race: str,
+        enemy_race: str,
+        worker: str,
+        p1_def: dict[str, int],
+        p2_raid: dict[str, int],
+        *,
+        p1_structs: list[list[Any]] | None = None,
+        p1_upgs: list[str] | None = None,
+        p2_upgs: list[str] | None = None,
+        p1_energy: dict[str, float] | None = None,
+        pass_min: float = 250.0,
+        map_idx: int = 0,
+        desc: str = "",
+    ) -> dict[str, Any]:
+        sc: dict[str, Any] = {
+            "id": sid,
+            "our_race": our_race,
+            "enemy_race": enemy_race,
+            "description": desc,
+            "source": "ops-dev-v2.9",
+            "tier": "econ-harass",
+            "category": "runby-defense",
+            "terrain": "mineral-line-harass",
+            "scoring_mode": "mineral-defense",
+            "use_main_base": True,
+            "pass_net_econ_min": pass_min,
+            "post_clear_tail_loops": 135,
+            "map": _pick_map(map_idx),
+            "duel_seed": _seed_for_id(sid),
+            "max_loops": 960,
+            "stalemate_no_damage_loops": 336,
+            "disperse_spawns": True,
+            "p1_upgrades": list(p1_upgs or []),
+            "p2_upgrades": list(p2_upgs or []),
+            "p1_units": (
+                [[worker, 16, -3.2, 0.0]]
+                + list(p1_structs or [])
+                + build_mineral_line_entries(p1_def, anchor_x=4.5, depth_dir=-1.0)
+            ),
+            "p2_units": build_mineral_line_entries(p2_raid, anchor_x=12.2, depth_dir=1.0),
+            "patterns": ["ops-dev-v29", "counter-runby-defense", "mineral-defense"],
+        }
+        e1 = dict(caster_energy_map(p1_def) or {})
+        e1.update(p1_energy or {})
+        e2 = dict(caster_energy_map(p2_raid) or {})
+        if e1:
+            sc["p1_energy"] = e1
+        if e2:
+            sc["p2_energy"] = e2
+        sc["base75689_compat"] = arena_mod.classify_base75689_compat(sc)
+        return sc
+
+    def _multifront(
+        sid: str,
+        our_race: str,
+        enemy_race: str,
+        front1: tuple[dict[str, int], dict[str, int]],
+        front2: tuple[dict[str, int], dict[str, int]],
+        *,
+        p1_upgs: list[str] | None = None,
+        p2_upgs: list[str] | None = None,
+        allow_disengage: bool = True,
+        category: str = "kiting-concave",
+        extra_patterns: list[str] | None = None,
+        map_idx: int = 0,
+        desc: str = "",
+    ) -> dict[str, Any]:
+        all_p1 = dict(front1[0])
+        for k, v in front2[0].items():
+            all_p1[k] = all_p1.get(k, 0) + v
+        all_p2 = dict(front1[1])
+        for k, v in front2[1].items():
+            all_p2[k] = all_p2.get(k, 0) + v
+        sc: dict[str, Any] = {
+            "id": sid,
+            "our_race": our_race,
+            "enemy_race": enemy_race,
+            "description": desc,
+            "source": "ops-dev-v2.9",
+            "tier": "canonical",
+            "category": category,
+            "terrain": "open",
+            "scoring_mode": "combat",
+            "map": _pick_map(map_idx),
+            "duel_seed": _seed_for_id(sid),
+            "max_loops": 1120,
+            "stalemate_no_damage_loops": 336,
+            "concede_grace_loops": 168,
+            "allow_disengage": allow_disengage,
+            "disperse_spawns": True,
+            "p1_upgrades": list(p1_upgs or []),
+            "p2_upgrades": list(p2_upgs or []),
+            "fights": [
+                _mf_front(front1[0], front1[1], 1),
+                _mf_front(front2[0], front2[1], 2),
+            ],
+            "patterns": ["ops-dev-v29", "multifront-ops", *(extra_patterns or [])],
+        }
+        e1 = caster_energy_map(all_p1)
+        e2 = caster_energy_map(all_p2)
+        if e1:
+            sc["p1_energy"] = e1
+        if e2:
+            sc["p2_energy"] = e2
+        sc["base75689_compat"] = arena_mod.classify_base75689_compat(sc)
+        return sc
+
+    scenarios: list[dict[str, Any]] = [
+        # Bucket 1: Runby Exposure (3 drills: 1P, 1T, 1Z)
+        _runby(
+            "ops29-01-pvz-zealot-runby-exposure",
+            "Protoss",
+            "Zerg",
+            "drone",
+            {"zealot": 6},
+            {"queen": 2, "zergling": 6},
+            p1_upgs=["Charge"],
+            p2_upgs=["MetabolicBoost"],
+            map_idx=0,
+            desc="Runby Exposure (PvZ): 6 Charge Zealots raiding exposed Zerg mineral line defended by 2 Queens + 6 Speedlings.",
+        ),
+        _runby(
+            "ops29-02-tvp-hellion-runby-exposure",
+            "Terran",
+            "Protoss",
+            "probe",
+            {"hellion": 6},
+            {"stalker": 2, "zealot": 2},
+            p1_upgs=["InfernalPreigniter"],
+            p2_upgs=["Blink"],
+            map_idx=1,
+            desc="Runby Exposure (TvP): 6 Blue-Flame Hellions hitting exposed Protoss mineral line defended by 2 Stalkers + 2 Zealots.",
+        ),
+        _runby(
+            "ops29-03-zvt-ling-bane-runby-exposure",
+            "Zerg",
+            "Terran",
+            "scv",
+            {"zergling": 14, "baneling": 4},
+            {"marine": 6, "marauder": 2},
+            p1_upgs=["MetabolicBoost", "CentrifugalHooks"],
+            p2_upgs=["Stim", "CombatShield"],
+            map_idx=2,
+            desc="Runby Exposure (ZvT): 14 Speedlings + 4 Banelings crashing into exposed Terran mineral line defended by 6 Marines + 2 Marauders.",
+        ),
+        # Bucket 2: Flank / Backstab Pincer (3 drills: 1P, 1T, 1Z)
+        _multifront(
+            "ops29-04-pvt-flank-backstab-pincer",
+            "Protoss",
+            "Terran",
+            (
+                {"stalker": 5, "zealot": 4, "immortal": 1},
+                {"marine": 14, "marauder": 4, "siege-tank-sieged": 1},
+            ),
+            (
+                {"zealot": 4, "stalker": 2},
+                {"marine": 6, "marauder": 2, "hellion": 2},
+            ),
+            p1_upgs=["Blink", "Charge"],
+            p2_upgs=["Stim", "CombatShield", "ConcussiveShells"],
+            extra_patterns=["flank-backstab-pincer"],
+            map_idx=3,
+            desc="Flank/Backstab Pincer (PvT): 2-front push with Stalker/Zealot/Immortal main + Zealot/Stalker backstab wing vs Bio/Tank.",
+        ),
+        {
+            "id": "ops29-05-tvz-flank-backstab-pincer",
+            "our_race": "Terran",
+            "enemy_race": "Zerg",
+            "description": (
+                "Flank/Backstab Pincer (TvZ): Bio + 2 Siege Tanks executing a flank-surround "
+                "engagement against Speedling/Baneling/Roach/Ravager."
+            ),
+            "source": "ops-dev-v2.9",
+            "tier": "canonical",
+            "category": "flank-surround",
+            "terrain": "flank-surround",
+            "scoring_mode": "combat",
+            "map": _pick_map(4),
+            "duel_seed": _seed_for_id("ops29-05-tvz-flank-backstab-pincer"),
+            "max_loops": 960,
+            "stalemate_no_damage_loops": 336,
+            "disperse_spawns": True,
+            "p1_upgrades": ["Stim", "CombatShield", "ConcussiveShells"],
+            "p2_upgrades": ["MetabolicBoost", "CentrifugalHooks", "GlialReconstitution"],
+            "p1_units": build_concave_entries(
+                {"marine": 14, "marauder": 5, "siege-tank": 2},
+                side=1,
+                base_x=3.9,
+                layer_step=1.7,
+                row_step=1.15,
+                spacing=1.1,
+            ),
+            "p2_units": build_concave_entries(
+                {"zergling": 16, "baneling": 5, "roach": 8, "ravager": 2},
+                side=2,
+                base_x=3.9,
+                layer_step=1.7,
+                row_step=1.15,
+                spacing=1.1,
+            ),
+            "patterns": ["ops-dev-v29", "flank-backstab-pincer"],
+            "base75689_compat": arena_mod.classify_base75689_compat({
+                "p1_units": [["marine", 14, -4.0, 0.0], ["marauder", 5, -5.0, 0.0], ["siege-tank", 2, -6.5, 0.0]],
+                "p2_units": [["zergling", 16, 4.0, 0.0], ["baneling", 5, 4.5, 0.0], ["roach", 8, 5.5, 0.0], ["ravager", 2, 6.5, 0.0]],
+            }),
+        },
+        _multifront(
+            "ops29-06-zvp-flank-backstab-pincer",
+            "Zerg",
+            "Protoss",
+            (
+                {"roach": 8, "ravager": 2, "hydralisk": 4},
+                {"stalker": 5, "zealot": 5, "immortal": 1},
+            ),
+            (
+                {"zergling": 16, "baneling": 4},
+                {"stalker": 3, "zealot": 2},
+            ),
+            p1_upgs=["MetabolicBoost", "CentrifugalHooks", "GlialReconstitution", "GroovedSpines"],
+            p2_upgs=["Blink", "Charge"],
+            extra_patterns=["flank-backstab-pincer"],
+            map_idx=5,
+            desc="Flank/Backstab Pincer (ZvP): 2-front Roach/Ravager/Hydra main + Ling/Bane backstab pincer vs Stalker/Zealot/Immortal.",
+        ),
+        # Bucket 3: Proportionate Counter-Runby Defense (3 drills: 1P, 1T, 1Z)
+        _mineral_def(
+            "ops29-07-pvz-counter-runby-defense",
+            "Protoss",
+            "Zerg",
+            "probe",
+            {"zealot": 3, "stalker": 2},
+            {"zergling": 14, "baneling": 4},
+            p1_structs=[["shield-battery", 1, 3.6, 2.2], ["pylon", 1, 3.6, 4.4]],
+            p1_upgs=["Blink", "Charge"],
+            p2_upgs=["MetabolicBoost", "CentrifugalHooks"],
+            p1_energy={"shield-battery": 100.0},
+            map_idx=6,
+            desc="Proportionate Counter-Runby Defense (PvZ): 16 Probes + 3 Zealots, 2 Stalkers, Battery holding 14 Lings + 4 Banes.",
+        ),
+        _multifront(
+            "ops29-08-tvz-counter-runby-split-defense",
+            "Terran",
+            "Zerg",
+            (
+                {"marine": 12, "marauder": 4, "siege-tank-sieged": 2},
+                {"roach": 12, "ravager": 3},
+            ),
+            (
+                {"marine": 8, "hellbat": 2},
+                {"zergling": 14, "baneling": 3},
+            ),
+            p1_upgs=["Stim", "CombatShield", "ConcussiveShells"],
+            p2_upgs=["MetabolicBoost", "CentrifugalHooks", "GlialReconstitution"],
+            extra_patterns=["counter-runby-defense"],
+            map_idx=7,
+            desc="Proportionate Counter-Runby Defense (TvZ): 2-front Bio/Tank holding Roach/Ravager main while Marine/Hellbat squad clears Ling/Bane runby.",
+        ),
+        _mineral_def(
+            "ops29-09-zvt-counter-runby-defense",
+            "Zerg",
+            "Terran",
+            "drone",
+            {"queen": 2, "zergling": 12},
+            {"hellion": 6},
+            p1_upgs=["MetabolicBoost"],
+            p2_upgs=["InfernalPreigniter"],
+            map_idx=8,
+            desc="Proportionate Counter-Runby Defense (ZvT): 16 Drones + 2 Queens + 12 Speedlings shutting down 6 Blue-Flame Hellions.",
+        ),
+        # Bucket 4: Reinforce Batch-Hold / Divert (3 drills: 1P, 1T, 1Z)
+        _multifront(
+            "ops29-10-pvp-reinforce-batch-divert",
+            "Protoss",
+            "Protoss",
+            (
+                {"stalker": 5, "zealot": 4, "immortal": 1},
+                {"stalker": 5, "zealot": 4, "immortal": 1},
+            ),
+            (
+                {"stalker": 3, "zealot": 2},
+                {"stalker": 3, "zealot": 2},
+            ),
+            p1_upgs=["Blink", "Charge"],
+            p2_upgs=["Blink", "Charge"],
+            allow_disengage=True,
+            extra_patterns=["reinforce-batch-divert"],
+            map_idx=9,
+            desc="Reinforce Batch-Hold/Divert (PvP): 2-front main clash + reinforcing Stalker/Zealot wing coordinating without trickling.",
+        ),
+        {
+            "id": "ops29-11-tvp-reinforce-batch-hold",
+            "our_race": "Terran",
+            "enemy_race": "Protoss",
+            "description": (
+                "Reinforce Batch-Hold/Divert (TvP): Outnumbered Bio reinforcement batch (6 Marines, 2 Marauders) "
+                "holding/disengaging from 5 Blink Stalkers + 4 Charge Zealots instead of trickling into a wipe."
+            ),
+            "source": "ops-dev-v2.9",
+            "tier": "canonical",
+            "category": "kiting-concave",
+            "terrain": "open",
+            "scoring_mode": "combat",
+            "map": _pick_map(10),
+            "duel_seed": _seed_for_id("ops29-11-tvp-reinforce-batch-hold"),
+            "max_loops": 960,
+            "stalemate_no_damage_loops": 336,
+            "concede_grace_loops": 168,
+            "allow_disengage": True,
+            "disperse_spawns": True,
+            "p1_upgrades": ["Stim", "CombatShield", "ConcussiveShells"],
+            "p2_upgrades": ["Blink", "Charge"],
+            "p1_units": build_concave_entries(
+                {"marine": 6, "marauder": 2},
+                side=1,
+                base_x=3.9,
+                layer_step=1.7,
+                row_step=1.15,
+                spacing=1.1,
+            ),
+            "p2_units": build_concave_entries(
+                {"stalker": 5, "zealot": 4},
+                side=2,
+                base_x=3.9,
+                layer_step=1.7,
+                row_step=1.15,
+                spacing=1.1,
+            ),
+            "patterns": ["ops-dev-v29", "reinforce-batch-divert", "outnumbered-disengage"],
+            "base75689_compat": arena_mod.classify_base75689_compat({
+                "p1_units": [["marine", 6, -4.0, 0.0], ["marauder", 2, -5.0, 0.0]],
+                "p2_units": [["stalker", 5, 4.0, 0.0], ["zealot", 4, 5.0, 0.0]],
+            }),
+        },
+        _multifront(
+            "ops29-12-zvz-reinforce-divert-home",
+            "Zerg",
+            "Zerg",
+            (
+                {"roach": 8, "ravager": 2},
+                {"roach": 8, "ravager": 2},
+            ),
+            (
+                {"zergling": 12, "baneling": 3},
+                {"zergling": 12, "baneling": 3},
+            ),
+            p1_upgs=["MetabolicBoost", "CentrifugalHooks", "GlialReconstitution"],
+            p2_upgs=["MetabolicBoost", "CentrifugalHooks", "GlialReconstitution"],
+            allow_disengage=True,
+            extra_patterns=["reinforce-batch-divert"],
+            map_idx=11,
+            desc="Reinforce Batch-Hold/Divert (ZvZ): 2-front Roach/Ravager main clash + Ling/Bane reinforcement intercept.",
+        ),
+    ]
+
+    lint_errs = lint_suite_construct_validity(scenarios, arena_mod=arena_mod)
+    if lint_errs:
+        raise ValueError(f"ops-dev-v2.9 failed construct-validity lint: {lint_errs}")
+    return {
+        "schema_version": 3,
+        "suite_name": "ops-dev-v2.9",
+        "splits_used": ["synthetic-dev"],
+        "buckets": {
+            "runby_exposure": 3,
+            "flank_backstab_pincer": 3,
+            "counter_runby_defense": 3,
+            "reinforce_batch_divert": 3,
+        },
+        "scenarios": scenarios,
+    }
+
+
+def build_defend_cliffs_v29_suite(maps_dir: Path) -> dict[str, Any]:
+    """Build 12-drill leak-free W09 defensive cliffs suite (4P/4T/4Z) from #393/#398 audit.
+
+    Covers all 12 measured live AI Arena defensive win-rate cliffs with 100% Base75689-compatible,
+    construct-valid drills and zero train/test/RESERVED/HSC28 leakage.
+    """
+    arena_mod = load_arena_module()
+    available_maps = discover_maps(maps_dir)
+
+    def _pick_map(idx: int) -> str:
+        return available_maps[idx % len(available_maps)]
+
+    def _open_cliff(
+        sid: str,
+        our_race: str,
+        enemy_race: str,
+        p1_mob: dict[str, int],
+        p2_mob: dict[str, int],
+        *,
+        p1_structs: list[list[Any]] | None = None,
+        p2_structs: list[list[Any]] | None = None,
+        p1_upgs: list[str] | None = None,
+        p2_upgs: list[str] | None = None,
+        p1_energy: dict[str, float] | None = None,
+        p2_energy: dict[str, float] | None = None,
+        p2_pre_cloaked: bool = False,
+        category: str = "kiting-concave",
+        extra_patterns: list[str] | None = None,
+        map_idx: int = 0,
+        desc: str = "",
+    ) -> dict[str, Any]:
+        p1_e = list(p1_structs or []) + build_concave_entries(
+            p1_mob, side=1, base_x=3.95, layer_step=1.7, row_step=1.15, spacing=1.1
+        )
+        p2_e = list(p2_structs or []) + build_concave_entries(
+            p2_mob, side=2, base_x=3.95, layer_step=1.7, row_step=1.15, spacing=1.1
+        )
+        sc: dict[str, Any] = {
+            "id": sid,
+            "our_race": our_race,
+            "enemy_race": enemy_race,
+            "description": desc,
+            "source": "defend-cliffs-v2.9",
+            "tier": "canonical",
+            "category": category,
+            "terrain": "open",
+            "scoring_mode": "combat",
+            "map": _pick_map(map_idx),
+            "duel_seed": _seed_for_id(sid),
+            "max_loops": 1120,
+            "stalemate_no_damage_loops": 336,
+            "disperse_spawns": True,
+            "p1_upgrades": list(p1_upgs or []),
+            "p2_upgrades": list(p2_upgs or []),
+            "p1_units": p1_e,
+            "p2_units": p2_e,
+            "patterns": ["defend-cliffs-v29", *(extra_patterns or [])],
+        }
+        e1 = dict(caster_energy_map(p1_mob) or {})
+        e1.update(p1_energy or {})
+        e2 = dict(caster_energy_map(p2_mob) or {})
+        e2.update(p2_energy or {})
+        if e1:
+            sc["p1_energy"] = e1
+        if e2:
+            sc["p2_energy"] = e2
+        if p2_pre_cloaked:
+            sc["p2_pre_cloaked"] = True
+        sc["base75689_compat"] = arena_mod.classify_base75689_compat(sc)
+        return sc
+
+    def _mineral_cliff(
+        sid: str,
+        our_race: str,
+        enemy_race: str,
+        worker: str,
+        p1_def: dict[str, int],
+        p2_raid: dict[str, int],
+        *,
+        p1_structs: list[list[Any]] | None = None,
+        p2_extra: list[list[Any]] | None = None,
+        p2_loaded_transports: list[dict[str, Any]] | None = None,
+        p1_upgs: list[str] | None = None,
+        p2_upgs: list[str] | None = None,
+        p1_energy: dict[str, float] | None = None,
+        p2_energy: dict[str, float] | None = None,
+        p2_pre_cloaked: bool = False,
+        p2_anchor_x: float = 9.2,
+        extra_patterns: list[str] | None = None,
+        pass_min: float = 250.0,
+        map_idx: int = 0,
+        desc: str = "",
+    ) -> dict[str, Any]:
+        p1_e = (
+            [[worker, 16, -3.2, 0.0]]
+            + list(p1_structs or [])
+            + build_mineral_line_entries(p1_def, anchor_x=4.5, depth_dir=-1.0)
+        )
+        p2_e = list(p2_extra or []) + (
+            build_mineral_line_entries(p2_raid, anchor_x=p2_anchor_x, depth_dir=1.0) if p2_raid else []
+        )
+        sc: dict[str, Any] = {
+            "id": sid,
+            "our_race": our_race,
+            "enemy_race": enemy_race,
+            "description": desc,
+            "source": "defend-cliffs-v2.9",
+            "tier": "econ-harass",
+            "category": "runby-defense",
+            "terrain": "mineral-line-harass",
+            "scoring_mode": "mineral-defense",
+            "use_main_base": True,
+            "pass_net_econ_min": pass_min,
+            "post_clear_tail_loops": 135,
+            "map": _pick_map(map_idx),
+            "duel_seed": _seed_for_id(sid),
+            "max_loops": 1120,
+            "stalemate_no_damage_loops": 336,
+            "disperse_spawns": True,
+            "p1_upgrades": list(p1_upgs or []),
+            "p2_upgrades": list(p2_upgs or []),
+            "p1_units": p1_e,
+            "p2_units": p2_e,
+            "patterns": ["defend-cliffs-v29", "mineral-defense", *(extra_patterns or [])],
+        }
+        if p2_loaded_transports:
+            sc["p2_loaded_transports"] = p2_loaded_transports
+        e1 = dict(caster_energy_map(p1_def) or {})
+        e1.update(p1_energy or {})
+        e2 = dict(caster_energy_map(p2_raid) or {})
+        e2.update(p2_energy or {})
+        if e1:
+            sc["p1_energy"] = e1
+        if e2:
+            sc["p2_energy"] = e2
+        if p2_pre_cloaked:
+            sc["p2_pre_cloaked"] = True
+        sc["base75689_compat"] = arena_mod.classify_base75689_compat(sc)
+        return sc
+
+    scenarios: list[dict[str, Any]] = [
+        # 1. Mutalisk Mineral-Line Harass (P1 = Protoss #1)
+        _mineral_cliff(
+            "cliff29-01-pvz-mutalisk-mineral-harass",
+            "Protoss",
+            "Zerg",
+            "probe",
+            {"stalker": 3},
+            {"mutalisk": 8},
+            p1_structs=[["shield-battery", 1, 3.6, 2.0], ["pylon", 1, 3.6, 4.2]],
+            p1_upgs=["Blink"],
+            p1_energy={"shield-battery": 100.0},
+            p2_anchor_x=8.4,
+            extra_patterns=["mutalisk-mineral-defense"],
+            map_idx=0,
+            desc="Cliff #1 (Mutalisk 10.0% WR): 16 Probes + 3 Blink Stalkers + Shield Battery vs 8 Mutalisks raiding mineral line.",
+        ),
+        # 2. Cloak Banshee Mineral-Line Raid (P1 = Zerg #1)
+        _mineral_cliff(
+            "cliff29-02-zvt-cloak-banshee-mineral-raid",
+            "Zerg",
+            "Terran",
+            "drone",
+            {"queen": 2, "hydralisk": 2, "overseer": 1},
+            {"banshee": 3, "hellion": 4},
+            p1_upgs=["GroovedSpines"],
+            p2_upgs=["BansheeCloak"],
+            p2_energy={"banshee": 100.0},
+            p2_pre_cloaked=True,
+            p2_anchor_x=8.8,
+            extra_patterns=["cloak-banshee-defense"],
+            map_idx=1,
+            desc="Cliff #2 (Banshee 10.5% WR): 16 Drones + 2 Queens + 2 Hydras + Overseer vs 3 Cloaked Banshees + 4 Hellions.",
+        ),
+        # 3. High Templar Psi Storm Dodge & Counter (P1 = Terran #1)
+        _open_cliff(
+            "cliff29-03-tvp-ht-psi-storm-counter",
+            "Terran",
+            "Protoss",
+            {"marine": 16, "marauder": 6, "ghost": 2, "medivac": 2},
+            {"zealot": 8, "stalker": 6, "high-templar": 4, "archon": 1},
+            p1_upgs=["Stim", "CombatShield", "ConcussiveShells"],
+            p2_upgs=["Charge", "Blink", "PsiStorm"],
+            p1_energy={"ghost": 100.0, "medivac": 100.0},
+            p2_energy={"high-templar": 100.0},
+            category="spellcasters",
+            extra_patterns=["psi-storm-dodge-counter"],
+            map_idx=2,
+            desc="Cliff #3 (Psi Storm 12.5% WR): Bio/Ghost/Medivac stepping out of Psi Storm and EMP/focusing 4 High Templar + Archon.",
+        ),
+        # 4. Burrowed Lurker Contain w/ Detector Push (P1 = Terran #2)
+        _open_cliff(
+            "cliff29-04-tvz-burrowed-lurker-contain",
+            "Terran",
+            "Zerg",
+            {"marine": 12, "marauder": 5, "siege-tank": 2, "medivac": 1},
+            {"roach": 8, "hydralisk": 5, "lurker-mp-burrowed": 3},
+            p1_structs=[["orbital-command", 1, -7.2, 0.0]],
+            p1_upgs=["Stim", "CombatShield", "ConcussiveShells"],
+            p2_upgs=["GlialReconstitution", "GroovedSpines", "LurkerRange", "AdaptiveTalons"],
+            p1_energy={"orbital-command": 100.0, "medivac": 100.0},
+            category="detection-snipe",
+            extra_patterns=["lurker-contain-clear", "fortified-line"],
+            map_idx=3,
+            desc="Cliff #4 (Lurker 15.8% WR): Bio/Tank + Orbital Scan clearing 3 burrowed Lurkers + Roach/Hydra without melee feed.",
+        ),
+        # 5. T3 Air Siege (Tempest / Carrier / VoidRay) (P1 = Zerg #2)
+        _open_cliff(
+            "cliff29-05-zvp-t3-air-tempest-carrier-siege",
+            "Zerg",
+            "Protoss",
+            {"corruptor": 6, "hydralisk": 8, "viper": 1},
+            {"tempest": 3, "carrier": 3, "void-ray": 2},
+            p1_upgs=["GroovedSpines", "MuscularAugments"],
+            p1_energy={"viper": 125.0},
+            category="capital-endgame",
+            extra_patterns=["t3-capital-air-defense"],
+            map_idx=4,
+            desc="Cliff #5 (T3 Air 16.7% WR): Corruptor/Hydra/Viper committing decisively into Tempest/Carrier/VoidRay siege.",
+        ),
+        # 6. Liberator Defender Circles (LiberatorAG) (P1 = Protoss #2)
+        _mineral_cliff(
+            "cliff29-06-pvt-liberator-ag-mineral-circles",
+            "Protoss",
+            "Terran",
+            "probe",
+            {"stalker": 3},
+            {"liberator": 3, "marine": 6},
+            p1_upgs=["Blink"],
+            p2_upgs=["AdvancedBallistics", "Stim"],
+            p2_anchor_x=8.4,
+            extra_patterns=["liberator-ag-circle-defense"],
+            map_idx=5,
+            desc="Cliff #6 (Liberator 20.0% WR): 16 Probes + 3 Blink Stalkers evacuating Liberator Defender circles and sniping 3 Liberators + Marines.",
+        ),
+        # 7. Cloaked Ghost Counter (Nuke EffectId 1 verified in w09-rust unit tests) (P1 = Zerg #3)
+        _open_cliff(
+            "cliff29-07-zvt-cloaked-ghost-counter",
+            "Zerg",
+            "Terran",
+            {"zergling": 14, "baneling": 4, "hydralisk": 5, "ultralisk": 2, "overseer": 2},
+            {"ghost": 6, "marine": 12, "marauder": 4, "medivac": 2},
+            p1_upgs=["MetabolicBoost", "CentrifugalHooks", "GroovedSpines", "ChitinousPlating"],
+            p2_upgs=["PersonalCloaking", "Stim", "CombatShield"],
+            p2_energy={"ghost": 125.0, "medivac": 100.0},
+            p2_pre_cloaked=True,
+            category="detection-snipe",
+            extra_patterns=["cloaked-ghost-counter"],
+            map_idx=6,
+            desc="Cliff #7 (Ghost/Nuke 23.1%/28.6% WR): Overseer + Ling/Bane/Hydra/Ultra detecting and focusing 6 Cloaked Ghosts + Bio.",
+        ),
+        # 8. Breaking Planetary Fortress + Repairing SCVs (P1 = Zerg #4)
+        _open_cliff(
+            "cliff29-08-zvt-planetary-fortress-repair-breach",
+            "Zerg",
+            "Terran",
+            {"roach": 8, "ravager": 4, "hydralisk": 4},
+            {"siege-tank-sieged": 2, "marine": 6},
+            p2_structs=[
+                ["planetary-fortress", 1, 4.2, 0.0],
+                ["scv", 6, 5.4, -1.6],
+                ["missile-turret", 1, 5.8, 2.4],
+            ],
+            p1_upgs=["GlialReconstitution", "GroovedSpines"],
+            p2_upgs=["Stim", "CombatShield"],
+            category="kiting-concave",
+            extra_patterns=["fortified-line", "pf-repair-breach"],
+            map_idx=7,
+            desc="Cliff #8 (Planetary Fortress 25.0% WR): Roach/Ravager/Hydra focusing repairing SCVs and biling PF + Sieged Tanks.",
+        ),
+        # 9. Infestor Fungal & Viper Abduct/Blinding Cloud Skirmish (P1 = Terran #3)
+        _open_cliff(
+            "cliff29-09-tvz-infestor-viper-caster-skirmish",
+            "Terran",
+            "Zerg",
+            {"marine": 14, "marauder": 6, "ghost": 2, "medivac": 2, "viking-fighter": 2},
+            {"roach": 10, "hydralisk": 8, "infestor": 3, "viper": 2},
+            p1_upgs=["Stim", "CombatShield", "ConcussiveShells"],
+            p2_upgs=["GlialReconstitution", "GroovedSpines", "MuscularAugments"],
+            p1_energy={"ghost": 100.0, "medivac": 100.0},
+            p2_energy={"infestor": 100.0, "viper": 125.0},
+            category="spellcasters",
+            extra_patterns=["infestor-viper-counter"],
+            map_idx=8,
+            desc="Cliff #9 (Infestor/Viper 28.0%/28.6% WR): Bio/Ghost/Viking focusing 3 Infestors & 2 Vipers while dodging Fungal/Cloud.",
+        ),
+        # 10. Warp Prism Zealot Drop + Oracle Stasis Ward Defense (P1 = Terran #4)
+        _mineral_cliff(
+            "cliff29-10-tvp-warp-prism-stasis-drop-defense",
+            "Terran",
+            "Protoss",
+            "scv",
+            {"marine": 6, "marauder": 2},
+            {"stalker": 3},
+            p1_structs=[["missile-turret", 1, 3.6, 2.2]],
+            p2_extra=[["oracle-stasis-trap", 1, 6.2, -1.4], ["oracle-stasis-trap", 1, 6.2, 1.4]],
+            p2_loaded_transports=[{"transport": "warp-prism", "dx": 7.6, "dy": 0.0, "cargo": [["zealot", 4]]}],
+            p1_upgs=["Stim", "CombatShield"],
+            p2_upgs=["Charge", "Blink"],
+            p2_anchor_x=8.8,
+            extra_patterns=["warp-prism-drop-defense", "stasis-ward-clear"],
+            map_idx=9,
+            desc="Cliff #10 (Warp Prism Drop 36.0% WR + Stasis Trap): SCVs + Bio/Turret prioritizing Warp Prism and clearing 2 Stasis Traps.",
+        ),
+        # 11. Shield Battery + Spine Crawler Wall + Burrowed Expansion Blocker (P1 = Protoss #3)
+        _open_cliff(
+            "cliff29-11-pvz-spine-wall-battery-burrow-breach",
+            "Protoss",
+            "Zerg",
+            {"stalker": 3, "immortal": 2, "zealot": 4, "observer": 1},
+            {"queen": 2, "roach": 12, "zergling-burrowed": 1},
+            p1_structs=[["shield-battery", 1, -6.2, 2.0], ["pylon", 1, -6.2, 4.2]],
+            p2_structs=[
+                ["spine-crawler", 1, 4.2, -3.6],
+                ["spine-crawler", 1, 4.2, -1.8],
+                ["spine-crawler", 1, 4.2, 0.0],
+                ["spine-crawler", 1, 4.2, 1.8],
+                ["spine-crawler", 1, 4.2, 3.6],
+                ["creep-tumor-burrowed", 1, 5.4, 0.0],
+            ],
+            p1_upgs=["Blink", "Charge"],
+            p2_upgs=["GlialReconstitution", "Burrow"],
+            p1_energy={"shield-battery": 100.0},
+            category="kiting-concave",
+            extra_patterns=["fortified-line", "spine-wall-battery-breach", "burrow-blocker-clear"],
+            map_idx=10,
+            desc="Cliff #11 (Shield Battery 35.6% WR + Spine Wall 1,757 deaths + Burrow Blocker): Immortal/Stalker/Zealot/Observer breaching 5 Spines + 12 Roaches + Burrowed Ling.",
+        ),
+        # 12. Medivac Widow Mine + Bio Drop Mineral-Line Defense (P1 = Protoss #4)
+        _mineral_cliff(
+            "cliff29-12-pvt-medivac-widow-mine-drop-defense",
+            "Protoss",
+            "Terran",
+            "probe",
+            {"stalker": 3, "observer": 1},
+            {},
+            p2_extra=[["widow-mine-burrowed", 1, 5.6, -2.0], ["widow-mine-burrowed", 1, 5.6, 2.0]],
+            p2_loaded_transports=[{"transport": "medivac", "dx": 8.0, "dy": 0.0, "cargo": [["marine", 6], ["marauder", 1]]}],
+            p1_upgs=["Blink"],
+            p2_upgs=["DrillingClaws", "Stim", "CombatShield"],
+            extra_patterns=["widow-mine-drop-defense", "medivac-drop-defense"],
+            map_idx=11,
+            desc="Cliff #12 (Widow Mine 141w/695a kills + Medivac Drop 33.3% WR): Probes + 3 Blink Stalkers + Observer clearing 2 burrowed Mines + Medivac Bio drop.",
+        ),
+    ]
+
+    lint_errs = lint_suite_construct_validity(scenarios, arena_mod=arena_mod)
+    if lint_errs:
+        raise ValueError(f"defend-cliffs-v2.9 failed construct-validity lint: {lint_errs}")
+    return {
+        "schema_version": 3,
+        "suite_name": "defend-cliffs-v2.9",
+        "splits_used": ["synthetic-dev"],
+        "cliffs_covered": [
+            "mutalisk_mineral_harass",
+            "cloak_banshee_mineral_raid",
+            "psi_storm_dodge_counter",
+            "burrowed_lurker_contain",
+            "t3_air_tempest_carrier",
+            "liberator_ag_circles",
+            "cloaked_ghost_counter",
+            "planetary_fortress_repair",
+            "infestor_viper_casters",
+            "warp_prism_stasis_drop",
+            "spine_wall_battery_burrow",
+            "medivac_widow_mine_drop",
+        ],
+        "scenarios": scenarios,
+    }
+
+
+def build_endgame_ladder_v29_config() -> dict[str, Any]:
+    """Build 6-game (2P/2T/2Z) 25-minute (33,600L) macro/endgame ladder probe config."""
+    matches = [
+        {"bot": "Mothman-P", "opponent": "PolyMorph", "map": "PylonAIE_v4", "random_seed": 7901},
+        {"bot": "Mothman-P", "opponent": "QueenBot", "map": "TorchesAIE_v4", "random_seed": 7902},
+        {"bot": "Mothman-T", "opponent": "PolyMorph", "map": "IncorporealAIE_v4", "random_seed": 7903},
+        {"bot": "Mothman-T", "opponent": "puck", "map": "LeyLinesAIE_v3", "random_seed": 7904},
+        {"bot": "Mothman-Z", "opponent": "QueenBot", "map": "MagannathaAIE_v2", "random_seed": 7905},
+        {"bot": "Mothman-Z", "opponent": "puck", "map": "PersephoneAIE_v4", "random_seed": 7906},
+    ]
+    return {
+        "schema_version": 1,
+        "suite_name": "endgame-ladder-v2.9",
+        "max_game_loops": 33600,
+        "max_game_minutes": 25.0,
+        "matches": matches,
+        "tracked_endgame_metrics": [
+            "remax_latency_sec_after_big_trade",
+            "army_supply_at_15m_20m",
+            "worker_count_at_15m_20m",
+            "late_static_defense_count",
+            "t3_tech_units_reached",
+            "max_minerals_bank_after_15m",
+            "upgrades_completed_non_cosmetic",
+        ],
+    }
+
+
 def validate_catalog_file(catalog_path: Path, arena_script: Path = ARENA_SCRIPT) -> list[str]:
     """Load and validate a generated catalog with sc2-tactics-arena.py."""
     arena_mod = load_arena_module(arena_script)
@@ -5034,6 +5898,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--fortified-train-out", type=Path, default=None, help="Optional output JSON path for strictly train-only v2.7 fortified-line & outnumbered suite")
     parser.add_argument("--fortified-dev-out", type=Path, default=None, help="Optional output JSON path for strictly validation-only v2.7 fortified-line & outnumbered suite")
     parser.add_argument("--detect-dev-out", type=Path, default=None, help="Optional output JSON path for leak-free v2.8 detection, PvT Reaper mineral-defense, and Tank FF suite")
+    parser.add_argument("--ops-dev-out", type=Path, default=None, help="Optional output JSON path for leak-free v2.9 12-drill multi-front/runby/reinforce ops suite")
+    parser.add_argument("--defend-cliffs-out", type=Path, default=None, help="Optional output JSON path for leak-free v2.9 12-drill live defensive win-rate cliffs suite")
+    parser.add_argument("--endgame-ladder-out", type=Path, default=None, help="Optional output JSON path for v2.9 6-game 25m endgame ladder probe config")
     parser.add_argument("--completed-catalog", type=Path, default=None, help="Path to full-live-1421/completed-catalog.json (required with --legacy-excluded-out)")
     parser.add_argument("--drill-results-csv", type=Path, default=None, help="Path to drill-results.csv (required with --legacy-excluded-out)")
     args = parser.parse_args(argv)
@@ -5048,8 +5915,11 @@ def main(argv: list[str] | None = None) -> int:
         and args.fortified_train_out is None
         and args.fortified_dev_out is None
         and args.detect_dev_out is None
+        and args.ops_dev_out is None
+        and args.defend_cliffs_out is None
+        and args.endgame_ladder_out is None
     ):
-        parser.error("Specify --out-dir, --train-out, --blind-out, --legacy-excluded-out, --worker-rush-out, --noncombat-out, --fortified-train-out, --fortified-dev-out, and/or --detect-dev-out")
+        parser.error("Specify --out-dir, --train-out, --blind-out, --legacy-excluded-out, --worker-rush-out, --noncombat-out, --fortified-train-out, --fortified-dev-out, --detect-dev-out, --ops-dev-out, --defend-cliffs-out, and/or --endgame-ladder-out")
     if args.blind_out is not None and args.test_replays_dir is None:
         parser.error("--blind-out requires --test-replays-dir")
     if args.legacy_excluded_out is not None and (args.completed_catalog is None or args.drill_results_csv is None):
@@ -5328,6 +6198,56 @@ def main(argv: list[str] | None = None) -> int:
             "by_scoring_mode": dict(Counter(s["scoring_mode"] for s in dd_sc)),
             "by_compat": dict(Counter(s["base75689_compat"]["tier"] for s in dd_sc)),
             "geometry": suite_gap_summary(dd_sc),
+        }
+
+    if args.ops_dev_out is not None:
+        args.ops_dev_out.parent.mkdir(parents=True, exist_ok=True)
+        od_suite = build_ops_dev_v29_suite(args.maps_dir)
+        args.ops_dev_out.write_text(json.dumps(od_suite, indent=2) + "\n", encoding="utf-8")
+        to_validate.append(("ops-dev-v2.9", args.ops_dev_out))
+        od_sc = od_suite["scenarios"]
+        summary["ops_dev_v29"] = {
+            "path": str(args.ops_dev_out),
+            "count": len(od_sc),
+            "buckets": od_suite["buckets"],
+            "by_p1_race": dict(Counter(s["our_race"] for s in od_sc)),
+            "by_matchup": dict(Counter(f"{s['our_race'][0]}v{s['enemy_race'][0]}" for s in od_sc)),
+            "by_scoring_mode": dict(Counter(s["scoring_mode"] for s in od_sc)),
+            "multifront_count": sum(1 for s in od_sc if s.get("fights")),
+            "by_compat": dict(Counter(s["base75689_compat"]["tier"] for s in od_sc)),
+            "geometry": suite_gap_summary(od_sc),
+        }
+
+    if args.defend_cliffs_out is not None:
+        args.defend_cliffs_out.parent.mkdir(parents=True, exist_ok=True)
+        dc_suite = build_defend_cliffs_v29_suite(args.maps_dir)
+        args.defend_cliffs_out.write_text(json.dumps(dc_suite, indent=2) + "\n", encoding="utf-8")
+        to_validate.append(("defend-cliffs-v2.9", args.defend_cliffs_out))
+        dc_sc = dc_suite["scenarios"]
+        summary["defend_cliffs_v29"] = {
+            "path": str(args.defend_cliffs_out),
+            "count": len(dc_sc),
+            "cliffs_covered": dc_suite["cliffs_covered"],
+            "by_p1_race": dict(Counter(s["our_race"] for s in dc_sc)),
+            "by_matchup": dict(Counter(f"{s['our_race'][0]}v{s['enemy_race'][0]}" for s in dc_sc)),
+            "by_scoring_mode": dict(Counter(s["scoring_mode"] for s in dc_sc)),
+            "by_compat": dict(Counter(s["base75689_compat"]["tier"] for s in dc_sc)),
+            "geometry": suite_gap_summary(dc_sc),
+        }
+
+    if args.endgame_ladder_out is not None:
+        args.endgame_ladder_out.parent.mkdir(parents=True, exist_ok=True)
+        eg_cfg = build_endgame_ladder_v29_config()
+        args.endgame_ladder_out.write_text(json.dumps(eg_cfg, indent=2) + "\n", encoding="utf-8")
+        matches_only = args.endgame_ladder_out.with_name(args.endgame_ladder_out.stem + "-matches.json")
+        matches_only.write_text(json.dumps(eg_cfg["matches"], indent=2) + "\n", encoding="utf-8")
+        summary["endgame_ladder_v29"] = {
+            "path": str(args.endgame_ladder_out),
+            "matches_path": str(matches_only),
+            "count": len(eg_cfg["matches"]),
+            "max_game_loops": eg_cfg["max_game_loops"],
+            "by_bot": dict(Counter(m["bot"] for m in eg_cfg["matches"])),
+            "by_opponent": dict(Counter(m["opponent"] for m in eg_cfg["matches"])),
         }
 
     for label, path in to_validate:

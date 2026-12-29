@@ -1597,6 +1597,56 @@ class TestFortifiedAndOutnumberedDrills(unittest.TestCase):
             cat_p.write_text(json.dumps(suite), encoding="utf-8")
             self.assertEqual(pdb.validate_catalog_file(cat_p), [])
 
+    def test_ops_dev_v29_suite_and_endgame_ladder_config(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            maps_dir = Path(tmp) / "maps"
+            maps_dir.mkdir()
+            (maps_dir / "AcropolisAIE.SC2Map").write_bytes(b"")
+            suite = pdb.build_ops_dev_v29_suite(maps_dir)
+            scens = suite["scenarios"]
+            self.assertEqual(len(scens), 12)
+            by_race = {"Protoss": 0, "Terran": 0, "Zerg": 0}
+            for s in scens:
+                by_race[s["our_race"]] += 1
+                self.assertNotIn("origin_match_id", s)
+                self.assertTrue(s["base75689_compat"]["compatible"])
+                self.assertIn(s["base75689_compat"]["tier"], ("clean", "caveat"))
+                self.assertFalse(s["base75689_compat"]["quarantine_pro_imitation"])
+            self.assertEqual(by_race, {"Protoss": 4, "Terran": 4, "Zerg": 4})
+            self.assertEqual(pdb.lint_suite_construct_validity(scens, arena_mod=ARENA), [])
+            cat_p = Path(tmp) / "ops-dev-v2.9.json"
+            cat_p.write_text(json.dumps(suite), encoding="utf-8")
+            self.assertEqual(pdb.validate_catalog_file(cat_p), [])
+
+        eg = pdb.build_endgame_ladder_v29_config()
+        self.assertEqual(eg["max_game_loops"], 33600)
+        self.assertEqual(len(eg["matches"]), 6)
+        bots = [m["bot"] for m in eg["matches"]]
+        self.assertEqual(bots.count("Mothman-P"), 2)
+        self.assertEqual(bots.count("Mothman-T"), 2)
+        self.assertEqual(bots.count("Mothman-Z"), 2)
+
+    def test_defend_cliffs_v29_suite_balanced_and_construct_valid(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            maps_dir = Path(tmp) / "maps"
+            maps_dir.mkdir()
+            (maps_dir / "AcropolisAIE.SC2Map").write_bytes(b"")
+            suite = pdb.build_defend_cliffs_v29_suite(maps_dir)
+            scens = suite["scenarios"]
+            self.assertEqual(len(scens), 12)
+            self.assertEqual(len(suite["cliffs_covered"]), 12)
+            by_race = {"Protoss": 0, "Terran": 0, "Zerg": 0}
+            for s in scens:
+                by_race[s["our_race"]] += 1
+                self.assertNotIn("origin_match_id", s)
+                self.assertTrue(s["base75689_compat"]["compatible"])
+                self.assertFalse(s["base75689_compat"]["quarantine_pro_imitation"])
+            self.assertEqual(by_race, {"Protoss": 4, "Terran": 4, "Zerg": 4})
+            self.assertEqual(pdb.lint_suite_construct_validity(scens, arena_mod=ARENA), [])
+            cat_p = Path(tmp) / "defend-cliffs-v2.9.json"
+            cat_p.write_text(json.dumps(suite), encoding="utf-8")
+            self.assertEqual(pdb.validate_catalog_file(cat_p), [])
+
 
 if __name__ == "__main__":
     unittest.main()

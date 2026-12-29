@@ -1,0 +1,1073 @@
+"""Train & export Wave W09 Looped Graph-Attention Ops Pointer (`ops_pointer_v1.json`).
+
+Implements Contract D (`pro-ops-pointer-v1`, ~54.6 KB compact JSON):
+  - Input: <= 16 canonical MapGraph nodes (`node_feats [16, 20]`, `node_mask [16]`)
+    + global context (`global_feats [12]`), sampled every 56 loops (2.5s).
+  - Prelude: `x_inj[i] = ReLU(LN(node_fc(concat(xn[i], xg)), node_ln, 1e-5))` (masked = 0).
+  - Core (weight-tied, strictly `loop_steps = L_train = 3`, NO L > L_train extrapolation):
+      Pre-LN input-injected 4-head self-attention (`LN(h + x_inj)`) + Pre-LN FFN residual.
+  - Readouts (run ONCE after loop 3):
+      1. 6 per-node pointer heads (`pointer_head(concat(h[i], x_inj[i]))` -> zero identity blur):
+         `main_push, flank_backstab, runby_target, rally_hub, defend_anchor, spot_target`
+      2. Global 3-class reinforce mode (`stream, batch_hold, divert_home`) from
+         `concat(masked_mean(h), masked_max(h), xg)`.
+  - Post-hoc validation temperature calibration (`pointer_temps[6]`, `reinforce_temp`) +
+    30 deterministic golden vectors (`< 1e-4` PyTorch vs NumPy/Rust parity).
+
+Trains strictly on `split == 0` (train) and calibrates/evaluates strictly on `split == 1`
+(validation), refusing any dataset containing test or RESERVED origins.
+"""
+
+from __future__ import annotations
+
+import argparse
+import copy
+import hashlib
+import json
+import math
+import time
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import torch
+import torch.nn.functional as F
+from torch import nn
+
+SCHEMA_VERSION = 1
+SCHEMA_NAME = "pro-ops-pointer-v1"
+STEP_LOOPS = 56
+MAX_NODES = 16
+NODE_FEAT_DIM = 26
+GLOBAL_FEAT_DIM = 12
+NUM_POINTER_TASKS = 6
+NUM_REINFORCE_MODES = 3
+LN_EPS = 1e-5
+
+DEFAULT_TASK_NAMES: tuple[str, ...] = (
+    "main_push",
+    "flank_backstab",
+    "runby_target",
+    "rally_hub",
+    "defend_anchor",
+    "spot_target",
+)
+DEFAULT_REINFORCE_NAMES: tuple[str, ...] = ("stream", "batch_hold", "divert_home")
+
+
+def multiclass_ece(y_true: np.ndarray, probs: np.ndarray, n_bins: int = 15) -> float:
+    """Exact reliability ECE on multiclass predictions."""
+    if len(y_true) == 0:
+        return 0.0
+    conf = np.clip(probs.max(axis=1).astype(np.float64), 0.0, 1.0)
+    corr = (probs.argmax(axis=1) == y_true).astype(np.float64)
+    edges = np.linspace(0.0, 1.0, n_bins + 1)
+    ece = 0.0
+    n = max(1, len(y_true))
+    for i in range(n_bins):
+        lo, hi = edges[i], edges[i + 1]
+        m = (conf >= lo) & (conf <= hi if i == n_bins - 1 else conf < hi)
+        if m.any():
+            ece += (m.sum() / n) * abs(float(corr[m].mean()) - float(conf[m].mean()))
+    return float(ece)
+
+
+def macro_f1(y_true: np.ndarray, y_pred: np.ndarray, n_cls: int) -> tuple[float, list[float]]:
+    f1s: list[float] = []
+    for c in range(n_cls):
+        tp = int(((y_true == c) & (y_pred == c)).sum())
+        fp = int(((y_true != c) & (y_pred == c)).sum())
+        fn = int(((y_true == c) & (y_pred != c)).sum())
+        denom = 2 * tp + fp + fn
+        f1s.append(float(2 * tp / denom) if denom > 0 else 0.0)
+    return float(np.mean(f1s)), [round(v, 4) for v in f1s]
+
+
+class LoopedOpsPointerNet(nn.Module):
+    """Exact Contract D (`pro-ops-pointer-v1`, ~54.6 KB JSON) architecture."""
+
+    def __init__(
+        self,
+        *,
+        d: int = 24,
+        n_heads: int = 4,
+        ff_dim: int = 24,
+        loop_steps: int = 3,
+        reinforce_h: int = 16,
+        use_step_emb: bool = False,
+        dropout: float = 0.12,
+    ) -> None:
+        super().__init__()
+        if d % n_heads != 0:
+            raise ValueError(f"d={d} must be divisible by n_heads={n_heads}")
+        self.d = d
+        self.n_heads = n_heads
+        self.head_dim = d // n_heads
+        self.ff_dim = ff_dim
+        self.loop_steps = max(1, int(loop_steps))
+        self.reinforce_h = reinforce_h
+        self.use_step_emb = bool(use_step_emb)
+
+        self.node_fc = nn.Linear(NODE_FEAT_DIM + GLOBAL_FEAT_DIM, d)
+        self.node_ln = nn.LayerNorm(d, eps=LN_EPS)
+
+        self.attn_ln = nn.LayerNorm(d, eps=LN_EPS)
+        self.attn_qkv = nn.Linear(d, 3 * d)
+        self.attn_proj = nn.Linear(d, d)
+        nn.init.normal_(self.attn_proj.weight, mean=0.0, std=0.02)
+        nn.init.zeros_(self.attn_proj.bias)
+
+        self.ffn_ln = nn.LayerNorm(d, eps=LN_EPS)
+        self.ffn_fc1 = nn.Linear(d, ff_dim)
+        self.ffn_fc2 = nn.Linear(ff_dim, d)
+        nn.init.normal_(self.ffn_fc2.weight, mean=0.0, std=0.02)
+        nn.init.zeros_(self.ffn_fc2.bias)
+
+        self.step_emb: nn.Parameter | None = (
+            nn.Parameter(torch.zeros(self.loop_steps, d)) if self.use_step_emb else None
+        )
+        if self.step_emb is not None:
+            nn.init.normal_(self.step_emb, mean=0.0, std=0.02)
+
+        self.drop = nn.Dropout(dropout)
+        self.pointer_head = nn.Linear(2 * d, NUM_POINTER_TASKS)
+
+        self.reinforce_fc = nn.Linear(2 * d + GLOBAL_FEAT_DIM, reinforce_h)
+        self.reinforce_ln = nn.LayerNorm(reinforce_h, eps=LN_EPS)
+        self.reinforce_head = nn.Linear(reinforce_h, NUM_REINFORCE_MODES)
+
+    def _readouts(
+        self,
+        h: torch.Tensor,
+        x_inj: torch.Tensor,
+        xg: torch.Tensor,
+        node_mask: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        # Per-node 6 pointer heads with direct x_inj skip (zero per-node identity blur)
+        p_in = torch.cat([h, x_inj], dim=-1)  # (B, N, 2*d)
+        raw_p = self.pointer_head(self.drop(p_in)).transpose(1, 2)  # (B, 6, N)
+        pad_mask = node_mask.unsqueeze(1) <= 0.5  # (B, 1, N)
+        node_logits = raw_p.masked_fill(pad_mask, -1e9)
+
+        # Global reinforce readout from masked mean + max pool + xg
+        m3 = node_mask.unsqueeze(-1)  # (B, N, 1)
+        valid_cnt = m3.sum(dim=1)  # (B, 1)
+        has_any = (valid_cnt > 0.5).to(h.dtype)
+        h_mean = ((h * m3).sum(dim=1) / valid_cnt.clamp_min(1.0)) * has_any
+        h_max = h.masked_fill(m3 <= 0.5, -1e9).max(dim=1).values * has_any
+        r_in = torch.cat([h_mean, h_max, xg], dim=-1)
+        hr = self.drop(F.relu(self.reinforce_ln(self.reinforce_fc(r_in))))
+        reinforce_logits = self.reinforce_head(hr)
+        return node_logits, reinforce_logits
+
+    def forward_steps(
+        self,
+        xn: torch.Tensor,
+        xg: torch.Tensor,
+        node_mask: torch.Tensor,
+    ) -> list[tuple[torch.Tensor, torch.Tensor]]:
+        """Run exact `loop_steps` weight-tied iterations returning per-step outputs for deep supervision."""
+        bsz, n_nodes, _ = xn.shape
+        m3 = node_mask.unsqueeze(-1)
+        xg_exp = xg.unsqueeze(1).expand(bsz, n_nodes, GLOBAL_FEAT_DIM)
+        node_in = torch.cat([xn, xg_exp], dim=-1)
+        x_inj = F.relu(self.node_ln(self.node_fc(node_in))) * m3
+        h = x_inj
+
+        km = node_mask[:, None, None, :] <= 0.5  # (B, 1, 1, N)
+        has_any = (node_mask.sum(dim=1) > 0.5)[:, None, None, None]
+        scale = 1.0 / math.sqrt(self.head_dim)
+        outs: list[tuple[torch.Tensor, torch.Tensor]] = []
+
+        for step in range(self.loop_steps):
+            u_in = h + x_inj
+            if self.step_emb is not None:
+                u_in = u_in + self.step_emb[step].view(1, 1, self.d)
+            u = self.attn_ln(u_in)
+            # Explicit [Q, K, V] split layout matching Contract D: Q=0..d, K=d..2d, V=2d..3d
+            qkv = self.attn_qkv(u).view(bsz, n_nodes, 3, self.n_heads, self.head_dim)
+            q = qkv[:, :, 0].transpose(1, 2)  # (B, H, N, hd)
+            k = qkv[:, :, 1].transpose(1, 2)
+            v = qkv[:, :, 2].transpose(1, 2)
+            scores = (q @ k.transpose(-2, -1)) * scale
+            scores = scores.masked_fill(km & has_any, -1e9)
+            attn = F.softmax(scores, dim=-1)
+            attn = attn * (node_mask[:, None, None, :] * has_any.to(attn.dtype))
+            ctx = (attn @ v).transpose(1, 2).contiguous().view(bsz, n_nodes, self.d)
+            h = (h + self.attn_proj(self.drop(ctx))) * m3
+
+            fu = self.ffn_ln(h)
+            h = (h + self.ffn_fc2(self.drop(F.relu(self.ffn_fc1(fu))))) * m3
+            outs.append(self._readouts(h, x_inj, xg, node_mask))
+
+        return outs
+
+    def forward(
+        self,
+        xn: torch.Tensor,
+        xg: torch.Tensor,
+        node_mask: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        return self.forward_steps(xn, xg, node_mask)[-1]
+
+
+def _round_list(arr: np.ndarray, decimals: int = 6) -> Any:
+    return np.round(arr.astype(np.float64), decimals).tolist()
+
+
+def _export_linear(mod: nn.Linear, decimals: int = 6) -> dict[str, Any]:
+    return {
+        "w": _round_list(mod.weight.detach().cpu().numpy(), decimals),
+        "b": _round_list(mod.bias.detach().cpu().numpy(), decimals),
+    }
+
+
+def _export_ln(mod: nn.LayerNorm, decimals: int = 6) -> dict[str, Any]:
+    return {
+        "w": _round_list(mod.weight.detach().cpu().numpy(), decimals),
+        "b": _round_list(mod.bias.detach().cpu().numpy(), decimals),
+    }
+
+
+def _np_linear(x: np.ndarray, layer: dict[str, Any]) -> np.ndarray:
+    w = np.asarray(layer["w"], dtype=np.float32)
+    b = np.asarray(layer["b"], dtype=np.float32)
+    return x @ w.T + b
+
+
+def _np_layernorm(x: np.ndarray, layer: dict[str, Any], eps: float = LN_EPS) -> np.ndarray:
+    w = np.asarray(layer["w"], dtype=np.float32)
+    b = np.asarray(layer["b"], dtype=np.float32)
+    mu = x.mean(axis=-1, keepdims=True)
+    var = ((x - mu) ** 2).mean(axis=-1, keepdims=True)
+    return ((x - mu) / np.sqrt(var + eps)) * w + b
+
+
+def _np_softmax(logits: np.ndarray) -> np.ndarray:
+    z = logits - np.max(logits, axis=-1, keepdims=True)
+    e = np.exp(z)
+    return e / np.sum(e, axis=-1, keepdims=True)
+
+
+def validate_ops_bundle(bundle: dict[str, Any]) -> None:
+    """Validate Contract D (`ops_pointer_v1.json`) structure and tensor shapes."""
+    if bundle.get("schema") != SCHEMA_VERSION or bundle.get("name") != SCHEMA_NAME:
+        raise ValueError("unexpected pro-ops-pointer-v1 schema header")
+    if int(bundle.get("step_loops", 0)) != STEP_LOOPS:
+        raise ValueError(f"step_loops must be {STEP_LOOPS}")
+    if int(bundle.get("max_nodes", 0)) != MAX_NODES:
+        raise ValueError(f"max_nodes must be {MAX_NODES}")
+    if int(bundle.get("node_feat_dim", 0)) != NODE_FEAT_DIM:
+        raise ValueError(f"node_feat_dim must be {NODE_FEAT_DIM}")
+    if int(bundle.get("global_feat_dim", 0)) != GLOBAL_FEAT_DIM:
+        raise ValueError(f"global_feat_dim must be {GLOBAL_FEAT_DIM}")
+    if len(bundle.get("task_names", ())) != NUM_POINTER_TASKS:
+        raise ValueError("task_names length mismatch")
+    if len(bundle.get("reinforce_names", ())) != NUM_REINFORCE_MODES:
+        raise ValueError("reinforce_names length mismatch")
+
+    dims = bundle["dims"]
+    d = int(dims["d"])
+    n_heads = int(dims["n_heads"])
+    ff_dim = int(dims["ff_dim"])
+    loop_steps = int(dims["loop_steps"])
+    reinforce_h = int(dims["reinforce_h"])
+    if min(d, n_heads, ff_dim, loop_steps, reinforce_h) < 1 or d % n_heads != 0:
+        raise ValueError(f"invalid dims: {dims}")
+
+    norm = bundle["norm"]
+    if (
+        np.asarray(norm["node_mean"]).shape != (NODE_FEAT_DIM,)
+        or np.asarray(norm["node_inv_std"]).shape != (NODE_FEAT_DIM,)
+        or np.asarray(norm["global_mean"]).shape != (GLOBAL_FEAT_DIM,)
+        or np.asarray(norm["global_inv_std"]).shape != (GLOBAL_FEAT_DIM,)
+    ):
+        raise ValueError("norm shape mismatch")
+
+    w = bundle["weights"]
+    lin_shapes = {
+        "node_fc": (d, NODE_FEAT_DIM + GLOBAL_FEAT_DIM),
+        "attn_qkv": (3 * d, d),
+        "attn_proj": (d, d),
+        "ffn_fc1": (ff_dim, d),
+        "ffn_fc2": (d, ff_dim),
+        "pointer_head": (NUM_POINTER_TASKS, 2 * d),
+        "reinforce_fc": (reinforce_h, 2 * d + GLOBAL_FEAT_DIM),
+        "reinforce_head": (NUM_REINFORCE_MODES, reinforce_h),
+    }
+    for key, (r_o, c_i) in lin_shapes.items():
+        if np.asarray(w[key]["w"]).shape != (r_o, c_i) or np.asarray(w[key]["b"]).shape != (r_o,):
+            raise ValueError(f"weights.{key} shape mismatch")
+
+    ln_shapes = {"node_ln": d, "attn_ln": d, "ffn_ln": d, "reinforce_ln": reinforce_h}
+    for key, dim in ln_shapes.items():
+        if np.asarray(w[key]["w"]).shape != (dim,) or np.asarray(w[key]["b"]).shape != (dim,):
+            raise ValueError(f"weights.{key} shape mismatch")
+    if w.get("step_emb") is not None and np.asarray(w["step_emb"]).shape != (loop_steps, d):
+        raise ValueError("weights.step_emb shape mismatch")
+
+    cal = bundle["calibration"]
+    if (
+        len(cal["pointer_temps"]) != NUM_POINTER_TASKS
+        or any(float(t) <= 0.0 for t in cal["pointer_temps"])
+        or float(cal["reinforce_temp"]) <= 0.0
+    ):
+        raise ValueError(f"invalid calibration: {cal}")
+
+
+def load_ops_net_from_bundle(bundle: dict[str, Any]) -> LoopedOpsPointerNet:
+    """Hydrate LoopedOpsPointerNet from a validated Contract D JSON bundle."""
+    validate_ops_bundle(bundle)
+    dims = bundle["dims"]
+    w = bundle["weights"]
+    has_step_emb = w.get("step_emb") is not None
+    net = LoopedOpsPointerNet(
+        d=int(dims["d"]),
+        n_heads=int(dims["n_heads"]),
+        ff_dim=int(dims["ff_dim"]),
+        loop_steps=int(dims["loop_steps"]),
+        reinforce_h=int(dims["reinforce_h"]),
+        use_step_emb=has_step_emb,
+        dropout=0.0,
+    )
+    with torch.no_grad():
+        if has_step_emb and net.step_emb is not None:
+            net.step_emb.copy_(torch.tensor(w["step_emb"], dtype=torch.float32))
+        for name in (
+            "node_fc",
+            "attn_qkv",
+            "attn_proj",
+            "ffn_fc1",
+            "ffn_fc2",
+            "pointer_head",
+            "reinforce_fc",
+            "reinforce_head",
+        ):
+            mod = getattr(net, name)
+            mod.weight.copy_(torch.tensor(w[name]["w"], dtype=torch.float32))
+            mod.bias.copy_(torch.tensor(w[name]["b"], dtype=torch.float32))
+        for name in ("node_ln", "attn_ln", "ffn_ln", "reinforce_ln"):
+            mod = getattr(net, name)
+            mod.weight.copy_(torch.tensor(w[name]["w"], dtype=torch.float32))
+            mod.bias.copy_(torch.tensor(w[name]["b"], dtype=torch.float32))
+    return net
+
+
+def reference_ops_forward(
+    bundle: dict[str, Any],
+    node_feats_raw: list[list[float]] | np.ndarray,
+    global_feats_raw: list[float] | np.ndarray,
+    node_mask_raw: list[float] | np.ndarray,
+) -> dict[str, Any]:
+    """Exact zero-PyTorch NumPy forward pass matching Contract D Rust 1:1."""
+    nf = np.asarray(node_feats_raw, dtype=np.float32)
+    gf = np.asarray(global_feats_raw, dtype=np.float32)
+    nm = np.asarray(node_mask_raw, dtype=np.float32)
+    nf = np.where(np.isfinite(nf), nf, 0.0)
+    gf = np.where(np.isfinite(gf), gf, 0.0)
+
+    n_mean = np.asarray(bundle["norm"]["node_mean"], dtype=np.float32)
+    n_inv = np.asarray(bundle["norm"]["node_inv_std"], dtype=np.float32)
+    g_mean = np.asarray(bundle["norm"]["global_mean"], dtype=np.float32)
+    g_inv = np.asarray(bundle["norm"]["global_inv_std"], dtype=np.float32)
+
+    xg = (gf - g_mean) * g_inv
+    xn = (nf - n_mean) * n_inv
+
+    dims = bundle["dims"]
+    d = int(dims["d"])
+    n_heads = int(dims["n_heads"])
+    hd = d // n_heads
+    loop_steps = int(dims["loop_steps"])
+    w = bundle["weights"]
+
+    valid = nm > 0.5
+    has_any = bool(valid.any())
+
+    x_inj = np.zeros((MAX_NODES, d), dtype=np.float32)
+    for i in range(MAX_NODES):
+        if valid[i]:
+            cat_i = np.concatenate([xn[i], xg], axis=-1)
+            x_inj[i] = np.maximum(_np_layernorm(_np_linear(cat_i, w["node_fc"]), w["node_ln"]), 0.0)
+    h = x_inj.copy()
+
+    step_emb = (
+        np.asarray(w["step_emb"], dtype=np.float32) if w.get("step_emb") is not None else None
+    )
+    scale = 1.0 / math.sqrt(hd)
+    for step in range(loop_steps):
+        q = np.zeros((MAX_NODES, n_heads, hd), dtype=np.float32)
+        k = np.zeros((MAX_NODES, n_heads, hd), dtype=np.float32)
+        v = np.zeros((MAX_NODES, n_heads, hd), dtype=np.float32)
+        for i in range(MAX_NODES):
+            if valid[i]:
+                u_in = h[i] + x_inj[i]
+                if step_emb is not None:
+                    u_in = u_in + step_emb[step]
+                u_i = _np_layernorm(u_in, w["attn_ln"])
+                qkv_i = _np_linear(u_i, w["attn_qkv"])
+                q[i] = qkv_i[:d].reshape(n_heads, hd)
+                k[i] = qkv_i[d : 2 * d].reshape(n_heads, hd)
+                v[i] = qkv_i[2 * d :].reshape(n_heads, hd)
+
+        for i in range(MAX_NODES):
+            if not valid[i]:
+                continue
+            ctx_i = np.zeros((n_heads, hd), dtype=np.float32)
+            for m in range(n_heads):
+                scores = np.full((MAX_NODES,), -1e9, dtype=np.float32)
+                for j in range(MAX_NODES):
+                    if valid[j]:
+                        scores[j] = float(np.dot(q[i, m], k[j, m])) * scale
+                if has_any:
+                    attn = _np_softmax(scores)
+                    attn = np.where(valid, attn, 0.0)
+                    ctx_i[m] = attn @ v[:, m, :]
+            h[i] = h[i] + _np_linear(ctx_i.reshape(d), w["attn_proj"])
+
+        for i in range(MAX_NODES):
+            if valid[i]:
+                fu = _np_layernorm(h[i], w["ffn_ln"])
+                h[i] = h[i] + _np_linear(
+                    np.maximum(_np_linear(fu, w["ffn_fc1"]), 0.0), w["ffn_fc2"]
+                )
+
+    node_logits = np.full((NUM_POINTER_TASKS, MAX_NODES), -1e9, dtype=np.float32)
+    for i in range(MAX_NODES):
+        if valid[i]:
+            pi = _np_linear(np.concatenate([h[i], x_inj[i]], axis=-1), w["pointer_head"])
+            node_logits[:, i] = pi
+
+    cal = bundle["calibration"]
+    p_temps = [float(t) for t in cal["pointer_temps"]]
+    node_probs = np.zeros((NUM_POINTER_TASKS, MAX_NODES), dtype=np.float32)
+    if has_any:
+        for t in range(NUM_POINTER_TASKS):
+            scaled = np.where(valid, node_logits[t] / p_temps[t], -1e9)
+            pt = _np_softmax(scaled)
+            node_probs[t] = np.where(valid, pt, 0.0)
+
+    if has_any:
+        h_valid = h[valid]
+        h_mean = h_valid.mean(axis=0)
+        h_max = h_valid.max(axis=0)
+    else:
+        h_mean = np.zeros((d,), dtype=np.float32)
+        h_max = np.zeros((d,), dtype=np.float32)
+
+    r_in = np.concatenate([h_mean, h_max, xg], axis=-1)
+    hr = np.maximum(_np_layernorm(_np_linear(r_in, w["reinforce_fc"]), w["reinforce_ln"]), 0.0)
+    r_logits = _np_linear(hr, w["reinforce_head"])
+    r_probs = _np_softmax(r_logits / float(cal["reinforce_temp"]))
+
+    return {
+        "node_logits": [[round(float(v), 6) for v in row] for row in node_logits],
+        "node_probs": [[round(float(v), 6) for v in row] for row in node_probs],
+        "reinforce_logits": [round(float(v), 6) for v in r_logits],
+        "reinforce_probs": [round(float(v), 6) for v in r_probs],
+    }
+
+
+def fit_temperature_masked_ce(
+    logits: np.ndarray, targets: np.ndarray, mask: np.ndarray | None = None
+) -> float:
+    """Fit positive scalar temperature via LBFGS on masked validation logits."""
+    if len(targets) < 10:
+        return 1.0
+    lt = torch.from_numpy(logits.astype(np.float32))
+    yt = torch.from_numpy(targets.astype(np.int64))
+    m_t = torch.from_numpy(mask <= 0.5) if mask is not None else None
+    log_t = torch.zeros(1, requires_grad=True)
+    opt = torch.optim.LBFGS([log_t], lr=0.2, max_iter=50)
+
+    def closure() -> torch.Tensor:
+        opt.zero_grad()
+        temp = torch.exp(log_t).clamp(0.25, 5.0)
+        scaled = lt / temp
+        if m_t is not None:
+            scaled = scaled.masked_fill(m_t, -1e9)
+        loss = F.cross_entropy(scaled, yt)
+        loss.backward()
+        return loss
+
+    opt.step(closure)
+    return round(float(torch.exp(log_t).clamp(0.25, 5.0).item()), 4)
+
+
+def train_and_export(
+    dataset_path: Path,
+    out_dir: Path,
+    *,
+    summary_path: Path | None = None,
+    d: int = 24,
+    n_heads: int = 4,
+    ff_dim: int = 24,
+    loop_steps: int = 3,
+    reinforce_h: int = 16,
+    use_step_emb: bool = False,
+    epochs: int = 22,
+    batch_size: int = 1024,
+    lr: float = 1.5e-3,
+    dropout: float = 0.12,
+    weight_decay: float = 5e-3,
+    seed: int = 2026,
+    device_str: str = "auto",
+) -> dict[str, Any]:
+    """Train and export Contract D `ops_pointer_v1.json` + golden vectors + evaluation."""
+    t0 = time.monotonic()
+    torch.manual_seed(seed)
+    np.random.seed(seed)
+    device = (
+        torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        if device_str == "auto"
+        else torch.device(device_str)
+    )
+    print(
+        f"Training Contract D Looped OpsPointer (d={d}, H={n_heads}, ff={ff_dim}, L={loop_steps}) on {device}",
+        flush=True,
+    )
+
+    leakage_audit: dict[str, Any] = {"test_origins": 0, "reserved_origins": 0}
+    cand_summary = summary_path
+    if cand_summary is None:
+        for name in (
+            dataset_path.with_suffix(".summary.json"),
+            dataset_path.parent / "ops_pointer_v1_summary.json",
+            dataset_path.parent / "ops_pointer_summary.json",
+        ):
+            if name.is_file():
+                cand_summary = name
+                break
+    if cand_summary is not None and cand_summary.is_file():
+        sdoc = json.loads(cand_summary.read_bytes())
+        la = sdoc.get("leakage_audit") or {}
+        if int(la.get("test_origins", 0)) != 0 or int(la.get("reserved_origins", 0)) != 0:
+            raise ValueError(f"Refusing leaked ops_pointer dataset: {la}")
+        leakage_audit = dict(la)
+
+    raw = np.load(dataset_path, allow_pickle=False)
+    nf = raw["node_feats"].astype(np.float32)
+    gf = raw["global_feats"].astype(np.float32)
+    nm = raw["node_mask"].astype(np.float32)
+    y_node = raw["y_node_target"].astype(np.int64)
+    y_nval = raw["y_node_valid"].astype(np.bool_)
+    y_reinf = raw["y_reinforce_mode"].astype(np.int64)
+    y_rval = raw["y_reinforce_valid"].astype(np.bool_)
+    split = raw["split"].astype(np.int8)
+
+    if nf.shape[1:] != (MAX_NODES, NODE_FEAT_DIM) or gf.shape[1] != GLOBAL_FEAT_DIM:
+        raise ValueError(f"Unexpected shapes: node_feats={nf.shape} global_feats={gf.shape}")
+    if not (np.isfinite(nf).all() and np.isfinite(gf).all() and np.isfinite(nm).all()):
+        raise ValueError("Non-finite values in ops_pointer dataset")
+
+    task_names = (
+        [str(v) for v in raw["task_names"].tolist()]
+        if "task_names" in raw.files
+        else list(DEFAULT_TASK_NAMES)
+    )
+    reinforce_names = (
+        [str(v) for v in raw["reinforce_names"].tolist()]
+        if "reinforce_names" in raw.files
+        else list(DEFAULT_REINFORCE_NAMES)
+    )
+    node_feature_names = (
+        [str(v) for v in raw["node_feature_names"].tolist()]
+        if "node_feature_names" in raw.files
+        else [f"nf{i}" for i in range(NODE_FEAT_DIM)]
+    )
+    global_feature_names = (
+        [str(v) for v in raw["global_feature_names"].tolist()]
+        if "global_feature_names" in raw.files
+        else [f"gf{i}" for i in range(GLOBAL_FEAT_DIM)]
+    )
+
+    tr_m = split == 0
+    va_m = split == 1
+    if not tr_m.any() or not va_m.any():
+        raise ValueError("ops_pointer dataset requires both train (split=0) and val (split=1) rows")
+
+    # Train-only normalization computed strictly over valid (unmasked) nodes!
+    tr_valid_nodes = nm[tr_m] > 0.5
+    if not tr_valid_nodes.any():
+        raise ValueError("No valid nodes found in train split")
+    nf_tr_valid = nf[tr_m][tr_valid_nodes]
+    node_mean = nf_tr_valid.mean(axis=0).astype(np.float32)
+    node_inv_std = (1.0 / np.maximum(nf_tr_valid.std(axis=0), 1e-3)).astype(np.float32)
+    global_mean = gf[tr_m].mean(axis=0).astype(np.float32)
+    global_inv_std = (1.0 / np.maximum(gf[tr_m].std(axis=0), 1e-3)).astype(np.float32)
+
+    xn_all = (((nf - node_mean) * node_inv_std) * nm[:, :, None]).astype(np.float32)
+    xg_all = ((gf - global_mean) * global_inv_std).astype(np.float32)
+
+    # Mild balanced class weights for reinforce mode computed strictly on train valid rows
+    tr_rv_mask = tr_m & y_rval
+    if tr_rv_mask.any():
+        r_freq = np.bincount(y_reinf[tr_rv_mask], minlength=NUM_REINFORCE_MODES) / float(
+            tr_rv_mask.sum()
+        )
+        rw_np = np.clip(1.0 / np.sqrt(np.maximum(r_freq, 1e-3)), 0.5, 3.5)
+        rw_t = torch.tensor(rw_np / rw_np.mean(), dtype=torch.float32, device=device)
+    else:
+        rw_t = torch.ones((NUM_REINFORCE_MODES,), dtype=torch.float32, device=device)
+
+    xn_d = torch.from_numpy(xn_all).to(device)
+    xg_d = torch.from_numpy(xg_all).to(device)
+    nm_d = torch.from_numpy(nm).to(device)
+    yn_d = torch.from_numpy(y_node).to(device)
+    ynv_d = torch.from_numpy(y_nval).to(device)
+    yr_d = torch.from_numpy(y_reinf).to(device)
+    yrv_d = torch.from_numpy(y_rval).to(device)
+
+    tr_idx = torch.from_numpy(np.flatnonzero(tr_m)).to(device)
+    va_idx = torch.from_numpy(np.flatnonzero(va_m)).to(device)
+
+    net = LoopedOpsPointerNet(
+        d=d,
+        n_heads=n_heads,
+        ff_dim=ff_dim,
+        loop_steps=loop_steps,
+        reinforce_h=reinforce_h,
+        use_step_emb=use_step_emb,
+        dropout=dropout,
+    ).to(device)
+    opt = torch.optim.AdamW(net.parameters(), lr=lr, weight_decay=weight_decay)
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(
+        opt, T_max=max(1, epochs), eta_min=lr * 0.05
+    )
+
+    step_w = [float(k + 1) / float(loop_steps * (loop_steps + 1) / 2) for k in range(loop_steps)]
+    # Emphasize high-leverage rare tactical tasks (runby / flank / defend) evenly with main_push
+    task_loss_w = (1.0, 1.2, 1.3, 1.0, 1.2, 0.8)
+
+    best_score = -1e9
+    best_ep = 0
+    best_state = copy.deepcopy(net.state_dict())
+    bs = min(batch_size, max(32, len(tr_idx)))
+
+    for ep in range(1, epochs + 1):
+        net.train()
+        perm = tr_idx[torch.randperm(len(tr_idx), device=device)]
+        for bi in perm.split(bs):
+            outs = net.forward_steps(xn_d[bi], xg_d[bi], nm_d[bi])
+            loss = xg_d.new_zeros(())
+            yn_b = yn_d[bi]
+            ynv_b = ynv_d[bi]
+            yr_b = yr_d[bi]
+            yrv_b = yrv_d[bi]
+            for wk, (nl, rl) in zip(step_w, outs):
+                step_l = xg_d.new_zeros(())
+                for t in range(NUM_POINTER_TASKS):
+                    tm = ynv_b[:, t] & (yn_b[:, t] >= 0) & (yn_b[:, t] < MAX_NODES)
+                    if tm.any():
+                        step_l = step_l + task_loss_w[t] * F.cross_entropy(
+                            nl[tm, t, :], yn_b[tm, t], label_smoothing=0.02
+                        )
+                if yrv_b.any():
+                    step_l = step_l + 1.0 * F.cross_entropy(
+                        rl[yrv_b], yr_b[yrv_b], weight=rw_t, label_smoothing=0.02
+                    )
+                loss = loss + wk * step_l
+
+            opt.zero_grad(set_to_none=True)
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(net.parameters(), 2.0)
+            opt.step()
+        sched.step()
+
+        net.eval()
+        with torch.no_grad():
+            nl_chunks: list[np.ndarray] = []
+            rl_chunks: list[np.ndarray] = []
+            for s in range(0, len(va_idx), 4096):
+                b = va_idx[s : s + 4096]
+                nl_v, rl_v = net(xn_d[b], xg_d[b], nm_d[b])
+                nl_chunks.append(nl_v.cpu().numpy())
+                rl_chunks.append(rl_v.cpu().numpy())
+            nl_va = np.concatenate(nl_chunks, axis=0)
+            rl_va = np.concatenate(rl_chunks, axis=0)
+
+        t_accs: list[float] = []
+        for t in range(NUM_POINTER_TASKS):
+            tm = y_nval[va_m, t] & (y_node[va_m, t] >= 0)
+            if tm.any():
+                t_accs.append(float((nl_va[tm, t, :].argmax(axis=1) == y_node[va_m, t][tm]).mean()))
+        mean_t_acc = float(np.mean(t_accs)) if t_accs else 0.0
+        rm = y_rval[va_m]
+        r_f1 = macro_f1(y_reinf[va_m][rm], rl_va[rm].argmax(axis=1), NUM_REINFORCE_MODES)[0] if rm.any() else 0.0
+        sel_score = 0.75 * mean_t_acc + 0.25 * r_f1
+        if sel_score > best_score:
+            best_score = sel_score
+            best_ep = ep
+            best_state = copy.deepcopy(net.state_dict())
+        if ep in (1, 5, 10, 15, epochs):
+            print(
+                f"OpsPointer Ep {ep:2d}/{epochs} | mean_node_top1={100 * mean_t_acc:5.2f}% "
+                f"reinf_f1={r_f1:.4f} score={sel_score:.4f}",
+                flush=True,
+            )
+
+    net.load_state_dict(best_state)
+    net.eval()
+    print(f"Selected OpsPointer checkpoint epoch={best_ep} (score={best_score:.4f})", flush=True)
+
+    # Validation logits for post-hoc temperature calibration & honest evaluation
+    with torch.no_grad():
+        nl_chunks = []
+        rl_chunks = []
+        for s in range(0, len(va_idx), 4096):
+            b = va_idx[s : s + 4096]
+            nl_v, rl_v = net(xn_d[b], xg_d[b], nm_d[b])
+            nl_chunks.append(nl_v.cpu().numpy())
+            rl_chunks.append(rl_v.cpu().numpy())
+        nl_va = np.concatenate(nl_chunks, axis=0)
+        rl_va = np.concatenate(rl_chunks, axis=0)
+
+    pointer_temps: list[float] = []
+    for t in range(NUM_POINTER_TASKS):
+        tm = y_nval[va_m, t] & (y_node[va_m, t] >= 0)
+        pointer_temps.append(
+            fit_temperature_masked_ce(nl_va[tm, t, :], y_node[va_m, t][tm], nm[va_m][tm])
+            if tm.any()
+            else 1.0
+        )
+    rm_va = y_rval[va_m]
+    reinforce_temp = (
+        fit_temperature_masked_ce(rl_va[rm_va], y_reinf[va_m][rm_va]) if rm_va.any() else 1.0
+    )
+
+    calibration = {
+        "pointer_temps": pointer_temps,
+        "reinforce_temp": reinforce_temp,
+    }
+
+    weights_doc: dict[str, Any] = {
+        "node_fc": _export_linear(net.node_fc, 6),
+        "node_ln": _export_ln(net.node_ln, 6),
+        "attn_ln": _export_ln(net.attn_ln, 6),
+        "attn_qkv": _export_linear(net.attn_qkv, 6),
+        "attn_proj": _export_linear(net.attn_proj, 6),
+        "ffn_ln": _export_ln(net.ffn_ln, 6),
+        "ffn_fc1": _export_linear(net.ffn_fc1, 6),
+        "ffn_fc2": _export_linear(net.ffn_fc2, 6),
+        "pointer_head": _export_linear(net.pointer_head, 6),
+        "reinforce_fc": _export_linear(net.reinforce_fc, 6),
+        "reinforce_ln": _export_ln(net.reinforce_ln, 6),
+        "reinforce_head": _export_linear(net.reinforce_head, 6),
+    }
+    if net.step_emb is not None:
+        weights_doc["step_emb"] = _round_list(net.step_emb.detach().cpu().numpy(), 6)
+
+    bundle: dict[str, Any] = {
+        "schema": SCHEMA_VERSION,
+        "name": SCHEMA_NAME,
+        "step_loops": STEP_LOOPS,
+        "max_nodes": MAX_NODES,
+        "node_feat_dim": NODE_FEAT_DIM,
+        "global_feat_dim": GLOBAL_FEAT_DIM,
+        "node_feature_names": node_feature_names,
+        "global_feature_names": global_feature_names,
+        "task_names": task_names,
+        "reinforce_names": reinforce_names,
+        "dims": {
+            "d": net.d,
+            "n_heads": net.n_heads,
+            "ff_dim": net.ff_dim,
+            "loop_steps": net.loop_steps,
+            "reinforce_h": net.reinforce_h,
+        },
+        "norm": {
+            "node_mean": _round_list(node_mean, 6),
+            "node_inv_std": _round_list(node_inv_std, 6),
+            "global_mean": _round_list(global_mean, 6),
+            "global_inv_std": _round_list(global_inv_std, 6),
+        },
+        "weights": weights_doc,
+        "calibration": calibration,
+    }
+    validate_ops_bundle(bundle)
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    model_path = out_dir / "ops_pointer_v1.json"
+    model_bytes = (
+        json.dumps(bundle, separators=(",", ":"), allow_nan=False) + "\n"
+    ).encode("utf-8")
+    model_path.write_bytes(model_bytes)
+    model_sha = hashlib.sha256(model_bytes).hexdigest()
+
+    # Build 30 deterministic golden vectors spanning varied active node counts (testing mask padding!)
+    reloaded = load_ops_net_from_bundle(bundle).eval()
+    va_global = np.flatnonzero(va_m)
+    rng = np.random.default_rng(seed + 29)
+    n_cnts = nm[va_global].sum(axis=1)
+    # Prioritize diverse node counts including masked (< 16) graphs
+    masked_pool = va_global[n_cnts < MAX_NODES]
+    full_pool = va_global[n_cnts >= MAX_NODES]
+    chosen_g: list[int] = []
+    if len(masked_pool) > 0:
+        pick_m = rng.choice(masked_pool, size=min(20, len(masked_pool)), replace=False)
+        chosen_g.extend(int(v) for v in pick_m)
+    rem = max(0, 30 - len(chosen_g))
+    if rem > 0 and len(full_pool) > 0:
+        pick_f = rng.choice(full_pool, size=min(rem, len(full_pool)), replace=False)
+        chosen_g.extend(int(v) for v in pick_f)
+    if len(chosen_g) < min(30, len(va_global)):
+        used = set(chosen_g)
+        extra = [int(v) for v in rng.permutation(va_global) if int(v) not in used]
+        chosen_g.extend(extra[: min(30, len(va_global)) - len(chosen_g)])
+
+    n_mean_t = torch.tensor(bundle["norm"]["node_mean"], dtype=torch.float32)
+    n_inv_t = torch.tensor(bundle["norm"]["node_inv_std"], dtype=torch.float32)
+    g_mean_t = torch.tensor(bundle["norm"]["global_mean"], dtype=torch.float32)
+    g_inv_t = torch.tensor(bundle["norm"]["global_inv_std"], dtype=torch.float32)
+    pt_t = torch.tensor(pointer_temps, dtype=torch.float32)
+
+    golden_cases: list[dict[str, Any]] = []
+    max_diff = 0.0
+    for idx_g in chosen_g:
+        nf_i = nf[idx_g]
+        gf_i = gf[idx_g]
+        nm_i = nm[idx_g]
+        ref = reference_ops_forward(bundle, nf_i, gf_i, nm_i)
+        with torch.no_grad():
+            nm_t = torch.from_numpy(nm_i).unsqueeze(0)
+            xn_t = (((torch.from_numpy(nf_i) - n_mean_t) * n_inv_t) * nm_t[0].unsqueeze(-1)).unsqueeze(0)
+            xg_t = ((torch.from_numpy(gf_i) - g_mean_t) * g_inv_t).unsqueeze(0)
+            nl_p, rl_p = reloaded(xn_t, xg_t, nm_t)
+            valid_np = nm_i > 0.5
+            nl_ref = np.asarray(ref["node_logits"], dtype=np.float32)
+            np_ref = np.asarray(ref["node_probs"], dtype=np.float32)
+            if valid_np.any():
+                d_nl = float(np.max(np.abs(nl_ref[:, valid_np] - nl_p[0, :, valid_np].numpy())))
+                scaled = (nl_p[0] / pt_t.unsqueeze(-1)).masked_fill(nm_t[0].unsqueeze(0) <= 0.5, -1e9)
+                probs_pt = F.softmax(scaled, dim=-1).numpy()
+                probs_pt[:, ~valid_np] = 0.0
+                d_np = float(np.max(np.abs(np_ref - probs_pt)))
+            else:
+                d_nl = 0.0
+                d_np = float(np.max(np.abs(np_ref)))
+            d_rl = float(np.max(np.abs(np.asarray(ref["reinforce_logits"]) - rl_p[0].numpy())))
+            d_rp = float(
+                np.max(
+                    np.abs(
+                        np.asarray(ref["reinforce_probs"])
+                        - F.softmax(rl_p[0] / float(reinforce_temp), dim=-1).numpy()
+                    )
+                )
+            )
+            max_diff = max(max_diff, d_nl, d_np, d_rl, d_rp)
+
+        golden_cases.append(
+            {
+                "active_nodes": int((nm_i > 0.5).sum()),
+                "node_feats": [[round(float(v), 6) for v in row] for row in nf_i],
+                "global_feats": [round(float(v), 6) for v in gf_i],
+                "node_mask": [round(float(v), 1) for v in nm_i],
+                "expected": ref,
+            }
+        )
+
+    if not golden_cases or max_diff > 1e-4:
+        raise RuntimeError(
+            f"OpsPointer golden parity failed: cases={len(golden_cases)} max_diff={max_diff}"
+        )
+
+    golden_doc = {
+        "schema": SCHEMA_VERSION,
+        "name": SCHEMA_NAME,
+        "model_sha256": model_sha,
+        "pytorch_numpy_max_abs_diff": max_diff,
+        "cases": golden_cases,
+    }
+    golden_bytes = (json.dumps(golden_doc, indent=2, allow_nan=False) + "\n").encode("utf-8")
+    (out_dir / "golden_vectors.json").write_bytes(golden_bytes)
+    golden_sha = hashlib.sha256(golden_bytes).hexdigest()
+
+    # Comprehensive validation evaluation
+    task_eval: dict[str, Any] = {}
+    nm_va = nm[va_m]
+    for t, tname in enumerate(task_names):
+        tm = y_nval[va_m, t] & (y_node[va_m, t] >= 0)
+        if not tm.any():
+            task_eval[tname] = {"rows": 0}
+            continue
+        yt_s = y_node[va_m, t][tm]
+        lt_s = nl_va[tm, t, :]
+        m_s = nm_va[tm] > 0.5
+        lt_cal = np.where(m_s, lt_s / pointer_temps[t], -1e9)
+        probs = _np_softmax(lt_cal)
+        probs = np.where(m_s, probs, 0.0)
+        top2 = np.argsort(lt_cal, axis=1)[:, -2:]
+        top3 = np.argsort(lt_cal, axis=1)[:, -3:]
+        nll = float(
+            F.cross_entropy(torch.from_numpy(lt_cal.astype(np.float32)), torch.from_numpy(yt_s)).item()
+        )
+        task_eval[tname] = {
+            "rows": int(tm.sum()),
+            "top1_acc": round(float((top2[:, -1] == yt_s).mean()), 5),
+            "top2_acc": round(float(((top2[:, -1] == yt_s) | (top2[:, -2] == yt_s)).mean()), 5),
+            "top3_acc": round(
+                float(((top3[:, -1] == yt_s) | (top3[:, -2] == yt_s) | (top3[:, -3] == yt_s)).mean()),
+                5,
+            ),
+            "nll_cal": round(nll, 5),
+            "ece_cal": round(multiclass_ece(yt_s, probs), 5),
+            "temp": pointer_temps[t],
+        }
+
+    reinf_eval: dict[str, Any] = {"rows": int(rm_va.sum())}
+    if rm_va.any():
+        yr_s = y_reinf[va_m][rm_va]
+        rl_cal = rl_va[rm_va] / reinforce_temp
+        rp = _np_softmax(rl_cal)
+        rf1, r_per_f1 = macro_f1(yr_s, rp.argmax(axis=1), NUM_REINFORCE_MODES)
+        reinf_eval.update(
+            {
+                "acc": round(float((rp.argmax(axis=1) == yr_s).mean()), 5),
+                "macro_f1": round(rf1, 5),
+                "per_class_f1": dict(zip(reinforce_names, r_per_f1)),
+                "ece_cal": round(multiclass_ece(yr_s, rp), 5),
+                "temp": reinforce_temp,
+            }
+        )
+
+    # Counterfactual spatial probe: verify runby_target responds to `seen_enemy_away_exposure` (col 15)
+    # and defend_anchor responds to `seen_enemy_army_here` (col 11) + `own_base_here` (col 6)
+    counterfactual_probes: dict[str, float] = {}
+    with torch.no_grad():
+        sub_idx = va_global[: min(2048, len(va_global))]
+        nf_sub = nf[sub_idx].copy()
+        gf_sub = gf[sub_idx].copy()
+        nm_sub = nm[sub_idx].copy()
+        # Pick graphs where slot 3 (enemy_nat) and slot 1 (own_nat) are valid
+        ok_m = (nm_sub[:, 1] > 0.5) & (nm_sub[:, 3] > 0.5)
+        if ok_m.any():
+            nf0 = nf_sub[ok_m].copy()
+            gf0 = gf_sub[ok_m].copy()
+            nm0 = nm_sub[ok_m].copy()
+
+            def _run_probe(nf_in: np.ndarray) -> np.ndarray:
+                xn_p = (((nf_in - node_mean) * node_inv_std) * nm0[:, :, None]).astype(np.float32)
+                xg_p = ((gf0 - global_mean) * global_inv_std).astype(np.float32)
+                nl_p, _ = net(
+                    torch.from_numpy(xn_p).to(device),
+                    torch.from_numpy(xg_p).to(device),
+                    torch.from_numpy(nm0).to(device),
+                )
+                return F.softmax(nl_p, dim=-1).cpu().numpy()
+
+            # Probe 1: expose enemy_nat (slot 3, col 15=1.0, col 7=1.0, col 11=0.0) vs fortified (col 15=0.0, col 11=0.8)
+            nf_exp = nf0.copy()
+            nf_exp[:, 3, 7] = 1.0
+            nf_exp[:, 3, 11] = 0.0
+            nf_exp[:, 3, 15] = 1.0
+            nf_fort = nf0.copy()
+            nf_fort[:, 3, 7] = 1.0
+            nf_fort[:, 3, 11] = 0.8
+            nf_fort[:, 3, 15] = 0.0
+            p_exp = _run_probe(nf_exp)
+            p_fort = _run_probe(nf_fort)
+            counterfactual_probes["exposed_nat_delta_p_runby_slot3"] = round(
+                float((p_exp[:, 2, 3] - p_fort[:, 2, 3]).mean()), 4
+            )
+
+            # Probe 2: enemy army attacking own_nat (slot 1, col 6=1.0, col 11=0.8) vs quiet (col 11=0.0)
+            nf_atk = nf0.copy()
+            nf_atk[:, 1, 6] = 1.0
+            nf_atk[:, 1, 11] = 0.8
+            nf_atk[:, 1, 18] = 0.5
+            nf_quiet = nf0.copy()
+            nf_quiet[:, 1, 6] = 1.0
+            nf_quiet[:, 1, 11] = 0.0
+            nf_quiet[:, 1, 18] = 0.0
+            p_atk = _run_probe(nf_atk)
+            p_quiet = _run_probe(nf_quiet)
+            counterfactual_probes["attacked_own_nat_delta_p_defend_slot1"] = round(
+                float((p_atk[:, 4, 1] - p_quiet[:, 4, 1]).mean()), 4
+            )
+
+            # Probe 3: enemy transit (Nydus/Prism/Medivac, col 25=1.0) in own_main (slot 0) -> defend_anchor
+            nf_nyd = nf0.copy()
+            nf_nyd[:, 0, 6] = 1.0
+            nf_nyd[:, 0, 25] = 1.0
+            nf_cln = nf0.copy()
+            nf_cln[:, 0, 6] = 1.0
+            nf_cln[:, 0, 25] = 0.0
+            p_nyd = _run_probe(nf_nyd)
+            p_cln = _run_probe(nf_cln)
+            counterfactual_probes["enemy_transit_own_main_delta_p_defend_slot0"] = round(
+                float((p_nyd[:, 4, 0] - p_cln[:, 4, 0]).mean()), 4
+            )
+
+    param_count = int(sum(p.numel() for p in net.parameters()) + 2 * (NODE_FEAT_DIM + GLOBAL_FEAT_DIM))
+    report = {
+        "schema": SCHEMA_VERSION,
+        "name": SCHEMA_NAME,
+        "elapsed_sec": round(time.monotonic() - t0, 2),
+        "param_count": param_count,
+        "model_size_bytes": len(model_bytes),
+        "model_sha256": model_sha,
+        "golden_size_bytes": len(golden_bytes),
+        "golden_sha256": golden_sha,
+        "golden_cases": len(golden_cases),
+        "golden_parity_max_abs_diff": max_diff,
+        "leakage_audit": leakage_audit,
+        "dims": bundle["dims"],
+        "best_epoch": best_ep,
+        "calibration": calibration,
+        "val_tasks": task_eval,
+        "val_reinforce": reinf_eval,
+        "counterfactual_probes": counterfactual_probes,
+    }
+    (out_dir / "evaluation.json").write_text(
+        json.dumps(report, indent=2, allow_nan=False) + "\n"
+    )
+    print(
+        f"Exported {model_path} ({len(model_bytes) / 1024:.1f} KB, sha={model_sha[:12]}, "
+        f"golden_diff={max_diff:.2e}) in {report['elapsed_sec']:.1f}s",
+        flush=True,
+    )
+    return report
+
+
+def main() -> None:
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--dataset", type=Path, required=True)
+    p.add_argument("--out-dir", type=Path, required=True)
+    p.add_argument("--summary-path", type=Path, default=None)
+    p.add_argument("--d", type=int, default=24)
+    p.add_argument("--n-heads", type=int, default=4)
+    p.add_argument("--ff-dim", type=int, default=24)
+    p.add_argument("--loop-steps", type=int, default=3)
+    p.add_argument("--reinforce-h", type=int, default=16)
+    p.add_argument("--use-step-emb", action="store_true")
+    p.add_argument("--epochs", type=int, default=22)
+    p.add_argument("--batch-size", type=int, default=1024)
+    p.add_argument("--lr", type=float, default=1.5e-3)
+    p.add_argument("--dropout", type=float, default=0.12)
+    p.add_argument("--weight-decay", type=float, default=5e-3)
+    p.add_argument("--seed", type=int, default=2026)
+    p.add_argument("--device", default="auto")
+    args = p.parse_args()
+
+    train_and_export(
+        args.dataset,
+        args.out_dir,
+        summary_path=args.summary_path,
+        d=args.d,
+        n_heads=args.n_heads,
+        ff_dim=args.ff_dim,
+        loop_steps=args.loop_steps,
+        reinforce_h=args.reinforce_h,
+        use_step_emb=args.use_step_emb,
+        epochs=args.epochs,
+        batch_size=args.batch_size,
+        lr=args.lr,
+        dropout=args.dropout,
+        weight_decay=args.weight_decay,
+        seed=args.seed,
+        device_str=args.device,
+    )
+
+
+if __name__ == "__main__":
+    main()

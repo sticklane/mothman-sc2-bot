@@ -1,0 +1,138 @@
+"""Unit tests for tools/eval-loop/pro_ops_extract.py."""
+
+from __future__ import annotations
+
+import sys
+import unittest
+from pathlib import Path
+
+import numpy as np
+
+HERE = Path(__file__).resolve().parent
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+
+import pro_ops_extract as POE
+
+
+class TestProOpsExtract(unittest.TestCase):
+    def test_schema_dims_and_canonical_ordering(self) -> None:
+        self.assertEqual(POE.MAX_NODES, 16)
+        self.assertEqual(POE.NODE_FEAT_DIM, 26)
+        self.assertEqual(POE.GLOBAL_FEAT_DIM, 12)
+        self.assertEqual(len(POE.TASK_NAMES), 6)
+        self.assertEqual(len(POE.REINFORCE_NAMES), 3)
+
+        # Build 6 mineral bases + 1 watchtower; verify slot 0 is own main and last base is enemy main
+        bases = [
+            {"x": 150.0, "y": 150.0, "kind": "base", "mineral_total": 8, "mineral_died_ticks": []},
+            {"x": 30.0, "y": 30.0, "kind": "base", "mineral_total": 8, "mineral_died_ticks": []},
+            {"x": 55.0, "y": 35.0, "kind": "base", "mineral_total": 8, "mineral_died_ticks": []},
+            {"x": 125.0, "y": 145.0, "kind": "base", "mineral_total": 8, "mineral_died_ticks": []},
+            {"x": 35.0, "y": 115.0, "kind": "base", "mineral_total": 8, "mineral_died_ticks": []},
+            {"x": 145.0, "y": 65.0, "kind": "base", "mineral_total": 8, "mineral_died_ticks": []},
+        ]
+        nodes = POE.build_canonical_map_nodes(
+            bases,
+            watchtowers=[(90.0, 90.0)],
+            all_halls=[(0, 30.0, 30.0), (0, 150.0, 150.0)],
+            home_xy=(30.0, 30.0),
+            opp_xy=(150.0, 150.0),
+        )
+        self.assertEqual(len(nodes), 7)
+        self.assertEqual((nodes[0]["x"], nodes[0]["y"]), (30.0, 30.0))
+        self.assertEqual((nodes[5]["x"], nodes[5]["y"]), (150.0, 150.0))
+        self.assertEqual(nodes[6]["kind"], "choke")
+
+    def test_multifront_targets_tactical_structures_and_reinforce_modes(self) -> None:
+        bases = [
+            {"x": 30.0, "y": 30.0, "kind": "base", "mineral_total": 8, "mineral_died_ticks": [2000, 2200]},
+            {"x": 55.0, "y": 35.0, "kind": "base", "mineral_total": 8, "mineral_died_ticks": []},
+            {"x": 145.0, "y": 65.0, "kind": "base", "mineral_total": 8, "mineral_died_ticks": []},
+            {"x": 125.0, "y": 145.0, "kind": "base", "mineral_total": 8, "mineral_died_ticks": []},
+            {"x": 150.0, "y": 150.0, "kind": "base", "mineral_total": 8, "mineral_died_ticks": []},
+        ]
+        # Own main (30,30), own natural (55,35), side flank base (145,65), enemy natural (125,145), enemy main (150,150), watchtower (90,90)
+        units = [
+            (1, 1, 0, None, "Nexus", 30.0, 30.0, []),
+            (2, 1, 1000, None, "Nexus", 55.0, 35.0, []),
+            (3, 1, 1500, None, "ShieldBattery", 56.0, 36.0, []),
+            (4, 1, 1500, None, "PhotonCannon", 54.0, 36.0, []),
+            (5, 2, 0, None, "Hatchery", 150.0, 150.0, []),
+            (6, 2, 1000, None, "Hatchery", 125.0, 145.0, []),
+            (7, 2, 1500, None, "Hatchery", 145.0, 65.0, []),
+            (8, 2, 1800, None, "SporeCrawler", 145.0, 66.0, []),
+            # Main army pushing enemy natural (125,145)
+            *[(100 + i, 1, 1500, None, "Stalker", 118.0, 138.0, []) for i in range(8)],
+            # Enemy defenders dying at enemy natural at tick 2900
+            *[(200 + i, 2, 1500, 2900, "Roach", 124.0, 144.0, []) for i in range(4)],
+            # Runby/flank WarpPrism + Zealots hitting enemy 3rd (145,65) killing 3 Drones at tick 2950!
+            (300, 1, 2000, None, "WarpPrism", 144.0, 66.0, []),
+            (301, 1, 2000, None, "Zealot", 144.0, 66.0, []),
+            (302, 1, 2000, None, "Zealot", 145.0, 66.0, []),
+            (303, 1, 2000, None, "Zealot", 146.0, 66.0, []),
+            *[(310 + i, 2, 1500, 2950, "Drone", 145.0, 65.0, []) for i in range(3)],
+            # Enemy NydusCanal popping in own main (30,30) at tick 2800 + defenders arriving!
+            (400, 2, 2800, None, "NydusCanal", 32.0, 32.0, []),
+            (401, 1, 2500, None, "Immortal", 31.0, 31.0, []),
+            # Fresh reinforcements born at tick 2600 diverting home to (30,30)
+            (500, 1, 2600, None, "Stalker", 45.0, 35.0, []),
+            (501, 1, 2620, None, "Stalker", 46.0, 35.0, []),
+            # Spotter Observer moving to watchtower (90,90)
+            (600, 1, 2000, None, "Observer", 60.0, 60.0, []),
+        ]
+        pos_ticks = {
+            500: [2600, 3000],
+            501: [2620, 3000],
+            600: [2000, 3000],
+        }
+        pos_xy = {
+            500: [(45.0, 35.0), (32.0, 31.0)],
+            501: [(46.0, 35.0), (33.0, 31.0)],
+            600: [(60.0, 60.0), (90.0, 90.0)],
+        }
+        nf, nm, gf, yt, yv, yr, yrv = POE._extract_ops_perspective(
+            units=units,
+            pos_ticks_by_tag=pos_ticks,
+            pos_xy_by_tag=pos_xy,
+            econ_by_side={},
+            bases=bases,
+            watchtowers=[(90.0, 90.0)],
+            our_side=1,
+            matchup="PvZ",
+            end_tick=3600,
+        )
+        self.assertGreater(len(nf), 0)
+        self.assertEqual(nf.shape[1:], (16, 26))
+        self.assertEqual(gf.shape[1], 12)
+        self.assertTrue(np.isfinite(nf).all())
+        self.assertTrue(np.isfinite(gf).all())
+        # First snapshot at tick 2688:
+        # 6 valid nodes (5 bases + 1 watchtower), slots 6..15 masked 0.0
+        self.assertEqual(int(nm[0].sum()), 6)
+        self.assertEqual(float(nm[0, 6:].sum()), 0.0)
+        # Own natural (slot 1) has ground sustain static (Battery + Cannon -> col 20 > 0)
+        self.assertGreater(float(nf[0, 1, 20]), 0.0)
+        # Side base (slot 2: 145,65) has own WarpPrism (col 24 == 1.0) and seen enemy Spore (col 23 > 0)
+        self.assertEqual(float(nf[0, 2, 24]), 1.0)
+        self.assertGreater(float(nf[0, 2, 23]), 0.0)
+        # Remaining minerals at own main (slot 0): 2 of 8 died by tick 2200 -> 0.75
+        self.assertAlmostEqual(float(nf[0, 0, 17]), 0.75, places=3)
+        # Verify ALL 6 pointer tasks fire accurately at tick 2688!
+        self.assertTrue(bool(yv[0, 0]))  # main_push -> enemy natural (slot 3)
+        self.assertEqual(int(yt[0, 0]), 3)
+        self.assertTrue(bool(yv[0, 1]))  # flank_backstab -> enemy 3rd (slot 2)
+        self.assertEqual(int(yt[0, 1]), 2)
+        self.assertTrue(bool(yv[0, 2]))  # runby_target -> enemy 3rd (slot 2)
+        self.assertEqual(int(yt[0, 2]), 2)
+        self.assertTrue(bool(yv[0, 4]))  # defend_anchor -> own main (slot 0, Nydus!)
+        self.assertEqual(int(yt[0, 4]), 0)
+        self.assertTrue(bool(yv[0, 5]))  # spot_target -> watchtower (slot 5)
+        self.assertEqual(int(yt[0, 5]), 5)
+        # Verify divert_home (mode 2) triggered by fresh Stalkers moving back to Nydus at own main!
+        self.assertTrue(bool(yrv[0]))
+        self.assertEqual(int(yr[0]), 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

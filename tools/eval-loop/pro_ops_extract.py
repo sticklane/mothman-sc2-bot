@@ -1,0 +1,1332 @@
+"""Extract 2.5-second (56-loop) Spatial Operations Pointer dataset (`ops_pointer_v1.npz`).
+
+Extracts leak-free fog-of-war-only MapGraph snapshots (<= 16 canonical nodes x 26 node
+features + 12 global features) and causal multi-front pro-play supervision targets:
+  - 6 per-node pointer tasks: main_push, flank_backstab, runby_target, rally_hub,
+    defend_anchor, spot_target
+  - 3-way reinforcement routing mode: stream, batch_hold, divert_home
+
+Strictly gated by `splits.json` (`train` and `validation` ONLY), excludes all RESERVED
+`expansion_contacts.json` origins, and refuses any HSC28 cohort/path replay.
+"""
+
+from __future__ import annotations
+
+import argparse
+import bisect
+import json
+import math
+import os
+import sys
+from collections import defaultdict
+from concurrent.futures import ProcessPoolExecutor
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+HERE = Path(__file__).resolve().parent
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+
+import pro_macro_extract as PME
+
+OPS_STEP_LOOPS: int = 56          # 2.5 seconds at Faster (22.4 loops/sec)
+OPS_START_TICK: int = 2688        # >= 2:00 (skip trivial opening)
+OPS_LOOKAHEAD_20S: int = 448      # 20.0s causal pointer lookahead
+OPS_LOOKAHEAD_15S: int = 336      # 15.0s reinforcement routing lookahead
+OPS_RECENT_30S: int = 672         # 30.0s recently-attacked / mobile memory window
+MAX_NODES: int = 16
+MAX_BASE_NODES: int = 14
+MAX_CHOKE_NODES: int = 2
+MINERAL_CLUSTER_RADIUS: float = 14.0
+MIN_CLUSTER_PATCHES: int = 4
+
+NODE_FEATURE_NAMES: tuple[str, ...] = (
+    # Node identity & geometry (6: 0..5)
+    "node_type_own_base",
+    "node_type_enemy_base",
+    "node_type_neutral_exp",
+    "node_type_watchtower_choke",
+    "dist_to_own_main_norm",
+    "dist_to_enemy_main_norm",
+    # Own local presence (3: 6..8)
+    "own_army_val_near",
+    "own_worker_cnt_near",
+    "own_static_def_val",
+    # Partial-obs seen enemy local presence (3: 9..11)
+    "seen_enemy_army_val_near",
+    "seen_enemy_worker_cnt_near",
+    "seen_enemy_static_def_val",
+    # Proximity & scouting freshness (4: 12..15)
+    "min_dist_own_army_to_node",
+    "min_dist_seen_enemy_army_to_node",
+    "time_since_scouted_norm",
+    "recently_attacked_flag",
+    # Operational affordances (4: 16..19)
+    "is_forward_rally_cand",
+    "remaining_minerals_frac",
+    "runby_exposure_score",
+    "flank_angle_score",
+    # Split static defense & transit-tech coverage (6: 20..25)
+    "own_ground_sustain_val",
+    "own_aa_radar_val",
+    "seen_enemy_ground_sustain_val",
+    "seen_enemy_aa_radar_val",
+    "own_transit_here_flag",
+    "seen_enemy_transit_here_flag",
+)
+NODE_FEAT_DIM: int = len(NODE_FEATURE_NAMES)
+assert NODE_FEAT_DIM == 26
+
+GLOBAL_FEATURE_NAMES: tuple[str, ...] = (
+    "own_protoss",
+    "own_terran",
+    "own_zerg",
+    "enemy_protoss",
+    "enemy_terran",
+    "enemy_zerg",
+    "log_tick",
+    "own_army_val_k",
+    "seen_enemy_army_val_k",
+    "army_val_adv",
+    "home_threat_val_k",
+    "supply_used_frac",
+)
+GLOBAL_FEAT_DIM: int = len(GLOBAL_FEATURE_NAMES)
+assert GLOBAL_FEAT_DIM == 12
+
+TASK_NAMES: tuple[str, ...] = (
+    "main_push",
+    "flank_backstab",
+    "runby_target",
+    "rally_hub",
+    "defend_anchor",
+    "spot_target",
+)
+NUM_TASKS: int = len(TASK_NAMES)
+assert NUM_TASKS == 6
+
+REINFORCE_NAMES: tuple[str, ...] = (
+    "stream",
+    "batch_hold",
+    "divert_home",
+)
+NUM_REINFORCE_MODES: int = len(REINFORCE_NAMES)
+assert NUM_REINFORCE_MODES == 3
+
+TRANSIT_NODE_TYPES: frozenset[str] = frozenset({
+    "NydusCanal",
+    "WarpPrism",
+    "WarpPrismPhasing",
+    "Medivac",
+    "OverlordTransport",
+})
+
+SPOTTER_UNIT_TYPES: frozenset[str] = frozenset({
+    "Zergling",
+    "Overlord",
+    "Overseer",
+    "Changeling",
+    "ChangelingZealot",
+    "ChangelingZergling",
+    "ChangelingMarine",
+    "Marine",
+    "Reaper",
+    "Hellion",
+    "SCV",
+    "Probe",
+    "Zealot",
+    "Adept",
+    "Stalker",
+    "Observer",
+    "Phoenix",
+    "Oracle",
+})
+
+
+def _cluster_mineral_bases(
+    minerals: list[tuple[int, float, float, int | None]],
+) -> list[dict[str, Any]]:
+    """Cluster neutral mineral patches into canonical expansion base sites."""
+    clusters: list[list[tuple[int, float, float, int | None]]] = []
+    r2 = MINERAL_CLUSTER_RADIUS * MINERAL_CLUSTER_RADIUS
+    for item in minerals:
+        _, mx, my, _ = item
+        placed = False
+        for cl in clusters:
+            cx = cl[0][1]
+            cy = cl[0][2]
+            if (mx - cx) * (mx - cx) + (my - cy) * (my - cy) <= r2:
+                cl.append(item)
+                placed = True
+                break
+        if not placed:
+            clusters.append([item])
+
+    bases: list[dict[str, Any]] = []
+    for cl in clusters:
+        if len(cl) < MIN_CLUSTER_PATCHES:
+            continue
+        cx = sum(m[1] for m in cl) / len(cl)
+        cy = sum(m[2] for m in cl) / len(cl)
+        died_ticks = sorted(m[3] for m in cl if m[3] is not None)
+        bases.append({
+            "x": cx,
+            "y": cy,
+            "kind": "base",
+            "mineral_total": len(cl),
+            "mineral_died_ticks": died_ticks,
+            "ever_occupied": False,
+        })
+    return bases
+
+
+def build_canonical_map_nodes(
+    bases: list[dict[str, Any]],
+    watchtowers: list[tuple[float, float]],
+    all_halls: list[tuple[int, float, float]],
+    home_xy: tuple[float, float],
+    opp_xy: tuple[float, float],
+) -> list[dict[str, Any]]:
+    """Build deterministic <= 16-node MapGraph sorted along own_main -> enemy_main axis."""
+    hx, hy = home_xy
+    ox, oy = opp_xy
+    nodes: list[dict[str, Any]] = [
+        {
+            "x": b["x"],
+            "y": b["y"],
+            "kind": "base",
+            "mineral_total": b["mineral_total"],
+            "mineral_died_ticks": b["mineral_died_ticks"],
+            "ever_occupied": False,
+            "is_main_anchor": False,
+        }
+        for b in bases
+    ]
+
+    # Snap base nodes to actual townhall centers where built, and mark occupied bases
+    for _, tx, ty in all_halls:
+        best_i = -1
+        best_d = 14.0
+        for i, nd in enumerate(nodes):
+            d = math.hypot(nd["x"] - tx, nd["y"] - ty)
+            if d < best_d:
+                best_d = d
+                best_i = i
+        if best_i >= 0:
+            if not nodes[best_i]["ever_occupied"]:
+                nodes[best_i]["x"] = tx
+                nodes[best_i]["y"] = ty
+            nodes[best_i]["ever_occupied"] = True
+        else:
+            nodes.append({
+                "x": tx,
+                "y": ty,
+                "kind": "base",
+                "mineral_total": 0,
+                "mineral_died_ticks": [],
+                "ever_occupied": True,
+                "is_main_anchor": False,
+            })
+
+    # Guarantee own main and enemy main exist as anchored base nodes
+    for ax, ay in ((hx, hy), (ox, oy)):
+        best_i = -1
+        best_d = 14.0
+        for i, nd in enumerate(nodes):
+            d = math.hypot(nd["x"] - ax, nd["y"] - ay)
+            if d < best_d:
+                best_d = d
+                best_i = i
+        if best_i >= 0:
+            nodes[best_i]["is_main_anchor"] = True
+            nodes[best_i]["ever_occupied"] = True
+        else:
+            nodes.append({
+                "x": ax,
+                "y": ay,
+                "kind": "base",
+                "mineral_total": 0,
+                "mineral_died_ticks": [],
+                "ever_occupied": True,
+                "is_main_anchor": True,
+            })
+
+    # Trim to <= MAX_BASE_NODES keeping mains + occupied bases + closest mid-map expansions
+    if len(nodes) > MAX_BASE_NODES:
+        nodes.sort(
+            key=lambda nd: (
+                0 if nd["is_main_anchor"] else (1 if nd["ever_occupied"] else 2),
+                math.hypot(nd["x"] - hx, nd["y"] - hy) + math.hypot(nd["x"] - ox, nd["y"] - oy),
+            )
+        )
+        nodes = nodes[:MAX_BASE_NODES]
+
+    # Sort base nodes canonically from own main (slot 0) to enemy main (last base slot)
+    nodes.sort(
+        key=lambda nd: (
+            math.hypot(nd["x"] - hx, nd["y"] - hy) - math.hypot(nd["x"] - ox, nd["y"] - oy),
+            math.hypot(nd["x"] - hx, nd["y"] - hy),
+            nd["x"],
+            nd["y"],
+        )
+    )
+
+    # Add up to MAX_CHOKE_NODES watchtowers or central mid-map choke
+    mid_x, mid_y = 0.5 * (hx + ox), 0.5 * (hy + oy)
+    chokes: list[dict[str, Any]] = []
+    if watchtowers:
+        wt_sorted = sorted(
+            watchtowers,
+            key=lambda p: (math.hypot(p[0] - mid_x, p[1] - mid_y), p[0], p[1]),
+        )[:MAX_CHOKE_NODES]
+        for wx, wy in wt_sorted:
+            chokes.append({
+                "x": wx,
+                "y": wy,
+                "kind": "choke",
+                "mineral_total": 0,
+                "mineral_died_ticks": [],
+                "ever_occupied": False,
+                "is_main_anchor": False,
+            })
+    if not chokes:
+        chokes.append({
+            "x": mid_x,
+            "y": mid_y,
+            "kind": "choke",
+            "mineral_total": 0,
+            "mineral_died_ticks": [],
+            "ever_occupied": False,
+            "is_main_anchor": False,
+        })
+    chokes.sort(
+        key=lambda nd: (
+            math.hypot(nd["x"] - hx, nd["y"] - hy) - math.hypot(nd["x"] - ox, nd["y"] - oy),
+            math.hypot(nd["x"] - hx, nd["y"] - hy),
+        )
+    )
+    return (nodes + chokes)[:MAX_NODES]
+
+
+def _parse_ops_replay(rpath: Path) -> dict[str, Any] | None:
+    """Parse one .SC2Replay via clips._streams including neutral minerals and watchtowers."""
+    if not rpath.is_file():
+        return None
+    pylibs = Path.home() / "sc2-local-arena" / "pylibs"
+    if pylibs.is_dir() and str(pylibs) not in sys.path:
+        sys.path.insert(0, str(pylibs))
+    try:
+        from clips import _streams
+
+        with _streams(rpath) as (archive, header, proto):
+            end_tick = int(header["m_elapsedGameLoops"])
+            if end_tick < OPS_START_TICK + OPS_LOOKAHEAD_20S:
+                return None
+            tracker_raw = archive.read_file("replay.tracker.events")
+            if not tracker_raw:
+                return None
+
+            unit_map: dict[int, list[Any]] = {}
+            tag_by_index: dict[int, int] = {}
+            mineral_map: dict[int, list[Any]] = {}
+            watchtowers: list[tuple[float, float]] = []
+            raw_pos_by_tag: dict[int, list[tuple[int, float, float]]] = defaultdict(list)
+            econ_by_side: dict[int, list[tuple[int, float]]] = defaultdict(list)
+
+            for ev in proto.decode_replay_tracker_events(tracker_raw):
+                et = ev["_event"]
+                t = int(ev["_gameloop"])
+                if et in ("NNet.Replay.Tracker.SUnitBornEvent", "NNet.Replay.Tracker.SUnitInitEvent"):
+                    pid = int(ev.get("m_controlPlayerId") or 0)
+                    idx_u = int(ev["m_unitTagIndex"])
+                    tag = (idx_u << 18) | int(ev["m_unitTagRecycle"])
+                    ut = ev["m_unitTypeName"].decode("utf-8", errors="replace")
+                    ux = float(ev["m_x"])
+                    uy = float(ev["m_y"])
+                    if pid == 0:
+                        if "MineralField" in ut:
+                            mineral_map[tag] = [tag, ux, uy, None]
+                        elif ut == "XelNagaTower":
+                            watchtowers.append((ux, uy))
+                        continue
+                    if pid not in (1, 2):
+                        continue
+                    unit_map[tag] = [tag, pid, t, None, ut, ux, uy, []]
+                    tag_by_index[idx_u] = tag
+                elif et == "NNet.Replay.Tracker.SUnitDiedEvent":
+                    tag = (int(ev["m_unitTagIndex"]) << 18) | int(ev["m_unitTagRecycle"])
+                    if tag in mineral_map:
+                        mineral_map[tag][3] = t
+                    elif tag in unit_map:
+                        unit_map[tag][3] = t
+                elif et == "NNet.Replay.Tracker.SUnitTypeChangeEvent":
+                    tag = (int(ev["m_unitTagIndex"]) << 18) | int(ev["m_unitTagRecycle"])
+                    if tag in unit_map:
+                        ut = ev["m_unitTypeName"].decode("utf-8", errors="replace")
+                        unit_map[tag][7].append((t, ut))
+                elif et == "NNet.Replay.Tracker.SUnitPositionsEvent":
+                    first_idx = int(ev.get("m_firstUnitIndex") or 0)
+                    items = ev.get("m_items") or ()
+                    cur_idx = first_idx
+                    for j in range(0, len(items) - 2, 3):
+                        cur_idx += int(items[j])
+                        tag = tag_by_index.get(cur_idx)
+                        if tag is not None:
+                            raw_pos_by_tag[tag].append((t, float(items[j + 1]), float(items[j + 2])))
+                elif et == "NNet.Replay.Tracker.SPlayerStatsEvent":
+                    pid = int(ev.get("m_playerId") or 0)
+                    if pid in (1, 2):
+                        st = ev.get("m_stats") or {}
+                        econ_by_side[pid].append((t, float(st.get("m_scoreValueFoodUsed", 0)) / 4096.0))
+
+        pos_ticks: dict[int, list[int]] = {}
+        pos_xy: dict[int, list[tuple[float, float]]] = {}
+        for itag, rows in raw_pos_by_tag.items():
+            rows.sort(key=lambda r: r[0])
+            pos_ticks[itag] = [r[0] for r in rows]
+            pos_xy[itag] = [(r[1], r[2]) for r in rows]
+
+        minerals = [tuple(v) for v in mineral_map.values()]
+        bases = _cluster_mineral_bases(minerals)
+        return {
+            "end_tick": end_tick,
+            "units": [tuple(v) for v in unit_map.values()],
+            "pos_ticks": pos_ticks,
+            "pos_xy": pos_xy,
+            "econ_by_side": dict(econ_by_side),
+            "bases": bases,
+            "watchtowers": watchtowers,
+        }
+    except (OSError, KeyError, ValueError, TypeError, RuntimeError):
+        return None
+
+
+def _point_to_segment_perp(px: float, py: float, ax: float, ay: float, bx: float, by: float) -> float:
+    dx, dy = bx - ax, by - ay
+    seg_len2 = dx * dx + dy * dy
+    if seg_len2 < 1e-6:
+        return 0.0
+    t = max(0.0, min(1.0, ((px - ax) * dx + (py - ay) * dy) / seg_len2))
+    proj_x = ax + t * dx
+    proj_y = ay + t * dy
+    return math.hypot(px - proj_x, py - proj_y)
+
+
+def _extract_ops_perspective(
+    units: list[tuple[int, int, int, int | None, str, float, float, list[Any]]],
+    pos_ticks_by_tag: dict[int, list[int]],
+    pos_xy_by_tag: dict[int, list[tuple[float, float]]],
+    econ_by_side: dict[int, list[tuple[int, float]]],
+    bases: list[dict[str, Any]],
+    watchtowers: list[tuple[float, float]],
+    *,
+    our_side: int,
+    matchup: str,
+    end_tick: int,
+    step_loops: int = OPS_STEP_LOOPS,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Extract 2.5s spatial operations snapshots & causal targets for one replay perspective."""
+    opp_side = 3 - our_side
+
+    def _pos_at(tag: int, tick: int, bx: float, by: float) -> tuple[float, float]:
+        ts = pos_ticks_by_tag.get(tag)
+        if not ts:
+            return bx, by
+        idx = bisect.bisect_right(ts, tick) - 1
+        if idx < 0:
+            return bx, by
+        return pos_xy_by_tag[tag][idx]
+
+    own_halls0 = [(born, ux, uy) for _, o, born, _, ut, ux, uy, _ in units if o == our_side and ut in PME.TOWNHALL_TYPES]
+    opp_halls0 = [(born, ux, uy) for _, o, born, _, ut, ux, uy, _ in units if o == opp_side and ut in PME.TOWNHALL_TYPES]
+    if not own_halls0 or not opp_halls0:
+        return _empty_ops_arrays()
+    own_halls0.sort()
+    opp_halls0.sort()
+    home_xy = (own_halls0[0][1], own_halls0[0][2])
+    opp_xy = (opp_halls0[0][1], opp_halls0[0][2])
+    hx, hy = home_xy
+    ox, oy = opp_xy
+    main_dist = max(25.0, math.hypot(hx - ox, hy - oy))
+
+    all_halls = [(born, ux, uy) for _, o, born, _, ut, ux, uy, _ in units if o in (1, 2) and ut in PME.TOWNHALL_TYPES]
+    nodes = build_canonical_map_nodes(bases, watchtowers, all_halls, home_xy, opp_xy)
+    k_nodes = len(nodes)
+    if k_nodes == 0:
+        return _empty_ops_arrays()
+
+    # Precompute static node geometry
+    node_xy = [(nd["x"], nd["y"]) for nd in nodes]
+    node_is_choke = [nd["kind"] == "choke" for nd in nodes]
+    node_d_home = [math.hypot(nx - hx, ny - hy) for nx, ny in node_xy]
+    node_d_opp = [math.hypot(nx - ox, ny - oy) for nx, ny in node_xy]
+    node_flank = [
+        min(1.0, _point_to_segment_perp(nx, ny, hx, hy, ox, oy) / max(15.0, 0.45 * main_dist))
+        for nx, ny in node_xy
+    ]
+
+    # Pre-index deaths sorted by tick for O(log N) causal & recent-attack windows
+    deaths_sorted: list[tuple[int, int, str, float, float, float]] = []
+    for tag, o, _, died, ut, ux, uy, morphs in units:
+        if died is None:
+            continue
+        cur = PME._unit_type_at(ut, morphs, died)
+        dx, dy = _pos_at(tag, died, ux, uy)
+        val = PME.COMBAT_UNIT_VALUE.get(cur, 0.0)
+        if cur in PME.WORKER_TYPES:
+            val = max(val, 50.0)
+        elif cur in PME.TOWNHALL_TYPES:
+            val = max(val, 400.0)
+        deaths_sorted.append((died, o, cur, dx, dy, val))
+    deaths_sorted.sort(key=lambda r: r[0])
+    death_ticks = [r[0] for r in deaths_sorted]
+
+    # Incremental active-unit tracking by birth/death tick
+    units_by_born = sorted(units, key=lambda u: u[2])
+    born_ptr = 0
+    active_by_tag: dict[int, tuple[int, int, int, int | None, str, float, float, list[Any]]] = {}
+
+    econ_rows = econ_by_side.get(our_side) or []
+    econ_ticks = [r[0] for r in econ_rows]
+
+    ticks = list(range(OPS_START_TICK, end_tick - OPS_LOOKAHEAD_15S + 1, step_loops))
+    if len(ticks) < 2:
+        return _empty_ops_arrays()
+
+    # Fog-of-war state across steps
+    seen_struct_tags: set[int] = set()
+    seen_mobile_last: dict[int, tuple[int, str, float, float]] = {}
+    node_last_scouted = [-99999] * k_nodes
+
+    own_r = matchup[0]
+    opp_r = matchup[2]
+    r_onehot = [
+        1.0 if own_r == "P" else 0.0,
+        1.0 if own_r == "T" else 0.0,
+        1.0 if own_r == "Z" else 0.0,
+        1.0 if opp_r == "P" else 0.0,
+        1.0 if opp_r == "T" else 0.0,
+        1.0 if opp_r == "Z" else 0.0,
+    ]
+
+    out_node_feats: list[np.ndarray] = []
+    out_node_mask: list[np.ndarray] = []
+    out_global: list[list[float]] = []
+    out_y_target: list[list[int]] = []
+    out_y_valid: list[list[bool]] = []
+    out_y_reinf: list[int] = []
+    out_y_reinf_v: list[bool] = []
+
+    fog_r2 = PME.FOG_SIGHT_RADIUS * PME.FOG_SIGHT_RADIUS
+    scout_node_r2 = 12.0 * 12.0
+
+    # Pre-index mobile/transit units for fast future lookahead
+    # Collect future-relevant units sorted by born tick too
+    for tick in ticks:
+        # Advance incremental active set to `tick`
+        while born_ptr < len(units_by_born) and units_by_born[born_ptr][2] <= tick:
+            u = units_by_born[born_ptr]
+            if u[3] is None or u[3] > tick:
+                active_by_tag[u[0]] = u
+            born_ptr += 1
+        dead_now = [tg for tg, u in active_by_tag.items() if u[3] is not None and u[3] <= tick]
+        for tg in dead_now:
+            del active_by_tag[tg]
+
+        own_live: list[tuple[int, str, float, float, int]] = []
+        opp_live: list[tuple[int, str, float, float, int]] = []
+        own_army_val = 0.0
+        own_supply_est = 0.0
+
+        for tag, o, born, _, ut, ux, uy, morphs in active_by_tag.values():
+            cur = PME._unit_type_at(ut, morphs, tick)
+            px, py = _pos_at(tag, tick, ux, uy)
+            if o == our_side:
+                own_live.append((tag, cur, px, py, born))
+                val = PME.COMBAT_UNIT_VALUE.get(cur, 0.0)
+                if val > 0.0 and cur not in PME.STATIC_DEF_TYPES:
+                    own_army_val += val
+                own_supply_est += PME.UNIT_SUPPLY.get(cur, 0.0)
+            elif o == opp_side:
+                opp_live.append((tag, cur, px, py, born))
+
+        # Coarsen own vision cells for fast fog-of-war queries
+        vis_cells: dict[tuple[int, int], tuple[float, float]] = {}
+        for _, _, ax, ay, _ in own_live:
+            vis_cells[(int(ax // 4), int(ay // 4))] = (ax, ay)
+        vis_pts = list(vis_cells.values())
+
+        # Update node scouted timestamps
+        for ni in range(k_nodes):
+            nx, ny = node_xy[ni]
+            if any((ax - nx) * (ax - nx) + (ay - ny) * (ay - ny) <= scout_node_r2 for ax, ay in vis_pts):
+                node_last_scouted[ni] = tick
+
+        # Update seen enemy structures & mobile memory
+        opp_live_map: dict[int, tuple[str, float, float]] = {}
+        for tag, cur, ex, ey, _ in opp_live:
+            opp_live_map[tag] = (cur, ex, ey)
+            if any((ax - ex) * (ax - ex) + (ay - ey) * (ay - ey) <= fog_r2 for ax, ay in vis_pts):
+                if (
+                    cur in PME.TOWNHALL_TYPES
+                    or cur in PME.STATIC_DEF_TYPES
+                    or cur in PME.PROD_STRUCT_TYPES
+                    or cur in PME.TIER2_TECH_TYPES
+                    or cur in PME.TIER3_TECH_TYPES
+                    or cur in TRANSIT_NODE_TYPES
+                    or cur == "Pylon"
+                ):
+                    seen_struct_tags.add(tag)
+                else:
+                    seen_mobile_last[tag] = (tick, cur, ex, ey)
+
+        # Gather seen enemy structures and recent mobile units
+        seen_e_structs: list[tuple[str, float, float]] = []
+        for stag in list(seen_struct_tags):
+            item = opp_live_map.get(stag)
+            if item is None:
+                continue
+            seen_e_structs.append(item)
+
+        seen_e_mobiles: list[tuple[str, float, float]] = []
+        seen_e_army_val = 0.0
+        home_threat_val = 0.0
+        for mtag, (st, cur, ex, ey) in list(seen_mobile_last.items()):
+            if tick - st > OPS_RECENT_30S or mtag not in opp_live_map:
+                continue
+            seen_e_mobiles.append((cur, ex, ey))
+            val = PME.COMBAT_UNIT_VALUE.get(cur, 0.0)
+            if val > 0.0:
+                seen_e_army_val += val
+                if math.hypot(ex - hx, ey - hy) <= 28.0:
+                    home_threat_val += val
+
+        # Own combat unit positions for nearest-distance feature
+        own_combat_pts = [
+            (px, py, PME.COMBAT_UNIT_VALUE.get(cur, 0.0))
+            for _, cur, px, py, _ in own_live
+            if PME.COMBAT_UNIT_VALUE.get(cur, 0.0) > 0.0 and cur not in PME.STATIC_DEF_TYPES
+        ]
+        seen_e_combat_pts = [
+            (ex, ey, PME.COMBAT_UNIT_VALUE.get(cur, 0.0))
+            for cur, ex, ey in seen_e_mobiles
+            if PME.COMBAT_UNIT_VALUE.get(cur, 0.0) > 0.0
+        ]
+
+        # Recent 30s own losses per node
+        d_lo_30 = bisect.bisect_right(death_ticks, tick - OPS_RECENT_30S)
+        d_hi_30 = bisect.bisect_right(death_ticks, tick)
+        recent_own_deaths = [
+            (deaths_sorted[di][3], deaths_sorted[di][4])
+            for di in range(d_lo_30, d_hi_30)
+            if deaths_sorted[di][1] == our_side
+        ]
+
+        # Build [MAX_NODES, 26] node features & mask
+        nf = np.zeros((MAX_NODES, NODE_FEAT_DIM), dtype=np.float32)
+        nm = np.zeros((MAX_NODES,), dtype=np.float32)
+        node_is_own_base = [False] * k_nodes
+        node_is_seen_e_base = [False] * k_nodes
+        node_is_fwd_rally = [False] * k_nodes
+
+        for ni in range(k_nodes):
+            nm[ni] = 1.0
+            nx, ny = node_xy[ni]
+            is_choke = node_is_choke[ni]
+
+            own_base_here = False
+            own_val_near = 0.0
+            own_w_near = 0
+            own_stat_val = 0.0
+            own_g_stat_val = 0.0
+            own_aa_stat_val = 0.0
+            own_transit_here = 0.0
+            for _, cur, ax, ay, _ in own_live:
+                d = math.hypot(ax - nx, ay - ny)
+                if d > 16.0:
+                    continue
+                if cur in PME.TOWNHALL_TYPES and d <= 12.0:
+                    own_base_here = True
+                if cur in PME.WORKER_TYPES and d <= 12.0:
+                    own_w_near += 1
+                if cur in PME.STATIC_DEF_TYPES and d <= 14.0:
+                    sv = PME.COMBAT_UNIT_VALUE.get(cur, 125.0)
+                    own_stat_val += sv
+                    if cur in PME.GROUND_SUSTAIN_STATIC_TYPES:
+                        own_g_stat_val += sv
+                    if cur in PME.AA_RADAR_STATIC_TYPES:
+                        own_aa_stat_val += sv
+                elif PME.COMBAT_UNIT_VALUE.get(cur, 0.0) > 0.0:
+                    own_val_near += PME.COMBAT_UNIT_VALUE[cur]
+                if cur in TRANSIT_NODE_TYPES or (cur == "Pylon" and math.hypot(ax - hx, ay - hy) > 45.0):
+                    own_transit_here = 1.0
+
+            seen_e_base_here = False
+            seen_e_stat_val = 0.0
+            seen_e_g_stat_val = 0.0
+            seen_e_aa_stat_val = 0.0
+            seen_e_transit_here = 0.0
+            for cur, ex, ey in seen_e_structs:
+                d = math.hypot(ex - nx, ey - ny)
+                if d > 16.0:
+                    continue
+                if cur in PME.TOWNHALL_TYPES and d <= 12.0:
+                    seen_e_base_here = True
+                if cur in PME.STATIC_DEF_TYPES and d <= 14.0:
+                    sv = PME.COMBAT_UNIT_VALUE.get(cur, 125.0)
+                    seen_e_stat_val += sv
+                    if cur in PME.GROUND_SUSTAIN_STATIC_TYPES:
+                        seen_e_g_stat_val += sv
+                    if cur in PME.AA_RADAR_STATIC_TYPES:
+                        seen_e_aa_stat_val += sv
+                if cur in TRANSIT_NODE_TYPES or (cur == "Pylon" and math.hypot(ex - ox, ey - oy) > 45.0):
+                    seen_e_transit_here = 1.0
+
+            seen_e_val_near = 0.0
+            seen_e_w_near = 0
+            for cur, ex, ey in seen_e_mobiles:
+                d = math.hypot(ex - nx, ey - ny)
+                if d > 16.0:
+                    continue
+                if cur in PME.WORKER_TYPES and d <= 12.0:
+                    seen_e_w_near += 1
+                val = PME.COMBAT_UNIT_VALUE.get(cur, 0.0)
+                if val > 0.0:
+                    seen_e_val_near += val
+                if cur in TRANSIT_NODE_TYPES:
+                    seen_e_transit_here = 1.0
+
+            node_is_own_base[ni] = (not is_choke) and own_base_here
+            node_is_seen_e_base[ni] = (not is_choke) and (not own_base_here) and seen_e_base_here
+            is_neutral_exp = (not is_choke) and (not own_base_here) and (not seen_e_base_here)
+
+            min_d_own = (
+                min(math.hypot(ax - nx, ay - ny) for ax, ay, _ in own_combat_pts)
+                if own_combat_pts
+                else 210.0
+            )
+            min_d_opp = (
+                min(math.hypot(ex - nx, ey - ny) for ex, ey, _ in seen_e_combat_pts)
+                if seen_e_combat_pts
+                else 210.0
+            )
+            t_scout = min(1.0, max(0, tick - node_last_scouted[ni]) / 2688.0)
+            rec_atk = 1.0 if any((dx - nx) ** 2 + (dy - ny) ** 2 <= 256.0 for dx, dy in recent_own_deaths) else 0.0
+            fwd_rally = (
+                (node_is_own_base[ni] and node_d_home[ni] >= 12.0 and node_d_opp[ni] < main_dist)
+                or (is_choke and node_d_home[ni] <= 0.60 * main_dist)
+            )
+            node_is_fwd_rally[ni] = fwd_rally
+
+            m_tot = nodes[ni]["mineral_total"]
+            if (not is_choke) and m_tot > 0:
+                m_died = bisect.bisect_right(nodes[ni]["mineral_died_ticks"], tick)
+                rem_min = max(0.0, min(1.0, (m_tot - m_died) / float(m_tot)))
+            else:
+                rem_min = 0.0
+
+            own_val_norm = min(3.0, own_val_near / 2500.0)
+            seen_e_val_norm = min(3.0, seen_e_val_near / 2500.0)
+            seen_e_stat_norm = min(2.0, seen_e_stat_val / 800.0)
+            if (not node_is_own_base[ni]) and (
+                node_is_seen_e_base[ni] or (is_neutral_exp and node_d_opp[ni] < 0.55 * main_dist)
+            ):
+                runby_exp = min(
+                    2.0,
+                    (seen_e_w_near / 16.0 + (0.5 if node_is_seen_e_base[ni] else 0.0))
+                    / (1.0 + seen_e_stat_norm + seen_e_val_norm),
+                )
+            else:
+                runby_exp = 0.0
+
+            nf[ni, 0] = 1.0 if node_is_own_base[ni] else 0.0
+            nf[ni, 1] = 1.0 if node_is_seen_e_base[ni] else 0.0
+            nf[ni, 2] = 1.0 if is_neutral_exp else 0.0
+            nf[ni, 3] = 1.0 if is_choke else 0.0
+            nf[ni, 4] = min(1.5, node_d_home[ni] / 140.0)
+            nf[ni, 5] = min(1.5, node_d_opp[ni] / 140.0)
+            nf[ni, 6] = own_val_norm
+            nf[ni, 7] = min(1.5, own_w_near / 24.0)
+            nf[ni, 8] = min(2.0, own_stat_val / 800.0)
+            nf[ni, 9] = seen_e_val_norm
+            nf[ni, 10] = min(1.5, seen_e_w_near / 24.0)
+            nf[ni, 11] = seen_e_stat_norm
+            nf[ni, 12] = min(1.5, min_d_own / 140.0)
+            nf[ni, 13] = min(1.5, min_d_opp / 140.0)
+            nf[ni, 14] = t_scout
+            nf[ni, 15] = rec_atk
+            nf[ni, 16] = 1.0 if fwd_rally else 0.0
+            nf[ni, 17] = rem_min
+            nf[ni, 18] = runby_exp
+            nf[ni, 19] = node_flank[ni]
+            nf[ni, 20] = min(2.0, own_g_stat_val / 800.0)
+            nf[ni, 21] = min(2.0, own_aa_stat_val / 600.0)
+            nf[ni, 22] = min(2.0, seen_e_g_stat_val / 800.0)
+            nf[ni, 23] = min(2.0, seen_e_aa_stat_val / 600.0)
+            nf[ni, 24] = own_transit_here
+            nf[ni, 25] = seen_e_transit_here
+
+        # Global features (12)
+        if econ_ticks:
+            eidx = max(0, bisect.bisect_right(econ_ticks, tick) - 1)
+            s_used = econ_rows[eidx][1]
+        else:
+            s_used = own_supply_est
+        army_adv = math.tanh(math.log((own_army_val + 250.0) / (seen_e_army_val + 250.0)))
+        g_row = [
+            *r_onehot,
+            math.log1p(tick / 1344.0) / 3.0,
+            min(3.0, own_army_val / 5000.0),
+            min(3.0, seen_e_army_val / 5000.0),
+            army_adv,
+            min(3.0, home_threat_val / 2000.0),
+            min(1.0, s_used / 200.0),
+        ]
+
+        # =====================================================================
+        # CAUSAL MULTI-FRONT TARGETS OVER [tick, tick + 448 (20s)]
+        # =====================================================================
+        t_fut = min(end_tick, tick + OPS_LOOKAHEAD_20S)
+        t_reinf = min(end_tick, tick + OPS_LOOKAHEAD_15S)
+
+        own_val_fut = [0.0] * k_nodes
+        own_delta_in = [0.0] * k_nodes
+        own_new_rally_cnt = [0] * k_nodes
+        own_transit_fut = [0.0] * k_nodes
+        own_spotter_cnt = [0] * k_nodes
+        own_spotter_val = [0.0] * k_nodes
+        opp_true_base = [False] * k_nodes
+        opp_true_val_near = [0.0] * k_nodes
+        opp_transit_here = [0.0] * k_nodes
+
+        # Track fresh combat units born in (tick - 336, tick] for reinforcement routing
+        fresh_reinf_moves: list[tuple[float, float, float, float]] = []
+
+        # Evaluate units alive at `tick` (plus newly spawned transit/halls up to `t_fut`)
+        for tag, cur_now, ax0, ay0, born in own_live:
+            u = active_by_tag[tag]
+            died = u[3]
+            if died is not None and died <= t_fut:
+                continue
+            cur_f = PME._unit_type_at(u[4], u[7], t_fut)
+            fx, fy = _pos_at(tag, t_fut, u[5], u[6])
+            val = PME.COMBAT_UNIT_VALUE.get(cur_f, 0.0)
+            is_combat = val > 0.0 and cur_f not in PME.STATIC_DEF_TYPES
+            is_transit = cur_f in TRANSIT_NODE_TYPES
+            is_fresh = is_combat and (tick - OPS_LOOKAHEAD_15S < born <= tick)
+            is_rally_new = is_combat and (tick - OPS_LOOKAHEAD_20S < born <= tick)
+
+            if is_fresh and (died is None or died > t_reinf):
+                rx, ry = _pos_at(tag, t_reinf, u[5], u[6])
+                fresh_reinf_moves.append((ax0, ay0, rx, ry))
+
+            if not (is_combat or is_transit or cur_f in SPOTTER_UNIT_TYPES):
+                continue
+
+            for ni in range(k_nodes):
+                nx, ny = node_xy[ni]
+                d_f = math.hypot(fx - nx, fy - ny)
+                if d_f <= 16.0:
+                    if is_combat:
+                        own_val_fut[ni] += val
+                        if math.hypot(ax0 - nx, ay0 - ny) > 18.0:
+                            own_delta_in[ni] += val
+                        if is_rally_new:
+                            own_new_rally_cnt[ni] += 1
+                    if is_transit and d_f <= 16.0:
+                        own_transit_fut[ni] = 1.0
+                    if cur_f in SPOTTER_UNIT_TYPES and d_f <= 12.0 and math.hypot(ax0 - nx, ay0 - ny) > 14.0:
+                        own_spotter_cnt[ni] += 1
+                        own_spotter_val[ni] += val
+
+        # Also check enemy true bases, enemy threats near own bases, and enemy transit arriving in [tick, t_fut]
+        for tag, cur_now, ex0, ey0, _ in opp_live:
+            u = active_by_tag[tag]
+            died = u[3]
+            t_q = t_fut if (died is None or died > t_fut) else tick
+            cur_q = PME._unit_type_at(u[4], u[7], t_q)
+            ex, ey = _pos_at(tag, t_q, u[5], u[6])
+            val = PME.COMBAT_UNIT_VALUE.get(cur_q, 0.0)
+            is_e_combat = val > 0.0 and cur_q not in PME.STATIC_DEF_TYPES
+            is_e_transit = cur_q in TRANSIT_NODE_TYPES
+            for ni in range(k_nodes):
+                nx, ny = node_xy[ni]
+                d = math.hypot(ex - nx, ey - ny)
+                if d <= 16.0:
+                    if cur_q in PME.TOWNHALL_TYPES and d <= 12.0:
+                        opp_true_base[ni] = True
+                    if is_e_combat:
+                        opp_true_val_near[ni] += val
+                    if is_e_transit:
+                        opp_transit_here[ni] = 1.0
+
+        # Check newly-spawned transit structures (e.g. NydusCanal popping during (tick, t_fut])
+        p_scan = born_ptr
+        while p_scan < len(units_by_born) and units_by_born[p_scan][2] <= t_fut:
+            u_new = units_by_born[p_scan]
+            if u_new[4] in TRANSIT_NODE_TYPES:
+                ux, uy = u_new[5], u_new[6]
+                for ni in range(k_nodes):
+                    nx, ny = node_xy[ni]
+                    if math.hypot(ux - nx, uy - ny) <= 18.0:
+                        if u_new[1] == our_side:
+                            own_transit_fut[ni] = 1.0
+                        elif u_new[1] == opp_side:
+                            opp_transit_here[ni] = 1.0
+            p_scan += 1
+
+        # Deaths in (tick, t_fut] mapped to nodes
+        d_lo_f = bisect.bisect_right(death_ticks, tick)
+        d_hi_f = bisect.bisect_right(death_ticks, t_fut)
+        combat_here = [0.0] * k_nodes
+        opp_w_killed = [0] * k_nodes
+        own_loss_here = [0.0] * k_nodes
+        for di in range(d_lo_f, d_hi_f):
+            _, o_d, cur_d, dx, dy, val_d = deaths_sorted[di]
+            if val_d <= 0.0:
+                continue
+            best_ni = -1
+            best_d = 18.0
+            for ni in range(k_nodes):
+                d = math.hypot(dx - node_xy[ni][0], dy - node_xy[ni][1])
+                if d < best_d:
+                    best_d = d
+                    best_ni = ni
+            if best_ni >= 0:
+                combat_here[best_ni] += val_d
+                if o_d == opp_side and cur_d in PME.WORKER_TYPES:
+                    opp_w_killed[best_ni] += 1
+                if o_d == our_side:
+                    own_loss_here[best_ni] += val_d
+
+        y_t = [0] * NUM_TASKS
+        y_v = [False] * NUM_TASKS
+
+        # Task 0: main_push
+        best_mp_i = -1
+        best_mp_sc = 0.0
+        for ni in range(k_nodes):
+            if node_d_home[ni] < 20.0:
+                continue
+            engaged = combat_here[ni] >= 150.0 and own_val_fut[ni] >= 400.0
+            staging_fwd = own_val_fut[ni] >= 1000.0 and node_d_opp[ni] < 0.75 * main_dist
+            if engaged or staging_fwd:
+                sc = own_val_fut[ni] + 1.5 * combat_here[ni]
+                if sc > best_mp_sc:
+                    best_mp_sc = sc
+                    best_mp_i = ni
+        if best_mp_i >= 0:
+            y_t[0] = best_mp_i
+            y_v[0] = True
+
+        # Task 1: flank_backstab (distinct secondary front / pincer / side-lane drop)
+        best_fl_i = -1
+        best_fl_sc = 0.0
+        for ni in range(k_nodes):
+            if node_is_own_base[ni]:
+                continue
+            if best_mp_i >= 0:
+                if ni == best_mp_i:
+                    continue
+                if math.hypot(node_xy[ni][0] - node_xy[best_mp_i][0], node_xy[ni][1] - node_xy[best_mp_i][1]) < 18.0:
+                    continue
+                if (
+                    node_d_opp[ni] <= 0.80 * main_dist
+                    and (
+                        (own_val_fut[ni] >= 250.0 and (combat_here[ni] >= 100.0 or own_transit_fut[ni] > 0.5))
+                        or (own_val_fut[ni] >= 400.0 and node_flank[ni] >= 0.30)
+                    )
+                ):
+                    sc = own_val_fut[ni] + 2.0 * combat_here[ni] + 400.0 * own_transit_fut[ni]
+                    if sc > best_fl_sc:
+                        best_fl_sc = sc
+                        best_fl_i = ni
+            else:
+                if (
+                    node_flank[ni] >= 0.35
+                    and node_d_opp[ni] <= 0.70 * main_dist
+                    and own_val_fut[ni] >= 300.0
+                    and (combat_here[ni] >= 100.0 or own_transit_fut[ni] > 0.5)
+                ):
+                    sc = own_val_fut[ni] + 2.0 * combat_here[ni] + 400.0 * own_transit_fut[ni]
+                    if sc > best_fl_sc:
+                        best_fl_sc = sc
+                        best_fl_i = ni
+        if best_fl_i >= 0:
+            y_t[1] = best_fl_i
+            y_v[1] = True
+
+        # Task 2: runby_target (harass/runby/drop/Nydus into enemy economy)
+        best_rb_i = -1
+        best_rb_sc = 0.0
+        for ni in range(k_nodes):
+            if node_is_own_base[ni] or node_is_choke[ni]:
+                continue
+            is_e_econ = opp_true_base[ni] or node_is_seen_e_base[ni]
+            if not is_e_econ:
+                continue
+            is_worker_raid = opp_w_killed[ni] >= 2
+            is_small_raid = (
+                100.0 <= own_val_fut[ni] <= 0.45 * max(own_army_val, 800.0)
+                and (combat_here[ni] >= 100.0 or own_transit_fut[ni] > 0.5)
+            )
+            is_transit_hit = own_transit_fut[ni] > 0.5
+            if is_worker_raid or is_small_raid or is_transit_hit:
+                sc = 400.0 * opp_w_killed[ni] + combat_here[ni] + 500.0 * own_transit_fut[ni]
+                if sc > best_rb_sc:
+                    best_rb_sc = sc
+                    best_rb_i = ni
+        if best_rb_i >= 0:
+            y_t[2] = best_rb_i
+            y_v[2] = True
+
+        # Task 3: rally_hub (where newly produced combat units stage/rally)
+        best_rl_i = -1
+        best_rl_sc = 0.0
+        for ni in range(k_nodes):
+            if not (node_is_own_base[ni] or node_is_fwd_rally[ni]):
+                continue
+            if own_new_rally_cnt[ni] >= 2:
+                # Prefer forward rally bases over back-corner main when counts are comparable
+                fwd_bonus = 1.25 if node_is_fwd_rally[ni] else 1.0
+                sc = own_new_rally_cnt[ni] * fwd_bonus + 0.0005 * own_val_fut[ni]
+                if sc > best_rl_sc:
+                    best_rl_sc = sc
+                    best_rl_i = ni
+        if best_rl_i >= 0:
+            y_t[3] = best_rl_i
+            y_v[3] = True
+
+        # Task 4: defend_anchor (own base under threat / enemy drop / Nydus where pro defends)
+        best_df_i = -1
+        best_df_sc = 0.0
+        for ni in range(k_nodes):
+            if not node_is_own_base[ni]:
+                continue
+            under_threat = (
+                opp_true_val_near[ni] >= 150.0
+                or own_loss_here[ni] >= 100.0
+                or opp_transit_here[ni] > 0.5
+            )
+            defended = own_val_fut[ni] >= 150.0 or own_delta_in[ni] >= 100.0
+            if under_threat and defended:
+                sc = own_loss_here[ni] + opp_true_val_near[ni] + 600.0 * opp_transit_here[ni]
+                if sc > best_df_sc:
+                    best_df_sc = sc
+                    best_df_i = ni
+        if best_df_i >= 0:
+            y_t[4] = best_df_i
+            y_v[4] = True
+
+        # Task 5: spot_target (small scout/spotter sent to watchtower/unscouted expansion)
+        best_sp_i = -1
+        best_sp_sc = 0.0
+        for ni in range(k_nodes):
+            if node_is_own_base[ni] or node_d_home[ni] < 25.0:
+                continue
+            if 1 <= own_spotter_cnt[ni] <= 3 and own_spotter_val[ni] <= 350.0:
+                stale_bonus = 1.5 if (tick - node_last_scouted[ni] >= 672) else 1.0
+                choke_bonus = 1.3 if node_is_choke[ni] else 1.0
+                sc = stale_bonus * choke_bonus * (1.0 + 0.1 * own_spotter_cnt[ni])
+                if sc > best_sp_sc:
+                    best_sp_sc = sc
+                    best_sp_i = ni
+        if best_sp_i >= 0:
+            y_t[5] = best_sp_i
+            y_v[5] = True
+
+        # Reinforcement routing mode (0=stream, 1=batch_hold, 2=divert_home)
+        reinf_mode = 0
+        reinf_valid = False
+        if len(fresh_reinf_moves) >= 2 and own_army_val >= 400.0:
+            reinf_valid = True
+            # Check divert_home first if an own base is threatened and fresh units stay/move there
+            if best_df_i >= 0:
+                dx_b, dy_b = node_xy[best_df_i]
+                near_def = sum(
+                    1 for _, _, rx, ry in fresh_reinf_moves if math.hypot(rx - dx_b, ry - dy_b) <= 22.0
+                )
+                if near_def >= max(2, len(fresh_reinf_moves) // 2):
+                    reinf_mode = 2  # divert_home
+                else:
+                    deltas = sorted(
+                        math.hypot(rx - ox, ry - oy) - math.hypot(ax0 - ox, ay0 - oy)
+                        for ax0, ay0, rx, ry in fresh_reinf_moves
+                    )
+                    med_delta = deltas[len(deltas) // 2]
+                    reinf_mode = 0 if med_delta <= -12.0 else 1
+            else:
+                deltas = sorted(
+                    math.hypot(rx - ox, ry - oy) - math.hypot(ax0 - ox, ay0 - oy)
+                    for ax0, ay0, rx, ry in fresh_reinf_moves
+                )
+                med_delta = deltas[len(deltas) // 2]
+                reinf_mode = 0 if med_delta <= -12.0 else 1
+
+        out_node_feats.append(nf)
+        out_node_mask.append(nm)
+        out_global.append(g_row)
+        out_y_target.append(y_t)
+        out_y_valid.append(y_v)
+        out_y_reinf.append(reinf_mode)
+        out_y_reinf_v.append(reinf_valid)
+
+    if not out_node_feats:
+        return _empty_ops_arrays()
+    return (
+        np.stack(out_node_feats, axis=0),
+        np.stack(out_node_mask, axis=0),
+        np.asarray(out_global, dtype=np.float32),
+        np.asarray(out_y_target, dtype=np.int64),
+        np.asarray(out_y_valid, dtype=np.bool_),
+        np.asarray(out_y_reinf, dtype=np.int64),
+        np.asarray(out_y_reinf_v, dtype=np.bool_),
+    )
+
+
+def _empty_ops_arrays() -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    return (
+        np.zeros((0, MAX_NODES, NODE_FEAT_DIM), dtype=np.float32),
+        np.zeros((0, MAX_NODES), dtype=np.float32),
+        np.zeros((0, GLOBAL_FEAT_DIM), dtype=np.float32),
+        np.zeros((0, NUM_TASKS), dtype=np.int64),
+        np.zeros((0, NUM_TASKS), dtype=np.bool_),
+        np.zeros((0,), dtype=np.int64),
+        np.zeros((0,), dtype=np.bool_),
+    )
+
+
+def _ops_replay_worker(
+    job: tuple[str, str, str, list[tuple[int, str]]],
+) -> tuple[str, str, list[tuple[Any, ...]]] | None:
+    sha, sp, rpath_str, sides_info = job
+    parsed = _parse_ops_replay(Path(rpath_str))
+    if parsed is None:
+        return None
+    sp_id = 0 if sp == "train" else 1
+    persp: list[tuple[Any, ...]] = []
+    for side_i, mu in sides_info:
+        if len(mu) != 3 or mu[0] not in ("P", "T", "Z") or mu[2] not in ("P", "T", "Z"):
+            continue
+        nf, nm, gf, yt, yv, yr, yrv = _extract_ops_perspective(
+            units=parsed["units"],
+            pos_ticks_by_tag=parsed["pos_ticks"],
+            pos_xy_by_tag=parsed["pos_xy"],
+            econ_by_side=parsed["econ_by_side"],
+            bases=parsed["bases"],
+            watchtowers=parsed["watchtowers"],
+            our_side=side_i,
+            matchup=mu,
+            end_tick=parsed["end_tick"],
+        )
+        if len(nf) > 0:
+            persp.append((nf, nm, gf, yt, yv, yr, yrv, np.full((len(nf),), sp_id, dtype=np.int8)))
+    if not persp:
+        return None
+    return sha, sp, persp
+
+
+def build_ops_dataset(
+    pro_manifest_path: Path,
+    splits_path: Path,
+    expansion_contacts_path: Path,
+    out_npz: Path,
+    *,
+    summary_out: Path | None = None,
+    exclude_shas: set[str] | None = None,
+    max_pro_games: int = 0,
+    workers: int = 8,
+) -> dict[str, Any]:
+    """Build leak-free OpsPointer v1 spatial graph dataset from train/val pro replays."""
+    splits_map = json.loads(splits_path.read_text(encoding="utf-8"))
+    reserved: set[str] = set()
+    if expansion_contacts_path.is_file():
+        ec = json.loads(expansion_contacts_path.read_text(encoding="utf-8"))
+        for sc in ec.get("scenarios") or ():
+            if sc.get("origin_match_id"):
+                reserved.add(str(sc["origin_match_id"]))
+    if exclude_shas:
+        reserved |= set(exclude_shas)
+
+    by_sha: dict[str, dict[str, Any]] = {}
+    with pro_manifest_path.open("r", encoding="utf-8") as fh:
+        for line in fh:
+            if not line.strip():
+                continue
+            row = json.loads(line)
+            sha = str(row.get("sha") or row.get("sha256") or "")
+            sp = splits_map.get(sha)
+            coh = str(row.get("cohort") or "")
+            rpath = str(row.get("path") or row.get("replay") or "")
+            if (
+                not sha
+                or sp not in ("train", "validation")
+                or sha in reserved
+                or "HSC28" in coh
+                or "HSC28" in rpath
+                or not rpath
+                or not Path(rpath).is_file()
+            ):
+                continue
+            side = int(row.get("side") or 0)
+            mu = str(row.get("matchup") or "")
+            entry = by_sha.setdefault(sha, {"sp": sp, "path": rpath, "sides": {}})
+            if side in (1, 2) and len(mu) == 3:
+                entry["sides"][side] = (side, mu)
+
+    jobs: list[tuple[str, str, str, list[tuple[int, str]]]] = []
+    for sha in sorted(by_sha.keys()):
+        entry = by_sha[sha]
+        sides_list = [entry["sides"][k] for k in sorted(entry["sides"].keys())]
+        if not sides_list:
+            continue
+        jobs.append((sha, entry["sp"], entry["path"], sides_list))
+        if max_pro_games > 0 and len(jobs) >= max_pro_games:
+            break
+
+    nf_p, nm_p, gf_p, yt_p, yv_p, yr_p, yrv_p, sp_p = [], [], [], [], [], [], [], []
+    used_shas: dict[str, str] = {}
+    games_parsed = 0
+
+    def _consume(res: tuple[str, str, list[tuple[Any, ...]]] | None) -> None:
+        nonlocal games_parsed
+        if res is None:
+            return
+        sha_r, sp_r, persp = res
+        for item in persp:
+            nf_p.append(item[0])
+            nm_p.append(item[1])
+            gf_p.append(item[2])
+            yt_p.append(item[3])
+            yv_p.append(item[4])
+            yr_p.append(item[5])
+            yrv_p.append(item[6])
+            sp_p.append(item[7])
+        used_shas[sha_r] = sp_r
+        games_parsed += 1
+
+    if workers > 1 and len(jobs) > 4:
+        with ProcessPoolExecutor(max_workers=min(workers, os.cpu_count() or 4)) as pool:
+            for out in pool.map(_ops_replay_worker, jobs, chunksize=4):
+                _consume(out)
+    else:
+        for job in jobs:
+            _consume(_ops_replay_worker(job))
+
+    if not nf_p:
+        raise ValueError("No spatial ops graphs extracted from supplied pro replays")
+
+    # Strict leakage guard
+    for sha, sp in used_shas.items():
+        if splits_map.get(sha) != sp or sp not in ("train", "validation"):
+            raise ValueError(f"Split leakage detected on pro origin {sha}: {sp}")
+
+    node_feats = np.concatenate(nf_p, axis=0)
+    node_mask = np.concatenate(nm_p, axis=0)
+    global_feats = np.concatenate(gf_p, axis=0)
+    y_node_target = np.concatenate(yt_p, axis=0)
+    y_node_valid = np.concatenate(yv_p, axis=0)
+    y_reinforce_mode = np.concatenate(yr_p, axis=0)
+    y_reinforce_valid = np.concatenate(yrv_p, axis=0)
+    split = np.concatenate(sp_p, axis=0)
+
+    out_npz.parent.mkdir(parents=True, exist_ok=True)
+    np.savez_compressed(
+        out_npz,
+        node_feats=node_feats,
+        node_mask=node_mask,
+        global_feats=global_feats,
+        y_node_target=y_node_target,
+        y_node_valid=y_node_valid,
+        y_reinforce_mode=y_reinforce_mode,
+        y_reinforce_valid=y_reinforce_valid,
+        split=split,
+        node_feature_names=np.asarray(NODE_FEATURE_NAMES),
+        global_feature_names=np.asarray(GLOBAL_FEATURE_NAMES),
+        task_names=np.asarray(TASK_NAMES),
+        reinforce_names=np.asarray(REINFORCE_NAMES),
+    )
+
+    tr_m = split == 0
+    va_m = split == 1
+    valid_nodes_per_row = node_mask.sum(axis=1)
+    reinf_counts = {
+        REINFORCE_NAMES[i]: int(((y_reinforce_mode == i) & y_reinforce_valid).sum())
+        for i in range(NUM_REINFORCE_MODES)
+    }
+    summary: dict[str, Any] = {
+        "out_npz": str(out_npz),
+        "max_nodes": MAX_NODES,
+        "node_feat_dim": NODE_FEAT_DIM,
+        "global_feat_dim": GLOBAL_FEAT_DIM,
+        "total_rows": len(node_feats),
+        "train_rows": int(tr_m.sum()),
+        "val_rows": int(va_m.sum()),
+        "pro_games_parsed": games_parsed,
+        "pro_train_games": sum(1 for v in used_shas.values() if v == "train"),
+        "pro_val_games": sum(1 for v in used_shas.values() if v == "validation"),
+        "mean_valid_nodes": round(float(valid_nodes_per_row.mean()), 2),
+        "min_valid_nodes": int(valid_nodes_per_row.min()),
+        "max_valid_nodes": int(valid_nodes_per_row.max()),
+        "task_valid_counts": {
+            TASK_NAMES[t]: int(y_node_valid[:, t].sum()) for t in range(NUM_TASKS)
+        },
+        "task_valid_rates": {
+            TASK_NAMES[t]: round(float(y_node_valid[:, t].mean()), 4) for t in range(NUM_TASKS)
+        },
+        "reinforce_valid_rows": int(y_reinforce_valid.sum()),
+        "reinforce_valid_rate": round(float(y_reinforce_valid.mean()), 4),
+        "reinforce_counts": reinf_counts,
+        "finite_check": bool(
+            np.isfinite(node_feats).all()
+            and np.isfinite(node_mask).all()
+            and np.isfinite(global_feats).all()
+        ),
+        "target_in_mask_check": bool(
+            all(
+                bool((node_mask[y_node_valid[:, t], y_node_target[y_node_valid[:, t], t]] > 0.5).all())
+                if y_node_valid[:, t].any()
+                else True
+                for t in range(NUM_TASKS)
+            )
+        ),
+        "leakage_audit": {
+            "test_origins": 0,
+            "reserved_origins": 0,
+            "hsc28_origins": 0,
+        },
+    }
+    if summary_out is not None:
+        summary_out.parent.mkdir(parents=True, exist_ok=True)
+        summary_out.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+    return summary
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--pro-manifest", type=Path, required=True, help="Path to professional.jsonl")
+    ap.add_argument("--splits", type=Path, required=True, help="Path to splits.json")
+    ap.add_argument("--expansion-contacts", type=Path, required=True, help="Path to expansion_contacts.json")
+    ap.add_argument("--out-npz", type=Path, required=True, help="Output compressed NPZ dataset path")
+    ap.add_argument("--summary-out", type=Path, default=None, help="Optional JSON summary path")
+    ap.add_argument("--max-pro-games", type=int, default=0, help="Optional cap on pro games (0 = all train/val)")
+    ap.add_argument("--workers", type=int, default=8, help="Worker processes")
+    args = ap.parse_args(argv)
+
+    summary = build_ops_dataset(
+        args.pro_manifest,
+        args.splits,
+        args.expansion_contacts,
+        args.out_npz,
+        summary_out=args.summary_out,
+        max_pro_games=args.max_pro_games,
+        workers=args.workers,
+    )
+    print(json.dumps(summary, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

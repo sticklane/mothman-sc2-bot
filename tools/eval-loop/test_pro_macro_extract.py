@@ -192,6 +192,105 @@ class TestProMacroExtract(unittest.TestCase):
         self.assertEqual(float(X2[31, nat_col]), 1.0)
         self.assertEqual(float(X2[-1, nat_col]), 1.0)
 
+    def test_v3_schema_upgrades_endgame_and_tactical_structures(self) -> None:
+        self.assertEqual(len(PME.MACRO_FEATURE_NAMES_V3), 60)
+        self.assertEqual(len(PME.RESEARCH_NAMES), 7)
+        self.assertEqual(len(PME.COMP_COUNTER_NAMES), 8)
+        self.assertEqual(len(PME.ENDGAME_INTENT_NAMES), 5)
+
+        # Cosmetic upgrade filtering + tracker spelling parity
+        self.assertFalse(PME.is_real_upgrade("GameHeartActive"))
+        self.assertFalse(PME.is_real_upgrade("SprayTerran"))
+        self.assertFalse(PME.is_real_upgrade("RewardDanceZerg"))
+        self.assertTrue(PME.is_real_upgrade("CentrificalHooks"))
+        self.assertEqual(PME._research_bucket_for_upgrade("Stimpack"), 0)
+        self.assertEqual(PME._research_bucket_for_upgrade("TerranInfantryWeaponsLevel1"), 1)
+        self.assertEqual(PME._research_bucket_for_upgrade("TerranInfantryWeaponsLevel2"), 2)
+        self.assertEqual(PME._research_bucket_for_upgrade("PsiStormTech"), 3)
+        self.assertEqual(PME._research_bucket_for_upgrade("LiberatorAGRangeUpgrade"), 4)
+        self.assertEqual(PME._research_bucket_for_upgrade("ObserverGraviticBooster"), 5)
+        self.assertEqual(PME._research_bucket_for_upgrade("BansheeCloak"), 5)
+        self.assertEqual(PME._research_bucket_for_upgrade("ChitinousPlating"), 6)
+
+        # Synthetic late-game Terran perspective (supply 196, worker trim, remax, static anchor, Ghost/Viking, SensorTower, Nydus seen)
+        units = [
+            (1, 1, 0, None, "CommandCenter", 30.0, 30.0, []),
+            (2, 2, 0, None, "Hatchery", 150.0, 150.0, []),
+            (3, 1, 1500, None, "PlanetaryFortress", 55.0, 45.0, []),
+            (4, 1, 2000, None, "SensorTower", 54.0, 44.0, []),
+            (5, 1, 2000, None, "MissileTurret", 56.0, 44.0, []),
+            # 60 workers initially, 6 die at tick 20500 (simulating late worker trim)
+            *[(100 + i, 1, 0, 20500 if i < 6 else None, "SCV", 32.0, 30.0, []) for i in range(60)],
+            # Remax barracks + Ghost + Viking + static defense built in [20160, 21504]
+            (300, 1, 20400, None, "Barracks", 38.0, 32.0, []),
+            (301, 1, 20450, None, "Barracks", 40.0, 32.0, []),
+            (302, 1, 20500, None, "MissileTurret", 50.0, 44.0, []),
+            (303, 1, 20520, None, "Bunker", 51.0, 44.0, []),
+            (304, 1, 20600, None, "Ghost", 42.0, 34.0, []),
+            (305, 1, 20650, None, "VikingFighter", 42.0, 36.0, []),
+            # Enemy NydusCanal pops near own base at tick 20300 (immediately visible!)
+            (400, 2, 20300, None, "NydusCanal", 35.0, 32.0, []),
+            (401, 2, 20300, None, "SpineCrawler", 36.0, 33.0, []),
+        ]
+        econ = {
+            1: [
+                (0, 50.0, 0.0, 600.0, 0.0, 12.0, 15.0),
+                (20160, 2400.0, 900.0, 2000.0, 600.0, 196.0, 200.0),
+            ],
+        }
+        upgs = {
+            1: [
+                (0, "GameHeartActive"),
+                (20500, "TerranInfantryWeaponsLevel3"),
+                (20600, "PersonalCloaking"),
+            ],
+        }
+        res = PME._extract_perspective_rows(
+            units=units,
+            pos_ticks_by_tag={},
+            pos_xy_by_tag={},
+            econ_by_side=econ,
+            upgrades_by_side={},
+            our_side=1,
+            matchup="TvZ",
+            outcome=1.0,
+            opp_posture_idx=2,
+            is_rush_profile=False,
+            end_tick=21840,
+            upgrade_events_by_side=upgs,
+            mineral_born_total=100,
+            mineral_died_ticks=[10000 + i * 200 for i in range(40)],
+            schema_version=3,
+        )
+        X, _, _, _, _, _, y_res, y_res_v, y_comp, y_comp_m, y_eg, y_eg_m, sw = res
+        self.assertEqual(X.shape[1], 60)
+        # Index at tick 20384 (= 182 * 112 -> idx 181)
+        idx = (20384 // PME.STEP_LOOPS) - 1
+        # Maxed >= 190 fix: floating_minerals_flag (44) and idle_prod_frac (46) must be 0.0!
+        self.assertEqual(float(X[idx, PME.MACRO_FEATURE_NAMES_V3.index("floating_minerals_flag")]), 0.0)
+        self.assertEqual(float(X[idx, PME.MACRO_FEATURE_NAMES_V3.index("idle_prod_frac")]), 0.0)
+        # Map remaining resources: 40 of 100 depleted by tick 17800 -> 0.60
+        self.assertAlmostEqual(float(X[idx, PME.MACRO_FEATURE_NAMES_V3.index("map_remaining_res_ratio")]), 0.60, places=3)
+        # Tactical structures/transit slots 56..59 active
+        self.assertGreater(float(X[idx, PME.MACRO_FEATURE_NAMES_V3.index("own_ground_sustain_static")]), 0.0)
+        self.assertGreater(float(X[idx, PME.MACRO_FEATURE_NAMES_V3.index("own_aa_radar_static")]), 0.0)
+        self.assertGreater(float(X[idx, PME.MACRO_FEATURE_NAMES_V3.index("seen_enemy_static_fort")]), 0.0)
+        self.assertEqual(float(X[idx, PME.MACRO_FEATURE_NAMES_V3.index("seen_enemy_transit_tech")]), 1.0)
+        # Heads: research atk_arm_2_3 (2) and detect/cloak (5) triggered, cosmetic ignored
+        self.assertTrue(bool(y_res_v[idx]))
+        self.assertEqual(float(y_res[idx, 2]), 1.0)
+        self.assertEqual(float(y_res[idx, 5]), 1.0)
+        # Terran race comp mask: slots 0,1,2 True, 3..7 False; Ghost (0) and Viking (1) triggered
+        self.assertEqual(y_comp_m[idx].tolist(), [True, True, True, False, False, False, False, False])
+        self.assertEqual(float(y_comp[idx, 0]), 1.0)
+        self.assertEqual(float(y_comp[idx, 1]), 1.0)
+        # Endgame mask + intents (TRIM_WORKERS=0, REMAX_INFRA=1, STATIC_ANCHOR=2) + sample_weight 2.5
+        self.assertTrue(bool(y_eg_m[idx]))
+        self.assertEqual(float(y_eg[idx, 0]), 1.0)
+        self.assertEqual(float(y_eg[idx, 1]), 1.0)
+        self.assertEqual(float(y_eg[idx, 2]), 1.0)
+        self.assertAlmostEqual(float(sw[idx]), 2.5, places=4)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,0 +1,291 @@
+"""Unit tests for Wave W09 Contract D Looped OpsPointer trainer and exporter."""
+
+from __future__ import annotations
+
+import copy
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import torch
+import torch.nn.functional as F
+from train_pro_ops_pointer import (
+    DEFAULT_REINFORCE_NAMES,
+    DEFAULT_TASK_NAMES,
+    GLOBAL_FEAT_DIM,
+    MAX_NODES,
+    NODE_FEAT_DIM,
+    NUM_POINTER_TASKS,
+    NUM_REINFORCE_MODES,
+    SCHEMA_NAME,
+    SCHEMA_VERSION,
+    STEP_LOOPS,
+    LoopedOpsPointerNet,
+    _export_linear,
+    _export_ln,
+    _round_list,
+    load_ops_net_from_bundle,
+    reference_ops_forward,
+    train_and_export,
+    validate_ops_bundle,
+)
+
+
+def _make_bundle_from_net(net: LoopedOpsPointerNet) -> dict[str, Any]:
+    return {
+        "schema": SCHEMA_VERSION,
+        "name": SCHEMA_NAME,
+        "step_loops": STEP_LOOPS,
+        "max_nodes": MAX_NODES,
+        "node_feat_dim": NODE_FEAT_DIM,
+        "global_feat_dim": GLOBAL_FEAT_DIM,
+        "task_names": list(DEFAULT_TASK_NAMES),
+        "reinforce_names": list(DEFAULT_REINFORCE_NAMES),
+        "dims": {
+            "d": net.d,
+            "n_heads": net.n_heads,
+            "ff_dim": net.ff_dim,
+            "loop_steps": net.loop_steps,
+            "reinforce_h": net.reinforce_h,
+        },
+        "norm": {
+            "node_mean": _round_list(np.zeros(NODE_FEAT_DIM, dtype=np.float32), 6),
+            "node_inv_std": _round_list(np.ones(NODE_FEAT_DIM, dtype=np.float32), 6),
+            "global_mean": _round_list(np.zeros(GLOBAL_FEAT_DIM, dtype=np.float32), 6),
+            "global_inv_std": _round_list(np.ones(GLOBAL_FEAT_DIM, dtype=np.float32), 6),
+        },
+        "weights": {
+            "node_fc": _export_linear(net.node_fc, 6),
+            "node_ln": _export_ln(net.node_ln, 6),
+            "attn_ln": _export_ln(net.attn_ln, 6),
+            "attn_qkv": _export_linear(net.attn_qkv, 6),
+            "attn_proj": _export_linear(net.attn_proj, 6),
+            "ffn_ln": _export_ln(net.ffn_ln, 6),
+            "ffn_fc1": _export_linear(net.ffn_fc1, 6),
+            "ffn_fc2": _export_linear(net.ffn_fc2, 6),
+            "pointer_head": _export_linear(net.pointer_head, 6),
+            "reinforce_fc": _export_linear(net.reinforce_fc, 6),
+            "reinforce_ln": _export_ln(net.reinforce_ln, 6),
+            "reinforce_head": _export_linear(net.reinforce_head, 6),
+            **(
+                {"step_emb": _round_list(net.step_emb.detach().cpu().numpy(), 6)}
+                if net.step_emb is not None
+                else {}
+            ),
+        },
+        "calibration": {
+            "pointer_temps": [1.05, 0.95, 1.10, 1.00, 0.90, 1.15],
+            "reinforce_temp": 1.08,
+        },
+    }
+
+
+def _write_synthetic_ops_dataset(
+    path: Path,
+    *,
+    n_train: int = 180,
+    n_val: int = 90,
+    test_origins: int = 0,
+    reserved_origins: int = 0,
+) -> Path:
+    rng = np.random.default_rng(99)
+    total = n_train + n_val
+    nf = rng.normal(0.0, 0.4, size=(total, MAX_NODES, NODE_FEAT_DIM)).astype(np.float32)
+    gf = rng.normal(0.0, 0.4, size=(total, GLOBAL_FEAT_DIM)).astype(np.float32)
+    nm = np.zeros((total, MAX_NODES), dtype=np.float32)
+    y_node = np.full((total, NUM_POINTER_TASKS), -1, dtype=np.int64)
+    y_nval = np.zeros((total, NUM_POINTER_TASKS), dtype=np.bool_)
+
+    for i in range(total):
+        k = int(rng.integers(10, MAX_NODES + 1))
+        nm[i, :k] = 1.0
+        nf[i, k:, :] = 0.0
+        for t in range(NUM_POINTER_TASKS):
+            if rng.random() < 0.75:
+                y_node[i, t] = int(rng.integers(0, k))
+                y_nval[i, t] = True
+
+    y_reinf = rng.integers(0, NUM_REINFORCE_MODES, size=total, dtype=np.int64)
+    y_rval = rng.random(total) < 0.80
+    split = np.zeros(total, dtype=np.int8)
+    split[n_train:] = 1
+
+    np.savez_compressed(
+        path,
+        node_feats=nf,
+        global_feats=gf,
+        node_mask=nm,
+        y_node_target=y_node,
+        y_node_valid=y_nval,
+        y_reinforce_mode=y_reinf,
+        y_reinforce_valid=y_rval,
+        split=split,
+        task_names=np.asarray(DEFAULT_TASK_NAMES),
+        reinforce_names=np.asarray(DEFAULT_REINFORCE_NAMES),
+    )
+    summary = {
+        "total_rows": total,
+        "leakage_audit": {
+            "test_origins": test_origins,
+            "reserved_origins": reserved_origins,
+        },
+    }
+    summary_path = path.parent / "ops_pointer_v1_summary.json"
+    summary_path.write_text(json.dumps(summary, indent=2) + "\n")
+    return summary_path
+
+
+class TestProOpsPointer(unittest.TestCase):
+    def test_validate_ops_bundle_accepts_contract_d_and_rejects_malformed(self) -> None:
+        torch.manual_seed(5)
+        net = LoopedOpsPointerNet(
+            d=16, n_heads=4, ff_dim=16, loop_steps=3, reinforce_h=12, dropout=0.0
+        )
+        bundle = _make_bundle_from_net(net)
+        validate_ops_bundle(bundle)
+
+        bad_schema = copy.deepcopy(bundle)
+        bad_schema["schema"] = 9
+        with self.assertRaises(ValueError):
+            validate_ops_bundle(bad_schema)
+
+        bad_heads = copy.deepcopy(bundle)
+        bad_heads["dims"]["n_heads"] = 5
+        with self.assertRaises(ValueError):
+            validate_ops_bundle(bad_heads)
+
+        bad_shape = copy.deepcopy(bundle)
+        bad_shape["weights"]["pointer_head"]["w"] = bad_shape["weights"]["pointer_head"]["w"][:-1]
+        with self.assertRaises(ValueError):
+            validate_ops_bundle(bad_shape)
+
+        bad_cal = copy.deepcopy(bundle)
+        bad_cal["calibration"]["pointer_temps"][0] = 0.0
+        with self.assertRaises(ValueError):
+            validate_ops_bundle(bad_cal)
+
+    def test_pytorch_numpy_exact_parity_with_masked_nodes_and_zero_nodes(self) -> None:
+        torch.manual_seed(13)
+        net = LoopedOpsPointerNet(
+            d=24, n_heads=4, ff_dim=24, loop_steps=3, reinforce_h=16, use_step_emb=True, dropout=0.0
+        ).eval()
+        bundle = _make_bundle_from_net(net)
+        reloaded = load_ops_net_from_bundle(bundle).eval()
+
+        rng = np.random.default_rng(77)
+        max_diff = 0.0
+        pt_t = torch.tensor(bundle["calibration"]["pointer_temps"], dtype=torch.float32)
+        rt = float(bundle["calibration"]["reinforce_temp"])
+
+        for k in (16, 14, 11, 8, 1, 0):
+            nf = rng.normal(0.0, 1.0, size=(MAX_NODES, NODE_FEAT_DIM)).astype(np.float32)
+            gf = rng.normal(0.0, 1.0, size=(GLOBAL_FEAT_DIM,)).astype(np.float32)
+            nm = np.zeros((MAX_NODES,), dtype=np.float32)
+            if k > 0:
+                nm[:k] = 1.0
+            # Deliberately put non-zero garbage in masked slots to verify strict mask invariance!
+            ref = reference_ops_forward(bundle, nf, gf, nm)
+            with torch.no_grad():
+                nm_t = torch.from_numpy(nm).unsqueeze(0)
+                xn_t = torch.from_numpy(nf * nm[:, None]).unsqueeze(0)
+                xg_t = torch.from_numpy(gf).unsqueeze(0)
+                nl_p, rl_p = reloaded(xn_t, xg_t, nm_t)
+                valid = nm > 0.5
+                np_ref = np.asarray(ref["node_probs"], dtype=np.float32)
+                if k > 0:
+                    nl_ref = np.asarray(ref["node_logits"], dtype=np.float32)
+                    max_diff = max(
+                        max_diff, float(np.max(np.abs(nl_ref[:, valid] - nl_p[0, :, valid].numpy())))
+                    )
+                    scaled = (nl_p[0] / pt_t.unsqueeze(-1)).masked_fill(
+                        nm_t[0].unsqueeze(0) <= 0.5, -1e9
+                    )
+                    probs_pt = F.softmax(scaled, dim=-1).numpy()
+                    probs_pt[:, ~valid] = 0.0
+                    max_diff = max(max_diff, float(np.max(np.abs(np_ref - probs_pt))))
+                    # Masked slots must have strictly 0.0 probability
+                    if k < MAX_NODES:
+                        self.assertEqual(float(np.max(np.abs(np_ref[:, ~valid]))), 0.0)
+                    # Valid slots sum to 1.0 per task
+                    self.assertTrue(np.allclose(np_ref.sum(axis=1), 1.0, atol=1e-4))
+                else:
+                    self.assertEqual(float(np.max(np.abs(np_ref))), 0.0)
+                max_diff = max(
+                    max_diff,
+                    float(np.max(np.abs(np.asarray(ref["reinforce_logits"]) - rl_p[0].numpy()))),
+                    float(
+                        np.max(
+                            np.abs(
+                                np.asarray(ref["reinforce_probs"])
+                                - F.softmax(rl_p[0] / rt, dim=-1).numpy()
+                            )
+                        )
+                    ),
+                )
+        self.assertLess(max_diff, 1e-5)
+
+    def test_refuses_leaked_ops_dataset(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            npz = tdir / "ops_pointer_v1.npz"
+            _write_synthetic_ops_dataset(npz, reserved_origins=1)
+            with self.assertRaisesRegex(ValueError, "leaked"):
+                train_and_export(npz, tdir / "out", epochs=1, device_str="cpu")
+
+    def test_train_and_export_end_to_end_synthetic(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            npz = tdir / "ops_pointer_v1.npz"
+            _write_synthetic_ops_dataset(npz, n_train=160, n_val=80)
+            out_dir = tdir / "exported"
+            report = train_and_export(
+                npz,
+                out_dir,
+                d=16,
+                n_heads=4,
+                ff_dim=16,
+                loop_steps=3,
+                reinforce_h=12,
+                epochs=2,
+                batch_size=64,
+                device_str="cpu",
+            )
+            m_path = out_dir / "ops_pointer_v1.json"
+            g_path = out_dir / "golden_vectors.json"
+            e_path = out_dir / "evaluation.json"
+            self.assertTrue(m_path.is_file())
+            self.assertTrue(g_path.is_file())
+            self.assertTrue(e_path.is_file())
+
+            m_text = m_path.read_text()
+            g_text = g_path.read_text()
+            home_prefix = str(Path.home())
+            self.assertNotIn(home_prefix, m_text)
+            self.assertNotIn(home_prefix, g_text)
+
+            bundle = json.loads(m_text)
+            validate_ops_bundle(bundle)
+            golden = json.loads(g_text)
+            self.assertEqual(len(golden["cases"]), 30)
+            self.assertLess(report["golden_parity_max_abs_diff"], 1e-4)
+
+            for case in golden["cases"]:
+                ref = reference_ops_forward(
+                    bundle, case["node_feats"], case["global_feats"], case["node_mask"]
+                )
+                diff = float(
+                    np.max(
+                        np.abs(
+                            np.asarray(ref["node_probs"])
+                            - np.asarray(case["expected"]["node_probs"])
+                        )
+                    )
+                )
+                self.assertLess(diff, 1e-5)
+
+
+if __name__ == "__main__":
+    unittest.main()
