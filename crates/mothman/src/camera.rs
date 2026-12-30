@@ -6,10 +6,16 @@ use std::collections::{HashSet, VecDeque};
 const HALF_VIEW_WIDTH: f32 = 12.0;
 const HALF_VIEW_HEIGHT: f32 = 9.0;
 
-#[derive(Default)]
 pub struct CameraTour {
     pending: VecDeque<Contact>,
     last_tick: Option<u32>,
+    min_interval_loops: u32,
+}
+
+impl Default for CameraTour {
+    fn default() -> Self {
+        Self::with_min_interval(Self::DEFAULT_MIN_INTERVAL_LOOPS)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -25,15 +31,26 @@ struct Contact {
 }
 
 impl CameraTour {
-    /// Visit one owned hall or field anchor per observation. Coverage of nearby
-    /// field units counts for the current tour; every owned hall gets its own visit.
+    /// Minimum game loops between camera moves (~112 Cam/m at 4-loop cadence,
+    /// ~134 Cam/m at 2-loop cadence, aligned with pro camera pace).
+    pub const DEFAULT_MIN_INTERVAL_LOOPS: u32 = 10;
+
+    pub fn with_min_interval(min_interval_loops: u32) -> Self {
+        Self {
+            pending: VecDeque::new(),
+            last_tick: None,
+            min_interval_loops: min_interval_loops.max(1),
+        }
+    }
+
+    /// Visit one owned hall or field anchor per tour cadence interval. Coverage of
+    /// nearby field units counts for the current tour; every owned hall gets its own visit.
     pub fn step(&mut self, world: &World) -> Option<(f32, f32, f32)> {
         if let Some(previous) = self.last_tick {
-            if previous == world.tick {
-                return None;
-            }
             if previous > world.tick {
                 self.pending.clear();
+            } else if world.tick.saturating_sub(previous) < self.min_interval_loops {
+                return None;
             }
         }
         self.last_tick = Some(world.tick);

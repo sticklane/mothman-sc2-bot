@@ -190,18 +190,22 @@ impl Plan {
     }
 
     pub fn observe_raven(world: &World, data: &UnitData) -> Option<Self> {
+        let starport_lab = CombatProduction::observe_starport_lab(world, data)
+            .filter(|lab| lab.completed_units() == 0 && !lab.observed_pending());
         Some(Self {
             kind: OpeningBuilding::Starport,
-            lab: CombatProduction::observe_starport_lab(world, data),
+            lab: starport_lab,
             building: ProductionBuilding::observe(world, data, OpeningBuilding::Starport)?,
             unit: CombatProduction::observe_raven(world, data)?,
         })
     }
 
     pub fn observe_battlecruiser(world: &World, data: &UnitData) -> Option<Self> {
+        let starport_lab = CombatProduction::observe_starport_lab(world, data)
+            .filter(|lab| lab.completed_units() == 0 && !lab.observed_pending());
         Some(Self {
             kind: OpeningBuilding::FusionCore,
-            lab: CombatProduction::observe_starport_lab(world, data),
+            lab: starport_lab,
             building: ProductionBuilding::observe(world, data, OpeningBuilding::FusionCore)?,
             unit: CombatProduction::observe_battlecruiser(world, data)?,
         })
@@ -440,5 +444,79 @@ impl Stats {
             self.first_unit.get_or_insert(tick);
         }
         self.peak_units = self.peak_units.max(count);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mothman::world::{Order, Unit, UnitType};
+
+    fn unit(tag: u64, kind: u32) -> Unit {
+        Unit {
+            tag,
+            kind,
+            health: 100.0,
+            progress: 1.0,
+            ..Default::default()
+        }
+    }
+
+    fn terran_starport_data() -> UnitData {
+        let mut data = UnitData::default();
+        for (kind, ab, m, g, food, structure) in [
+            (28, 329, 150, 100, 0.0, true),  // Starport
+            (41, 518, 50, 25, 0.0, true),    // StarportTechLab
+            (56, 622, 100, 200, 2.0, false), // Raven
+        ] {
+            data.units.insert(
+                kind,
+                UnitType {
+                    ability: ab,
+                    mineral_cost: m,
+                    vespene_cost: g,
+                    food_required: food,
+                    structure,
+                    ..Default::default()
+                },
+            );
+        }
+        data
+    }
+
+    #[test]
+    fn observe_raven_stops_requesting_starport_lab_once_one_exists_or_is_pending() {
+        let data = terran_starport_data();
+        let mut w = World::default();
+        w.allies.insert(1, unit(1, 28)); // naked Starport #1
+        w.allies.insert(2, unit(2, 28)); // naked Starport #2
+
+        // 1. With 0 StarportTechLabs, observe_raven requests attaching 1 StarportTechLab.
+        let p0 = Plan::observe_raven(&w, &data).unwrap();
+        assert!(p0.lab.is_some());
+        assert_eq!(p0.products().next().unwrap().kind(), STARPORT_TECH_LAB);
+
+        // 2. While Starport #1 is attaching StarportTechLab (ability 518), do NOT request another lab on Starport #2.
+        w.allies.get_mut(&1).unwrap().orders.push(Order {
+            ability: 518,
+            ..Default::default()
+        });
+        let p_pending = Plan::observe_raven(&w, &data).unwrap();
+        assert!(
+            p_pending.lab.is_none(),
+            "pending StarportTechLab must not queue a second lab on naked Starport #2"
+        );
+
+        // 3. Once Starport #1 has a completed StarportTechLab, observe_raven trains Raven (56), never another lab.
+        w.allies.get_mut(&1).unwrap().orders.clear();
+        w.allies.get_mut(&1).unwrap().add_on_tag = 10;
+        w.allies.insert(10, unit(10, STARPORT_TECH_LAB));
+        let p_ready = Plan::observe_raven(&w, &data).unwrap();
+        assert!(p_ready.lab.is_none());
+        let first = p_ready
+            .products()
+            .find(|p| p.open_slots().next().is_some())
+            .unwrap();
+        assert_eq!(first.kind(), RAVEN);
     }
 }

@@ -285,6 +285,19 @@ impl PlacementFailures {
         }
     }
 
+    /// Exclude any warp-in tile within `1.8t` of a recent placement failure from ANY
+    /// Protoss Warp Gate ability (`1413..=1419`) so a failed Stalker/Zealot/Sentry warp
+    /// tile is immediately avoided by all other Warp Gate unit types too.
+    pub fn exclude_warp_in(&self, sites: &mut Vec<(f32, f32)>) {
+        const WARP_FAIL_RADIUS: f32 = 1.8;
+        sites.retain(|&(x, y)| {
+            !self.blocked.iter().any(|s| {
+                matches!(s.ability, 1413..=1419)
+                    && (s.point.0 - x).hypot(s.point.1 - y) <= WARP_FAIL_RADIUS
+            })
+        });
+    }
+
     /// Rank a recently failed approach after alternatives. Keep placement
     /// legality separate so callers can still use it if alternatives fail.
     pub fn approach_deferred(&self, ability: u32, point: (f32, f32)) -> bool {
@@ -1540,5 +1553,14 @@ mod tests {
             (2, 1, 3)
         );
         assert_eq!((u.cargo_space_taken, u.cargo_space_max), (2, 8));
+    }
+
+    #[test]
+    fn exclude_warp_in_filters_cross_ability_warp_failures() {
+        let mut pf = PlacementFailures::default();
+        pf.record(7000, 1414, (20.0, 20.0), ActionResult(41));
+        let mut pts = vec![(20.0, 20.0), (21.0, 20.0), (24.0, 20.0)];
+        pf.exclude_warp_in(&mut pts);
+        assert_eq!(pts, vec![(24.0, 20.0)]);
     }
 }

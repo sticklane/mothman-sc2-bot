@@ -3,14 +3,18 @@
 use crate::{
     books::symbols,
     economy::{CombatProduction, ProducerTag, ProductionSlot},
+    local::macro_meta::MACRO_META_MIN_TICK,
     owm::EnemyStructureHistory,
     transport::game::LocalGame,
-    world::{Unit, UnitData, World},
+    world::{MapInfo, Unit, UnitData, World},
 };
 use std::error::Error;
 
 const WARP_GATE: u32 = 133;
 const WARP_PRISM_PHASING: u32 = 136;
+const WARP_IN_STALKER_ABILITY: u32 = 1414;
+const RECENT_WARP_TTL_LOOPS: u32 = 20;
+const RECENT_WARP_CLEARANCE: f32 = 1.8;
 
 fn online(world: &World, u: &Unit) -> bool {
     u.tag != 0
@@ -42,12 +46,44 @@ fn is_fast_warp_pylon(world: &World, pylon: &Unit) -> bool {
     })
 }
 
+fn tile_pathable_margin(map: &MapInfo, x: f32, y: f32) -> bool {
+    let ((lo_x, lo_y), (hi_x, hi_y)) = map.playable;
+    if hi_x > lo_x
+        && hi_y > lo_y
+        && (x < lo_x as f32 + 1.0
+            || x > hi_x as f32 - 1.0
+            || y < lo_y as f32 + 1.0
+            || y > hi_y as f32 - 1.0)
+    {
+        return false;
+    }
+    const R: f32 = 0.65;
+    map.pathable(x, y)
+        && map.pathable(x + R, y)
+        && map.pathable(x - R, y)
+        && map.pathable(x, y + R)
+        && map.pathable(x, y - R)
+}
+
+#[cfg(test)]
 fn sites(
     world: &World,
     data: &UnitData,
     history: &EnemyStructureHistory,
     focus: Option<(f32, f32)>,
 ) -> Vec<(f32, f32)> {
+    sites_with_map(world, data, history, None, focus, &[])
+}
+
+fn sites_with_map(
+    world: &World,
+    data: &UnitData,
+    history: &EnemyStructureHistory,
+    map: Option<&MapInfo>,
+    focus: Option<(f32, f32)>,
+    recent_warps: &[(u32, (f32, f32))],
+) -> Vec<(f32, f32)> {
+    let post_opening = world.tick >= MACRO_META_MIN_TICK;
     // 1. Check if any friendly Nexus is under active local threat -> defensive fast-warp first!
     let threatened_base: Option<(f32, f32)> = world
         .allies
@@ -150,6 +186,19 @@ fn sites(
         let mut src_pts = Vec::new();
         for &(a, b) in offsets {
             let (x, y) = (sx + a, sy + b);
+            if post_opening {
+                if let Some(m) = map
+                    && !tile_pathable_margin(m, x, y)
+                {
+                    continue;
+                }
+                if recent_warps.iter().any(|&(t, (wx, wy))| {
+                    world.tick.saturating_sub(t) < RECENT_WARP_TTL_LOOPS
+                        && (x - wx).hypot(y - wy) < RECENT_WARP_CLEARANCE
+                }) {
+                    continue;
+                }
+            }
             // Warp placement queries can accept occupied ground. Leave room
             // for a full-sized ground unit, including around mineral lines.
             if world
@@ -158,9 +207,20 @@ fn sites(
                 .chain(world.neutral.values())
                 .chain(world.enemies.values())
                 .any(|u| {
-                    !u.flying
-                        && !world.dead_units.contains(&u.tag)
-                        && (x - u.x).hypot(y - u.y) < u.radius + 1.
+                    if u.flying || world.dead_units.contains(&u.tag) {
+                        return false;
+                    }
+                    let margin = if !post_opening {
+                        1.0
+                    } else if u.mineral_contents > 0
+                        || u.vespene_contents > 0
+                        || data.units.get(&u.kind).is_some_and(|k| k.structure)
+                    {
+                        1.15
+                    } else {
+                        1.35
+                    };
+                    (x - u.x).hypot(y - u.y) < u.radius + margin
                 })
             {
                 continue;
@@ -225,6 +285,32 @@ pub fn prepare_with_focus<'a>(
     cooldown_until: &mut u32,
     lines: impl Iterator<Item = &'a mut CombatProduction>,
 ) -> Result<(), Box<dyn Error>> {
+    prepare_with_map(
+        game,
+        world,
+        data,
+        history,
+        None,
+        focus,
+        &[],
+        cooldown_until,
+        lines,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_with_map<'a>(
+    game: &mut LocalGame,
+    world: &World,
+    data: &UnitData,
+    history: &EnemyStructureHistory,
+    map: Option<&MapInfo>,
+    focus: Option<(f32, f32)>,
+    recent_warps: &[(u32, (f32, f32))],
+    cooldown_until: &mut u32,
+    lines: impl Iterator<Item = &'a mut CombatProduction>,
+) -> Result<(), Box<dyn Error>> {
+    let post_opening = world.tick >= MACRO_META_MIN_TICK;
     // Fast-path skip (#425/#430): never query SC2 when on gate-reload throttle, supply-capped
     // (< 2 free supply), or when no Warp-In line is actually affordable right now.
     if world.tick < *cooldown_until {
@@ -273,8 +359,11 @@ pub fn prepare_with_focus<'a>(
     let ready = game.available_abilities(&gates, false)?;
     let mut any_gate_ready = false;
     let mut points = None;
-    // Share ONE verified warp point across identical-footprint ground warp lines this tick!
+    // Share ONE verified warp point across identical-footprint ground warp lines this tick.
+    // Past 5:00, validate larger Stalker footprints (1414, r=0.625) separately from smaller
+    // Gateway units (r=0.5) so a tight Zealot tile never causes ActionResult(41) on Stalkers.
     let mut shared_valid_point: Option<(f32, f32)> = None;
+    let mut valid_large_point: Option<(f32, f32)> = None;
     for (line, ability) in eligible {
         let slots: Vec<_> = gates
             .iter()
@@ -287,23 +376,41 @@ pub fn prepare_with_focus<'a>(
             .collect();
         let Some(first) = slots.first() else { continue };
         any_gate_ready = true;
-        if let Some(pt) = shared_valid_point {
+        let cached_pt = if post_opening {
+            if ability == WARP_IN_STALKER_ABILITY {
+                valid_large_point
+            } else {
+                valid_large_point.or(shared_valid_point)
+            }
+        } else {
+            shared_valid_point
+        };
+        if let Some(pt) = cached_pt {
             let mut probe = vec![pt];
             world.placement_failures.exclude(ability, &mut probe);
+            if post_opening {
+                world.placement_failures.exclude_warp_in(&mut probe);
+            }
             if !probe.is_empty() {
                 line.use_warp_gates(ability, pt, slots);
                 continue;
             }
         }
         let mut pts = points
-            .get_or_insert_with(|| sites(world, data, history, focus))
+            .get_or_insert_with(|| sites_with_map(world, data, history, map, focus, recent_warps))
             .clone();
         world.placement_failures.exclude(ability, &mut pts);
+        if post_opening {
+            world.placement_failures.exclude_warp_in(&mut pts);
+        }
         if pts.is_empty() {
             continue;
         }
         let valid = game.placements(ability, first.producer.0, &pts)?;
         if let Some(i) = valid.iter().position(|v| *v) {
+            if ability == WARP_IN_STALKER_ABILITY {
+                valid_large_point = Some(pts[i]);
+            }
             shared_valid_point = Some(pts[i]);
             line.use_warp_gates(ability, pts[i], slots);
         }
@@ -463,5 +570,45 @@ mod tests {
             pts.len()
         );
         assert!(!pts.is_empty());
+    }
+
+    #[test]
+    fn post_opening_warp_sites_respect_pathability_and_recent_warps() {
+        let mut w = World {
+            tick: MACRO_META_MIN_TICK + 100,
+            ..World::default()
+        };
+        let data = UnitData::default();
+        let history = EnemyStructureHistory::default();
+        let mut p = unit(1, 60);
+        p.x = 8.0;
+        p.y = 8.0;
+        w.allies.insert(1, p);
+        // 16x16 map where left columns are pathable and rightmost columns (x >= 12) are cliff.
+        let mut pathing = [0u8; 32];
+        for row in 0..16 {
+            pathing[row * 2] = 0xff; // x = 0..8 pathable
+            pathing[row * 2 + 1] = 0xf0; // x = 8..12 pathable, x = 12..16 unpathable (MSB first)
+        }
+        let mut raw = vec![
+            0x4a, 46, 0x22, 44, 0x12, 42, 0x08, 1, 0x12, 4, 0x08, 16, 0x10, 16, 0x1a, 32,
+        ];
+        raw.extend(pathing);
+        let map = MapInfo::decode(&raw).unwrap();
+        assert!(map.pathable(7.5, 8.0));
+        assert!(!map.pathable(13.5, 8.0));
+        let pts = sites_with_map(&w, &data, &history, Some(&map), None, &[]);
+        assert!(!pts.is_empty());
+        assert!(
+            pts.iter().all(|&(x, y)| tile_pathable_margin(&map, x, y)),
+            "unpathable cliff warp points must be excluded post-5:00"
+        );
+        // Recording a recent warp at pts[0] removes pts[0] for RECENT_WARP_TTL_LOOPS.
+        let recent = vec![(w.tick.saturating_sub(4), pts[0])];
+        let next_pts = sites_with_map(&w, &data, &history, Some(&map), None, &recent);
+        assert!(
+            !next_pts.contains(&pts[0]),
+            "recent in-flight warp tile must be fanned out to a fresh tile"
+        );
     }
 }

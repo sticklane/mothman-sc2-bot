@@ -395,6 +395,7 @@ pub struct Frame {
     active_eco_saturation: u32,
     food_used: u32,
     pub(super) building_placement_blocked: bool,
+    pub(super) addon_blocked_producers: std::collections::BTreeSet<u64>,
     reaper_capped: bool,
     midgame: bool,
     early_midgame: bool,
@@ -449,6 +450,35 @@ fn gas_goal(income: Income) -> u32 {
     } else {
         1
     }
+}
+
+/// Post-5:00 (`MACRO_META_MIN_TICK`) symmetric gas ramp for all three races.
+/// Unlocks 2nd gas once 2 bases have saturated main minerals + 1st gas, 3rd gas once
+/// 2 bases reach 28 mineral workers + 2 saturated gases, and 3rd/4th gas on 3+ bases.
+/// Strictly returns `base_target` unchanged for `< 5:00` to preserve certified openings.
+fn midgame_gas_target(base_target: u32, tick: u32, inc: Income) -> u32 {
+    if tick < mothman::local::macro_meta::MACRO_META_MIN_TICK {
+        return base_target;
+    }
+    let mut target = base_target;
+    if inc.ready_bases >= 2
+        && inc.ready_geysers <= 1
+        && inc.mineral_workers >= IDEAL_MINERAL_LINE + GasProduction::WORKERS_PER_SITE
+        && (inc.ready_geysers == 0 || inc.gas_workers >= GasProduction::WORKERS_PER_SITE)
+    {
+        target = target.max(2);
+    }
+    if inc.ready_bases >= 2
+        && inc.ready_geysers >= 2
+        && inc.mineral_workers >= 28
+        && inc.gas_workers >= 2 * GasProduction::WORKERS_PER_SITE
+    {
+        target = target.max(3);
+    }
+    if inc.ready_bases >= 3 && inc.mineral_workers >= 34 {
+        target = target.max(inc.ready_bases.min(4));
+    }
+    target
 }
 
 fn first_gas_status(
@@ -848,25 +878,8 @@ impl Frame {
             } else {
                 1
             };
-            if expand
-                && (world.tick >= super::rush::TRANSITION_TICK
-                    || (race == WorkerRace::Terran
-                        && world.tick >= mothman::local::macro_meta::MACRO_META_MIN_TICK))
-            {
-                let inc = income::observe(world, race);
-                if inc.ready_bases >= 2
-                    && inc.ready_geysers == 1
-                    && inc.mineral_workers >= IDEAL_MINERAL_LINE + GasProduction::WORKERS_PER_SITE
-                    && inc.gas_workers >= GasProduction::WORKERS_PER_SITE
-                {
-                    target = target.max(2);
-                }
-                if world.tick >= mothman::local::macro_meta::MACRO_META_MIN_TICK
-                    && inc.ready_bases >= 3
-                    && inc.mineral_workers >= 34
-                {
-                    target = target.max(inc.ready_bases.min(4));
-                }
+            if expand {
+                target = midgame_gas_target(target, world.tick, income::observe(world, race));
             }
             let gas = GasProduction::observe_goal(world, data, race, target, |site| {
                 !structures.under_fire(data, site)
@@ -979,6 +992,7 @@ impl Frame {
             active_eco_saturation: 0,
             food_used: world.food_used,
             building_placement_blocked: false,
+            addon_blocked_producers: std::collections::BTreeSet::new(),
             reaper_capped,
             midgame: world.tick >= super::rush::TRANSITION_TICK,
             early_midgame: world.tick >= mothman::local::macro_meta::MACRO_META_MIN_TICK,
@@ -2025,7 +2039,7 @@ impl Frame {
         if self.opening.is_some()
             || self.rush.is_some()
             || (self.threatened
-                && !(self.midgame && self.race != WorkerRace::Zerg && bank.minerals >= 200))
+                && !(self.early_midgame && self.race != WorkerRace::Zerg && bank.minerals >= 200))
             || self.shelter
             || self.worker_raid
             || natural != super::natural::Action::Wait
@@ -2043,12 +2057,9 @@ impl Frame {
             .map(|army| army.price().gas)
             .max()
             .unwrap_or_default();
-        if self.midgame
-            || (self.early_midgame
-                && (self.race == WorkerRace::Terran || self.learned_gas_target.is_some()))
-        {
-            // Past 6:00 (or 5:00 when MacroMeta v4 learned gas target is active), mid/late-game
-            // gas-intensive tech needs 5-10+ active geysers; never block behind a low gas cap!
+        if self.early_midgame {
+            // Past 5:00 (`MACRO_META_MIN_TICK`), mid/late-game gas-intensive tech for all 3 races
+            // needs 2-4+ active geysers; never block Protoss/Zerg behind a 6:00 gas lockout!
             let gas_thresh = if self.learned_gas_target.is_some() {
                 next.max(450)
             } else if self.race == WorkerRace::Zerg {
@@ -2215,6 +2226,26 @@ impl Frame {
             ready_next(world, data, tag, self.combat.kind(), worker.build_loops)
                 || ready_next(world, data, tag, line.kind(), worker.build_loops)
         })
+    }
+
+    fn available_lab_for(
+        &self,
+        game: &mut LocalGame,
+        world: &World,
+        product: &CombatProduction,
+    ) -> Result<Option<CombatProduction>, Box<dyn Error>> {
+        if !self.allows_fallback_addon(product) {
+            return Ok(None);
+        }
+        let mut candidate = product.clone();
+        if !self.addon_blocked_producers.is_empty() {
+            candidate
+                .retain_producers(|slot| !self.addon_blocked_producers.contains(&slot.producer.0));
+        }
+        if candidate.open_slots().next().is_none() {
+            return Ok(None);
+        }
+        mothman::local::building::available_lab(game, world, candidate)
     }
 
     pub fn reserve<'a>(
@@ -3136,6 +3167,17 @@ impl Frame {
                         if let Decision::Train(product) =
                             plan.decide(game, world, data, cur_bank, false, self.shelter)?
                         {
+                            if product.addon_parent().is_some() {
+                                if let Some(lab_ready) =
+                                    self.available_lab_for(game, world, product)?
+                                    && lab_ready.can_reserve_idle(ledger)
+                                {
+                                    return Ok(lab_ready
+                                        .reserve_idle(ledger)
+                                        .map(PurchasePlan::Army));
+                                }
+                                continue;
+                            }
                             return Ok(product.reserve_idle(ledger).map(PurchasePlan::Army));
                         } else if !site_blocked
                             && !plan.building.goal_already_complete()
@@ -3176,25 +3218,17 @@ impl Frame {
                             }
                         }
                         Step::Attach(lab) => {
-                            if self.allows_fallback_addon(lab)
-                                && let Some(lab_ready) = mothman::local::building::available_lab(
-                                    game,
-                                    world,
-                                    lab.clone(),
-                                )?
+                            if let Some(lab_ready) = self.available_lab_for(game, world, lab)?
+                                && lab_ready.can_reserve_idle(ledger)
                             {
                                 return Ok(lab_ready.reserve_idle(ledger).map(PurchasePlan::Army));
                             }
                         }
                     },
                     SoftMacroAction::Unit(prod) => {
-                        if prod.kind() == BARRACKS_TECH_LAB {
-                            if self.allows_fallback_addon(prod)
-                                && let Some(lab_ready) = mothman::local::building::available_lab(
-                                    game,
-                                    world,
-                                    prod.clone(),
-                                )?
+                        if prod.addon_parent().is_some() {
+                            if let Some(lab_ready) = self.available_lab_for(game, world, prod)?
+                                && lab_ready.can_reserve_idle(ledger)
                             {
                                 return Ok(lab_ready.reserve_idle(ledger).map(PurchasePlan::Army));
                             }
@@ -3531,6 +3565,46 @@ impl Frame {
                         && bank.supply_halves >= p.price().supply_halves
                 });
             if has_gas_line_ready {
+                return Ok(None);
+            }
+        }
+        // Zerg high-gas / low-mineral bank spender (>= 5:00): when floating >= 800 gas with
+        // < 400 minerals and active mineral income, defer pure-mineral Zergling spam while an
+        // eligible gas-heavy combat spender (Ravager/Lurker/Hydra/Corruptor/Viper/Infestor/upgrade)
+        // is waiting on a small mineral top-up so Zerg never dies banking thousands of gas.
+        if self.race == WorkerRace::Zerg
+            && self.early_midgame
+            && ledger.available().gas >= 800
+            && ledger.available().minerals < 400
+            && income::observe(world, self.race).minerals > 0.0
+        {
+            let cur = ledger.available();
+            let has_gas_spender_waiting = self
+                .soft_candidates
+                .iter()
+                .filter(|c| !matches!(c.label, "z_recon_overseer" | "z_overlord_transport"))
+                .any(|c| {
+                    let pr = c.price();
+                    if pr.gas < 50
+                        || pr.minerals > 200
+                        || cur.gas < pr.gas
+                        || cur.minerals >= pr.minerals
+                        || bank.supply_halves < pr.supply_halves
+                    {
+                        return false;
+                    }
+                    match &c.action {
+                        SoftMacroAction::Support(s) => {
+                            s.unit.prerequisites_ready() && s.unit.open_slots().next().is_some()
+                        }
+                        SoftMacroAction::Unit(u) => {
+                            u.prerequisites_ready() && u.open_slots().next().is_some()
+                        }
+                        SoftMacroAction::Upgrade(_) => true,
+                        SoftMacroAction::Anchor(_) => false,
+                    }
+                });
+            if has_gas_spender_waiting {
                 return Ok(None);
             }
         }
@@ -4230,7 +4304,7 @@ mod tests {
             );
         }
         let mut world = World {
-            tick: super::super::rush::TRANSITION_TICK - 4,
+            tick: mothman::local::macro_meta::MACRO_META_MIN_TICK - 4,
             minerals: 300,
             vespene: 20,
             food_cap: 44,
@@ -4277,10 +4351,10 @@ mod tests {
         };
         let structures = mothman::owm::EnemyStructureHistory::default();
 
-        // Before 6:00 (tick 8064), 2 bases with 20 mineral workers stays on 1 Extractor (openings unchanged).
+        // Before 5:00 (tick 6720), 2 bases with 20 mineral workers stays on 1 Extractor (openings unchanged).
         let mut f_early =
             Frame::observe(&world, &data, WorkerRace::Zerg, true, true, 0, &structures).unwrap();
-        assert!(!f_early.midgame);
+        assert!(!f_early.early_midgame);
         assert!(f_early.gas.as_ref().unwrap().open_slots().next().is_none());
         f_early.threatened = true;
         assert!(!f_early.needs_more_gas(
@@ -4295,12 +4369,12 @@ mod tests {
             },
         ));
 
-        // Past 6:00 (tick >= 8064), 2 bases with 20 mineral workers unlocks 2nd Extractor when safe,
+        // Past 5:00 (tick >= 6720), 2 bases with 20 mineral workers unlocks 2nd Extractor when safe,
         // while Zerg refuses extra Extractor builds/rebuilds while threatened (no air/home gas loop).
-        world.tick = super::super::rush::TRANSITION_TICK;
+        world.tick = mothman::local::macro_meta::MACRO_META_MIN_TICK;
         let mut f_mid =
             Frame::observe(&world, &data, WorkerRace::Zerg, true, true, 0, &structures).unwrap();
-        assert!(f_mid.midgame);
+        assert!(f_mid.early_midgame);
         assert!(f_mid.gas.as_ref().unwrap().open_slots().next().is_some());
         assert!(f_mid.needs_more_gas(
             Resources {
@@ -4355,5 +4429,39 @@ mod tests {
             high_u >= 0.25,
             "HydraliskDen at 300m/40g must exceed escrow floor 0.25, got {high_u}"
         );
+    }
+
+    #[test]
+    fn w14_midgame_gas_target_unlocks_at_five_minutes_for_all_races() {
+        let mk = |ready_bases, ready_geysers, mineral_workers, gas_workers| income::Income {
+            minerals: 20.0,
+            gas: 3.0,
+            mineral_workers,
+            gas_workers,
+            ready_bases,
+            active_mining_bases: ready_bases,
+            depleted_bases: 0,
+            ready_geysers,
+            rich_geysers: 0,
+            active_mules: 0,
+            total_bases: ready_bases,
+            facility_drain: 0.0,
+            facility_gas_drain: 0.0,
+            gas_ratio: 0.0,
+            mineral_ratio: 0.0,
+            total_slots: 0,
+            missing_addon_fraction: 0.0,
+        };
+        let two_base_one_gas = mk(2, 1, 22, 3);
+        // Strictly < 5:00 (tick 6716): no change to certified opening gas target.
+        assert_eq!(midgame_gas_target(1, 6716, two_base_one_gas), 1);
+        // At 5:00 (tick 6720): 2nd gas unlocks immediately (no 6:00 lockout for P/Z).
+        assert_eq!(midgame_gas_target(1, 6720, two_base_one_gas), 2);
+        // At 5:00+ on 2 bases with 2 saturated gases and 28+ mineral workers: 3rd gas unlocks.
+        let two_base_two_gas = mk(2, 2, 28, 6);
+        assert_eq!(midgame_gas_target(1, 6720, two_base_two_gas), 3);
+        // At 5:00+ on 3+ bases with 34+ mineral workers: ramps up to 4 gases.
+        let four_base = mk(4, 3, 40, 9);
+        assert_eq!(midgame_gas_target(1, 7000, four_base), 4);
     }
 }

@@ -26,7 +26,7 @@ fn each_hall_and_each_separate_field_cluster_gets_a_turn() {
     }
     world.enemies.insert(1, unit(1, 49, 37.0, 10.0));
     world.enemies.insert(7, unit(7, 49, 61.0, 20.0));
-    let mut camera = CameraTour::default();
+    let mut camera = CameraTour::with_min_interval(1);
     for (tick, point) in [
         (0, (8.0, 6.0, 0.0)),
         (1, (6.0, 6.0, 0.0)),
@@ -47,7 +47,7 @@ fn pending_anchors_follow_current_positions_and_drop_lost_contacts() {
     world.enemies.insert(2, unit(2, 49, 40.0, 40.0));
     world.enemies.insert(3, unit(3, 49, 60.0, 60.0));
     world.neutral.insert(4, unit(4, 49, 30.0, 30.0));
-    let mut camera = CameraTour::default();
+    let mut camera = CameraTour::with_min_interval(1);
     assert_eq!(camera.step(&world), Some((5.0, 5.0, 0.0)));
 
     world.tick = 1;
@@ -70,10 +70,28 @@ fn restarts_at_the_first_hall_when_the_match_clock_rewinds() {
     };
     world.allies.insert(1, unit(1, 18, 5.0, 5.0));
     world.allies.insert(2, unit(2, 130, 15.0, 15.0));
-    let mut camera = CameraTour::default();
+    let mut camera = CameraTour::with_min_interval(1);
     assert_eq!(camera.step(&world), Some((5.0, 5.0, 0.0)));
     world.tick = 31;
     assert_eq!(camera.step(&world), Some((15.0, 15.0, 0.0)));
     world.tick = 12;
     assert_eq!(camera.step(&world), Some((5.0, 5.0, 0.0)));
+}
+
+#[test]
+fn default_camera_tour_throttles_to_pro_cadence() {
+    let mut world = World::default();
+    world.allies.insert(1, unit(1, 18, 5.0, 5.0));
+    world.allies.insert(2, unit(2, 130, 25.0, 25.0));
+    let mut camera = CameraTour::default();
+
+    let mut emitted_ticks = Vec::new();
+    for tick in (0..=48).step_by(4) {
+        world.tick = tick;
+        if camera.step(&world).is_some() {
+            emitted_ticks.push(tick);
+        }
+    }
+    // At 4-loop cadence with DEFAULT_MIN_INTERVAL_LOOPS = 10, camera moves every 12 loops (~112 Cam/m).
+    assert_eq!(emitted_ticks, vec![0, 12, 24, 36, 48]);
 }

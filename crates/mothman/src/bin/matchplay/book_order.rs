@@ -517,21 +517,26 @@ impl Frame {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(in super::super) fn prepare_warps(
         &mut self,
         game: &mut LocalGame,
         world: &World,
         data: &UnitData,
         structures: &mothman::owm::EnemyStructureHistory,
+        map: &mothman::world::MapInfo,
         focus: Option<(f32, f32)>,
+        recent_warps: &[(u32, (f32, f32))],
         cooldown_until: &mut u32,
     ) -> Result<(), Box<dyn Error>> {
-        mothman::local::warp::prepare_with_focus(
+        mothman::local::warp::prepare_with_map(
             game,
             world,
             data,
             structures,
+            Some(map),
             focus,
+            recent_warps,
             cooldown_until,
             std::iter::once(&mut self.combat)
                 .chain(&mut self.advanced)

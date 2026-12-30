@@ -3012,9 +3012,12 @@ impl ProPolicyState {
                 }
                 if distance_sq(wp, xy(ally)) <= r12_sq {
                     let ap = bundle.unit_prop(ally.kind);
+                    let is_struct = ap[7] > 0.5
+                        || data.units.get(&ally.kind).is_some_and(|k| k.structure)
+                        || town_hall(ally, world);
                     if ap[5] > 0.5 || worker(ally) {
                         ally_w += 1;
-                    } else if ap[7] <= 0.5 {
+                    } else if !is_struct && !is_passive_non_threat(ally) {
                         ally_a += 1;
                     }
                 }
@@ -3069,8 +3072,13 @@ impl ProPolicyState {
                 && home_dist >= 14.0
                 && (enemy_w_cnt >= 1 || nearest_enemy_hall.is_some());
             let mass_wvw = is_mass_worker_group && enemy_w_cnt >= 3;
+            let defending_worker_rush = is_mass_worker_group && enemy_w_cnt >= 5;
 
-            if rush_and_repair_only && repair_target.is_none() && !attacking_worker_rush {
+            if rush_and_repair_only
+                && repair_target.is_none()
+                && !attacking_worker_rush
+                && !defending_worker_rush
+            {
                 continue;
             }
 
@@ -3148,9 +3156,12 @@ impl ProPolicyState {
             if let Some(logits_v2) = bundle.worker_v2_forward(enemy_idx, &v2_feats) {
                 let mut decode_logits = logits_v2;
                 let w_hp_frac = (w.health + w.shield) / (w.health_max + w.shield_max).max(1.0);
-                // Healthy workers committed to an attacking worker rush far from home must engage
+                // Healthy workers committed to an attacking or defending worker rush must engage
                 // rather than fleeing out of sight range on contact; wounded workers keep escape.
-                if attacking_worker_rush && enemy_w_cnt >= 1 && w_hp_frac > 0.45 {
+                if (attacking_worker_rush || defending_worker_rush)
+                    && enemy_w_cnt >= 1
+                    && w_hp_frac > 0.45
+                {
                     decode_logits[0] = -1e9; // ContinueMine
                     decode_logits[1] = -1e9; // MineralWalkEscape
                     decode_logits[5] = -1e9; // FleeAway
@@ -16148,6 +16159,58 @@ mod tests {
             clusters[0].tags,
             vec![2],
             "Stasis-frozen Marine (tag 1) must be excluded from active combat front"
+        );
+    }
+
+    #[test]
+    fn defending_worker_rush_engages_five_or_more_rushing_workers_but_ignores_single_scout() {
+        let mut data = UnitData::default();
+        for (kind, speed) in [(84, 3.94), (104, 3.94), (59, 0.0)] {
+            data.units.insert(
+                kind,
+                UnitType {
+                    ground_range: if kind == 59 { 0.0 } else { 0.1 },
+                    movement_speed: speed,
+                    structure: kind == 59,
+                    ..Default::default()
+                },
+            );
+        }
+        let map = test_map([0xff; 32]);
+        let st = state_with_synthetic_bundle(
+            CombatPolicy::ProHybrid,
+            1,
+            None,
+            [0.0; NUM_ACTIONS],
+            Some([5.0, -5.0, -5.0, 1.0, -5.0, 4.0, -5.0]), // prefers ContinueMine/FleeAway unless clamped
+        );
+        let mut w = World {
+            tick: 120,
+            ..World::default()
+        };
+        let mut nexus = unit(1, 59, 8.0, 8.0);
+        nexus.progress = 1.0;
+        w.allies.insert(1, nexus);
+        for i in 0..6u64 {
+            w.allies
+                .insert(10 + i, unit(10 + i, 84, 6.0 + i as f32 * 0.4, 7.0));
+        }
+        // Single enemy scout worker: ProHybrid must stay out (normal opening untouched).
+        w.enemies.insert(100, unit(100, 104, 8.0, 6.0));
+        assert!(
+            st.plan_worker_rush_and_repair(&w, &data, &map, &[], &BTreeSet::new())
+                .is_empty(),
+            "single scout worker must not trigger ProHybrid defending_worker_rush"
+        );
+        // 5+ rushing enemy workers in mineral line: healthy defending Probes actively engage!
+        for i in 1..5u64 {
+            w.enemies
+                .insert(100 + i, unit(100 + i, 104, 7.5 + i as f32 * 0.3, 6.0));
+        }
+        let props = st.plan_worker_rush_and_repair(&w, &data, &map, &[], &BTreeSet::new());
+        assert!(
+            !props.is_empty() && props.iter().all(|p| p.order.ability == ATTACK),
+            "5+ rushing enemy workers must trigger active defending worker focus-fire micro"
         );
     }
 }
