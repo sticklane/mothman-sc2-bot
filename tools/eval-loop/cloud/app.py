@@ -25,6 +25,7 @@ ORIGINS = frozenset(
     {
         ORIGIN,
         "https://mothman-film-uc2et4bdta-uc.a.run.app",
+        "https://mothman.foosballzones.com",
     }
 )
 IAP_HEADER = "X-Goog-IAP-JWT-Assertion"
