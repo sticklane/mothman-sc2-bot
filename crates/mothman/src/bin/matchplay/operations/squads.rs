@@ -25,9 +25,13 @@ const SMART: u32 = 1;
 const MOVE: u32 = 16;
 const ATTACK: u32 = 23;
 const HALLUCINATE_PHOENIX: u32 = 154;
+const SPAWN_CHANGELING: u32 = 181;
 const MORPH_WARP_GATE: u32 = 1518;
 const MORPH_ARCHON: u32 = 1766;
 const VIPER_CONSUME: u32 = 2073;
+const ORACLE_REVELATION: u32 = 2146;
+const STASIS_WARD: u32 = 2503;
+const ADEPT_PHASE_SHIFT: u32 = 2544;
 const BURROW_DOWN: u32 = 3661;
 const BATTERY_OVERCHARGE: u32 = 4107;
 const MIN_DYNAMIC_SQUAD_TICK: u32 = 6720; // 5:00 - strict opening neutrality (< 5:00 untouched)
@@ -68,7 +72,19 @@ pub struct OpsDirectives {
     pub p_defend: f32,
     pub spot_target: Option<Point>,
     pub p_spot: f32,
+    pub active_recon_target: Option<Point>,
+    pub p_active_recon: f32,
     pub cleanup_target: Option<Point>,
+    /// MacroMeta v4 learned periodic intel probabilities (`intel_probs[0..8]`).
+    pub intel_changeling: f32,
+    pub intel_halluc: f32,
+    pub intel_shade_oracle: f32,
+    pub intel_spotter: f32,
+    pub intel_perimeter: f32,
+    /// MacroMeta v4 continuous learned worker target (replaces hardcoded trim caps).
+    pub learned_worker_target: Option<u32>,
+    /// Persistently blocked expansion pad requiring clearing combat unit escort (#459).
+    pub blocked_expansion_pad: Option<Point>,
     /// 0 = stream, 1 = batch_hold, 2 = divert_home
     pub reinforce_mode: u8,
 }
@@ -87,6 +103,9 @@ pub struct SquadManager {
     last_consume_tick: BTreeMap<u64, u32>,
     last_archon_tick: u32,
     last_halluc_tick: u32,
+    last_changeling_tick: u32,
+    last_oracle_recon_tick: u32,
+    last_shade_recon_tick: u32,
 }
 
 fn dist(a: Point, b: Point) -> f32 {
@@ -496,8 +515,14 @@ impl SquadManager {
             }
         }
 
-        // 2c. Zerg Burrow expansion-blocking Zergling (when Burrow 64 researched & pad clear).
-        if world.upgrades.contains(&64)
+        // 2c. Zerg Burrow expansion-blocking Zergling (macro armies only: never steal units
+        //     from small fights or short arena drills, #484/#485).
+        let has_macro_army = now >= MIN_DYNAMIC_SQUAD_TICK
+            && !bases.is_empty()
+            && spare_val >= 1400.0
+            && own_mobile_val >= 1800.0;
+        if has_macro_army
+            && world.upgrades.contains(&64)
             && !self.squads.iter().any(|s| s.role == SquadRole::BurrowBlock)
             && let Some(bgoal) = directives.runby_target.or(directives.spot_target)
             && !visible_enemies
@@ -514,6 +539,9 @@ impl SquadManager {
                         && !transport_owned.contains(&u.tag)
                         && !owned.contains(&u.tag)
                         && !in_squad.contains(&u.tag)
+                        && !visible_enemies
+                            .iter()
+                            .any(|e| dist((u.x, u.y), (e.x, e.y)) <= 20.0)
                 })
                 .min_by(|a, b| {
                     dist((a.x, a.y), bgoal)
@@ -610,15 +638,22 @@ impl SquadManager {
             }
         }
 
-        // 4. Force-Balanced Xel'Naga / Expansion Spotter driven by OpsPointer `p_spot`.
-        let p_spot = if directives.p_spot > 0.0 {
-            directives.p_spot
+        // 4. Force-Balanced Xel'Naga / Expansion Spotter driven by OpsPointer `p_spot` and
+        //    MacroMeta v4 `intel_spotter` (Serral-style 1-3 cheap Zergling/Marine/Zealot spotters).
+        let p_spot = if directives.p_spot > 0.0 || directives.intel_spotter > 0.0 {
+            directives.p_spot.max(directives.intel_spotter * 0.85)
         } else if directives.spot_target.is_some() {
             0.30
         } else {
             0.0
         };
-        if p_spot > 0.0
+        let max_spotters = if directives.intel_spotter >= 0.55 {
+            3
+        } else {
+            2
+        };
+        if has_macro_army
+            && p_spot > 0.0
             && let Some(sgoal) = directives.spot_target
             && !self
                 .squads
@@ -629,7 +664,7 @@ impl SquadManager {
                 .iter()
                 .filter(|s| s.role == SquadRole::Spot)
                 .count()
-                < 2
+                < max_spotters
             && let Some(spotter) = all_combat_tags
                 .iter()
                 .filter_map(|t| world.allies.get(t))
@@ -640,6 +675,9 @@ impl SquadManager {
                         && !transport_owned.contains(&u.tag)
                         && !owned.contains(&u.tag)
                         && !in_squad.contains(&u.tag)
+                        && !visible_enemies
+                            .iter()
+                            .any(|e| dist((u.x, u.y), (e.x, e.y)) <= 20.0)
                 })
                 .min_by(|a, b| {
                     dist((a.x, a.y), sgoal)
@@ -658,6 +696,62 @@ impl SquadManager {
                 members: vec![spotter.tag],
                 created_tick: now,
             });
+        }
+
+        // 4b. Persistently Blocked Expansion Pad Clearer (#459): dispatch 1-2 nearest armed ground
+        //     units to kill burrowed Zerglings / Creep Tumors / hidden units once illuminated.
+        if let Some(bpad) = directives.blocked_expansion_pad {
+            let mut clearers: Vec<&Unit> = all_combat_tags
+                .iter()
+                .filter_map(|t| world.allies.get(t))
+                .filter(|u| {
+                    alive(world, u)
+                        && !is_immobile_unit(u, data)
+                        && !is_support_caster(u.kind)
+                        && !active_front_tags.contains(&u.tag)
+                        && !transport_owned.contains(&u.tag)
+                        && !owned.contains(&u.tag)
+                        && !in_squad.contains(&u.tag)
+                        && dist((u.x, u.y), bpad) <= 45.0
+                        && data
+                            .units
+                            .get(&u.kind)
+                            .is_some_and(|k| !k.structure && k.ground_range > 0.0)
+                })
+                .collect();
+            clearers.sort_by(|a, b| {
+                dist((a.x, a.y), bpad)
+                    .total_cmp(&dist((b.x, b.y), bpad))
+                    .then(a.tag.cmp(&b.tag))
+            });
+            let picked: Vec<u64> = clearers
+                .into_iter()
+                .take(2)
+                .filter(|u| {
+                    dist((u.x, u.y), bpad) > 3.5
+                        && u.orders.first().is_none_or(|o| {
+                            o.ability != ATTACK || o.point.is_none_or(|p| dist(p, bpad) > 4.0)
+                        })
+                })
+                .map(|u| u.tag)
+                .collect();
+            if !picked.is_empty() {
+                for &t in &picked {
+                    owned.insert(t);
+                }
+                external.push(Candidate {
+                    source: SQUAD_SOURCE,
+                    intent: Intent::Routine,
+                    ability: ATTACK,
+                    tags: picked,
+                    target: Target::Point {
+                        x: bpad.0,
+                        y: bpad.1,
+                    },
+                    value: 2,
+                    events: NonZeroU32::MIN,
+                });
+            }
         }
 
         // 5. Lifted-Building Cleanup squad when enemy lifted structures are visible.
@@ -749,8 +843,12 @@ impl SquadManager {
         }
 
         // 6. Reinforce batch_hold for slow/fragile units near home when OpsPointer signals
-        //    batch_hold (mode == 1) and a safe rally_hub exists.
-        if directives.reinforce_mode == 1
+        //    batch_hold (mode == 1) and a safe rally_hub exists (macro armies only; never hold
+        //    units out of short tactical fights or within 22t of visible enemies, #484/#485).
+        if now >= MIN_DYNAMIC_SQUAD_TICK
+            && !bases.is_empty()
+            && own_mobile_val >= 1400.0
+            && directives.reinforce_mode == 1
             && let Some(hub) = directives.rally_hub
         {
             for &tag in all_combat_tags {
@@ -764,6 +862,9 @@ impl SquadManager {
                     || transport_owned.contains(&tag)
                     || owned.contains(&tag)
                     || in_squad.contains(&tag)
+                    || visible_enemies
+                        .iter()
+                        .any(|e| dist((u.x, u.y), (e.x, e.y)) <= 22.0)
                 {
                     continue;
                 }
@@ -905,15 +1006,21 @@ impl SquadManager {
                     && !is_immobile_unit(ling, data)
                 {
                     if dist((ling.x, ling.y), sq.goal) <= 2.5 {
-                        external.push(Candidate {
-                            source: SQUAD_SOURCE,
-                            intent: Intent::Routine,
-                            ability: BURROW_DOWN,
-                            tags: vec![ltag],
-                            target: Target::None,
-                            value: 2,
-                            events: NonZeroU32::MIN,
-                        });
+                        if !ling
+                            .orders
+                            .iter()
+                            .any(|o| matches!(o.ability, BURROW_DOWN | 1390))
+                        {
+                            external.push(Candidate {
+                                source: SQUAD_SOURCE,
+                                intent: Intent::Routine,
+                                ability: BURROW_DOWN,
+                                tags: vec![ltag],
+                                target: Target::None,
+                                value: 2,
+                                events: NonZeroU32::MIN,
+                            });
+                        }
                     } else if ling.orders.first().is_none_or(|o| {
                         o.ability != MOVE || o.point.is_none_or(|p| dist(p, sq.goal) > 2.5)
                     }) {
@@ -977,16 +1084,29 @@ impl SquadManager {
             }
         }
 
-        // 9. Active post-200/200 worker trimming when maxed & banked (>= 194 supply, >= 2500m):
-        //    send surplus workers above pro endgame cap (44 w/ Orbitals, else 58) forward to
-        //    scout/harass so army supply actually climbs to 150-160 instead of stalling at 77 SCVs!
-        if world.food_used >= 194 && world.minerals >= 2500 && now.is_multiple_of(32) {
+        // 9. Active late-game worker trimming when near max & banked (>= 188 supply, >= 900m):
+        //    follows MacroMeta v4's continuous learned worker target (and Terran multi-Orbital
+        //    <= 54 pro trim when orbitals >= 3 && food_used >= 192 && minerals >= 1500, #485)
+        //    so army supply climbs to 145-160 smoothly instead of floating 11k minerals.
+        if world.food_used >= 188 && world.minerals >= 900 && now.is_multiple_of(32) {
             let orbitals = world
                 .allies
                 .values()
                 .filter(|u| matches!(u.kind, 132 | 134) && alive(world, u))
                 .count();
-            let target_workers = if orbitals >= 2 { 44usize } else { 58usize };
+            let mut target_workers = if let Some(wt) = directives.learned_worker_target {
+                wt.clamp(38, 74) as usize
+            } else if orbitals >= 2 {
+                46usize
+            } else {
+                58usize
+            };
+            if orbitals >= 3 && world.food_used >= 192 && world.minerals >= 1500 {
+                let oc_cap = if world.minerals >= 3000 { 44 } else { 54 };
+                target_workers = target_workers.min(oc_cap);
+            } else if orbitals >= 3 && world.minerals >= 2000 {
+                target_workers = target_workers.min(54);
+            }
             let mut live_workers: Vec<&Unit> = world
                 .allies
                 .values()
@@ -998,10 +1118,35 @@ impl SquadManager {
                         && !transport_owned.contains(&u.tag)
                 })
                 .collect();
-            if live_workers.len() > target_workers
-                && let Some(goal) = directives.main_push.or(directives.runby_target)
+            let trim_goal = directives
+                .main_push
+                .or(directives.runby_target)
+                .or(directives.cleanup_target)
+                .or_else(|| {
+                    visible_enemies
+                        .iter()
+                        .copied()
+                        .min_by_key(|e| e.tag)
+                        .map(|e| (e.x, e.y))
+                })
+                .or_else(|| {
+                    let h = home?;
+                    map.start_locations
+                        .iter()
+                        .copied()
+                        .max_by(|&a, &b| dist(a, h).total_cmp(&dist(b, h)))
+                });
+            let min_excess = if orbitals >= 3 && world.food_used >= 192 && world.minerals >= 1500 {
+                1
+            } else {
+                3
+            };
+            if live_workers.len() >= target_workers.saturating_add(min_excess)
+                && let Some(raw_goal) = trim_goal
             {
-                let excess = (live_workers.len() - target_workers).min(4);
+                let goal = clamp_map(map, raw_goal);
+                let batch = if world.minerals >= 3000 { 6 } else { 4 };
+                let excess = (live_workers.len() - target_workers).min(batch);
                 live_workers.sort_unstable_by_key(|u| u.tag);
                 let trim_tags: Vec<u64> = live_workers
                     .into_iter()
@@ -1108,7 +1253,8 @@ impl SquadManager {
         }
 
         // (c) Protoss Nexus Battery Overcharge (4107) on friendly Shield Battery under combat!
-        if now.saturating_sub(self.last_overcharge_tick) >= 112 {
+        // Global Nexus cooldown is 60s (1344L); skip batteries already buffed (301) to avoid 4107/2 (#475).
+        if self.last_overcharge_tick == 0 || now.saturating_sub(self.last_overcharge_tick) >= 1344 {
             let ready_nexus = world
                 .allies
                 .values()
@@ -1122,6 +1268,7 @@ impl SquadManager {
                         b.kind == 1910
                             && alive(world, b)
                             && b.powered
+                            && !b.buffs.contains(&301)
                             && dist((b.x, b.y), (nexus.x, nexus.y)) <= 12.0
                             && world.enemies.values().any(|e| {
                                 e.health > 0.0
@@ -1238,7 +1385,14 @@ impl SquadManager {
             }
         }
 
-        // (f) Protoss Sentry (77) out-of-combat Hallucinate Phoenix (154) scout & steering.
+        // (f) Protoss Sentry (77) Hallucinate Phoenix (154) periodic active recon driven by
+        //     MacroMeta v4 `intel_halluc` + OpsPointer v2 `active_recon_target` (zero hardcoded timer!).
+        let recon_goal = directives
+            .active_recon_target
+            .or(directives.spot_target)
+            .or(directives.runby_target)
+            .or(directives.main_push);
+        let recon_dark = recon_goal.is_some_and(|g| world.visibility(g.0, g.1) != Some(2));
         let mut scout_phx: Vec<&Unit> = world
             .allies
             .values()
@@ -1250,15 +1404,32 @@ impl SquadManager {
             })
             .collect();
         scout_phx.sort_unstable_by_key(|u| u.tag);
+        let recon_boost = if directives.p_active_recon >= 0.45 {
+            0.05
+        } else {
+            0.0
+        };
+        let want_halluc = if directives.intel_halluc > 0.0 {
+            directives.intel_halluc + recon_boost >= 0.22
+                && recon_dark
+                && now.saturating_sub(self.last_halluc_tick) >= 48
+        } else {
+            now.saturating_sub(self.last_halluc_tick) >= 672
+        };
         if scout_phx.is_empty()
-            && now.saturating_sub(self.last_halluc_tick) >= 672
+            && want_halluc
             && let Some(sentry) = world
                 .allies
                 .values()
                 .filter(|u| {
                     u.kind == 77
                         && alive(world, u)
-                        && u.energy >= 100.0
+                        && u.energy
+                            >= if directives.intel_halluc >= 0.50 {
+                                75.0
+                            } else {
+                                100.0
+                            }
                         && !active_front_tags.contains(&u.tag)
                         && !transport_owned.contains(&u.tag)
                         && !owned.contains(&u.tag)
@@ -1276,10 +1447,7 @@ impl SquadManager {
                 events: NonZeroU32::MIN,
             });
         } else if !scout_phx.is_empty()
-            && let Some(goal) = directives
-                .spot_target
-                .or(directives.runby_target)
-                .or(directives.main_push)
+            && let Some(goal) = recon_goal
         {
             let tags: Vec<u64> = scout_phx
                 .into_iter()
@@ -1304,6 +1472,259 @@ impl SquadManager {
                     value: 1,
                     events: NonZeroU32::MIN,
                 });
+            }
+        }
+
+        // (g) Zerg Overseer (129) Spawn Changeling (181) + Changeling (12..=17) steering onto
+        //     `active_recon_target`, driven by MacroMeta v4 `intel_changeling` (#457).
+        let mut changelings: Vec<&Unit> = world
+            .allies
+            .values()
+            .filter(|u| {
+                matches!(u.kind, 12..=17) && u.health > 0.0 && !world.dead_units.contains(&u.tag)
+            })
+            .collect();
+        changelings.sort_unstable_by_key(|u| u.tag);
+        if changelings.is_empty()
+            && directives.intel_changeling + recon_boost >= 0.22
+            && recon_dark
+            && now.saturating_sub(self.last_changeling_tick) >= 48
+            && let Some(overseer) = world
+                .allies
+                .values()
+                .filter(|u| {
+                    u.kind == 129
+                        && alive(world, u)
+                        && u.energy >= 50.0
+                        && !active_front_tags.contains(&u.tag)
+                        && !transport_owned.contains(&u.tag)
+                        && !owned.contains(&u.tag)
+                })
+                .max_by(|a, b| a.energy.total_cmp(&b.energy).then(b.tag.cmp(&a.tag)))
+        {
+            self.last_changeling_tick = now;
+            external.push(Candidate {
+                source: SQUAD_SOURCE,
+                intent: Intent::Routine,
+                ability: SPAWN_CHANGELING,
+                tags: vec![overseer.tag],
+                target: Target::None,
+                value: 2,
+                events: NonZeroU32::MIN,
+            });
+        } else if !changelings.is_empty()
+            && let Some(goal) = recon_goal
+        {
+            let tags: Vec<u64> = changelings
+                .into_iter()
+                .filter(|c| {
+                    owned.insert(c.tag);
+                    dist((c.x, c.y), goal) > 5.0
+                        && c.orders.first().is_none_or(|o| {
+                            o.ability != MOVE || o.point.is_none_or(|pt| dist(pt, goal) > 5.0)
+                        })
+                })
+                .map(|c| c.tag)
+                .collect();
+            if !tags.is_empty() {
+                external.push(Candidate {
+                    source: SQUAD_SOURCE,
+                    intent: Intent::Routine,
+                    ability: MOVE,
+                    tags,
+                    target: Target::Point {
+                        x: goal.0,
+                        y: goal.1,
+                    },
+                    value: 1,
+                    events: NonZeroU32::MIN,
+                });
+            }
+        }
+
+        // (h) Zerg Overlord (106) vision perimeter spread onto safe unheld `spot_target`,
+        //     driven by MacroMeta v4 `intel_perimeter` (peels away from any observed AA).
+        if directives.intel_perimeter >= 0.38
+            && let Some(sgoal) = directives.spot_target.or(directives.active_recon_target)
+        {
+            let already_covered = world
+                .allies
+                .values()
+                .any(|u| alive(world, u) && dist((u.x, u.y), sgoal) <= 12.0);
+            let aa_near_goal = world.enemies.values().any(|e| {
+                e.health > 0.0
+                    && !e.hallucination
+                    && !world.dead_units.contains(&e.tag)
+                    && dist((e.x, e.y), sgoal) <= 14.0
+                    && data.units.get(&e.kind).is_some_and(|k| k.air_range > 0.0)
+            });
+            if !already_covered && !aa_near_goal {
+                let ov = world
+                    .allies
+                    .values()
+                    .filter(|u| {
+                        u.kind == 106
+                            && alive(world, u)
+                            && u.health >= u.health_max * 0.90
+                            && u.orders.is_empty()
+                            && !owned.contains(&u.tag)
+                            && !world.enemies.values().any(|e| {
+                                e.health > 0.0
+                                    && !e.hallucination
+                                    && dist((e.x, e.y), (u.x, u.y)) <= 12.0
+                                    && data.units.get(&e.kind).is_some_and(|k| k.air_range > 0.0)
+                            })
+                    })
+                    .min_by(|a, b| {
+                        dist((a.x, a.y), sgoal)
+                            .total_cmp(&dist((b.x, b.y), sgoal))
+                            .then(a.tag.cmp(&b.tag))
+                    });
+                if let Some(ov) = ov {
+                    owned.insert(ov.tag);
+                    external.push(Candidate {
+                        source: SQUAD_SOURCE,
+                        intent: Intent::Routine,
+                        ability: MOVE,
+                        tags: vec![ov.tag],
+                        target: Target::Point {
+                            x: sgoal.0,
+                            y: sgoal.1,
+                        },
+                        value: 1,
+                        events: NonZeroU32::MIN,
+                    });
+                }
+            }
+        }
+
+        // (i) Protoss Adept Shade (`2544` / `801`) & Oracle (`495`) Revelation (`2146`) /
+        //     Stasis Ward (`2503`) periodic recon driven by MacroMeta v4 `intel_shade_oracle`.
+        if directives.intel_shade_oracle >= 0.35
+            && let Some(rgoal) = recon_goal
+        {
+            // Steer any active non-front AdeptPhaseShift (801) toward `active_recon_target`.
+            let shade_tags: Vec<u64> = world
+                .allies
+                .values()
+                .filter(|u| {
+                    u.kind == 801
+                        && u.health > 0.0
+                        && !world.dead_units.contains(&u.tag)
+                        && !active_front_tags.contains(&u.tag)
+                        && dist((u.x, u.y), rgoal) > 4.0
+                        && u.orders.first().is_none_or(|o| {
+                            o.ability != MOVE || o.point.is_none_or(|pt| dist(pt, rgoal) > 4.0)
+                        })
+                })
+                .map(|u| u.tag)
+                .collect();
+            if !shade_tags.is_empty() {
+                external.push(Candidate {
+                    source: SQUAD_SOURCE,
+                    intent: Intent::Routine,
+                    ability: MOVE,
+                    tags: shade_tags,
+                    target: Target::Point {
+                        x: rgoal.0,
+                        y: rgoal.1,
+                    },
+                    value: 1,
+                    events: NonZeroU32::MIN,
+                });
+            } else if recon_dark
+                && now.saturating_sub(self.last_shade_recon_tick) >= 64
+                && let Some(adept) = world
+                    .allies
+                    .values()
+                    .filter(|u| {
+                        u.kind == 311
+                            && alive(world, u)
+                            && !active_front_tags.contains(&u.tag)
+                            && !transport_owned.contains(&u.tag)
+                            && !owned.contains(&u.tag)
+                            && dist((u.x, u.y), rgoal) <= 26.0
+                    })
+                    .min_by(|a, b| {
+                        dist((a.x, a.y), rgoal)
+                            .total_cmp(&dist((b.x, b.y), rgoal))
+                            .then(a.tag.cmp(&b.tag))
+                    })
+            {
+                self.last_shade_recon_tick = now;
+                external.push(Candidate {
+                    source: SQUAD_SOURCE,
+                    intent: Intent::Routine,
+                    ability: ADEPT_PHASE_SHIFT,
+                    tags: vec![adept.tag],
+                    target: Target::Point {
+                        x: rgoal.0,
+                        y: rgoal.1,
+                    },
+                    value: 1,
+                    events: NonZeroU32::MIN,
+                });
+            }
+
+            // Idle non-front Oracle (495): cast Revelation (2146) on visible enemy army cluster
+            // or place Stasis Ward (2503) at unguarded `spot_target` chokepoint/expansion.
+            if now.saturating_sub(self.last_oracle_recon_tick) >= 64
+                && let Some(oracle) = world
+                    .allies
+                    .values()
+                    .filter(|u| {
+                        u.kind == 495
+                            && alive(world, u)
+                            && u.energy >= 50.0
+                            && !active_front_tags.contains(&u.tag)
+                            && !transport_owned.contains(&u.tag)
+                            && !owned.contains(&u.tag)
+                    })
+                    .min_by_key(|u| u.tag)
+            {
+                let rev_target = world
+                    .enemies
+                    .values()
+                    .filter(|e| {
+                        e.health > 0.0
+                            && !e.hallucination
+                            && !world.dead_units.contains(&e.tag)
+                            && !worker(e)
+                            && dist((e.x, e.y), (oracle.x, oracle.y)) <= 9.0
+                    })
+                    .min_by_key(|e| e.tag);
+                if let Some(et) = rev_target {
+                    self.last_oracle_recon_tick = now;
+                    external.push(Candidate {
+                        source: SQUAD_SOURCE,
+                        intent: Intent::Routine,
+                        ability: ORACLE_REVELATION,
+                        tags: vec![oracle.tag],
+                        target: Target::Point { x: et.x, y: et.y },
+                        value: 2,
+                        events: NonZeroU32::MIN,
+                    });
+                } else if let Some(sgoal) = directives.spot_target
+                    && dist((oracle.x, oracle.y), sgoal) <= 6.0
+                    && !world
+                        .allies
+                        .values()
+                        .any(|t| t.kind == 732 && alive(world, t) && dist((t.x, t.y), sgoal) <= 6.0)
+                {
+                    self.last_oracle_recon_tick = now;
+                    external.push(Candidate {
+                        source: SQUAD_SOURCE,
+                        intent: Intent::Routine,
+                        ability: STASIS_WARD,
+                        tags: vec![oracle.tag],
+                        target: Target::Point {
+                            x: sgoal.0,
+                            y: sgoal.1,
+                        },
+                        value: 2,
+                        events: NonZeroU32::MIN,
+                    });
+                }
             }
         }
     }
@@ -1578,17 +1999,19 @@ mod tests {
             "idle Sentry with >= 100 energy must cast Hallucinate Phoenix scout"
         );
 
-        // 2. Zerg Burrow (64) dispatches 1 Zergling onto clear expansion pad and issues BURROW_DOWN (3661).
+        // 2. Zerg Burrow (64) dispatches 1 Zergling onto clear expansion pad on macro armies
+        //    (live town hall + >= 1800 mobile value + >= 1400 spare value) and issues BURROW_DOWN.
         let mut wz = World {
             tick: 7000,
             upgrades: [64].into_iter().collect(),
             ..Default::default()
         };
+        wz.allies.insert(49, unit(49, 86, 4.0, 4.0)); // Hatchery
         wz.allies.insert(50, unit(50, 105, 13.5, 13.5)); // right on pad (14, 14)
-        for t in 60..72 {
+        for t in 60..76 {
             wz.allies.insert(t, unit(t, 74, 4.0, 4.0));
         }
-        let tags_z: Vec<u64> = wz.allies.keys().copied().collect();
+        let tags_z: Vec<u64> = wz.allies.keys().copied().filter(|&t| t != 49).collect();
         let mut mgr_z = SquadManager::default();
         ext.clear();
         mgr_z.plan(
@@ -1610,6 +2033,84 @@ mod tests {
             ext.iter()
                 .any(|c| c.ability == BURROW_DOWN && c.tags == vec![50]),
             "Zergling on clear expansion pad with Burrow must issue BURROW_DOWN, got {ext:?}"
+        );
+
+        // 3. Small skirmish / tactical drill (no Town Hall or low spare_val) NEVER steals
+        //    combat units into Spot, BurrowBlock, or batch_hold (#484/#485).
+        let mut w_small = World {
+            tick: 7000,
+            upgrades: [64].into_iter().collect(),
+            ..Default::default()
+        };
+        w_small.allies.insert(80, unit(80, 105, 13.5, 13.5));
+        w_small.allies.insert(81, unit(81, 74, 5.0, 5.0));
+        w_small.allies.insert(82, unit(82, 74, 6.0, 5.0));
+        let mut mgr_small = SquadManager::default();
+        ext.clear();
+        let owned_small = mgr_small.plan(
+            &w_small,
+            &data,
+            &map,
+            Some((4.0, 4.0)),
+            &[80, 81, 82],
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            OpsDirectives {
+                spot_target: Some((14.0, 14.0)),
+                p_spot: 0.90,
+                rally_hub: Some((8.0, 8.0)),
+                reinforce_mode: 1,
+                ..Default::default()
+            },
+            &mut ext,
+        );
+        assert!(
+            owned_small.is_empty() && mgr_small.squads.is_empty(),
+            "small skirmish without macro army must NEVER steal units into Spot/BurrowBlock/batch_hold"
+        );
+
+        // 3. W11 Pro Periodic Info Gathering + Blocked Pad Clearing:
+        //    - Overseer (129) spawns Changeling (181) when intel_changeling >= 0.35 & target dark.
+        //    - Live Changeling (12) steers to active_recon_target.
+        //    - Blocked expansion pad dispatches nearest armed ground combat clearer.
+        let mut wi = World {
+            tick: 7200,
+            ..Default::default()
+        };
+        let mut ovs = unit(80, 129, 20.0, 20.0);
+        ovs.energy = 75.0;
+        wi.allies.insert(80, ovs);
+        wi.allies.insert(81, unit(81, 74, 24.0, 20.0));
+        let mut mgr_i = SquadManager::default();
+        ext.clear();
+        let owned_i = mgr_i.plan(
+            &wi,
+            &data,
+            &map,
+            Some((10.0, 10.0)),
+            &[80, 81],
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            OpsDirectives {
+                active_recon_target: Some((140.0, 140.0)),
+                p_active_recon: 0.60,
+                intel_changeling: 0.55,
+                blocked_expansion_pad: Some((30.0, 20.0)),
+                ..Default::default()
+            },
+            &mut ext,
+        );
+        assert!(
+            ext.iter()
+                .any(|c| c.ability == SPAWN_CHANGELING && c.tags == vec![80]),
+            "Overseer with >= 50 energy must cast Spawn Changeling (181), got {ext:?}"
+        );
+        assert!(
+            owned_i.contains(&81)
+                && ext
+                    .iter()
+                    .any(|c| c.ability == ATTACK && c.tags == vec![81]),
+            "blocked expansion pad must dispatch nearest armed ground unit to clear pad"
         );
     }
 }

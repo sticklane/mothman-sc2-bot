@@ -185,6 +185,43 @@ fn peel_point(map: &MapInfo, pos: Point, threat: Point, safe_dist: f32) -> Point
     )
 }
 
+/// Aim transport drops behind the enemy mineral line (mineral-patch centroid offset away from
+/// any front townhall / defenders) instead of unloading straight into front defenders (`harass30-05`).
+fn mineral_line_drop_point(world: &World, map: &MapInfo, base_target: Point) -> Point {
+    let mut mx = 0.0_f32;
+    let mut my = 0.0_f32;
+    let mut cnt = 0usize;
+    for p in world.neutral.values() {
+        if p.mineral_contents > 0
+            && !world.dead_units.contains(&p.tag)
+            && dist((p.x, p.y), base_target) <= 13.0
+        {
+            mx += p.x;
+            my += p.y;
+            cnt += 1;
+        }
+    }
+    if cnt == 0 {
+        return clamp_map(map, base_target);
+    }
+    let min_c = (mx / cnt as f32, my / cnt as f32);
+    // Push drop pocket ~2.0t toward/behind the mineral arc relative to the townhall center.
+    let dx = min_c.0 - base_target.0;
+    let dy = min_c.1 - base_target.1;
+    let len = dx.hypot(dy);
+    let pocket = if len > 0.5 {
+        (min_c.0 + dx / len * 1.5, min_c.1 + dy / len * 1.5)
+    } else {
+        min_c
+    };
+    let clamped = clamp_map(map, pocket);
+    if map.pathable(clamped.0, clamped.1) {
+        clamped
+    } else {
+        clamp_map(map, min_c)
+    }
+}
+
 impl TransportController {
     /// Plan Medivac (Widow Mine / Bio) drops, Overlord Transport Baneling drops, and Warp Prism
     /// forward-warp/rescue actions using continuous force-balance opportunity cost vs `p_drop`.
@@ -436,125 +473,18 @@ impl TransportController {
         if now >= 6720
             && self.drops.is_empty()
             && effective_p_drop > 0.0
-            && let Some(target) = drop_target
-            && static_aa_danger(world, data, target, 2.0).is_none()
+            && let Some(raw_target) = drop_target
         {
-            // (2a) Terran Medivac drop: Widow Mine drop (preferred when mines idle) or Bio drop.
-            let mut free_meds: Vec<&Unit> = world
-                .allies
-                .values()
-                .filter(|u| {
-                    u.kind == MEDIVAC
-                        && alive(world, u)
-                        && !owned.contains(&u.tag)
-                        && !active_front_tags.contains(&u.tag)
-                        && u.health >= u.health_max * 0.80
-                        && u.cargo_space_taken == 0
-                })
-                .collect();
-            free_meds.sort_unstable_by_key(|u| u.tag);
-            if !free_meds.is_empty() {
-                let ship = free_meds[0];
-                let mut mines: Vec<&Unit> = world
+            let target = mineral_line_drop_point(world, map, raw_target);
+            if static_aa_danger(world, data, target, 2.0).is_some() {
+                // Skip drop if the mineral-line drop pocket itself is covered by static AA.
+            } else {
+                // (2a) Terran Medivac drop: Widow Mine drop (preferred when mines idle) or Bio drop.
+                let mut free_meds: Vec<&Unit> = world
                     .allies
                     .values()
                     .filter(|u| {
-                        u.kind == WIDOW_MINE
-                            && alive(world, u)
-                            && !u.is_burrowed
-                            && !owned.contains(&u.tag)
-                            && !active_front_tags.contains(&u.tag)
-                            && u.health >= u.health_max * 0.75
-                            && dist((u.x, u.y), (ship.x, ship.y)) <= 18.0
-                    })
-                    .collect();
-                mines.sort_by(|a, b| {
-                    dist((a.x, a.y), (ship.x, ship.y))
-                        .total_cmp(&dist((b.x, b.y), (ship.x, ship.y)))
-                        .then(a.tag.cmp(&b.tag))
-                });
-                let mut bio: Vec<&Unit> = world
-                    .allies
-                    .values()
-                    .filter(|u| {
-                        matches!(u.kind, 48 | 51)
-                            && alive(world, u)
-                            && !owned.contains(&u.tag)
-                            && !active_front_tags.contains(&u.tag)
-                            && u.health >= u.health_max * 0.75
-                            && dist((u.x, u.y), (ship.x, ship.y)) <= 16.0
-                    })
-                    .collect();
-                bio.sort_by(|a, b| {
-                    dist((a.x, a.y), (ship.x, ship.y))
-                        .total_cmp(&dist((b.x, b.y), (ship.x, ship.y)))
-                        .then(a.tag.cmp(&b.tag))
-                });
-
-                let max_space = ship.cargo_space_max.max(8);
-                let mut cargo = Vec::new();
-                let mut space = 0i32;
-                let mut cargo_val = 0.0_f32;
-                let is_mine_drop = mines.len() >= 2;
-                if is_mine_drop {
-                    for u in mines {
-                        if space + 2 <= max_space {
-                            cargo.push(u.tag);
-                            space += 2;
-                            cargo_val += combat_unit_value(u.kind, data);
-                        }
-                    }
-                } else if free_meds.len() >= 2 {
-                    for u in bio {
-                        let size = if u.kind == 51 { 2 } else { 1 };
-                        if space + size <= max_space {
-                            cargo.push(u.tag);
-                            space += size;
-                            cargo_val += combat_unit_value(u.kind, data);
-                        }
-                    }
-                }
-                // Include opportunity cost of taking the Medivac itself off frontline healing.
-                let ship_heal_penalty = if free_meds.len() == 1 { 250.0 } else { 100.0 };
-                let opp_cost = drop_opportunity_cost(cargo_val + ship_heal_penalty, spare_army_val);
-                let min_space = if is_mine_drop { 4 } else { 6 };
-                if space >= min_space && effective_p_drop >= opp_cost {
-                    let waypoint = perimeter_waypoint(map, (ship.x, ship.y), target);
-                    owned.insert(ship.tag);
-                    for &ctag in &cargo {
-                        owned.insert(ctag);
-                        external.push(Candidate {
-                            source: TRANSPORT_SOURCE,
-                            intent: Intent::Routine,
-                            ability: SMART,
-                            tags: vec![ctag],
-                            target: Target::Unit(ship.tag),
-                            value: 2,
-                            events: NonZeroU32::MIN,
-                        });
-                    }
-                    self.drops.insert(
-                        ship.tag,
-                        DropMission {
-                            ship_kind: MEDIVAC,
-                            cargo,
-                            waypoint,
-                            target,
-                            phase: DropPhase::Boarding,
-                            started_tick: now,
-                            boosted_tick: None,
-                        },
-                    );
-                }
-            }
-
-            // (2b) Zerg Overlord Transport (893) Baneling drop when drop slot still free.
-            if self.drops.is_empty() {
-                let mut free_ovs: Vec<&Unit> = world
-                    .allies
-                    .values()
-                    .filter(|u| {
-                        u.kind == OVERLORD_TRANSPORT
+                        u.kind == MEDIVAC
                             && alive(world, u)
                             && !owned.contains(&u.tag)
                             && !active_front_tags.contains(&u.tag)
@@ -562,38 +492,74 @@ impl TransportController {
                             && u.cargo_space_taken == 0
                     })
                     .collect();
-                free_ovs.sort_unstable_by_key(|u| u.tag);
-                if let Some(&ship) = free_ovs.first() {
-                    let mut banes: Vec<&Unit> = world
+                free_meds.sort_unstable_by_key(|u| u.tag);
+                if !free_meds.is_empty() {
+                    let ship = free_meds[0];
+                    let mut mines: Vec<&Unit> = world
                         .allies
                         .values()
                         .filter(|u| {
-                            u.kind == BANELING
+                            u.kind == WIDOW_MINE
                                 && alive(world, u)
                                 && !u.is_burrowed
                                 && !owned.contains(&u.tag)
                                 && !active_front_tags.contains(&u.tag)
-                                && dist((u.x, u.y), (ship.x, ship.y)) <= 20.0
+                                && u.health >= u.health_max * 0.75
+                                && dist((u.x, u.y), (ship.x, ship.y)) <= 18.0
                         })
                         .collect();
-                    banes.sort_by(|a, b| {
+                    mines.sort_by(|a, b| {
                         dist((a.x, a.y), (ship.x, ship.y))
                             .total_cmp(&dist((b.x, b.y), (ship.x, ship.y)))
                             .then(a.tag.cmp(&b.tag))
                     });
+                    let mut bio: Vec<&Unit> = world
+                        .allies
+                        .values()
+                        .filter(|u| {
+                            matches!(u.kind, 48 | 51)
+                                && alive(world, u)
+                                && !owned.contains(&u.tag)
+                                && !active_front_tags.contains(&u.tag)
+                                && u.health >= u.health_max * 0.75
+                                && dist((u.x, u.y), (ship.x, ship.y)) <= 16.0
+                        })
+                        .collect();
+                    bio.sort_by(|a, b| {
+                        dist((a.x, a.y), (ship.x, ship.y))
+                            .total_cmp(&dist((b.x, b.y), (ship.x, ship.y)))
+                            .then(a.tag.cmp(&b.tag))
+                    });
+
                     let max_space = ship.cargo_space_max.max(8);
                     let mut cargo = Vec::new();
                     let mut space = 0i32;
                     let mut cargo_val = 0.0_f32;
-                    for u in banes {
-                        if space + 2 <= max_space {
-                            cargo.push(u.tag);
-                            space += 2;
-                            cargo_val += combat_unit_value(u.kind, data);
+                    let is_mine_drop = mines.len() >= 2;
+                    if is_mine_drop {
+                        for u in mines {
+                            if space + 2 <= max_space {
+                                cargo.push(u.tag);
+                                space += 2;
+                                cargo_val += combat_unit_value(u.kind, data);
+                            }
+                        }
+                    } else if free_meds.len() >= 2 {
+                        for u in bio {
+                            let size = if u.kind == 51 { 2 } else { 1 };
+                            if space + size <= max_space {
+                                cargo.push(u.tag);
+                                space += size;
+                                cargo_val += combat_unit_value(u.kind, data);
+                            }
                         }
                     }
-                    let opp_cost = drop_opportunity_cost(cargo_val + 75.0, spare_army_val);
-                    if space >= 6 && effective_p_drop >= opp_cost {
+                    // Include opportunity cost of taking the Medivac itself off frontline healing.
+                    let ship_heal_penalty = if free_meds.len() == 1 { 250.0 } else { 100.0 };
+                    let opp_cost =
+                        drop_opportunity_cost(cargo_val + ship_heal_penalty, spare_army_val);
+                    let min_space = if is_mine_drop { 4 } else { 6 };
+                    if space >= min_space && effective_p_drop >= opp_cost {
                         let waypoint = perimeter_waypoint(map, (ship.x, ship.y), target);
                         owned.insert(ship.tag);
                         for &ctag in &cargo {
@@ -611,7 +577,7 @@ impl TransportController {
                         self.drops.insert(
                             ship.tag,
                             DropMission {
-                                ship_kind: OVERLORD_TRANSPORT,
+                                ship_kind: MEDIVAC,
                                 cargo,
                                 waypoint,
                                 target,
@@ -620,6 +586,82 @@ impl TransportController {
                                 boosted_tick: None,
                             },
                         );
+                    }
+                }
+
+                // (2b) Zerg Overlord Transport (893) Baneling drop when drop slot still free.
+                if self.drops.is_empty() {
+                    let mut free_ovs: Vec<&Unit> = world
+                        .allies
+                        .values()
+                        .filter(|u| {
+                            u.kind == OVERLORD_TRANSPORT
+                                && alive(world, u)
+                                && !owned.contains(&u.tag)
+                                && !active_front_tags.contains(&u.tag)
+                                && u.health >= u.health_max * 0.80
+                                && u.cargo_space_taken == 0
+                        })
+                        .collect();
+                    free_ovs.sort_unstable_by_key(|u| u.tag);
+                    if let Some(&ship) = free_ovs.first() {
+                        let mut banes: Vec<&Unit> = world
+                            .allies
+                            .values()
+                            .filter(|u| {
+                                u.kind == BANELING
+                                    && alive(world, u)
+                                    && !u.is_burrowed
+                                    && !owned.contains(&u.tag)
+                                    && !active_front_tags.contains(&u.tag)
+                                    && dist((u.x, u.y), (ship.x, ship.y)) <= 20.0
+                            })
+                            .collect();
+                        banes.sort_by(|a, b| {
+                            dist((a.x, a.y), (ship.x, ship.y))
+                                .total_cmp(&dist((b.x, b.y), (ship.x, ship.y)))
+                                .then(a.tag.cmp(&b.tag))
+                        });
+                        let max_space = ship.cargo_space_max.max(8);
+                        let mut cargo = Vec::new();
+                        let mut space = 0i32;
+                        let mut cargo_val = 0.0_f32;
+                        for u in banes {
+                            if space + 2 <= max_space {
+                                cargo.push(u.tag);
+                                space += 2;
+                                cargo_val += combat_unit_value(u.kind, data);
+                            }
+                        }
+                        let opp_cost = drop_opportunity_cost(cargo_val + 75.0, spare_army_val);
+                        if space >= 6 && effective_p_drop >= opp_cost {
+                            let waypoint = perimeter_waypoint(map, (ship.x, ship.y), target);
+                            owned.insert(ship.tag);
+                            for &ctag in &cargo {
+                                owned.insert(ctag);
+                                external.push(Candidate {
+                                    source: TRANSPORT_SOURCE,
+                                    intent: Intent::Routine,
+                                    ability: SMART,
+                                    tags: vec![ctag],
+                                    target: Target::Unit(ship.tag),
+                                    value: 2,
+                                    events: NonZeroU32::MIN,
+                                });
+                            }
+                            self.drops.insert(
+                                ship.tag,
+                                DropMission {
+                                    ship_kind: OVERLORD_TRANSPORT,
+                                    cargo,
+                                    waypoint,
+                                    target,
+                                    phase: DropPhase::Boarding,
+                                    started_tick: now,
+                                    boosted_tick: None,
+                                },
+                            );
+                        }
                     }
                 }
             }

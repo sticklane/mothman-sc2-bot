@@ -38,6 +38,8 @@ pub struct FirstBuilding {
     lost: Vec<(f32, f32)>,
     #[serde(skip)]
     route: Option<ExpansionRoute>,
+    #[serde(skip)]
+    preferred_expansion: Option<(f32, f32)>,
     kind: u32,
     trigger_supply: u32,
     cost: (u32, u32),
@@ -74,6 +76,12 @@ fn clear_site(point: (f32, f32), visibility: Option<u8>, world: &World, data: &U
 }
 
 impl FirstBuilding {
+    /// Hint the preferred 4th+ expansion site from `OpsPointer v2` (`next_expand_or_anchor_target`).
+    /// Never affects 2nd/3rd opening expansions so all 24/24 opening pairs stay verbatim.
+    pub fn set_preferred_expansion(&mut self, pt: Option<(f32, f32)>) {
+        self.preferred_expansion = pt;
+    }
+
     /// Track only a safe, accepted build route so later changes can trigger
     /// withdrawal without overriding a deliberately contested dispatch.
     pub fn record_expansion_route(
@@ -423,7 +431,25 @@ impl FirstBuilding {
                 search.reachable = paths.iter().filter(|&&p| p.is_finite() && p > 0.).count();
             }
             if expansion {
-                shortest_reachable(&legal, &paths)
+                let hinted = if building.completed_count() >= 3
+                    && let Some((px, py)) = self.preferred_expansion
+                {
+                    legal
+                        .iter()
+                        .zip(&paths)
+                        .filter(|&(&(lx, ly), &d)| {
+                            d.is_finite() && d > 0. && (lx - px).hypot(ly - py) <= 16.0
+                        })
+                        .min_by(|&(&(ax, ay), _), &(&(bx, by), _)| {
+                            (ax - px)
+                                .hypot(ay - py)
+                                .total_cmp(&(bx - px).hypot(by - py))
+                        })
+                        .map(|(&p, _)| p)
+                } else {
+                    None
+                };
+                hinted.or_else(|| shortest_reachable(&legal, &paths))
             } else if super::creep_layout::supports(building.kind())
                 && home_hall(world).is_some_and(|main| main.tag != hall.tag)
             {

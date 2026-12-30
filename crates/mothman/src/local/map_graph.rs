@@ -13,6 +13,10 @@ use std::collections::{HashMap, HashSet};
 pub const MAX_MAP_NODES: usize = 16;
 pub const OPS_NODE_FEAT_DIM: usize = 26;
 pub const OPS_GLOBAL_FEAT_DIM: usize = 12;
+pub const OPS_NODE_FEAT_DIM_V2: usize = 27;
+pub const OPS_GLOBAL_FEAT_DIM_V2: usize = 14;
+
+pub type MapPoint = (f32, f32);
 
 const CLUSTER_RADIUS: f32 = 14.0;
 const NODE_RADIUS: f32 = 14.0;
@@ -39,6 +43,7 @@ pub struct MapNode {
     pub dist_own_main: f32,
     pub dist_enemy_main: f32,
     pub init_mineral_patches: u32,
+    pub init_gas_total: u32,
     pub last_scouted_tick: Option<u32>,
     pub recent_deaths: Vec<(u32, f32)>,
 }
@@ -264,6 +269,16 @@ impl MapGraph {
                          init_patches: u32| {
             if nodes.len() < MAX_MAP_NODES {
                 let index = nodes.len();
+                let init_gas_total: u32 = if kind == NodeKind::CenterOrTower {
+                    0
+                } else {
+                    world
+                        .neutral
+                        .values()
+                        .filter(|u| u.vespene_contents > 0 && dist((u.x, u.y), pos) <= NODE_RADIUS)
+                        .map(|u| u.vespene_contents as u32)
+                        .sum()
+                };
                 nodes.push(MapNode {
                     index,
                     kind,
@@ -272,6 +287,7 @@ impl MapGraph {
                     dist_own_main: dist(pos, own_main),
                     dist_enemy_main: dist(pos, enemy_main),
                     init_mineral_patches: init_patches,
+                    init_gas_total,
                     last_scouted_tick: None,
                     recent_deaths: Vec::new(),
                 });
@@ -389,7 +405,15 @@ impl MapGraph {
         for node in &mut self.nodes {
             node.recent_deaths
                 .retain(|&(t, _)| now.saturating_sub(t) <= DEATH_WINDOW_LOOPS);
-            if world.visibility(node.pos.0, node.pos.1) == Some(2) {
+            let scanned = world.effects.iter().any(|ef| {
+                ef.id == 6
+                    && ef.alliance == 1
+                    && ef
+                        .positions
+                        .iter()
+                        .any(|&(sx, sy)| dist((sx, sy), node.pos) <= 13.0)
+            });
+            if scanned || world.visibility(node.pos.0, node.pos.1) == Some(2) {
                 node.last_scouted_tick = Some(now);
             }
         }
@@ -690,10 +714,131 @@ impl MapGraph {
         (nf, gf, mask)
     }
 
-    /// Best exposed enemy outer expansion for a runby / drop / backstab.
-    pub fn best_exposed_runby_node(
+    /// Emit exact W11-v3.1 `OpsPointer v2` tensors:
+    /// `node_feats [16, 27]` (`[26] = remaining_gas_frac`), `global_feats [14]`
+    /// (`[12..13] = enemy_main_freshness, mean_enemy_exp_freshness`), `node_mask [16]`.
+    pub fn extract_ops_features_v2(
         &self,
-        nf: &[[f32; OPS_NODE_FEAT_DIM]; MAX_MAP_NODES],
+        world: &World,
+        data: &UnitData,
+        structures: &EnemyStructureHistory,
+    ) -> (
+        [[f32; OPS_NODE_FEAT_DIM_V2]; MAX_MAP_NODES],
+        [f32; OPS_GLOBAL_FEAT_DIM_V2],
+        [f32; MAX_MAP_NODES],
+    ) {
+        let (nf1, gf1, mask) = self.extract_ops_features(world, data, structures);
+        let mut nf = [[0.0_f32; OPS_NODE_FEAT_DIM_V2]; MAX_MAP_NODES];
+        let mut gf = [0.0_f32; OPS_GLOBAL_FEAT_DIM_V2];
+        gf[..OPS_GLOBAL_FEAT_DIM].copy_from_slice(&gf1);
+
+        let mut enemy_exp_fresh_sum = 0.0_f32;
+        let mut enemy_exp_cnt = 0usize;
+
+        for (i, node) in self.nodes.iter().enumerate() {
+            nf[i][..OPS_NODE_FEAT_DIM].copy_from_slice(&nf1[i]);
+            let p = node.pos;
+            let rem_gas = if node.kind == NodeKind::CenterOrTower {
+                0.0
+            } else if node.init_gas_total > 0 {
+                let mut cur_gas: u32 = world
+                    .neutral
+                    .values()
+                    .filter(|u| u.vespene_contents > 0 && dist((u.x, u.y), p) <= NODE_RADIUS)
+                    .map(|u| u.vespene_contents as u32)
+                    .sum();
+                cur_gas = cur_gas.saturating_add(
+                    world
+                        .allies
+                        .values()
+                        .filter(|u| {
+                            matches!(u.kind, 20 | 61 | 88 | 1943 | 1994 | 1995)
+                                && u.health > 0.0
+                                && u.vespene_contents > 0
+                                && dist((u.x, u.y), p) <= NODE_RADIUS
+                        })
+                        .map(|u| u.vespene_contents as u32)
+                        .sum::<u32>(),
+                );
+                // When fogged, SC2 keeps neutral geysers in snapshots or hides enemy extractors;
+                // fall back to full if fogged with no observed depletion.
+                if cur_gas == 0 && world.visibility(p.0, p.1) != Some(2) {
+                    1.0
+                } else {
+                    (cur_gas as f32 / node.init_gas_total as f32).clamp(0.0, 1.0)
+                }
+            } else {
+                1.0
+            };
+            nf[i][26] = rem_gas;
+
+            if i != 2
+                && matches!(node.kind, NodeKind::EnemyMainNat | NodeKind::Expansion)
+                && node.dist_enemy_main < node.dist_own_main
+                && node.dist_enemy_main >= 10.0
+            {
+                enemy_exp_fresh_sum += nf[i][16];
+                enemy_exp_cnt += 1;
+            }
+        }
+
+        let enemy_main_fresh = self.nodes.get(2).map_or(0.0, |n| nf[n.index][16]);
+        let enemy_nat_fresh = self.nodes.get(3).map_or(0.0, |n| nf[n.index][16]);
+        gf[12] = enemy_main_fresh;
+        gf[13] = if enemy_exp_cnt > 0 {
+            (enemy_exp_fresh_sum / enemy_exp_cnt as f32).clamp(0.0, 1.0)
+        } else {
+            enemy_nat_fresh
+        };
+        (nf, gf, mask)
+    }
+
+    /// Return canonical `(enemy_nat_pad, enemy_side_expansion_pads)` so `MacroMetaTracker`
+    /// shares identical enemy-expansion definitions with `MapGraph`.
+    pub fn enemy_expansion_pads(&self) -> (Option<MapPoint>, Vec<MapPoint>) {
+        let nat = self.nodes.get(3).map(|n| n.pos);
+        let exps = self
+            .nodes
+            .iter()
+            .filter(|n| {
+                n.index != 2
+                    && matches!(n.kind, NodeKind::EnemyMainNat | NodeKind::Expansion)
+                    && n.dist_enemy_main < n.dist_own_main
+                    && n.dist_enemy_main >= 10.0
+            })
+            .map(|n| n.pos)
+            .collect();
+        (nat, exps)
+    }
+
+    /// Stalest non-owned enemy-side node for fallback active recon when `ops_pointer` has no sharp pick.
+    pub fn stalest_recon_node(
+        &self,
+        nf: &[[f32; OPS_NODE_FEAT_DIM_V2]; MAX_MAP_NODES],
+        now: u32,
+    ) -> Option<(usize, (f32, f32))> {
+        self.nodes
+            .iter()
+            .filter(|n| {
+                matches!(n.kind, NodeKind::EnemyMainNat | NodeKind::Expansion)
+                    && nf[n.index][6] < 0.5
+                    && nf[n.index][16] < 0.55
+                    && n.last_scouted_tick
+                        .is_none_or(|t| now.saturating_sub(t) >= 672)
+            })
+            .min_by(|a, b| {
+                nf[a.index][16]
+                    .total_cmp(&nf[b.index][16])
+                    .then_with(|| a.dist_enemy_main.total_cmp(&b.dist_enemy_main))
+                    .then(a.index.cmp(&b.index))
+            })
+            .map(|n| (n.index, n.pos))
+    }
+
+    /// Best exposed enemy outer expansion for a runby / drop / backstab.
+    pub fn best_exposed_runby_node<const D: usize>(
+        &self,
+        nf: &[[f32; D]; MAX_MAP_NODES],
     ) -> Option<(usize, (f32, f32))> {
         self.nodes
             .iter()
@@ -714,9 +859,9 @@ impl MapGraph {
     }
 
     /// Safe rally hub: prefer our outermost owned expansion (or natural) clear of enemies.
-    pub fn safe_rally_hub(
+    pub fn safe_rally_hub<const D: usize>(
         &self,
-        nf: &[[f32; OPS_NODE_FEAT_DIM]; MAX_MAP_NODES],
+        nf: &[[f32; D]; MAX_MAP_NODES],
         home_threatened: bool,
     ) -> (f32, f32) {
         if home_threatened {
@@ -734,9 +879,9 @@ impl MapGraph {
     }
 
     /// Unheld Xel'Naga watchtowers or stale mid-map expansion nodes for cheap spotters.
-    pub fn unheld_spot_nodes(
+    pub fn unheld_spot_nodes<const D: usize>(
         &self,
-        nf: &[[f32; OPS_NODE_FEAT_DIM]; MAX_MAP_NODES],
+        nf: &[[f32; D]; MAX_MAP_NODES],
     ) -> Vec<(usize, (f32, f32))> {
         let mut out: Vec<(usize, (f32, f32))> = self
             .nodes
@@ -768,9 +913,9 @@ impl MapGraph {
     /// Best victory-cleanup target when ahead: known enemy base first, else the stalest
     /// non-owned expansion/enemy-main node (unscouted `None` first, else oldest scout tick)
     /// so crushing endgame leads actively sweep and finish remaining enemy bases (#445).
-    pub fn cleanup_sweep_target(
+    pub fn cleanup_sweep_target<const D: usize>(
         &self,
-        nf: &[[f32; OPS_NODE_FEAT_DIM]; MAX_MAP_NODES],
+        nf: &[[f32; D]; MAX_MAP_NODES],
         now: u32,
     ) -> Option<(usize, (f32, f32))> {
         if let Some(n) = self
@@ -960,5 +1105,26 @@ mod tests {
             .expect("known enemy base cleanup target");
         assert!(nf2[idx_base][7] > 0.5);
         assert!((pos_base.0 - ex).hypot(pos_base.1 - ey) < 1.0);
+
+        // W11 v2 features: allied Scan refreshes enemy_main_freshness (gf[12]) and
+        // remaining_gas_frac (nf[i][26]) is populated in [0, 1].
+        w.effects.push(crate::world::Effect {
+            id: 6,
+            positions: vec![(ex, ey)],
+            owner: 1,
+            alliance: 1,
+            radius: 13.0,
+        });
+        g.observe(&w, &data, &structures);
+        let (nf_v2, gf_v2, _) = g.extract_ops_features_v2(&w, &data, &structures);
+        assert!(
+            (gf_v2[12] - 1.0).abs() < 1e-5,
+            "scan refreshes gf[12] enemy_main_freshness"
+        );
+        assert_eq!(
+            nf_v2[4][26], 0.0,
+            "center/watchtower has 0 remaining_gas_frac"
+        );
+        assert!((0.0..=1.0).contains(&nf_v2[0][26]));
     }
 }

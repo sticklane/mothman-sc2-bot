@@ -22,6 +22,8 @@ pub const SCHEMA_VERSION: u32 = 2;
 pub const SCHEMA_NAME: &str = "pro-combat-v2";
 pub const SCHEMA_VERSION_V3: u32 = 3;
 pub const SCHEMA_NAME_V3: &str = "pro-combat-v3";
+pub const SCHEMA_VERSION_V4: u32 = 4;
+pub const SCHEMA_NAME_V4: &str = "pro-combat-v4";
 pub const ENGAGEMENT_RADIUS: f32 = 16.0;
 pub const WORKER_THREAT_RADIUS: f32 = 10.0;
 pub const ALLY_LINK_RADIUS: f32 = 6.0;
@@ -30,6 +32,9 @@ const GATHER_ABILITY: u32 = 3666;
 
 pub const K_ENEMIES: usize = 8;
 pub const K_ALLIES: usize = 8;
+pub const K_NEAREST_CORE_V4: usize = 4;
+pub const K_HIGH_THREAT_MAX_V4: usize = 4;
+pub const HAZARD_SEARCH_MARGIN_V4: f32 = 8.0;
 pub const NUM_ACTIONS: usize = 14;
 pub const NUM_ABILITIES: usize = 28;
 pub const MIN_ABILITIES: usize = 28;
@@ -41,6 +46,8 @@ pub const WORKER_V2_H1_DIM: usize = 96;
 pub const WORKER_V2_H2_DIM: usize = 64;
 pub const PREV_HISTORY_LEN: usize = 3;
 pub const ACTOR_FEAT_DIM: usize = 42;
+pub const ACTOR_HAZARD_DIM_V4: usize = 8;
+pub const ACTOR_FEAT_DIM_V4: usize = ACTOR_FEAT_DIM + ACTOR_HAZARD_DIM_V4;
 pub const ENEMY_FEAT_DIM: usize = 16;
 pub const ENEMY_FEAT_DIM_V3: usize = 18;
 pub const ALLY_FEAT_DIM: usize = 9;
@@ -1084,6 +1091,8 @@ struct MatWeights {
 #[derive(Clone, Copy, Debug, Default, Deserialize)]
 pub struct ModelDims {
     #[serde(default)]
+    pub actor_feat_dim: usize,
+    #[serde(default)]
     pub enemy_feat_dim: usize,
     #[serde(default)]
     pub mat_heads: usize,
@@ -1283,6 +1292,8 @@ pub struct ProCombatBundle {
     #[serde(default = "default_ln_eps")]
     pub ln_eps: f32,
     #[serde(default)]
+    pub actor_feat_dim: Option<usize>,
+    #[serde(default)]
     pub enemy_feat_dim: Option<usize>,
     #[serde(default)]
     pub dims: Option<ModelDims>,
@@ -1290,6 +1301,10 @@ pub struct ProCombatBundle {
     pub adaptive_exit: Option<AdaptiveExitConfig>,
     #[serde(default)]
     pub vq_codebook: Option<VqCodebookConfig>,
+    #[serde(default)]
+    pub enemy_slot_policy: Option<String>,
+    #[serde(default)]
+    pub high_threat_unit_ids: Vec<u32>,
     pub unit_ids: Vec<u32>,
     pub unit_props: Vec<[f32; 8]>,
     pub abilities: Vec<AbilityMeta>,
@@ -1380,10 +1395,12 @@ pub struct ForwardInput {
     pub actor_kind_idx: usize,
     pub prev_orders: [usize; PREV_HISTORY_LEN],
     pub actor_feats: [f32; ACTOR_FEAT_DIM],
+    /// Strictly causal v4 nearest-active-hazard features (`actor_feats[42..50]`).
+    pub actor_feats_v4: [f32; ACTOR_HAZARD_DIM_V4],
     pub enemy_kind_idx: [usize; K_ENEMIES],
     pub enemy_mask: [f32; K_ENEMIES],
     pub enemy_feats: [[f32; ENEMY_FEAT_DIM]; K_ENEMIES],
-    /// Live v3 enemy features `[16 = planned_incoming_dmg_frac, 17 = already_aoe_marked]`.
+    /// Live v3/v4 enemy features `[16 = planned_incoming_dmg_frac, 17 = already_aoe_marked]`.
     pub enemy_feats_v3: [[f32; 2]; K_ENEMIES],
     pub ally_kind_idx: [usize; K_ALLIES],
     pub ally_mask: [f32; K_ALLIES],
@@ -1414,6 +1431,17 @@ impl ProCombatBundle {
         Ok(bundle)
     }
 
+    pub fn actor_feat_dim(&self) -> usize {
+        self.actor_feat_dim
+            .or_else(|| self.dims.map(|d| d.actor_feat_dim))
+            .filter(|&d| d > 0)
+            .unwrap_or(if self.schema >= SCHEMA_VERSION_V4 {
+                ACTOR_FEAT_DIM_V4
+            } else {
+                ACTOR_FEAT_DIM
+            })
+    }
+
     pub fn enemy_feat_dim(&self) -> usize {
         self.enemy_feat_dim
             .or_else(|| self.dims.map(|d| d.enemy_feat_dim))
@@ -1428,9 +1456,10 @@ impl ProCombatBundle {
     fn validate(&self) -> Result<(), String> {
         let is_v2 = self.schema == SCHEMA_VERSION && self.name == SCHEMA_NAME;
         let is_v3 = self.schema == SCHEMA_VERSION_V3 && self.name == SCHEMA_NAME_V3;
-        if !is_v2 && !is_v3 {
+        let is_v4 = self.schema == SCHEMA_VERSION_V4 && self.name == SCHEMA_NAME_V4;
+        if !is_v2 && !is_v3 && !is_v4 {
             return Err(format!(
-                "unexpected schema {}/{} (expected {SCHEMA_VERSION}/{SCHEMA_NAME} or {SCHEMA_VERSION_V3}/{SCHEMA_NAME_V3})",
+                "unexpected schema {}/{} (expected {SCHEMA_VERSION}/{SCHEMA_NAME}, {SCHEMA_VERSION_V3}/{SCHEMA_NAME_V3}, or {SCHEMA_VERSION_V4}/{SCHEMA_NAME_V4})",
                 self.schema, self.name
             ));
         }
@@ -1443,13 +1472,25 @@ impl ProCombatBundle {
         if self.weights.prev_emb.len() != NUM_ACTIONS + 1 {
             return Err("prev_emb row count mismatch".into());
         }
+        let a_dim = self.actor_feat_dim();
+        if ((is_v2 || is_v3) && a_dim != ACTOR_FEAT_DIM) || (is_v4 && a_dim != ACTOR_FEAT_DIM_V4) {
+            return Err(format!(
+                "actor_feat_dim mismatch: got {a_dim} for schema {}",
+                self.schema
+            ));
+        }
         let e_dim = self.enemy_feat_dim();
-        if (is_v2 && e_dim != ENEMY_FEAT_DIM) || (is_v3 && e_dim != ENEMY_FEAT_DIM_V3) {
+        if (is_v2 && e_dim != ENEMY_FEAT_DIM) || ((is_v3 || is_v4) && e_dim != ENEMY_FEAT_DIM_V3) {
             return Err(format!(
                 "enemy_feat_dim mismatch: got {e_dim} for schema {}",
                 self.schema
             ));
         }
+        let expected_fusion_in = UNIT_EMB_DIM
+            + PREV_HISTORY_LEN * PREV_EMB_DIM
+            + a_dim
+            + 2 * ENEMY_HIDDEN_DIM
+            + 2 * ALLY_HIDDEN_DIM;
         if self.weights.enemy_fc1.w.len() != ENEMY_HIDDEN_DIM
             || self
                 .weights
@@ -1460,6 +1501,12 @@ impl ProCombatBundle {
             || self.weights.enemy_fc2.w.len() != ENEMY_HIDDEN_DIM
             || self.weights.ally_fc1.w.len() != ALLY_HIDDEN_DIM
             || self.weights.fc0.w.len() != BACKBONE_DIM
+            || self
+                .weights
+                .fc0
+                .w
+                .first()
+                .is_none_or(|r| r.len() != expected_fusion_in)
             || self.weights.fc2.w.len() != HEAD_HIDDEN_DIM
         {
             return Err("pro-combat hidden dimension mismatch".into());
@@ -1910,11 +1957,12 @@ impl ProCombatBundle {
             a_max = [0.0; ALLY_HIDDEN_DIM];
         }
 
-        // 3. Backbone fusion (242 -> 192 -> v2 ResBlock or v3 L=4 Pre-LN Huginn -> 128)
+        // 3. Backbone fusion (242d v2/v3 or 250d v4 -> 192 -> v2 ResBlock or v3/v4 L=4 Pre-LN Huginn -> 128)
+        let a_dim = self.actor_feat_dim();
         let mut fused = Vec::with_capacity(
             UNIT_EMB_DIM
                 + PREV_HISTORY_LEN * PREV_EMB_DIM
-                + ACTOR_FEAT_DIM
+                + a_dim
                 + 2 * ENEMY_HIDDEN_DIM
                 + 2 * ALLY_HIDDEN_DIM,
         );
@@ -1925,6 +1973,9 @@ impl ProCombatBundle {
             fused.extend_from_slice(&w.prev_emb[pi]);
         }
         fused.extend_from_slice(&input.actor_feats);
+        if a_dim == ACTOR_FEAT_DIM_V4 {
+            fused.extend_from_slice(&input.actor_feats_v4);
+        }
         fused.extend_from_slice(&e_max);
         fused.extend_from_slice(&e_mean);
         fused.extend_from_slice(&a_max);
@@ -2313,6 +2364,8 @@ pub struct ProPolicyState {
     logger: Option<Mutex<BufWriter<File>>>,
     tracks: HashMap<u64, UnitTrack>,
     recent_aoe_casts: Vec<(u32, u32, Point)>,
+    hazard_effect_births: BTreeMap<(u32, i32, i32), u32>,
+    hazard_unit_births: BTreeMap<u64, u32>,
 }
 
 impl ProPolicyState {
@@ -2424,6 +2477,8 @@ impl ProPolicyState {
         self.weights_sha256 = weights_sha256;
         self.logger = logger;
         self.recent_aoe_casts.clear();
+        self.hazard_effect_births.clear();
+        self.hazard_unit_births.clear();
         Ok(())
     }
 
@@ -2467,6 +2522,39 @@ impl ProPolicyState {
             .retain(|tag, _| world.allies.contains_key(tag) && !world.dead_units.contains(tag));
         self.recent_aoe_casts
             .retain(|&(cast_tick, _, _)| tick.saturating_sub(cast_tick) <= AOE_DEDUP_MEMORY_LOOPS);
+        // Track causal first-seen birth ticks for live SC2 effects & hazard units (ProCombat v4).
+        let mut live_eff_keys = BTreeSet::new();
+        for ef in &world.effects {
+            if matches!(ef.id, 1 | 7 | 8 | 9 | 10 | 11 | 12) {
+                for &(x, y) in &ef.positions {
+                    let key = (ef.id, (x * 2.0).round() as i32, (y * 2.0).round() as i32);
+                    live_eff_keys.insert(key);
+                    self.hazard_effect_births.entry(key).or_insert(tick);
+                }
+            }
+        }
+        self.hazard_effect_births
+            .retain(|k, _| live_eff_keys.contains(k));
+        let mut live_hz_tags = BTreeSet::new();
+        for u in world
+            .enemies
+            .values()
+            .chain(world.allies.values())
+            .chain(world.neutral.values())
+        {
+            if u.tag != 0
+                && u.health > 0.0
+                && !u.hallucination
+                && !world.dead_units.contains(&u.tag)
+                && (matches!(u.kind, 135 | 500 | 732 | 733 | 824 | 830)
+                    || u.buffs.iter().any(|&b| matches!(b, 17 | 132)))
+            {
+                live_hz_tags.insert(u.tag);
+                self.hazard_unit_births.entry(u.tag).or_insert(tick);
+            }
+        }
+        self.hazard_unit_births
+            .retain(|t, _| live_hz_tags.contains(t));
         for (&tag, u) in &world.allies {
             if u.health <= 0.0 || u.hallucination {
                 continue;
@@ -3387,6 +3475,11 @@ impl ProPolicyState {
         let mut decisions = detector_decisions;
         let mut seen = detector_seen;
         let v3_model_first = bundle.schema >= SCHEMA_VERSION_V3;
+        let active_hazards_v4 = if bundle.schema >= SCHEMA_VERSION_V4 {
+            collect_live_hazards_v4(world, &self.hazard_effect_births, &self.hazard_unit_births)
+        } else {
+            Vec::new()
+        };
 
         // Full-game away-from-home severely-outnumbered disengage gate:
         // ONLY active in full-game macro context (live friendly Town Hall + >= 12 workers, NEVER
@@ -3700,6 +3793,11 @@ impl ProPolicyState {
             }
             let nearest_enemy = local_enemies[0];
             let (ux, uy) = local_frame(xy(unit), xy(nearest_enemy));
+            let slot_enemies: Vec<&Unit> = if bundle.schema >= SCHEMA_VERSION_V4 {
+                select_enemy_slots_v4(bundle, xy(unit), &local_enemies)
+            } else {
+                local_enemies.iter().copied().take(K_ENEMIES).collect()
+            };
 
             // Runby mineral-line sweep: if armed mobile raiders only see a grounded enemy
             // TownHall whose adjacent mineral line is still fogged, push past the Hall toward
@@ -3795,11 +3893,13 @@ impl ProPolicyState {
                 enemy_race_idx,
                 (ux, uy),
                 &local_enemies,
+                &slot_enemies,
                 &local_allies,
                 &home_halls,
                 enemy_base_pos,
                 track,
                 Some(&front_ctx),
+                &active_hazards_v4,
             );
             let mut output = bundle.forward(&input, true);
 
@@ -3845,7 +3945,7 @@ impl ProPolicyState {
                 // Deployed SiegeTankSieged (32) has strict 2.0..=13.0t direct-target bounds.
                 let has_target_in_reach = !zero_weapon
                     && unit.kind != 734
-                    && local_enemies.iter().take(K_ENEMIES).any(|e| {
+                    && slot_enemies.iter().take(K_ENEMIES).any(|e| {
                         targetable(e)
                             && in_reach(unit, kind, e)
                             && sieged_tank_in_range(unit, e)
@@ -4265,8 +4365,9 @@ impl ProPolicyState {
                                 && d <= edge_reach + 0.5)
                                 || (matches!(e.kind, 57 | 79 | 114 | 496)
                                     && ((matches!(unit.kind, 35 | 80 | 112)
-                                        && d <= edge_reach + 2.5)
-                                        || (matches!(unit.kind, 74 | 107) && d <= edge_reach)))
+                                        && d <= edge_reach + 4.0)
+                                        || (matches!(unit.kind, 74 | 107)
+                                            && d <= edge_reach + 1.5)))
                             {
                                 5
                             } else if e.kind == 1910
@@ -4715,6 +4816,7 @@ impl ProPolicyState {
                     &output,
                     (ux, uy),
                     &local_enemies,
+                    &slot_enemies,
                     &local_allies,
                     &mut front_ctx,
                     home_pos,
@@ -4731,6 +4833,7 @@ impl ProPolicyState {
             }
             if maybe_decision.is_none()
                 && !zero_weapon
+                && unit.kind != 734
                 && unit.cooldown <= 0.5
                 && !routine_cooldown_blocks(
                     world,
@@ -4789,7 +4892,7 @@ impl ProPolicyState {
                 for (k, &idx) in input.enemy_kind_idx.iter().enumerate() {
                     enemy_idx[k] = idx as u16;
                 }
-                for (k, &e) in local_enemies.iter().take(K_ENEMIES).enumerate() {
+                for (k, &e) in slot_enemies.iter().take(K_ENEMIES).enumerate() {
                     enemy_tags[k] = e.tag;
                 }
                 let mut ally_idx = [0u16; K_ALLIES];
@@ -4799,7 +4902,7 @@ impl ProPolicyState {
                 let (target_slot, target_unit_tag) = match maybe_decision.as_ref().map(|d| d.target)
                 {
                     Some(Target::Unit(tgt)) => {
-                        let slot = local_enemies
+                        let slot = slot_enemies
                             .iter()
                             .take(K_ENEMIES)
                             .position(|e| e.tag == tgt)
@@ -4808,6 +4911,11 @@ impl ProPolicyState {
                     }
                     _ => (-1_i8, 0_u64),
                 };
+                let mut actor_feats_buf = Vec::with_capacity(ACTOR_FEAT_DIM_V4);
+                actor_feats_buf.extend_from_slice(&input.actor_feats);
+                if bundle.schema >= SCHEMA_VERSION_V4 {
+                    actor_feats_buf.extend_from_slice(&input.actor_feats_v4);
+                }
                 let ability_idx = if hybrid_ability_idx >= 0 {
                     hybrid_ability_idx
                 } else {
@@ -4831,7 +4939,7 @@ impl ProPolicyState {
                         input.prev_orders[1] as u8,
                         input.prev_orders[2] as u8,
                     ],
-                    actor_feats: &input.actor_feats,
+                    actor_feats: &actor_feats_buf,
                     enemy_idx,
                     enemy_mask: input.enemy_mask,
                     enemy_feats: &input.enemy_feats,
@@ -5605,7 +5713,433 @@ fn effective_reach_from_props(actor_prop: [f32; 8], target_id: u32, target_prop:
     }
 }
 
-/// Build exact pro-combat-v2 actor, K=8 enemy, and K=8 ally feature tensors matching
+/// Exact 33 high-threat backline casters, siege/zone anchors, and capital air / key
+/// transports guaranteed representation in ProCombat v4 threat-stratified `K_ENEMIES=8`
+/// slot selection (1:1 match with `pro_combat_schema.py::HIGH_THREAT_CASTER_SIEGE_CAPITAL_IDS`).
+pub fn is_high_threat_caster_siege_capital(kind: u32) -> bool {
+    matches!(
+        kind,
+        // Casters / Splash (13)
+        4 | 50 | 56 | 75 | 77 | 111 | 127 | 141 | 495 | 499 | 688 | 694 | 733
+        // Siege / Zone Anchors (11)
+        | 32 | 33 | 52 | 109 | 130 | 500 | 502 | 503 | 689 | 691 | 734
+        // Capital Air / Key Transports (9)
+        | 10 | 54 | 57 | 79 | 80 | 81 | 114 | 136 | 496
+    )
+}
+
+/// Deterministic threat-stratified top-K enemy slot selection matching
+/// `pro_combat_schema.py::select_enemy_slots_v4` 1:1.
+/// Input `sorted_enemies` must already be sorted by `(d2, tag)`.
+/// Output is always sorted by `(d2, tag)` so slot 0 remains the global nearest anchor.
+pub fn select_enemy_slots_v4<'a>(
+    bundle: &ProCombatBundle,
+    actor_pos: Point,
+    sorted_enemies: &[&'a Unit],
+) -> Vec<&'a Unit> {
+    if sorted_enemies.len() <= K_ENEMIES {
+        return sorted_enemies.to_vec();
+    }
+    let mut chosen: Vec<&'a Unit> = Vec::with_capacity(K_ENEMIES);
+    let mut chosen_tags: BTreeSet<u64> = BTreeSet::new();
+    // Phase A: keep the K_NEAREST_CORE_V4 (4) closest enemies unconditionally.
+    for &e in sorted_enemies.iter().take(K_NEAREST_CORE_V4) {
+        chosen.push(e);
+        chosen_tags.insert(e.tag);
+    }
+    // Phase B: promote up to K_HIGH_THREAT_MAX_V4 (4) unchosen high-threat enemies within 16t,
+    // sorted by (-value_k, d2, tag), prioritizing distinct unit types first (Pass B1) then copies (B2).
+    let mut ht_cands: Vec<&'a Unit> = sorted_enemies[K_NEAREST_CORE_V4..]
+        .iter()
+        .copied()
+        .filter(|e| is_high_threat_caster_siege_capital(e.kind))
+        .collect();
+    ht_cands.sort_by(|a, b| {
+        let va = bundle.unit_prop(a.kind)[3];
+        let vb = bundle.unit_prop(b.kind)[3];
+        vb.total_cmp(&va)
+            .then_with(|| super::by_distance(actor_pos, a, b))
+    });
+    let phase_b_quota = K_HIGH_THREAT_MAX_V4.min(K_ENEMIES.saturating_sub(chosen.len()));
+    let mut phase_b_picked = 0usize;
+    let mut seen_ht_kinds: BTreeSet<u32> = BTreeSet::new();
+    let mut ht_deferred: Vec<&'a Unit> = Vec::new();
+    for e in ht_cands {
+        if phase_b_picked >= phase_b_quota {
+            break;
+        }
+        if seen_ht_kinds.insert(e.kind) {
+            chosen.push(e);
+            chosen_tags.insert(e.tag);
+            phase_b_picked += 1;
+        } else {
+            ht_deferred.push(e);
+        }
+    }
+    for e in ht_deferred {
+        if phase_b_picked >= phase_b_quota {
+            break;
+        }
+        chosen.push(e);
+        chosen_tags.insert(e.tag);
+        phase_b_picked += 1;
+    }
+    // Phase C: fill any remaining slots with nearest unchosen enemies.
+    if chosen.len() < K_ENEMIES {
+        for &e in &sorted_enemies[K_NEAREST_CORE_V4..] {
+            if chosen_tags.insert(e.tag) {
+                chosen.push(e);
+                if chosen.len() >= K_ENEMIES {
+                    break;
+                }
+            }
+        }
+    }
+    chosen.sort_by(|a, b| super::by_distance(actor_pos, a, b));
+    chosen
+}
+
+/// Strictly causal active ground/AoE hazard representation matching
+/// `pro_combat_schema.py::ActiveHazard` 1:1.
+#[derive(Clone, Copy, Debug)]
+pub struct ActiveHazardV4 {
+    pub x: f32,
+    pub y: f32,
+    pub radius: f32,
+    pub start_tick: u32,
+    pub end_tick: u32,
+    /// 0 = dot_aoe, 1 = delayed_burst, 2 = zone_cc
+    pub cat_idx: usize,
+    pub affects_air: bool,
+    pub air_only: bool,
+    pub hits_both_sides: bool,
+    pub owner_is_ally: bool,
+    pub fixed_urgency: Option<f32>,
+}
+
+/// Collect strictly causal live SC2 hazards from `world.effects` and live hazard units/buffs.
+pub fn collect_live_hazards_v4(
+    world: &World,
+    effect_births: &BTreeMap<(u32, i32, i32), u32>,
+    unit_births: &BTreeMap<u64, u32>,
+) -> Vec<ActiveHazardV4> {
+    let now = world.tick;
+    let mut out = Vec::new();
+    struct EffectHazardSpec {
+        radius: f32,
+        dur: u32,
+        cat_idx: usize,
+        affects_air: bool,
+        air_only: bool,
+        hits_both_sides: bool,
+        fixed_urgency: Option<f32>,
+    }
+    for ef in &world.effects {
+        let friendly = matches!(ef.alliance, 1 | 2);
+        let spec = match ef.id {
+            1 => Some(EffectHazardSpec {
+                radius: ef.radius.max(2.0),
+                dur: 64,
+                cat_idx: 0,
+                affects_air: true,
+                air_only: false,
+                hits_both_sides: true,
+                fixed_urgency: None,
+            }), // PsiStorm
+            7 => Some(EffectHazardSpec {
+                radius: ef.radius.max(8.0),
+                dur: 314,
+                cat_idx: 1,
+                affects_air: true,
+                air_only: false,
+                hits_both_sides: true,
+                fixed_urgency: None,
+            }), // TacNukeStrike
+            8 | 9 => Some(EffectHazardSpec {
+                radius: ef.radius.max(5.0),
+                dur: 224,
+                cat_idx: 0,
+                affects_air: false,
+                air_only: false,
+                hits_both_sides: false,
+                fixed_urgency: None,
+            }), // LiberatorAG
+            10 => Some(EffectHazardSpec {
+                radius: ef.radius.max(2.0),
+                dur: 134,
+                cat_idx: 2,
+                affects_air: false,
+                air_only: false,
+                hits_both_sides: false,
+                fixed_urgency: None,
+            }), // BlindingCloud
+            11 => Some(EffectHazardSpec {
+                radius: ef.radius.max(1.5),
+                dur: 56,
+                cat_idx: 1,
+                affects_air: true,
+                air_only: false,
+                hits_both_sides: true,
+                fixed_urgency: None,
+            }), // CorrosiveBile
+            12 => Some(EffectHazardSpec {
+                radius: ef.radius.max(2.0),
+                dur: 28,
+                cat_idx: 0,
+                affects_air: false,
+                air_only: false,
+                hits_both_sides: false,
+                fixed_urgency: Some(0.90),
+            }), // LurkerSpines
+            _ => None,
+        };
+        if let Some(s) = spec {
+            for &(x, y) in &ef.positions {
+                let key = (ef.id, (x * 2.0).round() as i32, (y * 2.0).round() as i32);
+                let start_tick = effect_births.get(&key).copied().unwrap_or(now);
+                out.push(ActiveHazardV4 {
+                    x,
+                    y,
+                    radius: s.radius,
+                    start_tick,
+                    end_tick: start_tick.saturating_add(s.dur).max(now),
+                    cat_idx: s.cat_idx,
+                    affects_air: s.affects_air,
+                    air_only: s.air_only,
+                    hits_both_sides: s.hits_both_sides,
+                    owner_is_ally: friendly,
+                    fixed_urgency: s.fixed_urgency,
+                });
+            }
+        }
+    }
+    let push_unit_hazard = |u: &Unit, owner_is_ally: bool, out: &mut Vec<ActiveHazardV4>| {
+        if u.tag == 0 || u.health <= 0.0 || u.hallucination || world.dead_units.contains(&u.tag) {
+            return;
+        }
+        let bt = unit_births.get(&u.tag).copied().unwrap_or(now);
+        match u.kind {
+            733 => out.push(ActiveHazardV4 {
+                // DisruptorPhased (PurificationNova orb, friendly fire!)
+                x: u.x,
+                y: u.y,
+                radius: 2.2,
+                start_tick: bt,
+                end_tick: bt.saturating_add(47).max(now),
+                cat_idx: 1,
+                affects_air: false,
+                air_only: false,
+                hits_both_sides: true,
+                owner_is_ally,
+                fixed_urgency: None,
+            }),
+            830 => out.push(ActiveHazardV4 {
+                // KD8Charge
+                x: u.x,
+                y: u.y,
+                radius: 2.0,
+                start_tick: bt,
+                end_tick: bt.saturating_add(45).max(now),
+                cat_idx: 1,
+                affects_air: false,
+                air_only: false,
+                hits_both_sides: false,
+                owner_is_ally,
+                fixed_urgency: None,
+            }),
+            500 => out.push(ActiveHazardV4 {
+                // WidowMineBurrowed
+                x: u.x,
+                y: u.y,
+                radius: 2.2,
+                start_tick: bt,
+                end_tick: now.saturating_add(100),
+                cat_idx: 1,
+                affects_air: true,
+                air_only: false,
+                hits_both_sides: false,
+                owner_is_ally,
+                fixed_urgency: Some(0.75),
+            }),
+            732 => out.push(ActiveHazardV4 {
+                // OracleStasisTrap
+                x: u.x,
+                y: u.y,
+                radius: 4.0,
+                start_tick: bt,
+                end_tick: now.saturating_add(100),
+                cat_idx: 2,
+                affects_air: false,
+                air_only: false,
+                hits_both_sides: false,
+                owner_is_ally,
+                fixed_urgency: Some(0.80),
+            }),
+            135 => out.push(ActiveHazardV4 {
+                // ForceField (blocks both sides)
+                x: u.x,
+                y: u.y,
+                radius: 1.5,
+                start_tick: bt,
+                end_tick: bt.saturating_add(246).max(now),
+                cat_idx: 2,
+                affects_air: false,
+                air_only: false,
+                hits_both_sides: true,
+                owner_is_ally,
+                fixed_urgency: None,
+            }),
+            824 => out.push(ActiveHazardV4 {
+                // ParasiticBombDummy (air-only DoT)
+                x: u.x,
+                y: u.y,
+                radius: 3.0,
+                start_tick: bt,
+                end_tick: bt.saturating_add(157).max(now),
+                cat_idx: 0,
+                affects_air: true,
+                air_only: true,
+                hits_both_sides: false,
+                owner_is_ally,
+                fixed_urgency: None,
+            }),
+            _ => {}
+        }
+    };
+    for e in world.enemies.values() {
+        if enemy_visible(world, e) {
+            push_unit_hazard(e, false, &mut out);
+        }
+    }
+    for a in world.allies.values() {
+        push_unit_hazard(a, true, &mut out);
+        if a.tag != 0 && a.health > 0.0 && !a.hallucination && !world.dead_units.contains(&a.tag) {
+            let bt = unit_births.get(&a.tag).copied().unwrap_or(now);
+            if a.buffs.contains(&132) {
+                // Friendly air unit afflicted by enemy Parasitic Bomb (buff 132)
+                out.push(ActiveHazardV4 {
+                    x: a.x,
+                    y: a.y,
+                    radius: 3.0,
+                    start_tick: bt,
+                    end_tick: bt.saturating_add(157).max(now),
+                    cat_idx: 0,
+                    affects_air: true,
+                    air_only: true,
+                    hits_both_sides: false,
+                    owner_is_ally: false,
+                    fixed_urgency: None,
+                });
+            }
+            if a.buffs.contains(&17) {
+                // Friendly unit afflicted by enemy Fungal Growth (buff 17)
+                out.push(ActiveHazardV4 {
+                    x: a.x,
+                    y: a.y,
+                    radius: 2.25,
+                    start_tick: bt,
+                    end_tick: bt.saturating_add(67).max(now),
+                    cat_idx: 0,
+                    affects_air: true,
+                    air_only: false,
+                    hits_both_sides: false,
+                    owner_is_ally: false,
+                    fixed_urgency: None,
+                });
+            }
+        }
+    }
+    for n in world.neutral.values() {
+        if n.kind == 135 {
+            push_unit_hazard(n, false, &mut out);
+        }
+    }
+    out
+}
+
+/// Compute strictly causal 8-dim nearest-active-hazard vector (`actor_feats[42..50]`)
+/// matching `pro_combat_schema.py::compute_hazard_features_v4` 1:1.
+pub fn compute_hazard_features_v4(
+    actor_pos: Point,
+    (ux, uy): (f64, f64),
+    actor_is_air: bool,
+    now_tick: u32,
+    active_hazards: &[ActiveHazardV4],
+) -> [f32; ACTOR_HAZARD_DIM_V4] {
+    let mut out = [0.0_f32; ACTOR_HAZARD_DIM_V4];
+    if active_hazards.is_empty() {
+        return out;
+    }
+    let mut best_key: Option<(u8, f32, f32, f32, f32)> = None;
+    let mut best_vals: Option<(f32, f32, f32, f32, f32, usize)> = None;
+    for h in active_hazards {
+        if now_tick < h.start_tick || now_tick > h.end_tick {
+            continue;
+        }
+        if !h.hits_both_sides && h.owner_is_ally {
+            continue;
+        }
+        if actor_is_air && !h.affects_air {
+            continue;
+        }
+        if !actor_is_air && h.air_only {
+            continue;
+        }
+        let dist = (f64::from(h.x) - actor_pos.0).hypot(f64::from(h.y) - actor_pos.1) as f32;
+        let d_edge = dist - h.radius;
+        if d_edge > HAZARD_SEARCH_MARGIN_V4 {
+            continue;
+        }
+        let urgency = if let Some(u) = h.fixed_urgency {
+            u
+        } else {
+            let dur = h.end_tick.saturating_sub(h.start_tick).max(1) as f32;
+            let frac = (now_tick.saturating_sub(h.start_tick) as f32 / dur).clamp(0.0, 1.0);
+            if h.cat_idx == 1 {
+                frac.clamp(0.1, 1.0)
+            } else {
+                (1.0 - 0.5 * frac).clamp(0.5, 1.0)
+            }
+        };
+        let in_rank: u8 = if d_edge <= 0.0 { 0 } else { 1 };
+        let key = (in_rank, d_edge, -urgency, h.x, h.y);
+        let is_better = best_key.is_none_or(|bk| {
+            key.0
+                .cmp(&bk.0)
+                .then_with(|| key.1.total_cmp(&bk.1))
+                .then_with(|| key.2.total_cmp(&bk.2))
+                .then_with(|| key.3.total_cmp(&bk.3))
+                .then_with(|| key.4.total_cmp(&bk.4))
+                .is_lt()
+        });
+        if is_better {
+            best_key = Some(key);
+            let (h_along, h_across) =
+                project_local((f64::from(h.x), f64::from(h.y)), actor_pos, ux, uy);
+            best_vals = Some((
+                if d_edge <= 0.0 { 1.0 } else { 0.0 },
+                (h_along / HAZARD_SEARCH_MARGIN_V4).clamp(-1.0, 1.0),
+                (h_across / HAZARD_SEARCH_MARGIN_V4).clamp(-1.0, 1.0),
+                (d_edge / HAZARD_SEARCH_MARGIN_V4).clamp(-1.0, 1.0),
+                urgency,
+                h.cat_idx,
+            ));
+        }
+    }
+    if let Some((in_flag, dx_r, dy_r, d_e_n, urg, cat)) = best_vals {
+        out[0] = in_flag;
+        out[1] = dx_r;
+        out[2] = dy_r;
+        out[3] = d_e_n;
+        out[4] = urg;
+        if cat <= 2 {
+            out[5 + cat] = 1.0;
+        }
+    }
+    out
+}
+
+/// Build exact pro-combat-v2/v3/v4 actor, K=8 enemy, and K=8 ally feature tensors matching
 /// `tools/eval-loop/pro_combat_extract.py::build_combat_features` column-for-column.
 #[allow(clippy::too_many_arguments)]
 fn build_features(
@@ -5617,11 +6151,13 @@ fn build_features(
     enemy_race_idx: usize,
     (ux, uy): (f64, f64),
     local_enemies: &[&Unit],
+    slot_enemies: &[&Unit],
     local_allies: &[&Unit],
     home_halls: &[(f32, f32)],
     enemy_base_pos: Option<(f32, f32)>,
     track: Option<&UnitTrack>,
     front_ctx: Option<&FrontContext<'_>>,
+    active_hazards_v4: &[ActiveHazardV4],
 ) -> ForwardInput {
     let mut actor_feats = [0.0_f32; ACTOR_FEAT_DIM];
     // [0..9]: matchup 1-hot (TvT, TvP, TvZ, PvT, PvP, PvZ, ZvT, ZvP, ZvZ)
@@ -5815,7 +6351,7 @@ fn build_features(
         .filter(|&t| t != 0)
         .or_else(|| (unit.engaged_target_tag != 0).then_some(unit.engaged_target_tag));
 
-    for (k, &e) in local_enemies.iter().take(K_ENEMIES).enumerate() {
+    for (k, &e) in slot_enemies.iter().take(K_ENEMIES).enumerate() {
         enemy_kind_idx[k] = bundle.unit_idx(e.kind);
         enemy_mask[k] = 1.0;
         let ep = bundle.unit_prop(e.kind);
@@ -5912,11 +6448,24 @@ fn build_features(
         ];
     }
 
+    let actor_feats_v4 = if bundle.schema >= SCHEMA_VERSION_V4 {
+        compute_hazard_features_v4(
+            actor_pos,
+            (ux, uy),
+            unit.flying || actor_prop[4] > 0.5,
+            world.tick,
+            active_hazards_v4,
+        )
+    } else {
+        [0.0_f32; ACTOR_HAZARD_DIM_V4]
+    };
+
     ForwardInput {
         race_idx,
         actor_kind_idx: bundle.unit_idx(unit.kind),
         prev_orders,
         actor_feats,
+        actor_feats_v4,
         enemy_kind_idx,
         enemy_mask,
         enemy_feats,
@@ -7524,6 +8073,7 @@ fn spell_sanity_guard(
         }
         LIBERATOR_AG_ABILITY => {
             !in_hazard
+                && hp_frac >= 0.35
                 && !local_enemies.iter().any(|e| {
                     e.flying
                         && data.units.get(&e.kind).is_some_and(|k| k.air_range > 0.0)
@@ -7534,11 +8084,24 @@ fn spell_sanity_guard(
                     .any(|e| !e.flying && distance_sq(start, xy(e)) <= (range + 4.0).powi(2))
         }
         LIBERATOR_AA_ABILITY => {
+            // Post-siege commitment hysteresis (~80L = 3.5s) prevents immediate 2558/2560
+            // cycling when harassed workers step back momentarily; still unsiege immediately
+            // if standing in a hazard, critically low HP, or threatened by close flying AA.
+            let close_air_aa = local_enemies.iter().any(|e| {
+                e.flying
+                    && data.units.get(&e.kind).is_some_and(|k| k.air_range > 0.0)
+                    && distance_sq(start, xy(e)) <= 100.0
+            });
+            let dwell_elapsed = track
+                .and_then(|t| t.last_cast_tick)
+                .is_none_or(|lt| world.tick.saturating_sub(lt) >= 80);
             in_hazard
-                || hp_frac <= 0.25
-                || !local_enemies
-                    .iter()
-                    .any(|e| !e.flying && distance_sq(start, xy(e)) <= 110.25)
+                || hp_frac <= 0.28
+                || close_air_aa
+                || (dwell_elapsed
+                    && !local_enemies
+                        .iter()
+                        .any(|e| !e.flying && distance_sq(start, xy(e)) <= 169.0))
         }
         TRANSPORT_LOAD_ABILITY => {
             let free_space = unit.cargo_space_max - unit.cargo_space_taken;
@@ -8100,6 +8663,7 @@ fn execute_action(
     output: &ForwardOutput,
     (ux, uy): (f64, f64),
     local_enemies: &[&Unit],
+    slot_enemies: &[&Unit],
     local_allies: &[&Unit],
     front_ctx: &mut FrontContext<'_>,
     home_pos: Option<(f32, f32)>,
@@ -8291,7 +8855,7 @@ fn execute_action(
             ) {
                 return None;
             }
-            let best_in_reach = local_enemies
+            let best_in_reach = slot_enemies
                 .iter()
                 .take(K_ENEMIES)
                 .enumerate()
@@ -8318,7 +8882,7 @@ fn execute_action(
                 if is_immobile_deployed(unit, kind) {
                     return None;
                 }
-                local_enemies
+                slot_enemies
                     .iter()
                     .take(K_ENEMIES)
                     .enumerate()
@@ -8650,13 +9214,32 @@ fn execute_action(
                     Some((world, map)),
                 )?,
                 TRANSPORT_UNLOAD_AT_ABILITY => {
-                    // Prefer dropping behind/onto enemy workers in a mineral line, else nearest
-                    // ground enemy, else right underneath the transport if already over pathable ground.
-                    let worker_target = local_enemies
+                    // Prefer dropping behind enemy workers in a mineral line (offset away from
+                    // nearby enemy combat defenders) rather than unloading straight onto front
+                    // Marines/Queens (`harass30-05`), else nearest ground enemy or underneath ship.
+                    let workers_near: Vec<&Unit> = local_enemies
                         .iter()
                         .copied()
-                        .filter(|e| worker(e) && !e.flying && distance_sq(start, xy(e)) <= 121.0)
-                        .min_by(|a, b| super::by_distance(start, a, b));
+                        .filter(|e| worker(e) && !e.flying && distance_sq(start, xy(e)) <= 144.0)
+                        .collect();
+                    let worker_pocket = if !workers_near.is_empty() {
+                        let inv = 1.0 / workers_near.len() as f64;
+                        let wc = workers_near.iter().fold((0.0, 0.0), |(ax, ay), w| {
+                            (ax + f64::from(w.x) * inv, ay + f64::from(w.y) * inv)
+                        });
+                        let nearest_def = local_enemies
+                            .iter()
+                            .copied()
+                            .filter(|e| !worker(e) && !e.flying && distance_sq(wc, xy(e)) <= 100.0)
+                            .min_by(|a, b| super::by_distance(wc, a, b));
+                        if let Some(def) = nearest_def {
+                            Some(step(wc, direction(xy(def), wc), 2.0))
+                        } else {
+                            Some(wc)
+                        }
+                    } else {
+                        None
+                    };
                     let ground_target = local_enemies
                         .iter()
                         .copied()
@@ -8664,8 +9247,8 @@ fn execute_action(
                         .min_by(|a, b| super::by_distance(start, a, b));
                     let goal = if hp_frac <= 0.30 {
                         start
-                    } else if let Some(w) = worker_target {
-                        xy(w)
+                    } else if let Some(wp) = worker_pocket {
+                        wp
                     } else if let Some(g) = ground_target {
                         xy(g)
                     } else {
@@ -8817,16 +9400,32 @@ fn execute_action(
                     )
                 }
                 LIBERATOR_AG_ABILITY => {
-                    let ground_target = local_enemies
+                    // Center Defender mode circle over enemy workers (mineral-line centroid) when
+                    // harassing a mineral line so the zone covers the whole mining arc (`harass30-06`).
+                    let near_workers: Vec<&Unit> = local_enemies
                         .iter()
                         .copied()
-                        .filter(|e| !e.flying && distance_sq(start, xy(e)) <= (range + 4.0).powi(2))
-                        .min_by(|a, b| {
-                            let wa = u8::from(!worker(a));
-                            let wb = u8::from(!worker(b));
-                            wa.cmp(&wb).then_with(|| super::by_distance(start, a, b))
-                        })?;
-                    let gp = xy(ground_target);
+                        .filter(|e| {
+                            worker(e)
+                                && !e.flying
+                                && distance_sq(start, xy(e)) <= (range + 4.5).powi(2)
+                        })
+                        .collect();
+                    let gp = if !near_workers.is_empty() {
+                        let inv = 1.0 / near_workers.len() as f64;
+                        near_workers.iter().fold((0.0, 0.0), |(ax, ay), w| {
+                            (ax + f64::from(w.x) * inv, ay + f64::from(w.y) * inv)
+                        })
+                    } else {
+                        let ground_target = local_enemies
+                            .iter()
+                            .copied()
+                            .filter(|e| {
+                                !e.flying && distance_sq(start, xy(e)) <= (range + 4.0).powi(2)
+                            })
+                            .min_by(|a, b| super::by_distance(start, a, b))?;
+                        xy(ground_target)
+                    };
                     let d = distance_sq(start, gp).sqrt();
                     if d <= range {
                         gp
@@ -8845,7 +9444,7 @@ fn execute_action(
                 }
                 _ => {
                     // Other offensive ground/zone casts: target best enemy within cast_range.
-                    let best_enemy = local_enemies
+                    let best_enemy = slot_enemies
                         .iter()
                         .take(K_ENEMIES)
                         .enumerate()
@@ -8986,7 +9585,7 @@ fn execute_action(
                     move_dir: None,
                 })
             } else {
-                let target_enemy = local_enemies
+                let target_enemy = slot_enemies
                     .iter()
                     .take(K_ENEMIES)
                     .enumerate()
@@ -9314,6 +9913,7 @@ mod tests {
                     actor_kind_idx: case.actor_kind_idx,
                     prev_orders: case.prev_orders,
                     actor_feats,
+                    actor_feats_v4: [0.0; ACTOR_HAZARD_DIM_V4],
                     enemy_kind_idx: case.enemy_kind_idx,
                     enemy_mask: case.enemy_mask,
                     enemy_feats: case.enemy_feats,
@@ -9561,6 +10161,7 @@ mod tests {
                 actor_kind_idx: case.actor_kind_idx,
                 prev_orders: case.prev_orders,
                 actor_feats,
+                actor_feats_v4: [0.0; ACTOR_HAZARD_DIM_V4],
                 enemy_kind_idx: case.enemy_kind_idx,
                 enemy_mask: case.enemy_mask,
                 enemy_feats: ef_base,
@@ -9671,6 +10272,253 @@ mod tests {
         assert!(early_exits >= 1, "adaptive exit must trigger on easy cases");
         eprintln!(
             "pro_combat_v3 golden parity: {} combat cases (fixed+adaptive, {} early exits) + {} worker + {} worker_v2, max_abs_diff = {:.3e}",
+            golden.combat_cases.len(),
+            early_exits,
+            golden.worker_cases.len(),
+            golden.worker_v2_cases.len(),
+            global_max_diff
+        );
+    }
+
+    #[test]
+    #[ignore = "requires MOTHMAN_PRO_V4_GOLDEN_DIR pointing to pro_combat_v4.json + golden_vectors.json"]
+    fn pro_combat_v4_golden_vectors_match_python_when_exported() {
+        #[derive(Deserialize)]
+        struct ExpectedDecodedMove {
+            bin_idx: usize,
+            cos_local: f32,
+            sin_local: f32,
+            log_stride: f32,
+            stride_tiles: f32,
+            world_dx: f32,
+            world_dy: f32,
+        }
+        #[derive(Deserialize)]
+        struct ExpectedV4 {
+            loops_used: usize,
+            step_rels: Vec<f32>,
+            cond_action_used: usize,
+            action_logits_raw: Vec<f32>,
+            action_logits_calibrated: Vec<f32>,
+            move_bin_logits: Vec<f32>,
+            move_off: Vec<f32>,
+            decoded_move: ExpectedDecodedMove,
+            target_logits: Vec<f32>,
+            ability_logits: Vec<f32>,
+            q_values: Vec<f32>,
+            v_value: f32,
+        }
+        #[derive(Deserialize)]
+        struct CombatCaseV4 {
+            name: String,
+            race_idx: usize,
+            actor_kind_idx: usize,
+            prev_orders: [usize; PREV_HISTORY_LEN],
+            actor_feats: Vec<f32>,
+            enemy_kind_idx: [usize; K_ENEMIES],
+            enemy_mask: [f32; K_ENEMIES],
+            enemy_feats: [[f32; ENEMY_FEAT_DIM_V3]; K_ENEMIES],
+            ally_kind_idx: [usize; K_ALLIES],
+            ally_mask: [f32; K_ALLIES],
+            ally_feats: [[f32; ALLY_FEAT_DIM]; K_ALLIES],
+            cond_action: usize,
+            ux: f32,
+            uy: f32,
+            expected_fixed_max: ExpectedV4,
+            expected_adaptive: ExpectedV4,
+        }
+        #[derive(Deserialize)]
+        struct WorkerCaseV4 {
+            name: String,
+            enemy_kind_idx: usize,
+            worker_feats: [f32; WORKER_FEAT_DIM],
+            expected_logits: Vec<f32>,
+        }
+        #[derive(Deserialize)]
+        struct WorkerV2CaseV4 {
+            name: String,
+            enemy_kind_idx: usize,
+            worker_v2_feats: [f32; WORKER_V2_FEAT_DIM],
+            expected_logits: Vec<f32>,
+        }
+        #[derive(Deserialize)]
+        struct GoldenFileV4 {
+            schema: u32,
+            name: String,
+            combat_cases: Vec<CombatCaseV4>,
+            #[serde(default)]
+            worker_cases: Vec<WorkerCaseV4>,
+            #[serde(default)]
+            worker_v2_cases: Vec<WorkerV2CaseV4>,
+        }
+
+        let dir = PathBuf::from(
+            env::var_os("MOTHMAN_PRO_V4_GOLDEN_DIR")
+                .expect("MOTHMAN_PRO_V4_GOLDEN_DIR must be set for v4 golden parity test"),
+        );
+        let model_path = dir.join("pro_combat_v4.json");
+        let golden_path = dir.join("golden_vectors.json");
+        let bundle = ProCombatBundle::from_json_str(
+            &std::fs::read_to_string(&model_path).expect("read pro_combat_v4.json"),
+        )
+        .expect("parse pro_combat_v4.json");
+        let golden: GoldenFileV4 = serde_json::from_str(
+            &std::fs::read_to_string(&golden_path).expect("read golden_vectors.json"),
+        )
+        .expect("parse golden_vectors.json");
+        assert_eq!(golden.schema, SCHEMA_VERSION_V4);
+        assert_eq!(golden.name, SCHEMA_NAME_V4);
+        assert_eq!(golden.combat_cases.len(), 23);
+
+        let mut global_max_diff = 0.0_f32;
+        let mut check_slice = |label: &str, field: &str, actual: &[f32], expected: &[f32]| {
+            assert_eq!(actual.len(), expected.len(), "{label}:{field} len mismatch");
+            let max_diff = actual
+                .iter()
+                .zip(expected)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0_f32, f32::max);
+            global_max_diff = global_max_diff.max(max_diff);
+            assert!(
+                max_diff < 1e-4,
+                "{label}:{field} max_diff {max_diff} >= 1e-4"
+            );
+        };
+
+        let mut early_exits = 0usize;
+        for case in &golden.combat_cases {
+            assert_eq!(
+                case.actor_feats.len(),
+                ACTOR_FEAT_DIM_V4,
+                "{} actor_feats must have len 50",
+                case.name
+            );
+            let mut actor_feats = [0.0_f32; ACTOR_FEAT_DIM];
+            let mut actor_feats_v4 = [0.0_f32; ACTOR_HAZARD_DIM_V4];
+            actor_feats.copy_from_slice(&case.actor_feats[..ACTOR_FEAT_DIM]);
+            actor_feats_v4.copy_from_slice(&case.actor_feats[ACTOR_FEAT_DIM..]);
+            let mut ef_base = [[0.0_f32; ENEMY_FEAT_DIM]; K_ENEMIES];
+            let mut ef_v3 = [[0.0_f32; 2]; K_ENEMIES];
+            for k in 0..K_ENEMIES {
+                ef_base[k].copy_from_slice(&case.enemy_feats[k][..ENEMY_FEAT_DIM]);
+                ef_v3[k].copy_from_slice(&case.enemy_feats[k][ENEMY_FEAT_DIM..]);
+            }
+            let input = ForwardInput {
+                race_idx: case.race_idx,
+                actor_kind_idx: case.actor_kind_idx,
+                prev_orders: case.prev_orders,
+                actor_feats,
+                actor_feats_v4,
+                enemy_kind_idx: case.enemy_kind_idx,
+                enemy_mask: case.enemy_mask,
+                enemy_feats: ef_base,
+                enemy_feats_v3: ef_v3,
+                ally_kind_idx: case.ally_kind_idx,
+                ally_mask: case.ally_mask,
+                ally_feats: case.ally_feats,
+            };
+            for (mode_label, adaptive, exp) in [
+                ("fixed_max", false, &case.expected_fixed_max),
+                ("adaptive", true, &case.expected_adaptive),
+            ] {
+                let tag = format!("{}:{mode_label}", case.name);
+                let raw =
+                    bundle.forward_with_options(&input, false, adaptive, Some(case.cond_action));
+                let cal =
+                    bundle.forward_with_options(&input, true, adaptive, Some(case.cond_action));
+                assert_eq!(raw.loops_used, exp.loops_used, "{tag} loops_used mismatch");
+                assert_eq!(
+                    cal.loops_used, exp.loops_used,
+                    "{tag} cal loops_used mismatch"
+                );
+                assert_eq!(raw.cond_action_used, Some(exp.cond_action_used));
+                if adaptive && raw.loops_used < MAX_LOOPS_V3 {
+                    early_exits += 1;
+                }
+                check_slice(&tag, "step_rels", &raw.step_rels, &exp.step_rels);
+                check_slice(
+                    &tag,
+                    "action_raw",
+                    &raw.action_logits,
+                    &exp.action_logits_raw,
+                );
+                check_slice(
+                    &tag,
+                    "action_cal",
+                    &cal.action_logits,
+                    &exp.action_logits_calibrated,
+                );
+                check_slice(&tag, "target", &raw.target_logits, &exp.target_logits);
+                check_slice(&tag, "ability", &raw.ability_logits, &exp.ability_logits);
+                check_slice(
+                    &tag,
+                    "move_bin_logits",
+                    &raw.move_bin_logits.expect("v4 move_bin_logits"),
+                    &exp.move_bin_logits,
+                );
+                check_slice(
+                    &tag,
+                    "move_off",
+                    &raw.move_off.expect("v4 move_off"),
+                    &exp.move_off,
+                );
+                let dec = bundle
+                    .decode_vq_move(&raw.h2, case.race_idx, case.cond_action, case.ux, case.uy)
+                    .expect("decode_vq_move");
+                assert_eq!(
+                    dec.bin_idx, exp.decoded_move.bin_idx,
+                    "{tag} bin_idx mismatch"
+                );
+                check_slice(
+                    &tag,
+                    "decoded_move",
+                    &[
+                        dec.cos_local,
+                        dec.sin_local,
+                        dec.log_stride,
+                        dec.stride_tiles,
+                        dec.world_dx,
+                        dec.world_dy,
+                    ],
+                    &[
+                        exp.decoded_move.cos_local,
+                        exp.decoded_move.sin_local,
+                        exp.decoded_move.log_stride,
+                        exp.decoded_move.stride_tiles,
+                        exp.decoded_move.world_dx,
+                        exp.decoded_move.world_dy,
+                    ],
+                );
+                check_slice(
+                    &tag,
+                    "q_values",
+                    &raw.q_values.expect("v4 q_values"),
+                    &exp.q_values,
+                );
+                check_slice(
+                    &tag,
+                    "v_value",
+                    &[raw.v_value.expect("v4 v_value")],
+                    &[exp.v_value],
+                );
+            }
+        }
+        for wcase in &golden.worker_cases {
+            let actual = bundle
+                .worker_forward(wcase.enemy_kind_idx, &wcase.worker_feats)
+                .expect("worker_policy present");
+            check_slice(&wcase.name, "worker", &actual, &wcase.expected_logits);
+        }
+        for w2case in &golden.worker_v2_cases {
+            let actual = bundle
+                .worker_v2_forward(w2case.enemy_kind_idx, &w2case.worker_v2_feats)
+                .expect("worker_policy_v2 present");
+            check_slice(&w2case.name, "worker_v2", &actual, &w2case.expected_logits);
+        }
+        assert!(global_max_diff < 1e-4);
+        assert!(early_exits >= 1, "adaptive exit must trigger on easy cases");
+        eprintln!(
+            "pro_combat_v4 golden parity: {} combat cases (fixed+adaptive, {} early exits) + {} worker + {} worker_v2, max_abs_diff = {:.3e}",
             golden.combat_cases.len(),
             early_exits,
             golden.worker_cases.len(),
@@ -10215,10 +11063,13 @@ mod tests {
             schema: SCHEMA_VERSION,
             name: SCHEMA_NAME.to_string(),
             ln_eps: LN_EPS,
+            actor_feat_dim: Some(ACTOR_FEAT_DIM),
             enemy_feat_dim: Some(ENEMY_FEAT_DIM),
             dims: None,
             adaptive_exit: None,
             vq_codebook: None,
+            enemy_slot_policy: None,
+            high_threat_unit_ids: Vec::new(),
             unit_ids,
             unit_props,
             abilities,
@@ -10263,6 +11114,8 @@ mod tests {
             logger,
             tracks: HashMap::new(),
             recent_aoe_casts: Vec::new(),
+            hazard_effect_births: BTreeMap::new(),
+            hazard_unit_births: BTreeMap::new(),
         }
     }
 
@@ -10637,6 +11490,7 @@ mod tests {
             &dummy_output,
             (1.0, 0.0),
             &[&enemy],
+            &[&enemy],
             &[],
             &mut front_ctx,
             None,
@@ -10664,6 +11518,7 @@ mod tests {
             3,
             &dummy_output,
             (1.0, 0.0),
+            &[&enemy],
             &[&enemy],
             &[],
             &mut front_ctx,
@@ -10766,6 +11621,7 @@ mod tests {
             1, // AttackPointNear
             &dummy_output,
             (1.0, 0.0),
+            &[&enemy],
             &[&enemy],
             &[],
             &mut front_ctx,
@@ -11252,6 +12108,7 @@ mod tests {
             &dummy_output,
             (1.0, 0.0),
             &[&stalker],
+            &[&stalker],
             &[&scv],
             &mut front_ctx,
             Some((4.0, 8.0)),
@@ -11289,6 +12146,7 @@ mod tests {
             1,
             &dummy_output,
             (1.0, 0.0),
+            &[&stalker],
             &[&stalker],
             &[&scv],
             &mut front_ctx,
@@ -11510,6 +12368,7 @@ mod tests {
             1,
             &dummy_out,
             (1.0, 0.0),
+            &[&e1, &e2, &e3],
             &[&e1, &e2, &e3],
             &[&ultra, &hydra],
             &mut ctx,
@@ -11992,6 +12851,7 @@ mod tests {
             &dummy_out,
             (1.0, 0.0),
             &[&stalker, &ultra],
+            &[&stalker, &ultra],
             &[],
             &mut ctx2,
             None,
@@ -12035,6 +12895,7 @@ mod tests {
             &dummy_out,
             (1.0, 0.0),
             &[&thor, &immortal],
+            &[&thor, &immortal],
             &[],
             &mut ctx2,
             None,
@@ -12076,6 +12937,7 @@ mod tests {
             13,
             &dummy_out,
             (1.0, 0.0),
+            &[&nexus, &thor],
             &[&nexus, &thor],
             &[],
             &mut ctx2,
@@ -13260,11 +14122,13 @@ mod tests {
             0,
             (1.0, 0.0),
             &[&cannon, &pf],
+            &[&cannon, &pf],
             &[],
             &[],
             None,
             None,
             None,
+            &[],
         );
         assert!(
             feats.actor_feats[11] > 0.0,
@@ -13546,6 +14410,7 @@ mod tests {
             actor_kind_idx: 1,
             prev_orders: [0; PREV_HISTORY_LEN],
             actor_feats: [0.2; ACTOR_FEAT_DIM],
+            actor_feats_v4: [0.0; ACTOR_HAZARD_DIM_V4],
             enemy_kind_idx: [0; K_ENEMIES],
             enemy_mask: [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
             enemy_feats: [[0.1; ENEMY_FEAT_DIM]; K_ENEMIES],
@@ -14079,6 +14944,7 @@ mod tests {
         bundle.name = SCHEMA_NAME_V3.to_string();
         bundle.enemy_feat_dim = Some(ENEMY_FEAT_DIM_V3);
         bundle.dims = Some(ModelDims {
+            actor_feat_dim: ACTOR_FEAT_DIM,
             enemy_feat_dim: ENEMY_FEAT_DIM_V3,
             mat_heads: MAT_HEADS,
             mat_d_attn: ENEMY_HIDDEN_DIM,
@@ -14192,11 +15058,13 @@ mod tests {
             0,
             (1.0, 0.0),
             &[&enemy],
+            &[&enemy],
             &[],
             &[],
             None,
             None,
             Some(&ctx),
+            &[],
         );
         assert!((inp.enemy_feats_v3[0][0] - 0.5).abs() < 1e-4);
         assert_eq!(inp.enemy_feats_v3[0][1], 1.0);
@@ -14300,6 +15168,7 @@ mod tests {
             13,
             &dummy_out,
             (1.0, 0.0),
+            &[&marine, &tank],
             &[&marine, &tank],
             &[],
             &mut ctx,
@@ -14405,6 +15274,7 @@ mod tests {
             11,
             &dummy_out,
             (1.0, 0.0),
+            &[&m1, &m2, &m3],
             &[&m1, &m2, &m3],
             &[],
             &mut ctx,
@@ -14744,6 +15614,276 @@ mod tests {
         assert!(
             mx < 8.0,
             "Carrier must kite away from Corruptor at x=13.0, got x={mx}"
+        );
+
+        // W11 LiberatorAG (734) post-siege dwell hysteresis: blocks premature unsiege (2560)
+        // at +20L after sieging when healthy & out of hazard, allows unsiege when hp <= 0.25
+        // or after >= 80L dwell with no ground enemies.
+        let lib_ag = Unit {
+            tag: 50,
+            kind: 734,
+            x: 8.0,
+            y: 8.0,
+            flying: true,
+            health: 180.0,
+            health_max: 180.0,
+            progress: 1.0,
+            ..Default::default()
+        };
+        let meta_aa = AbilityMeta {
+            index: 6,
+            name: "LiberatorAA".into(),
+            target_kind: "self".into(),
+            base75689_api_id: LIBERATOR_AA_ABILITY,
+            actor_unit_ids: vec![734],
+            cast_range: 0.0,
+            energy_cost: 0,
+            upgrade_id: 0,
+        };
+        let mut trk = UnitTrack {
+            last_cast_tick: Some(880),
+            ..Default::default()
+        };
+        let dummy_out = ForwardOutput {
+            action_logits: [0.0; NUM_ACTIONS],
+            move_params: [0.0; 3],
+            target_logits: [0.0; K_ENEMIES],
+            ability_logits: Vec::new(),
+            q_values: None,
+            v_value: None,
+            h2: [0.0; HEAD_HIDDEN_DIM],
+            loops_used: 1,
+            step_rels: Vec::new(),
+            move_bin_logits: None,
+            move_off: None,
+            cond_action_used: None,
+        };
+        assert!(
+            !spell_sanity_guard(
+                &w_air,
+                &data,
+                &lib_ag,
+                &meta_aa,
+                &[],
+                &[],
+                Some(&trk),
+                false,
+                20.0,
+                1.0,
+                0.0,
+                &dummy_out,
+                (1.0, 0.0),
+            ),
+            "LiberatorAG must hold Defender Mode during 80L post-siege dwell"
+        );
+        trk.last_cast_tick = Some(800);
+        assert!(
+            spell_sanity_guard(
+                &w_air,
+                &data,
+                &lib_ag,
+                &meta_aa,
+                &[],
+                &[],
+                Some(&trk),
+                false,
+                20.0,
+                1.0,
+                0.0,
+                &dummy_out,
+                (1.0, 0.0),
+            ),
+            "LiberatorAG must unsiege cleanly after >= 80L dwell with no ground targets"
+        );
+    }
+
+    #[test]
+    fn pro_combat_v4_threat_stratified_enemy_slots_promotes_backline_ht_and_lurkers() {
+        let mut bundle = synthetic_test_bundle([0.0; NUM_ACTIONS], None);
+        // Ensure Zergling (105), HighTemplar (75), and LurkerMPBurrowed (503) have exact value_k.
+        for (uid, val_k) in [(105u32, 0.025_f32), (75u32, 0.20_f32), (503u32, 0.30_f32)] {
+            if let Some(pos) = bundle.unit_ids.iter().position(|&id| id == uid) {
+                bundle.unit_props[pos][3] = val_k;
+            } else {
+                bundle.unit_ids.push(uid);
+                bundle
+                    .unit_props
+                    .push([0.0, 0.0, 3.0, val_k, 0.0, 0.0, 1.0, 0.0]);
+                bundle.weights.unit_emb.push(vec![0.0; UNIT_EMB_DIM]);
+            }
+        }
+        let actor_pos = (0.0_f64, 0.0_f64);
+        let mut units: Vec<Unit> = Vec::new();
+        // 12 frontline Zerglings at x = 3.0..8.5
+        for i in 0..12u64 {
+            units.push(Unit {
+                tag: 100 + i,
+                kind: 105,
+                x: 3.0 + (i as f32) * 0.5,
+                y: 0.0,
+                health: 35.0,
+                health_max: 35.0,
+                progress: 1.0,
+                ..Default::default()
+            });
+        }
+        // 2 backline High Templar at x = 10.0, 11.0
+        for (idx, x) in [(0u64, 10.0_f32), (1u64, 11.0_f32)] {
+            units.push(Unit {
+                tag: 200 + idx,
+                kind: 75,
+                x,
+                y: 0.5,
+                health: 40.0,
+                health_max: 40.0,
+                shield: 40.0,
+                shield_max: 40.0,
+                progress: 1.0,
+                ..Default::default()
+            });
+        }
+        // 2 backline Burrowed Lurkers at x = 12.0, 13.0
+        for (idx, x) in [(0u64, 12.0_f32), (1u64, 13.0_f32)] {
+            units.push(Unit {
+                tag: 300 + idx,
+                kind: 503,
+                x,
+                y: -0.5,
+                health: 200.0,
+                health_max: 200.0,
+                is_burrowed: true,
+                progress: 1.0,
+                ..Default::default()
+            });
+        }
+        let mut refs: Vec<&Unit> = units.iter().collect();
+        refs.sort_by(|a, b| super::super::by_distance(actor_pos, a, b));
+
+        // <= 8 enemies stays bit-identical to pure nearest.
+        let small = select_enemy_slots_v4(&bundle, actor_pos, &refs[..8]);
+        assert_eq!(
+            small.iter().map(|u| u.tag).collect::<Vec<_>>(),
+            refs[..8].iter().map(|u| u.tag).collect::<Vec<_>>()
+        );
+
+        // 16 enemies: slot 0 is global nearest Zergling (100), both HTs (200,201) AND both
+        // Lurkers (300,301) are promoted into K_ENEMIES=8, and output is sorted by (d2, tag).
+        let picked = select_enemy_slots_v4(&bundle, actor_pos, &refs);
+        assert_eq!(picked.len(), K_ENEMIES);
+        assert_eq!(picked[0].tag, 100, "slot 0 must stay global nearest anchor");
+        let picked_tags: BTreeSet<u64> = picked.iter().map(|u| u.tag).collect();
+        for req in [100u64, 101, 102, 103, 200, 201, 300, 301] {
+            assert!(
+                picked_tags.contains(&req),
+                "expected tag {req} in threat-stratified slots, got {picked_tags:?}"
+            );
+        }
+        for pair in picked.windows(2) {
+            assert!(
+                super::super::by_distance(actor_pos, pair[0], pair[1]).is_le(),
+                "selected slots must be monotonic by (d2, tag)"
+            );
+        }
+    }
+
+    #[test]
+    fn pro_combat_v4_causal_hazard_features_all_three_categories_and_air_filters() {
+        let mut w = World {
+            tick: 528,
+            ..Default::default()
+        };
+        let mut eff_births = BTreeMap::new();
+        let mut unit_births = BTreeMap::new();
+
+        // 1. Delayed burst: Corrosive Bile (EffectId 11, dur=56) at (11.0, 10.0) born at 500 -> frac = 28/56 = 0.5
+        w.effects.push(crate::world::Effect {
+            id: 11,
+            positions: vec![(11.0, 10.0)],
+            owner: 2,
+            alliance: 4,
+            radius: 0.5,
+        });
+        eff_births.insert((11, 22, 20), 500);
+        let hz_bile = collect_live_hazards_v4(&w, &eff_births, &unit_births);
+        let f_bile = compute_hazard_features_v4((10.0, 10.0), (1.0, 0.0), false, 528, &hz_bile);
+        assert_eq!(
+            f_bile[0], 1.0,
+            "unit 1.0t from Bile (r=1.5) is inside hazard"
+        );
+        assert!((f_bile[1] - 0.125).abs() < 1e-5);
+        assert!((f_bile[3] - (-0.5 / 8.0)).abs() < 1e-5);
+        assert!(
+            (f_bile[4] - 0.5).abs() < 1e-5,
+            "delayed burst urgency ramps to 0.5"
+        );
+        assert_eq!([f_bile[5], f_bile[6], f_bile[7]], [0.0, 1.0, 0.0]);
+
+        // 2. DoT AoE: LiberatorAG (EffectId 8) affects ground only, NOT air; ParasiticBomb (buff 132) affects air only!
+        w.effects.clear();
+        eff_births.clear();
+        w.effects.push(crate::world::Effect {
+            id: 8,
+            positions: vec![(10.0, 10.0)],
+            owner: 2,
+            alliance: 4,
+            radius: 5.0,
+        });
+        eff_births.insert((8, 20, 20), 528);
+        let mut pb_ally = Unit {
+            tag: 900,
+            kind: 108,
+            x: 12.0,
+            y: 10.0,
+            flying: true,
+            health: 120.0,
+            health_max: 120.0,
+            progress: 1.0,
+            ..Default::default()
+        };
+        pb_ally.buffs.push(132);
+        w.allies.insert(900, pb_ally);
+        unit_births.insert(900, 528);
+        let hz_dot = collect_live_hazards_v4(&w, &eff_births, &unit_births);
+        let f_gnd = compute_hazard_features_v4((10.0, 10.0), (1.0, 0.0), false, 528, &hz_dot);
+        assert_eq!(f_gnd[0], 1.0);
+        assert_eq!([f_gnd[5], f_gnd[6], f_gnd[7]], [1.0, 0.0, 0.0]);
+        let f_air = compute_hazard_features_v4((11.0, 10.0), (1.0, 0.0), true, 528, &hz_dot);
+        assert_eq!(
+            f_air[0], 1.0,
+            "air unit ignores LiberatorAG but sees ParasiticBomb"
+        );
+        assert!((f_air[1] - 0.125).abs() < 1e-5);
+        assert_eq!([f_air[5], f_air[6], f_air[7]], [1.0, 0.0, 0.0]);
+
+        // 3. Zone CC: Oracle Stasis Trap (732, r=4.0, fixed urgency=0.80) affects ground only.
+        w.effects.clear();
+        w.allies.clear();
+        w.enemies.insert(
+            901,
+            Unit {
+                tag: 901,
+                kind: 732,
+                x: 15.0,
+                y: 10.0,
+                health: 30.0,
+                health_max: 30.0,
+                progress: 1.0,
+                ..Default::default()
+            },
+        );
+        let hz_zone = collect_live_hazards_v4(&w, &eff_births, &unit_births);
+        let f_zone_g = compute_hazard_features_v4((10.0, 10.0), (1.0, 0.0), false, 528, &hz_zone);
+        assert_eq!(
+            f_zone_g[0], 0.0,
+            "5.0t from r=4.0 trap -> d_edge=+1.0t outside"
+        );
+        assert!((f_zone_g[3] - 0.125).abs() < 1e-5);
+        assert!((f_zone_g[4] - 0.80).abs() < 1e-5);
+        assert_eq!([f_zone_g[5], f_zone_g[6], f_zone_g[7]], [0.0, 0.0, 1.0]);
+        let f_zone_air = compute_hazard_features_v4((10.0, 10.0), (1.0, 0.0), true, 528, &hz_zone);
+        assert_eq!(
+            f_zone_air, [0.0; ACTOR_HAZARD_DIM_V4],
+            "air ignores ground StasisTrap"
         );
     }
 }

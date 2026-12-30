@@ -189,6 +189,24 @@ impl Plan {
         })
     }
 
+    pub fn observe_raven(world: &World, data: &UnitData) -> Option<Self> {
+        Some(Self {
+            kind: OpeningBuilding::Starport,
+            lab: CombatProduction::observe_starport_lab(world, data),
+            building: ProductionBuilding::observe(world, data, OpeningBuilding::Starport)?,
+            unit: CombatProduction::observe_raven(world, data)?,
+        })
+    }
+
+    pub fn observe_battlecruiser(world: &World, data: &UnitData) -> Option<Self> {
+        Some(Self {
+            kind: OpeningBuilding::FusionCore,
+            lab: CombatProduction::observe_starport_lab(world, data),
+            building: ProductionBuilding::observe(world, data, OpeningBuilding::FusionCore)?,
+            unit: CombatProduction::observe_battlecruiser(world, data)?,
+        })
+    }
+
     pub fn observe_high_templar(world: &World, data: &UnitData) -> Option<Self> {
         Some(Self {
             kind: OpeningBuilding::TemplarArchive,
@@ -222,6 +240,33 @@ impl Plan {
             lab: None,
             building: ProductionBuilding::observe(world, data, OpeningBuilding::Stargate)?,
             unit: CombatProduction::observe_oracle(world, data)?,
+        })
+    }
+
+    pub fn observe_disruptor(world: &World, data: &UnitData) -> Option<Self> {
+        Some(Self {
+            kind: OpeningBuilding::RoboticsBay,
+            lab: None,
+            building: ProductionBuilding::observe(world, data, OpeningBuilding::RoboticsBay)?,
+            unit: CombatProduction::observe_disruptor(world, data)?,
+        })
+    }
+
+    pub fn observe_tempest(world: &World, data: &UnitData) -> Option<Self> {
+        Some(Self {
+            kind: OpeningBuilding::FleetBeacon,
+            lab: None,
+            building: ProductionBuilding::observe(world, data, OpeningBuilding::FleetBeacon)?,
+            unit: CombatProduction::observe_tempest(world, data)?,
+        })
+    }
+
+    pub fn observe_carrier(world: &World, data: &UnitData) -> Option<Self> {
+        Some(Self {
+            kind: OpeningBuilding::FleetBeacon,
+            lab: None,
+            building: ProductionBuilding::observe(world, data, OpeningBuilding::FleetBeacon)?,
+            unit: CombatProduction::observe_carrier(world, data)?,
         })
     }
 
@@ -276,6 +321,24 @@ impl Plan {
             lab: None,
             building: ProductionBuilding::observe(world, data, OpeningBuilding::InfestationPit)?,
             unit: CombatProduction::observe_viper(world, data)?,
+        })
+    }
+
+    pub fn observe_infestor(world: &World, data: &UnitData) -> Option<Self> {
+        Some(Self {
+            kind: OpeningBuilding::InfestationPit,
+            lab: None,
+            building: ProductionBuilding::observe(world, data, OpeningBuilding::InfestationPit)?,
+            unit: CombatProduction::observe_infestor(world, data)?,
+        })
+    }
+
+    pub fn observe_brood_lord(world: &World, data: &UnitData) -> Option<Self> {
+        Some(Self {
+            kind: OpeningBuilding::Spire,
+            lab: CombatProduction::observe_greater_spire_morph(world, data),
+            building: ProductionBuilding::observe(world, data, OpeningBuilding::Spire)?,
+            unit: CombatProduction::observe_brood_lord_morph(world, data)?,
         })
     }
 

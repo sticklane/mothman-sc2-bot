@@ -21,9 +21,12 @@ const SIEGE_TANK: u32 = 33;
 const VIKING_ASSAULT: u32 = 34;
 pub const VIKING_FIGHTER: u32 = 35;
 const FACTORY_TECH_LAB: u32 = 39;
+pub const STARPORT_TECH_LAB: u32 = 41;
 pub const GHOST: u32 = 50;
 const MARAUDER: u32 = 51;
 const MEDIVAC: u32 = 54;
+pub const RAVEN: u32 = 56;
+pub const BATTLECRUISER: u32 = 57;
 const NUKE_UNIT: u32 = 58;
 pub const LIBERATOR: u32 = 689;
 const LIBERATOR_AG: u32 = 734;
@@ -35,7 +38,10 @@ pub const COLOSSUS: u32 = 4;
 pub const HIGH_TEMPLAR: u32 = 75;
 pub const DARK_TEMPLAR: u32 = 76;
 pub const SENTRY: u32 = 77;
+pub const CARRIER: u32 = 79;
 pub const ORACLE: u32 = 495;
+pub const TEMPEST: u32 = 496;
+pub const DISRUPTOR: u32 = 694;
 pub const WARP_PRISM: u32 = 81;
 pub const WARP_PRISM_PHASING: u32 = 136;
 const IMMORTAL: u32 = 83;
@@ -53,7 +59,11 @@ const HYDRALISK: u32 = 107;
 pub const ULTRALISK: u32 = 109;
 const ULTRALISK_BURROWED: u32 = 131;
 const ROACH: u32 = 110;
+pub const INFESTOR: u32 = 111;
+const INFESTOR_BURROWED: u32 = 127;
 pub const CORRUPTOR: u32 = 112;
+const BROOD_LORD_COCOON: u32 = 113;
+pub const BROOD_LORD: u32 = 114;
 pub const VIPER: u32 = 499;
 const RAVAGER: u32 = 688;
 const RAVAGER_COCOON: u32 = 687;
@@ -61,6 +71,8 @@ const LURKER_EGG: u32 = 501;
 pub const LURKER: u32 = 502;
 pub const LURKER_BURROWED: u32 = 503;
 const LURKER_DEN: u32 = 504;
+const SPIRE: u32 = 92;
+const GREATER_SPIRE: u32 = 102;
 
 fn addon_parent(kind: u32) -> Option<u32> {
     match kind {
@@ -143,6 +155,18 @@ impl CombatProduction {
         Self::observe_unit(world, data, LIBERATOR, STARPORT, WorkerRace::Terran)
     }
 
+    pub fn observe_raven(world: &World, data: &UnitData) -> Option<Self> {
+        Self::observe_unit(world, data, RAVEN, STARPORT, WorkerRace::Terran)
+    }
+
+    pub fn observe_battlecruiser(world: &World, data: &UnitData) -> Option<Self> {
+        Self::observe_unit(world, data, BATTLECRUISER, STARPORT, WorkerRace::Terran)
+    }
+
+    pub fn observe_starport_lab(world: &World, data: &UnitData) -> Option<Self> {
+        Self::observe_unit(world, data, STARPORT_TECH_LAB, STARPORT, WorkerRace::Terran)
+    }
+
     /// Arm an idle completed Ghost Academy (26) with a Tactical Nuke (`710`, `100m/100g/0 supply`)
     /// through `ResourceLedger` when at least one Ghost (50) is alive.
     pub fn observe_nuke_arm(world: &World, data: &UnitData) -> Option<Self> {
@@ -214,6 +238,24 @@ impl CombatProduction {
 
     pub fn observe_oracle(world: &World, data: &UnitData) -> Option<Self> {
         Self::observe_unit(world, data, ORACLE, STARGATE, WorkerRace::Protoss)
+    }
+
+    pub fn observe_disruptor(world: &World, data: &UnitData) -> Option<Self> {
+        Self::observe_unit(
+            world,
+            data,
+            DISRUPTOR,
+            ROBOTICS_FACILITY,
+            WorkerRace::Protoss,
+        )
+    }
+
+    pub fn observe_tempest(world: &World, data: &UnitData) -> Option<Self> {
+        Self::observe_unit(world, data, TEMPEST, STARGATE, WorkerRace::Protoss)
+    }
+
+    pub fn observe_carrier(world: &World, data: &UnitData) -> Option<Self> {
+        Self::observe_unit(world, data, CARRIER, STARGATE, WorkerRace::Protoss)
     }
 
     pub fn observe_warp_prism(world: &World, data: &UnitData) -> Option<Self> {
@@ -306,6 +348,145 @@ impl CombatProduction {
 
     pub fn observe_ultralisk(world: &World, data: &UnitData) -> Option<Self> {
         Self::observe_unit(world, data, ULTRALISK, 151, WorkerRace::Zerg)
+    }
+
+    pub fn observe_infestor(world: &World, data: &UnitData) -> Option<Self> {
+        Self::observe_unit(world, data, INFESTOR, 151, WorkerRace::Zerg)
+    }
+
+    /// Morph a completed idle Spire (92) into a Greater Spire (102) once Hive (101) completes,
+    /// using Base75689 `UPGRADETOGREATERSPIRE_GREATERSPIRE = 1220` (`100m / 150g / 0 supply`).
+    pub fn observe_greater_spire_morph(world: &World, _data: &UnitData) -> Option<Self> {
+        const MORPH_GREATER_SPIRE: u32 = 1220;
+        let price = Resources {
+            minerals: 100,
+            gas: 150,
+            supply_halves: 0,
+        };
+        let mut has_hive = false;
+        let mut pending_count = 0u32;
+        let mut completed_tags = Vec::new();
+        let mut producers = Vec::new();
+        let mut occupied = Vec::new();
+        for (&tag, unit) in &world.allies {
+            if !alive(world, tag, unit) {
+                continue;
+            }
+            if unit.kind == 101 && complete(unit) {
+                has_hive = true;
+            }
+            if unit.kind == GREATER_SPIRE {
+                if complete(unit) {
+                    completed_tags.push(tag);
+                } else {
+                    pending_count = pending_count.saturating_add(1);
+                }
+            } else if unit.kind == SPIRE && complete(unit) {
+                if unit.orders.iter().any(|o| o.ability == MORPH_GREATER_SPIRE) {
+                    pending_count = pending_count.saturating_add(1);
+                    occupied.push(ProducerTag(tag));
+                } else if unit.orders.is_empty() {
+                    producers.push(ProductionSlot {
+                        producer: ProducerTag(tag),
+                        index: 0,
+                    });
+                }
+            }
+        }
+        if !has_hive || !completed_tags.is_empty() {
+            producers.clear();
+        }
+        completed_tags.sort_unstable();
+        producers.sort_unstable_by_key(|s| s.producer.0);
+        occupied.sort_unstable_by_key(|t| t.0);
+        Some(Self {
+            kind: GREATER_SPIRE,
+            ability: MORPH_GREATER_SPIRE,
+            price,
+            prerequisites_ready: has_hive,
+            observed_pending: pending_count > 0,
+            pending_count,
+            completed_tags,
+            producers,
+            occupied,
+            warp: None,
+            claim: Claim::Producer,
+        })
+    }
+
+    /// Morph a safe completed Corruptor (112) into a Brood Lord (114) once Greater Spire (102)
+    /// completes, using exact Base75689 `MORPHTOBROODLORD_BROODLORD = 1372` (`150m / 150g / 2 supply`).
+    pub fn observe_brood_lord_morph(world: &World, data: &UnitData) -> Option<Self> {
+        const MORPH_BROOD_LORD: u32 = 1372;
+        let bl = data.units.get(&BROOD_LORD)?;
+        let cor = data.units.get(&CORRUPTOR)?;
+        let supply_delta = (bl.food_required - cor.food_required).max(0.0);
+        let price = Resources {
+            minerals: bl.mineral_cost.saturating_sub(cor.mineral_cost).max(150),
+            gas: bl.vespene_cost.saturating_sub(cor.vespene_cost).max(150),
+            supply_halves: ((supply_delta * 2.0).round() as u32).max(4),
+        };
+        let mut prerequisites_ready = false;
+        let mut pending_count = 0u32;
+        let mut completed_tags = Vec::new();
+        let mut producers = Vec::new();
+        let mut occupied = Vec::new();
+        let enemies: Vec<(f32, f32)> = world
+            .enemies
+            .values()
+            .filter(|e| e.health > 0.0 && !e.hallucination && !world.dead_units.contains(&e.tag))
+            .map(|e| (e.x, e.y))
+            .collect();
+        for (&tag, unit) in &world.allies {
+            if !alive(world, tag, unit) {
+                continue;
+            }
+            if unit.kind == GREATER_SPIRE && complete(unit) {
+                prerequisites_ready = true;
+            }
+            if unit.kind == BROOD_LORD {
+                if complete(unit) {
+                    completed_tags.push(tag);
+                } else {
+                    pending_count = pending_count.saturating_add(1);
+                }
+            } else if unit.kind == BROOD_LORD_COCOON {
+                pending_count = pending_count.saturating_add(1);
+            } else if unit.kind == CORRUPTOR && complete(unit) {
+                if unit.orders.iter().any(|o| o.ability == MORPH_BROOD_LORD) {
+                    pending_count = pending_count.saturating_add(1);
+                    occupied.push(ProducerTag(tag));
+                } else if unit.health >= unit.health_max * 0.70
+                    && !enemies
+                        .iter()
+                        .any(|&(ex, ey)| (ex - unit.x).hypot(ey - unit.y) <= 10.0)
+                {
+                    producers.push(ProductionSlot {
+                        producer: ProducerTag(tag),
+                        index: 0,
+                    });
+                }
+            }
+        }
+        if !prerequisites_ready {
+            producers.clear();
+        }
+        completed_tags.sort_unstable();
+        producers.sort_unstable_by_key(|s| s.producer.0);
+        occupied.sort_unstable_by_key(|t| t.0);
+        Some(Self {
+            kind: BROOD_LORD,
+            ability: MORPH_BROOD_LORD,
+            price,
+            prerequisites_ready,
+            observed_pending: pending_count > 0,
+            pending_count,
+            completed_tags,
+            producers,
+            occupied,
+            warp: None,
+            claim: Claim::Producer,
+        })
     }
 
     /// Morph a safe, completed Zergling (105) into a Baneling (9) once Baneling Nest (96) is
@@ -719,17 +900,20 @@ impl CombatProduction {
         }
         let price = command_price(kind, target)?;
         let tech_kind = match kind {
-            COLOSSUS => 70,     // Robotics Bay
-            GHOST => 26,        // Ghost Academy
-            HIGH_TEMPLAR => 68, // Templar Archives
-            DARK_TEMPLAR => 69, // Dark Shrine
-            SENTRY | 74 => 72,  // Cybernetics Core
-            ORACLE => 67,       // Stargate
-            110 => 97,          // Roach Warren
-            HYDRALISK => 91,    // Hydralisk Den
-            CORRUPTOR => 92,    // Spire
-            VIPER => 101,       // Hive
-            ULTRALISK => 93,    // Ultralisk Cavern
+            COLOSSUS | DISRUPTOR => 70, // Robotics Bay
+            GHOST => 26,                // Ghost Academy
+            BATTLECRUISER => 30,        // Fusion Core
+            HIGH_TEMPLAR => 68,         // Templar Archives
+            DARK_TEMPLAR => 69,         // Dark Shrine
+            SENTRY | 74 => 72,          // Cybernetics Core
+            ORACLE => 67,               // Stargate
+            TEMPEST | CARRIER => 64,    // Fleet Beacon
+            110 => 97,                  // Roach Warren
+            HYDRALISK => 91,            // Hydralisk Den
+            CORRUPTOR => 92,            // Spire
+            INFESTOR => 94,             // Infestation Pit
+            VIPER => 101,               // Hive
+            ULTRALISK => 93,            // Ultralisk Cavern
             _ if race == WorkerRace::Zerg => 89,
             _ => producer_kind,
         };
@@ -751,7 +935,8 @@ impl CombatProduction {
                 || (kind == WIDOW_MINE && unit.kind == WIDOW_MINE_BURROWED)
                 || (kind == WARP_PRISM && unit.kind == WARP_PRISM_PHASING)
                 || (kind == OBSERVER && unit.kind == 1911)
-                || (kind == ULTRALISK && unit.kind == ULTRALISK_BURROWED);
+                || (kind == ULTRALISK && unit.kind == ULTRALISK_BURROWED)
+                || (kind == INFESTOR && unit.kind == INFESTOR_BURROWED);
             if same_unit {
                 if completed {
                     completed_tags.push(tag);
@@ -759,7 +944,7 @@ impl CombatProduction {
                     pending_count = pending_count.saturating_add(1);
                 }
             }
-            if !matches!(kind, SIEGE_TANK | MARAUDER)
+            if !matches!(kind, SIEGE_TANK | MARAUDER | RAVEN)
                 && (unit.kind == tech_kind
                     || matches!((tech_kind, unit.kind), (62, 133) | (92, 102)))
                 && completed
@@ -788,11 +973,14 @@ impl CombatProduction {
             }
             let ready = completed && !unit.flying && (race != WorkerRace::Protoss || unit.powered);
             let has_required_addon = match kind {
-                SIEGE_TANK | MARAUDER | GHOST => has_tech_lab(world, unit),
+                SIEGE_TANK | MARAUDER | GHOST | RAVEN | BATTLECRUISER => has_tech_lab(world, unit),
                 _ if is_addon => unit.add_on_tag == 0,
                 _ => true,
             };
-            if matches!(kind, SIEGE_TANK | MARAUDER | GHOST) && ready && has_required_addon {
+            if matches!(kind, SIEGE_TANK | MARAUDER | GHOST | RAVEN | BATTLECRUISER)
+                && ready
+                && has_required_addon
+            {
                 tech_lab_producer_ready = true;
             }
             let producer = ProducerTag(tag);
@@ -803,8 +991,8 @@ impl CombatProduction {
             }
         }
         let prerequisites_ready = match kind {
-            SIEGE_TANK | MARAUDER => tech_lab_producer_ready,
-            GHOST => tech_building_ready && tech_lab_producer_ready,
+            SIEGE_TANK | MARAUDER | RAVEN => tech_lab_producer_ready,
+            GHOST | BATTLECRUISER => tech_building_ready && tech_lab_producer_ready,
             _ => tech_building_ready,
         };
         if !prerequisites_ready {
@@ -955,6 +1143,12 @@ impl CombatProduction {
     pub fn can_reserve_next(&self, ledger: &ResourceLedger) -> bool {
         !self.observed_pending
             && !ledger.opening_combat_committed.contains(&self.kind)
+            && !ledger.preview(self.purchase()).is_empty()
+    }
+
+    /// Preview the same physical slot and budget used by reserve_idle.
+    pub fn can_reserve_idle(&self, ledger: &ResourceLedger) -> bool {
+        !ledger.opening_combat_committed.contains(&self.kind)
             && !ledger.preview(self.purchase()).is_empty()
     }
 

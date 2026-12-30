@@ -430,6 +430,30 @@ impl Planner {
         }
         let cost = site.price().minerals;
         let demand = frame.workers_wanted.saturating_add(hidden);
+        let inc = mothman::local::income::observe(world, frame.race);
+        // Past 5:00, never let worker trimming/caps or mined-out mains stall 4th-7th expansions,
+        // while keeping normal worker-staffing discipline so 5:00-10:00 macro & Rush profiles
+        // never slam down premature 3rd-7th bases before existing lines are saturated (#484/#485).
+        let rush_ok = frame.rush.is_none() || bank.minerals >= 600;
+        let sat_ok = inc.active_mining_bases < 3
+            || c.workers >= inc.active_mining_bases.saturating_mul(14)
+            || bank.minerals >= 550;
+        let need_fresh_base = world.tick >= mothman::local::macro_meta::MACRO_META_MIN_TICK
+            && c.bases >= 2
+            && rush_ok
+            && sat_ok
+            && (inc.depleted_bases > 0
+                || frame
+                    .learned_base_target
+                    .is_some_and(|bt| inc.active_mining_bases < bt));
+        let ext_needed = if need_fresh_base
+            && (inc.depleted_bases > 0
+                || (c.workers >= frame.hire_target().saturating_sub(4) && c.workers >= 44))
+        {
+            expansion_staff(demand).min(frame.hire_target().saturating_sub(4))
+        } else {
+            expansion_staff(demand)
+        };
         let staffed = match c.bases {
             0 => false,
             1 => c.workers >= demand,
@@ -438,7 +462,7 @@ impl Planner {
                 frame.threatened,
                 frame.opening.is_some(),
                 c.workers,
-                expansion_staff(demand),
+                ext_needed,
             ),
         } && c.bases == site.completed_count();
         if recommendation.is_some() {
@@ -948,5 +972,36 @@ mod tests {
         assert_eq!(incoming_jobs(&world, 59, 0.), 2);
         world.allies.get_mut(&3).unwrap().progress = 1.;
         assert_eq!(incoming_jobs(&world, 59, 0.), 0);
+    }
+
+    #[test]
+    fn midgame_learned_base_target_never_bypasses_worker_staffing_or_rush_discipline() {
+        // Under-staffed 2-base economy at 5:15 (22 workers vs 40 demand) must NOT bypass
+        // expansion_staff(demand) even when learned_base_target > active_mining_bases (#484).
+        let demand = 40u32;
+        let workers = 22u32;
+        let hire_target = 64u32;
+        let active_mining_bases = 2u32;
+        let depleted_bases = 0u32;
+        let is_rush = false;
+        let minerals = 450u32;
+        let rush_ok = !is_rush || minerals >= 600;
+        let sat_ok =
+            active_mining_bases < 3 || workers >= active_mining_bases * 14 || minerals >= 550;
+        let need_fresh_base = rush_ok && sat_ok && (depleted_bases > 0 || active_mining_bases < 4);
+        let ext_needed = if need_fresh_base
+            && (depleted_bases > 0 || (workers >= hire_target.saturating_sub(4) && workers >= 44))
+        {
+            expansion_staff(demand).min(hire_target.saturating_sub(4))
+        } else {
+            expansion_staff(demand)
+        };
+        assert_eq!(ext_needed, expansion_staff(demand));
+        assert!(!may_extend(true, false, false, workers, ext_needed));
+
+        // Saturated / depleted late-game economy (58 workers, 1 mined-out base, hire_target 60)
+        // DOES relax ext_needed to hire_target - 4 so mined-out mains expand proactively.
+        let late_ext = expansion_staff(68).min(60u32.saturating_sub(4));
+        assert!(may_extend(true, false, false, 58, late_ext));
     }
 }

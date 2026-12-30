@@ -353,6 +353,7 @@ pub fn field_army(world: &World, data: &UnitData) -> Vec<u64> {
                 && !world.dead_units.contains(&u.tag)
                 && !worker(u)
                 && u.kind != 126
+                && !matches!(u.kind, 12..=17)
                 && data.units.get(&u.kind).is_some_and(|k| {
                     !k.structure
                         && k.food_required > 0.
@@ -382,7 +383,20 @@ pub fn combat_units(world: &World, data: &UnitData) -> Vec<u64> {
                 && !worker(u)
                 && !matches!(
                     u.kind,
-                    8 | 16 | 85 | 103 | 106 | 151 | 268 | 501 | 687 | 824 | 830 | 892 | 1911 | 2588
+                    8 | 12
+                        ..=17
+                            | 85
+                            | 103
+                            | 106
+                            | 151
+                            | 268
+                            | 501
+                            | 687
+                            | 824
+                            | 830
+                            | 892
+                            | 1911
+                            | 2588
                 )
                 && data.units.get(&u.kind).is_some_and(|k| {
                     !k.structure
@@ -446,6 +460,7 @@ mod combat_unit_tests {
         add(&mut world, &mut data, 8, 106, 0.0, 0.9, 0.0, false); // Overlord
         add(&mut world, &mut data, 9, 18, 0.0, 0.0, 0.0, true); // Command Center
         add(&mut world, &mut data, 10, 893, 0.0, 1.27, 0.0, false); // Overlord Transport
+        add(&mut world, &mut data, 11, 17, 0.0, 3.15, 0.1, false); // ChangelingZergling
 
         assert_eq!(field_army(&world, &data), vec![1]);
         assert_eq!(combat_units(&world, &data), vec![1, 2, 3, 4, 5, 10]);

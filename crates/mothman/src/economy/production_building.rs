@@ -23,12 +23,14 @@ pub enum OpeningBuilding {
     EngineeringBay,
     Armory,
     GhostAcademy,
+    FusionCore,
     Bunker,
     MissileTurret,
     SensorTower,
     Gateway,
     Forge,
     Stargate,
+    FleetBeacon,
     RoboticsBay,
     TemplarArchive,
     DarkShrine,
@@ -91,11 +93,13 @@ impl OpeningBuilding {
             Self::EngineeringBay => 22,
             Self::Armory => 29,
             Self::GhostAcademy => 26,
+            Self::FusionCore => 30,
             Self::Bunker => 24,
             Self::MissileTurret => 23,
             Self::SensorTower => 25,
             Self::Forge => 63,
             Self::Stargate => 67,
+            Self::FleetBeacon => 64,
             Self::RoboticsBay => 70,
             Self::TemplarArchive => 68,
             Self::DarkShrine => 69,
@@ -130,6 +134,7 @@ impl OpeningBuilding {
             | Self::EngineeringBay
             | Self::Armory
             | Self::GhostAcademy
+            | Self::FusionCore
             | Self::Bunker
             | Self::MissileTurret
             | Self::SensorTower
@@ -137,6 +142,7 @@ impl OpeningBuilding {
             Self::Gateway
             | Self::Forge
             | Self::Stargate
+            | Self::FleetBeacon
             | Self::RoboticsBay
             | Self::TemplarArchive
             | Self::DarkShrine
@@ -193,6 +199,7 @@ impl OpeningBuilding {
             Self::Barracks => matches!(unit.kind, 19 | 47), // Depot, either mode
             Self::Factory | Self::GhostAcademy | Self::Bunker => unit.kind == 21,
             Self::Starport => unit.kind == 27,
+            Self::FusionCore => unit.kind == 28,
             Self::EngineeringBay => matches!(unit.kind, 18 | 130 | 132),
             Self::Armory => unit.kind == 27,
             Self::MissileTurret | Self::SensorTower => unit.kind == 22,
@@ -200,6 +207,7 @@ impl OpeningBuilding {
             Self::Hatchery | Self::CommandCenter | Self::Nexus => true,
             Self::CyberneticsCore => matches!(unit.kind, 62 | 133) && unit.powered,
             Self::RoboticsBay => unit.kind == 71 && unit.powered,
+            Self::FleetBeacon => unit.kind == 67 && unit.powered,
             Self::TemplarArchive | Self::DarkShrine => unit.kind == 65 && unit.powered,
             Self::PhotonCannon => unit.kind == 63 && unit.powered,
             Self::BanelingNest | Self::RoachWarren | Self::SpineCrawler | Self::SporeCrawler => {

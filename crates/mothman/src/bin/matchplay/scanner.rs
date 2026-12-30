@@ -25,6 +25,7 @@ pub(super) fn propose(
     propose_with_cloak(world, previous, data, false, false, external);
 }
 
+#[cfg(test)]
 pub(super) fn propose_with_cloak(
     world: &World,
     previous: Option<&World>,
@@ -33,11 +34,39 @@ pub(super) fn propose_with_cloak(
     recent_scan: bool,
     external: &mut Vec<Candidate>,
 ) {
+    propose_with_recon(
+        world,
+        previous,
+        data,
+        cloak_threat,
+        recent_scan,
+        None,
+        None,
+        external,
+    );
+}
+
+/// Orbital energy arbitration: cloak/burrow reveal > blocked-expansion-pad reveal > fogged
+/// Siege Tank reveal > MacroMeta v4 learned periodic info-scan on dark `active_recon_target`
+/// > MULE (holding 50e reserve when cloak threat is active). Zero hardcoded scan timers.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn propose_with_recon(
+    world: &World,
+    previous: Option<&World>,
+    data: &UnitData,
+    cloak_threat: bool,
+    recent_scan: bool,
+    blocked_pad: Option<(f32, f32)>,
+    info_scan: Option<((f32, f32), f32)>,
+    external: &mut Vec<Candidate>,
+) {
     let Some(orbital) = ready_orbital(world, external) else {
         return;
     };
     let (ability, target, value) =
         if !recent_scan && let Some((x, y)) = cloak_scan_point(world, data) {
+            (SCAN, Target::Point { x, y }, 3)
+        } else if !recent_scan && let Some((x, y)) = blocked_pad_scan_point(world, blocked_pad) {
             (SCAN, Target::Point { x, y }, 3)
         } else if let Some(enemy) = scan_target(world, previous, data) {
             (
@@ -48,6 +77,10 @@ pub(super) fn propose_with_cloak(
                 },
                 2,
             )
+        } else if !recent_scan
+            && let Some((x, y)) = info_scan_point(world, orbital, cloak_threat, info_scan)
+        {
+            (SCAN, Target::Point { x, y }, 2)
         } else if let Some(patch) = mineral_target(world, orbital, cloak_threat) {
             (CALL_MULE, Target::Unit(patch), 1)
         } else {
@@ -62,6 +95,73 @@ pub(super) fn propose_with_cloak(
         value,
         events: NonZeroU32::MIN,
     });
+}
+
+fn blocked_pad_scan_point(world: &World, blocked_pad: Option<(f32, f32)>) -> Option<(f32, f32)> {
+    let (bx, by) = blocked_pad?;
+    if !bx.is_finite() || !by.is_finite() {
+        return None;
+    }
+    let covered_by_scan = world.effects.iter().any(|s| {
+        s.id == 6
+            && s.positions
+                .iter()
+                .any(|&(sx, sy)| (sx - bx).hypot(sy - by) <= 10.0)
+    });
+    if covered_by_scan {
+        return None;
+    }
+    let covered_by_detector = world.allies.values().any(|a| {
+        matches!(a.kind, 23 | 56 | 66 | 82 | 99 | 129 | 1911 | 1912)
+            && a.health > 0.0
+            && a.progress >= 1.0
+            && !a.hallucination
+            && !world.dead_units.contains(&a.tag)
+            && (a.x - bx).hypot(a.y - by) <= 10.5
+    });
+    if covered_by_detector {
+        return None;
+    }
+    Some((bx, by))
+}
+
+fn info_scan_point(
+    world: &World,
+    orbital: &Unit,
+    cloak_threat: bool,
+    info_scan: Option<((f32, f32), f32)>,
+) -> Option<(f32, f32)> {
+    let ((rx, ry), prob) = info_scan?;
+    if world.tick < mothman::local::macro_meta::MACRO_META_MIN_TICK
+        || !rx.is_finite()
+        || !ry.is_finite()
+        || prob < 0.42
+    {
+        return None;
+    }
+    // Skip info-scan whenever allied units/multiprong already give live vision or active scan.
+    if world.visibility(rx, ry) == Some(2) {
+        return None;
+    }
+    let covered_by_scan = world.effects.iter().any(|s| {
+        s.id == 6
+            && s.positions
+                .iter()
+                .any(|&(sx, sy)| (sx - rx).hypot(sy - ry) <= 13.0)
+    });
+    if covered_by_scan {
+        return None;
+    }
+    // Always preserve 50 energy for emergency cloak detection when cloak threat is active;
+    // otherwise spend surplus energy (>= 75e, or >= 50e on high-confidence recon demand >= 0.58).
+    let min_energy = if cloak_threat {
+        2.0 * ENERGY
+    } else if prob >= 0.58 {
+        ENERGY
+    } else {
+        1.5 * ENERGY
+    };
+    (orbital.energy >= min_energy).then_some((rx, ry))
 }
 
 /// Emergency scan-only proposal for Terran profiles without `support_tech` (e.g. rush profiles)
@@ -620,5 +720,87 @@ mod tests {
         orders.clear();
         propose_with_cloak(&w_lurk, None, &data, false, false, &mut orders);
         assert!(orders.is_empty());
+    }
+
+    #[test]
+    fn scans_blocked_pad_and_dark_info_recon_respecting_vision_and_cloak_reserve() {
+        let mut world = line();
+        world.tick = 7000;
+        let data = UnitData::default();
+        let mut orders = Vec::new();
+
+        // 1. Persistently blocked expansion pad triggers immediate scan (even at 50 energy).
+        propose_with_recon(
+            &world,
+            None,
+            &data,
+            false,
+            false,
+            Some((25.0, 0.0)),
+            None,
+            &mut orders,
+        );
+        assert_eq!(orders.len(), 1);
+        assert_eq!(orders[0].ability, SCAN);
+        assert_eq!(orders[0].target, Target::Point { x: 25.0, y: 0.0 });
+
+        // 2. Dark recon node (x=25 has visibility=1 in `line()`) triggers info scan when p >= 0.58.
+        orders.clear();
+        propose_with_recon(
+            &world,
+            None,
+            &data,
+            false,
+            false,
+            None,
+            Some(((25.0, 0.0), 0.65)),
+            &mut orders,
+        );
+        assert_eq!(orders.len(), 1);
+        assert_eq!(orders[0].ability, SCAN);
+        assert_eq!(orders[0].target, Target::Point { x: 25.0, y: 0.0 });
+
+        // 3. Visible recon node (x=10 has visibility=2) skips info scan and calls MULE instead.
+        orders.clear();
+        propose_with_recon(
+            &world,
+            None,
+            &data,
+            false,
+            false,
+            None,
+            Some(((10.0, 0.0), 0.85)),
+            &mut orders,
+        );
+        assert_eq!(orders.len(), 1);
+        assert_eq!(orders[0].ability, CALL_MULE);
+
+        // 4. Active cloak_threat holds 50e reserve over info scan when energy < 100,
+        //    and spends surplus info scan once energy >= 100.
+        orders.clear();
+        propose_with_recon(
+            &world,
+            None,
+            &data,
+            true,
+            false,
+            None,
+            Some(((25.0, 0.0), 0.85)),
+            &mut orders,
+        );
+        assert!(orders.is_empty(), "must reserve 50e under cloak threat");
+        world.allies.get_mut(&1).unwrap().energy = 2.0 * ENERGY;
+        propose_with_recon(
+            &world,
+            None,
+            &data,
+            true,
+            false,
+            None,
+            Some(((25.0, 0.0), 0.85)),
+            &mut orders,
+        );
+        assert_eq!(orders.len(), 1);
+        assert_eq!(orders[0].ability, SCAN);
     }
 }

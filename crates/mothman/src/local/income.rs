@@ -17,6 +17,8 @@ pub struct Income {
     pub mineral_workers: u32,
     pub gas_workers: u32,
     pub ready_bases: u32,
+    pub active_mining_bases: u32,
+    pub depleted_bases: u32,
     pub ready_geysers: u32,
     pub rich_geysers: u32,
     pub active_mules: u32,
@@ -50,6 +52,26 @@ pub fn observe(world: &World, race: WorkerRace) -> Income {
         .filter(|unit| unit.progress >= 1.0 && !unit.flying)
         .collect();
     let ready_bases = ready_halls.len() as u32;
+    let has_neutral_minerals = world
+        .neutral
+        .values()
+        .any(|p| p.mineral_contents > 0 && !world.dead_units.contains(&p.tag));
+    let active_mining_bases = if has_neutral_minerals {
+        ready_halls
+            .iter()
+            .filter(|hall| {
+                world.neutral.values().any(|p| {
+                    p.mineral_contents > 0
+                        && !world.dead_units.contains(&p.tag)
+                        && (hall.x - p.x).powi(2) + (hall.y - p.y).powi(2)
+                            <= BASE_RESOURCE_RADIUS.powi(2)
+                })
+            })
+            .count() as u32
+    } else {
+        ready_bases
+    };
+    let depleted_bases = ready_bases.saturating_sub(active_mining_bases);
     let mineral_workers = ready_halls
         .iter()
         .map(|unit| unit.assigned_harvesters.max(0) as u32)
@@ -131,9 +153,15 @@ pub fn observe(world: &World, race: WorkerRace) -> Income {
         }
         WorkerRace::Zerg => {
             let hatcheries = total_bases.max(1);
+            // Past 5:00 when Lair/Hive tech is online, Zerg gas consumption scales with
+            // Hydra/Lurker/Ravager/Baneling/Viper/Corruptor/Infestor/BroodLord production
+            // instead of stalling at 4 Extractors (#458).
+            let has_lair_or_hive = world.tick >= crate::local::macro_meta::MACRO_META_MIN_TICK
+                && count(&[100, 101]) > 0;
+            let gas_per_hatch = if has_lair_or_hive { 3.2 } else { 2.2 };
             (
                 9.5 * f64::from(hatcheries),
-                2.2 * f64::from(hatcheries),
+                gas_per_hatch * f64::from(hatcheries),
                 3 * hatcheries,
                 0.0,
             )
@@ -146,6 +174,8 @@ pub fn observe(world: &World, race: WorkerRace) -> Income {
         mineral_workers,
         gas_workers,
         ready_bases,
+        active_mining_bases,
+        depleted_bases,
         ready_geysers,
         rich_geysers,
         active_mules,

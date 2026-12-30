@@ -367,7 +367,7 @@ pub struct Frame {
     pub(super) blink: Option<(Step, Resources)>,
     pub(super) roach_tech: Option<roach_tech::Plan>,
     pub(super) opening: Option<super::pool::Opening>,
-    rush: Option<super::rush::Goal>,
+    pub(super) rush: Option<super::rush::Goal>,
     pub(super) natural: Option<ProductionBuilding>,
     pub(super) gas: Option<GasProduction>,
     research: Option<(OpeningBuilding, ProductionBuilding)>,
@@ -386,6 +386,12 @@ pub struct Frame {
     pub(super) macro_tech_priority: bool,
     pub(super) trim_workers: bool,
     pub(super) remax_infra: bool,
+    pub(super) learned_base_target: Option<u32>,
+    pub(super) learned_worker_target: Option<u32>,
+    pub(super) learned_gas_target: Option<u32>,
+    pub(super) learned_oc_pf_target: Option<u32>,
+    active_eco_saturation: u32,
+    food_used: u32,
     pub(super) building_placement_blocked: bool,
     reaper_capped: bool,
     midgame: bool,
@@ -535,20 +541,125 @@ impl Frame {
     pub(super) fn hire_target(&self) -> u32 {
         let mut cap = self.workers_wanted.min(self.worker_limit);
         if self.early_midgame {
-            let pro_cap = match self.race {
-                WorkerRace::Terran => 64,
-                WorkerRace::Protoss | WorkerRace::Zerg => 72,
+            let race_pro_max = match self.race {
+                WorkerRace::Terran => 66,
+                WorkerRace::Protoss | WorkerRace::Zerg => 76,
             };
-            cap = cap.min(pro_cap);
-            if self.trim_workers {
-                let endgame_cap = match self.race {
-                    WorkerRace::Terran => 42,
-                    WorkerRace::Protoss | WorkerRace::Zerg => 56,
+            if let Some(learned) = self.learned_worker_target {
+                // MacroMeta v4's `eco_targets[ECO_WORKERS]` is a 60s-ahead target conditioned on
+                // current worker count: never clamp an under-saturated mid-game economy
+                // (`food_used < 180 && !trim_workers`) below its active-base saturation need
+                // (fixes Zerg 31-36 Drone lock in e05!), while honoring endgame trimming when
+                // maxed & banking (`trim_workers`, #475/#485).
+                let effective_cap = if self.trim_workers {
+                    let trim_max = match self.race {
+                        WorkerRace::Terran => 54,
+                        WorkerRace::Protoss | WorkerRace::Zerg => 64,
+                    };
+                    learned.clamp(38, trim_max)
+                } else if self.food_used < 180 {
+                    learned.max(self.active_eco_saturation).min(race_pro_max)
+                } else {
+                    learned.clamp(38, race_pro_max)
                 };
-                cap = cap.min(endgame_cap);
+                cap = cap.min(effective_cap);
+            } else {
+                let pro_cap = match self.race {
+                    WorkerRace::Terran => 64,
+                    WorkerRace::Protoss | WorkerRace::Zerg => 72,
+                };
+                cap = cap.min(pro_cap);
+                if self.trim_workers {
+                    let endgame_cap = match self.race {
+                        WorkerRace::Terran => 42,
+                        WorkerRace::Protoss | WorkerRace::Zerg => 56,
+                    };
+                    cap = cap.min(endgame_cap);
+                }
             }
         }
         cap
+    }
+
+    /// Apply MacroMeta v4 continuous endgame eco targets strictly past tick 6720 (5:00),
+    /// replacing hardcoded worker/gas/base/OC caps while keeping 0-5m openings 100% verbatim.
+    pub(super) fn apply_learned_eco(
+        &mut self,
+        world: &World,
+        data: &UnitData,
+        structures: &mothman::owm::EnemyStructureHistory,
+        targets: [u32; 4],
+    ) {
+        if !self.early_midgame {
+            return;
+        }
+        let [
+            active_bases_target,
+            workers_target,
+            gas_geysers_target,
+            oc_pf_target,
+        ] = targets;
+        let bt = active_bases_target.clamp(3, 8);
+        let wt = workers_target.clamp(36, 86);
+        let gt = gas_geysers_target.clamp(2, 12);
+        let oct = oc_pf_target.clamp(3, 8);
+        let inc = income::observe(world, self.race);
+        self.learned_base_target = Some(bt);
+        self.learned_worker_target = Some(wt);
+        self.learned_gas_target = Some(gt);
+        self.learned_oc_pf_target = Some(oct);
+        self.active_eco_saturation = inc
+            .active_mining_bases
+            .max(1)
+            .saturating_mul(IDEAL_MINERAL_LINE)
+            .saturating_add(
+                inc.ready_geysers
+                    .saturating_mul(GasProduction::WORKERS_PER_SITE),
+            );
+
+        // Lift gas target dynamically up to MacroMeta v4's learned active-geyser target
+        // (capped physically by available geysers on completed bases, never stuck at 4).
+        if self.gas.is_some()
+            && self.natural.is_some()
+            && let Some(new_gas) = GasProduction::observe_goal(world, data, self.race, gt, |site| {
+                !structures.under_fire(data, site)
+            })
+        {
+            self.gas = Some(new_gas);
+        }
+        // Scale Protoss Gateway / Terran Barracks remax capacity cleanly toward pro 9..16 sites
+        // when MacroMeta v4 calls for active bases / remax infrastructure.
+        if self.race != WorkerRace::Zerg && self.natural.is_some() {
+            let max_sites = if self.remax_infra || world.minerals >= 800 || world.food_used >= 155 {
+                if self.race == WorkerRace::Protoss {
+                    18
+                } else {
+                    14
+                }
+            } else if self.race == WorkerRace::Protoss {
+                12
+            } else {
+                10
+            };
+            let live_bases = inc.active_mining_bases.max(2).min(bt);
+            let (denom, bank_div, base_floor) = if self.race == WorkerRace::Protoss {
+                (5, 350, live_bases.saturating_mul(2).saturating_add(1))
+            } else {
+                (8, 550, live_bases.saturating_mul(2))
+            };
+            let goal = (self.workers.workers_including_orders() / denom)
+                .saturating_add(world.minerals / bank_div)
+                .max(base_floor)
+                .clamp(4, max_sites);
+            let updated = if self.sites >= 3 && goal > self.sites + 1 {
+                ProductionBuilding::observe_batch(world, data, self.tech, goal)
+            } else {
+                ProductionBuilding::observe_goal(world, data, self.tech, goal)
+            };
+            if let Some(b) = updated {
+                self.building = b;
+            }
+        }
     }
 
     // A free town hall can train workers for the planned geyser while the
@@ -856,6 +967,12 @@ impl Frame {
             macro_tech_priority: false,
             trim_workers: false,
             remax_infra: false,
+            learned_base_target: None,
+            learned_worker_target: None,
+            learned_gas_target: None,
+            learned_oc_pf_target: None,
+            active_eco_saturation: 0,
+            food_used: world.food_used,
             building_placement_blocked: false,
             reaper_capped,
             midgame: world.tick >= super::rush::TRANSITION_TICK,
@@ -1872,7 +1989,12 @@ impl Frame {
         } else {
             2
         };
-        let parallel_ok = bank.minerals >= 1000 && self.incomplete_sites < max_parallel;
+        let parallel_thresh = if self.early_midgame && self.race == WorkerRace::Protoss {
+            450
+        } else {
+            1000
+        };
+        let parallel_ok = bank.minerals >= parallel_thresh && self.incomplete_sites < max_parallel;
         (!self.threatened && (!self.building.observed_pending() || parallel_ok))
             || (!self.shelter
                 && self.rush.is_none()
@@ -1916,11 +2038,15 @@ impl Frame {
             .map(|army| army.price().gas)
             .max()
             .unwrap_or_default();
-        if self.midgame || (self.early_midgame && self.race == WorkerRace::Terran) {
-            // Past 6:00 (or 5:00 for Terran 2nd Refinery / early Stim), mid-game tech requires
-            // >= 100 gas (and 3rd/4th geyser on 3+ bases when gas < 250); do not wait for a
-            // full town-hall mineral escrow once gas_goal approved it.
-            let gas_thresh = if self.race == WorkerRace::Zerg {
+        if self.midgame
+            || (self.early_midgame
+                && (self.race == WorkerRace::Terran || self.learned_gas_target.is_some()))
+        {
+            // Past 6:00 (or 5:00 when MacroMeta v4 learned gas target is active), mid/late-game
+            // gas-intensive tech needs 5-10+ active geysers; never block behind a low gas cap!
+            let gas_thresh = if self.learned_gas_target.is_some() {
+                next.max(450)
+            } else if self.race == WorkerRace::Zerg {
                 next.max(220)
             } else {
                 next.max(150)
@@ -2615,6 +2741,10 @@ impl Frame {
             }
         }
         let next_unit = self.next_defender(bank);
+        let protoss_midgame_gate_push = self.early_midgame
+            && self.race == WorkerRace::Protoss
+            && self.sites < 12
+            && bank.minerals >= 350;
         let expand = build_natural != super::natural::Action::Save
             && !self.building_placement_blocked
             && !(self.pair_due && can_train_pair)
@@ -2622,7 +2752,8 @@ impl Frame {
             && self.sites > 0
             && !self.building.goal_already_complete()
             && (self.sites < 3
-                || (self.combat.open_slots().next().is_none() && self.can_grow_production(bank)))
+                || ((self.combat.open_slots().next().is_none() || protoss_midgame_gate_push)
+                    && self.can_grow_production(bank)))
             && bank.minerals >= self.building.price().minerals + next_unit.price().minerals;
         if has_home
             && (need_first || expand)
@@ -3031,8 +3162,8 @@ impl Frame {
                             {
                                 return Ok(lab_ready.reserve_idle(ledger).map(PurchasePlan::Army));
                             }
-                        } else if let Some(res) = prod.reserve_idle(ledger) {
-                            return Ok(Some(PurchasePlan::Army(res)));
+                        } else if prod.can_reserve_idle(ledger) {
+                            return Ok(prod.reserve_idle(ledger).map(PurchasePlan::Army));
                         }
                     }
                     SoftMacroAction::Anchor(plan) => {

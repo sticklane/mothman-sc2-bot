@@ -542,6 +542,8 @@ pub fn play(
     let mut warp_query_cooldown_until: u32 = 0;
     let mut food_ceiling: Option<(u32, u32)> = None;
     let mut building_placement_cooldown_until: u32 = 0;
+    let mut blocked_expansion_pads: Vec<((f32, f32), u32)> = Vec::new();
+    let mut last_ops_directives = operations::squads::OpsDirectives::default();
     let (result, end_tick, results) = loop {
         let mut world = match game.observe_match()? {
             MatchObservation::Playing(w) => w,
@@ -766,12 +768,16 @@ pub fn play(
                 ));
             }
             let home_pos = mothman::local::building::home_hall(&world).map(|h| (h.x, h.y));
-            macro_tracker = Some(mothman::local::macro_meta::MacroMetaTracker::new(
-                own, opponent, rush_goal, home_pos, &map,
-            ));
-            map_graph = Some(mothman::local::map_graph::MapGraph::from_initial_world(
+            let mg = mothman::local::map_graph::MapGraph::from_initial_world(
                 own, opponent, &world, &map,
-            ));
+            );
+            let mut tracker = mothman::local::macro_meta::MacroMetaTracker::new(
+                own, opponent, rush_goal, home_pos, &map,
+            );
+            let (opp_nat_pad, opp_exp_pads) = mg.enemy_expansion_pads();
+            tracker.set_enemy_expansion_pads(opp_nat_pad, opp_exp_pads);
+            macro_tracker = Some(tracker);
+            map_graph = Some(mg);
             rush = rush_goal.then(|| rush::State::new(own));
             let defend_natural = own == WorkerRace::Protoss
                 && expand
@@ -901,6 +907,21 @@ pub fn play(
             };
             if recorded && expansion_error {
                 refused_pad = point;
+                if let Some(pad) = point
+                    && world.tick >= mothman::local::macro_meta::MACRO_META_MIN_TICK
+                {
+                    if let Some(existing) = blocked_expansion_pads
+                        .iter_mut()
+                        .find(|&&mut ((bx, by), _)| (bx - pad.0).hypot(by - pad.1) <= 6.0)
+                    {
+                        existing.1 = world.tick;
+                    } else {
+                        blocked_expansion_pads.push((pad, world.tick));
+                        if blocked_expansion_pads.len() > 4 {
+                            blocked_expansion_pads.remove(0);
+                        }
+                    }
+                }
             }
             if (recorded || expansion_error) && stats.failed_sites.len() < 8 {
                 stats.failed_sites.push(json!({
@@ -988,6 +1009,40 @@ pub fn play(
         frame.worker_raid = danger.workers;
         frame.observe_pull(&world, &mut pull_income);
         let threatened = danger.workers || danger.cannons || danger.rush || danger.unsafe_natural;
+        // Expire stale (> 400L) or verified-clear blocked expansion pads (#459).
+        blocked_expansion_pads.retain(|&((px, py), ts)| {
+            if world.tick.saturating_sub(ts) > 400 {
+                return false;
+            }
+            let visible_now = world.visibility(px, py) == Some(2);
+            let detected_now = world.effects.iter().any(|ef| {
+                ef.id == 6
+                    && ef.alliance == 1
+                    && ef
+                        .positions
+                        .iter()
+                        .any(|&(sx, sy)| (sx - px).hypot(sy - py) <= 10.5)
+            }) || world.allies.values().any(|a| {
+                matches!(a.kind, 23 | 56 | 66 | 82 | 99 | 129 | 1911 | 1912)
+                    && a.health > 0.0
+                    && a.progress >= 1.0
+                    && !a.hallucination
+                    && !world.dead_units.contains(&a.tag)
+                    && (a.x - px).hypot(a.y - py) <= 10.5
+            });
+            let enemy_still_here = world
+                .enemies
+                .values()
+                .chain(world.hidden_enemies.values())
+                .any(|e| {
+                    !e.hallucination
+                        && !world.dead_units.contains(&e.tag)
+                        && (e.x - px).hypot(e.y - py) <= 6.5
+                });
+            !(visible_now && detected_now && !enemy_still_here)
+        });
+        let active_blocked_pad =
+            refused_pad.or_else(|| blocked_expansion_pads.first().map(|&(p, _)| p));
         let mut meta_adv = macro_meta.current();
         let rem_res_ratio = map_graph
             .as_ref()
@@ -1000,23 +1055,30 @@ pub fn play(
                     && macro_meta.has_model()
                     && (threatened || !world.hidden_enemies.is_empty()))
             {
-                let feats = tracker.extract_features_v3(&world, &data, &structures, rem_res_ratio);
+                let feats = tracker.extract_features_v4(&world, &data, &structures, rem_res_ratio);
                 if past_min {
                     meta_adv =
-                        macro_meta.observe_v3(world.tick, threatened || feats[47] > 0.5, &feats);
+                        macro_meta.observe_v4(world.tick, threatened || feats[47] > 0.5, &feats);
                 }
             }
         }
-        let mut ops_directives = operations::squads::OpsDirectives::default();
+        let mut ops_directives = if world.tick >= mothman::local::ops_pointer::OPS_POINTER_MIN_TICK
+        {
+            last_ops_directives
+        } else {
+            operations::squads::OpsDirectives::default()
+        };
         if world.tick >= mothman::local::ops_pointer::OPS_POINTER_MIN_TICK
             && let Some(mg) = map_graph.as_ref()
         {
             let ops_due = world.tick % mothman::local::ops_pointer::OPS_POINTER_STEP_LOOPS == 0;
             if ops_due || threatened {
-                let (nf, gf, mask) = mg.extract_ops_features(&world, &data, &structures);
-                let ops_adv = ops_pointer.observe(world.tick, threatened, &nf, &gf, &mask);
+                let (nf, gf, mask) = mg.extract_ops_features_v2(&world, &data, &structures);
+                let ops_adv = ops_pointer.observe_v2(world.tick, threatened, &nf, &gf, &mask);
                 let node_pos =
                     |opt: Option<usize>| opt.and_then(|i| mg.nodes().get(i)).map(|n| n.pos);
+                let next_expand_pt = node_pos(ops_adv.next_expand_node);
+                expansion.set_preferred_expansion(next_expand_pt);
                 ops_directives = operations::squads::OpsDirectives {
                     main_push: node_pos(ops_adv.main_push_node),
                     p_main_push: ops_adv.main_push_prob,
@@ -1044,13 +1106,48 @@ pub fn play(
                     } else {
                         0.0
                     },
+                    active_recon_target: node_pos(ops_adv.active_recon_node)
+                        .or_else(|| mg.stalest_recon_node(&nf, world.tick).map(|(_, p)| p)),
+                    p_active_recon: ops_adv.active_recon_prob,
                     cleanup_target: mg.cleanup_sweep_target(&nf, world.tick).map(|(_, p)| p),
+                    intel_changeling: meta_adv.intel_probs
+                        [mothman::local::macro_meta::INTEL_CHANGELING_DROP],
+                    intel_halluc: meta_adv.intel_probs
+                        [mothman::local::macro_meta::INTEL_HALLUCINATE_SCOUT],
+                    intel_shade_oracle: meta_adv.intel_probs
+                        [mothman::local::macro_meta::INTEL_ADEPT_SHADE_OR_ORACLE_RECON],
+                    intel_spotter: meta_adv.intel_probs
+                        [mothman::local::macro_meta::INTEL_SPOTTER_UNIT_PATROL],
+                    intel_perimeter: meta_adv.intel_probs
+                        [mothman::local::macro_meta::INTEL_VISION_PERIMETER_SPREAD],
+                    learned_worker_target: meta_adv.has_eco_targets.then(|| {
+                        (meta_adv.eco_targets[mothman::local::macro_meta::ECO_WORKERS] * 100.0)
+                            .round() as u32
+                    }),
+                    blocked_expansion_pad: active_blocked_pad,
                     reinforce_mode: if threatened {
                         mothman::local::ops_pointer::REINFORCE_DIVERT_HOME
                     } else {
                         ops_adv.reinforce_mode
                     },
                 };
+                last_ops_directives = ops_directives;
+            } else {
+                ops_directives.blocked_expansion_pad = active_blocked_pad;
+                ops_directives.intel_changeling =
+                    meta_adv.intel_probs[mothman::local::macro_meta::INTEL_CHANGELING_DROP];
+                ops_directives.intel_halluc =
+                    meta_adv.intel_probs[mothman::local::macro_meta::INTEL_HALLUCINATE_SCOUT];
+                ops_directives.intel_shade_oracle = meta_adv.intel_probs
+                    [mothman::local::macro_meta::INTEL_ADEPT_SHADE_OR_ORACLE_RECON];
+                ops_directives.intel_spotter =
+                    meta_adv.intel_probs[mothman::local::macro_meta::INTEL_SPOTTER_UNIT_PATROL];
+                ops_directives.intel_perimeter =
+                    meta_adv.intel_probs[mothman::local::macro_meta::INTEL_VISION_PERIMETER_SPREAD];
+                ops_directives.learned_worker_target = meta_adv.has_eco_targets.then(|| {
+                    (meta_adv.eco_targets[mothman::local::macro_meta::ECO_WORKERS] * 100.0).round()
+                        as u32
+                });
             }
         }
         let detect_alert = seen_cloak_burrow || meta_adv.need_mobile_detector;
@@ -1075,6 +1172,14 @@ pub fn play(
                 world.food_used >= 192 && (world.minerals >= 1500 || meta_adv.want_trim_workers);
             frame.remax_infra =
                 world.minerals >= 1500 || world.food_used >= 180 || meta_adv.want_remax_infra;
+            if meta_adv.has_eco_targets {
+                use mothman::local::macro_meta as mm;
+                let bt = (meta_adv.eco_targets[mm::ECO_ACTIVE_BASES] * 8.0).round() as u32;
+                let wt = (meta_adv.eco_targets[mm::ECO_WORKERS] * 100.0).round() as u32;
+                let gt = (meta_adv.eco_targets[mm::ECO_ACTIVE_GAS] * 12.0).round() as u32;
+                let oct = (meta_adv.eco_targets[mm::ECO_OC_PF] * 8.0).round() as u32;
+                frame.apply_learned_eco(&world, &data, &structures, [bt, wt, gt, oct]);
+            }
         }
         let support_tech = support_tech
             || (meta_adv.allow_rush_transition
@@ -1232,7 +1337,7 @@ pub fn play(
             let tech_building_in_progress = world.allies.values().any(|u| {
                 matches!(
                     u.kind,
-                    26 | 29 | 68 | 69 | 70 | 91 | 92 | 93 | 94 | 96 | 504
+                    26 | 29 | 30 | 64 | 68 | 69 | 70 | 91 | 92 | 93 | 94 | 96 | 504
                 ) && u.health > 0.
                     && u.progress < 1.0
                     && !world.dead_units.contains(&u.tag)
@@ -1252,6 +1357,8 @@ pub fn play(
                             && matches!(
                                 p.kind(),
                                 OpeningBuilding::GhostAcademy
+                                    | OpeningBuilding::FusionCore
+                                    | OpeningBuilding::FleetBeacon
                                     | OpeningBuilding::RoboticsBay
                                     | OpeningBuilding::TemplarArchive
                                     | OpeningBuilding::DarkShrine
@@ -1488,10 +1595,11 @@ pub fn play(
                     if let Some(lib) = support_tech::Plan::observe_liberator(&world, &data) {
                         let existing = lib.unit.total_units() as f32;
                         let p = if meta_adv.active {
-                            meta_adv.endgame_probs[mm::EG_STARVE_MAP_SPLIT]
-                                .max(meta_adv.endgame_probs[mm::EG_TECH_SWITCH] * 0.85)
-                                .max(meta_adv.intent_probs[mm::INTENT_TIMING_PUSH] * 0.65)
-                                * 0.85
+                            meta_adv.comp_probs[mm::COMP_LIBERATOR].max(
+                                meta_adv.endgame_probs[mm::EG_STARVE_MAP_SPLIT]
+                                    .max(meta_adv.endgame_probs[mm::EG_TECH_SWITCH] * 0.85)
+                                    * 0.65,
+                            )
                         } else {
                             0.35
                         };
@@ -1500,9 +1608,47 @@ pub fn play(
                             "t_liberator",
                             p,
                             existing,
-                            0.9,
+                            1.5,
                             false,
                             macro_plan::SoftMacroAction::Support(lib),
+                        );
+                    }
+                    if let Some(rav) = support_tech::Plan::observe_raven(&world, &data) {
+                        let existing = rav.unit.total_units() as f32;
+                        let p = if meta_adv.active {
+                            meta_adv.comp_probs[mm::COMP_RAVEN].max(
+                                meta_adv.intel_probs[mm::INTEL_SENSOR_TOWER_OR_RAVEN_VISION] * 0.72,
+                            )
+                        } else {
+                            0.0
+                        };
+                        push_soft(
+                            &mut frame,
+                            "t_raven",
+                            p,
+                            existing,
+                            0.75,
+                            false,
+                            macro_plan::SoftMacroAction::Support(rav),
+                        );
+                    }
+                    if (world.tick >= 10080 || meta_adv.comp_probs[mm::COMP_BATTLECRUISER] >= 0.45)
+                        && let Some(bc) = support_tech::Plan::observe_battlecruiser(&world, &data)
+                    {
+                        let existing = bc.unit.total_units() as f32;
+                        let p = if meta_adv.active {
+                            meta_adv.comp_probs[mm::COMP_BATTLECRUISER]
+                        } else {
+                            0.0
+                        };
+                        push_soft(
+                            &mut frame,
+                            "t_battlecruiser",
+                            p,
+                            existing,
+                            1.5,
+                            false,
+                            macro_plan::SoftMacroAction::Support(bc),
                         );
                     }
                     if has_ghost_acad
@@ -1740,13 +1886,15 @@ pub fn play(
                         true,
                     ) {
                         let meta_s = if meta_adv.active {
-                            meta_adv.endgame_probs[mm::EG_STATIC_ANCHOR]
-                                .max(meta_adv.endgame_probs[mm::EG_STARVE_MAP_SPLIT])
+                            meta_adv.intel_probs[mm::INTEL_SENSOR_TOWER_OR_RAVEN_VISION].max(
+                                meta_adv.endgame_probs[mm::EG_STATIC_ANCHOR]
+                                    .max(meta_adv.endgame_probs[mm::EG_STARVE_MAP_SPLIT]),
+                            )
                         } else {
                             0.0
                         };
-                        let p = if meta_s >= 0.65 {
-                            meta_s * surplus_anchor_scale * 0.60
+                        let p = if meta_s >= 0.45 {
+                            meta_s * surplus_anchor_scale.max(0.45) * 0.72
                         } else {
                             0.0
                         };
@@ -2046,45 +2194,163 @@ pub fn play(
                             macro_plan::SoftMacroAction::Support(ht),
                         );
                     }
-                    if let Some(sen) = support_tech::Plan::observe_sentry(&world, &data) {
+                    let p_army_supply: f32 = world
+                        .allies
+                        .values()
+                        .filter(|u| {
+                            u.health > 0.
+                                && u.progress >= 1.
+                                && !u.hallucination
+                                && !mothman::perception::worker(u)
+                                && !world.dead_units.contains(&u.tag)
+                        })
+                        .filter_map(|u| data.units.get(&u.kind))
+                        .filter(|k| !k.structure)
+                        .map(|k| k.food_required)
+                        .sum();
+                    let sentry_cap: u32 = if p_army_supply < 16.0 {
+                        0
+                    } else if p_army_supply < 40.0 {
+                        1
+                    } else if p_army_supply < 60.0 {
+                        2
+                    } else {
+                        3
+                    };
+                    if sentry_cap > 0
+                        && let Some(sen) = support_tech::Plan::observe_sentry(&world, &data)
+                        && sen.unit.total_units() < sentry_cap
+                        && !sen.unit.observed_pending()
+                    {
                         let existing = sen.unit.total_units() as f32;
+                        let cap_p = if existing < 0.5 { 0.54 } else { 0.42 };
                         let p = if meta_adv.active {
-                            meta_adv.intent_probs[mm::INTENT_ARMY_DEF]
-                                .max(meta_adv.research_probs[mm::RES_CORE_UNIT] * 0.75)
-                                .max(0.56)
+                            meta_adv.intel_probs[mm::INTEL_HALLUCINATE_SCOUT]
+                                .max(meta_adv.intent_probs[mm::INTENT_ARMY_DEF] * 0.60)
+                                .max(if existing < 0.5 { 0.44 } else { 0.34 })
+                                .min(cap_p)
                         } else {
-                            0.56
+                            0.44_f32.min(cap_p)
                         };
                         push_soft(
                             &mut frame,
                             "p_sentry",
                             p,
                             existing,
-                            0.65,
+                            0.50,
                             true,
                             macro_plan::SoftMacroAction::Support(sen),
                         );
                     }
-                    if has_stargate
+                    if has_robo
+                        && let Some(dis) = support_tech::Plan::observe_disruptor(&world, &data)
+                    {
+                        let existing = dis.unit.total_units() as f32;
+                        let p = if meta_adv.active {
+                            meta_adv.comp_probs[mm::COMP_DISRUPTOR]
+                        } else {
+                            0.0
+                        };
+                        push_soft(
+                            &mut frame,
+                            "p_disruptor",
+                            p,
+                            existing,
+                            1.5,
+                            true,
+                            macro_plan::SoftMacroAction::Support(dis),
+                        );
+                    }
+                    if has_robo
+                        && let Some(obs) =
+                            mothman::economy::CombatProduction::observe_observer(&world, &data)
+                        && obs.total_units() < 2
+                    {
+                        let obs_p = meta_adv.intel_probs[mm::INTEL_OBSERVER_OR_OVERSEER_RECON];
+                        let cur_obs = obs.total_units();
+                        let want_obs =
+                            (cur_obs == 0 && obs_p >= 0.18) || (cur_obs == 1 && obs_p >= 0.32);
+                        if want_obs {
+                            let scaled_p = if cur_obs == 0 {
+                                (obs_p * 2.5).clamp(0.65, 0.92)
+                            } else {
+                                (obs_p * 1.8).clamp(0.48, 0.85)
+                            };
+                            push_soft(
+                                &mut frame,
+                                "p_recon_observer",
+                                scaled_p,
+                                cur_obs as f32,
+                                1.2,
+                                true,
+                                macro_plan::SoftMacroAction::Unit(obs),
+                            );
+                        }
+                    }
+                    if (has_stargate || meta_adv.comp_probs[mm::COMP_ORACLE] >= 0.45)
                         && let Some(ora) = support_tech::Plan::observe_oracle(&world, &data)
                     {
                         let existing = ora.unit.total_units() as f32;
                         let p = if meta_adv.active {
-                            meta_adv.intent_probs[mm::INTENT_TIMING_PUSH]
-                                .max(meta_adv.cloak_or_burrow_prob)
-                                .max(0.45)
-                        } else {
+                            meta_adv.comp_probs[mm::COMP_ORACLE]
+                                .max(
+                                    meta_adv.intel_probs[mm::INTEL_ADEPT_SHADE_OR_ORACLE_RECON]
+                                        * 0.80,
+                                )
+                                .max(if has_stargate {
+                                    meta_adv.cloak_or_burrow_prob * 0.70
+                                } else {
+                                    0.0
+                                })
+                        } else if has_stargate {
                             0.45
+                        } else {
+                            0.0
                         };
                         push_soft(
                             &mut frame,
                             "p_oracle",
                             p,
                             existing,
-                            0.8,
+                            0.9,
                             true,
                             macro_plan::SoftMacroAction::Support(ora),
                         );
+                    }
+                    if (has_stargate || meta_adv.comp_probs[mm::COMP_TEMPEST_CARRIER] >= 0.48)
+                        && meta_adv.comp_probs[mm::COMP_TEMPEST_CARRIER] >= 0.30
+                    {
+                        let enemy_massive_air = world.enemies.values().any(|e| {
+                            !e.hallucination
+                                && !world.dead_units.contains(&e.tag)
+                                && matches!(e.kind, 4 | 57 | 79 | 114 | 496 | 734)
+                        });
+                        if enemy_massive_air {
+                            if let Some(tmp) = support_tech::Plan::observe_tempest(&world, &data) {
+                                let existing = tmp.unit.total_units() as f32;
+                                push_soft(
+                                    &mut frame,
+                                    "p_tempest",
+                                    meta_adv.comp_probs[mm::COMP_TEMPEST_CARRIER],
+                                    existing,
+                                    2.0,
+                                    true,
+                                    macro_plan::SoftMacroAction::Support(tmp),
+                                );
+                            }
+                        } else if let Some(car) = support_tech::Plan::observe_carrier(&world, &data)
+                        {
+                            let existing = car.unit.total_units() as f32;
+                            push_soft(
+                                &mut frame,
+                                "p_carrier",
+                                meta_adv.comp_probs[mm::COMP_TEMPEST_CARRIER],
+                                existing,
+                                2.0,
+                                false,
+                                macro_plan::SoftMacroAction::Support(car),
+                            );
+                        }
                     }
                     if has_twilight
                         && let Some(dt) = support_tech::Plan::observe_dark_templar(&world, &data)
@@ -2559,9 +2825,9 @@ pub fn play(
                 {
                     let existing = lurk.unit.total_units() as f32;
                     let p = if meta_adv.active {
-                        meta_adv.research_probs[mm::RES_SPLASH_TECH]
-                            .max(meta_adv.intent_probs[mm::INTENT_TECH_UPG] * 0.75)
-                            .max(0.62)
+                        meta_adv.comp_probs[mm::COMP_LURKER]
+                            .max(meta_adv.research_probs[mm::RES_SPLASH_TECH] * 0.85)
+                            .max(meta_adv.intent_probs[mm::INTENT_TECH_UPG] * 0.65)
                     } else {
                         0.62
                     };
@@ -2574,6 +2840,63 @@ pub fn play(
                         true,
                         macro_plan::SoftMacroAction::Support(lurk),
                     );
+                }
+                if has_lair
+                    && meta_adv.comp_probs[mm::COMP_INFESTOR] >= 0.25
+                    && let Some(inf) = support_tech::Plan::observe_infestor(&world, &data)
+                {
+                    let existing = inf.unit.total_units() as f32;
+                    push_soft(
+                        &mut frame,
+                        "z_infestor",
+                        meta_adv.comp_probs[mm::COMP_INFESTOR],
+                        existing,
+                        1.5,
+                        false,
+                        macro_plan::SoftMacroAction::Support(inf),
+                    );
+                }
+                if has_hive
+                    && meta_adv.comp_probs[mm::COMP_BROODLORD] >= 0.28
+                    && let Some(bl) = support_tech::Plan::observe_brood_lord(&world, &data)
+                {
+                    let existing = bl.unit.total_units() as f32;
+                    push_soft(
+                        &mut frame,
+                        "z_broodlord",
+                        meta_adv.comp_probs[mm::COMP_BROODLORD],
+                        existing,
+                        2.0,
+                        false,
+                        macro_plan::SoftMacroAction::Support(bl),
+                    );
+                }
+                if has_lair
+                    && let recon_p = meta_adv.intel_probs[mm::INTEL_CHANGELING_DROP]
+                        .max(meta_adv.intel_probs[mm::INTEL_OBSERVER_OR_OVERSEER_RECON])
+                    && let Some(ovs) =
+                        mothman::economy::CombatProduction::observe_overseer_morph(&world, &data)
+                    && ovs.total_units() < 2
+                {
+                    let cur_ovs = ovs.total_units();
+                    let want_ovs =
+                        (cur_ovs == 0 && recon_p >= 0.22) || (cur_ovs == 1 && recon_p >= 0.34);
+                    if want_ovs {
+                        let scaled_p = if cur_ovs == 0 {
+                            (recon_p * 2.2).clamp(0.65, 0.92)
+                        } else {
+                            (recon_p * 1.6).clamp(0.48, 0.85)
+                        };
+                        push_soft(
+                            &mut frame,
+                            "z_recon_overseer",
+                            scaled_p,
+                            cur_ovs as f32,
+                            1.2,
+                            false,
+                            macro_plan::SoftMacroAction::Unit(ovs),
+                        );
+                    }
                 }
                 if has_lair && let Some(vip) = support_tech::Plan::observe_viper(&world, &data) {
                     let existing = vip.unit.total_units() as f32;
@@ -3374,12 +3697,20 @@ pub fn play(
                 .max(stats.mules.last())
                 .is_none_or(|t| world.tick.saturating_sub(*t) > 4)
             {
-                scanner::propose_with_cloak(
+                let info_scan = ops_directives.active_recon_target.map(|pt| {
+                    (
+                        pt,
+                        meta_adv.intel_probs[mothman::local::macro_meta::INTEL_ORBITAL_INFO_SCAN],
+                    )
+                });
+                scanner::propose_with_recon(
                     &world,
                     previous.as_deref(),
                     &data,
                     detect_alert,
                     recent_scan,
+                    active_blocked_pad,
+                    info_scan,
                     &mut external,
                 );
             }
@@ -3611,21 +3942,47 @@ pub fn play(
                         hidden_threats.push((lx, ly));
                     }
                 }
-                // If an expansion pad was just refused (e.g. burrowed Ling / hidden Creep Tumor),
-                // dispatch the nearest detector directly to illuminate the blocked pad!
-                if let Some(pad) = refused_pad
+                // If an expansion pad is persistently blocked (e.g. burrowed Ling / hidden Creep
+                // Tumor), dispatch the nearest detector directly to illuminate the blocked pad (#459)!
+                if let Some(pad) = active_blocked_pad
                     && world.tick >= mothman::local::macro_meta::MACRO_META_MIN_TICK
                 {
                     hidden_threats.push(pad);
                 }
-                for det in detectors {
+                let mut detectors = detectors;
+                detectors.sort_unstable_by_key(|u| u.tag);
+                let want_det_recon = world.tick >= mothman::local::macro_meta::MACRO_META_MIN_TICK
+                    && meta_adv.intel_probs
+                        [mothman::local::macro_meta::INTEL_OBSERVER_OR_OVERSEER_RECON]
+                        >= 0.22
+                    && hidden_threats.is_empty();
+                for (det_idx, det) in detectors.into_iter().enumerate() {
                     let hidden_anchor = hidden_threats.iter().copied().min_by(|a, b| {
                         let da = (a.0 - det.x).hypot(a.1 - det.y);
                         let db = (b.0 - det.x).hypot(b.1 - det.y);
                         da.total_cmp(&db)
                     });
+                    // Dedicate the 2nd+ mobile detector to active fog-of-war recon onto
+                    // `ops_directives.active_recon_target` when MacroMeta v4 requests recon (#457),
+                    // keeping the 1st detector safely escorting the main army!
+                    let recon_anchor = if det_idx >= 1
+                        && want_det_recon
+                        && let Some(rgoal) = ops_directives.active_recon_target
+                        && !world.enemies.values().any(|e| {
+                            e.health > 0.0
+                                && !e.hallucination
+                                && !world.dead_units.contains(&e.tag)
+                                && (e.x - det.x).hypot(e.y - det.y) <= 9.5
+                                && data.units.get(&e.kind).is_some_and(|k| k.air_range > 0.0)
+                        }) {
+                        Some(rgoal)
+                    } else {
+                        None
+                    };
                     let (anchor, standoff) = if let Some(pt) = hidden_anchor {
                         (Some(pt), 3.0_f32)
+                    } else if let Some(rgoal) = recon_anchor {
+                        (Some(rgoal), 2.5_f32)
                     } else {
                         (
                             front_clusters
@@ -3699,13 +4056,30 @@ pub fn play(
                 s.tick == world.tick && !frame.threatened && !frame.shelter && !frame.worker_raid
             })
             .and_then(|s| s.blocked_home);
-        if let Some(pad) = refused_pad.or_else(|| {
+        let pad_to_clear = active_blocked_pad.or_else(|| {
             expansion
                 .search
                 .as_ref()
                 .filter(|s| s.tick == world.tick && s.reachable == 0)
                 .and_then(|s| s.refused_pad)
-        }) && !frame.worker_raid
+        });
+        if let Some(pad) = expansion
+            .search
+            .as_ref()
+            .filter(|s| s.tick == world.tick)
+            .and_then(|s| s.refused_pad)
+            && world.tick >= mothman::local::macro_meta::MACRO_META_MIN_TICK
+            && !blocked_expansion_pads
+                .iter()
+                .any(|&((bx, by), _)| (bx - pad.0).hypot(by - pad.1) <= 6.0)
+        {
+            blocked_expansion_pads.push((pad, world.tick));
+            if blocked_expansion_pads.len() > 4 {
+                blocked_expansion_pads.remove(0);
+            }
+        }
+        if let Some(pad) = pad_to_clear
+            && !frame.worker_raid
             && !frame.shelter
         {
             clear_pad::propose(
@@ -3876,7 +4250,8 @@ pub fn play(
             );
         }
         // Universal physics guard: never let any external MOVE order touch an immobile,
-        // morphing, cocoon, or burrowed unit (eliminates Zerg `16/2` NotSupported, #430).
+        // morphing, cocoon, or burrowed unit (eliminates Zerg `16/2` NotSupported, #430),
+        // and never let ATTACK (23) touch unarmed Changelings (12..=17) or deployed LiberatorAG (734).
         for order in &mut external {
             if matches!(order.ability, 16 | 3794) {
                 order.tags.retain(|t| {
@@ -3884,6 +4259,13 @@ pub fn play(
                         .allies
                         .get(t)
                         .is_some_and(|u| !mothman::defense::pro_policy::is_immobile_unit(u, &data))
+                });
+            } else if order.ability == 23 {
+                order.tags.retain(|t| {
+                    world
+                        .allies
+                        .get(t)
+                        .is_some_and(|u| !matches!(u.kind, 12..=17 | 734))
                 });
             }
         }

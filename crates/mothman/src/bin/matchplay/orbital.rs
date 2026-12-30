@@ -56,9 +56,45 @@ impl Frame {
                 && job.ready
                 && mothman::books::symbols::command(&job.step.target_sym) == Some(orbital.ability)
         });
+        let pfs_count = world
+            .allies
+            .values()
+            .filter(|u| {
+                live(u)
+                    && (u.kind == PLANETARY_FORTRESS
+                        || (u.kind == COMMAND_CENTER
+                            && data.units.get(&PLANETARY_FORTRESS).is_some_and(|pf| {
+                                u.orders.iter().any(|o| o.ability == pf.ability)
+                            })))
+            })
+            .count();
+        let orbitals_count = world
+            .allies
+            .values()
+            .filter(|u| {
+                live(u)
+                    && (matches!(u.kind, ORBITAL | ORBITAL_FLYING)
+                        || (u.kind == COMMAND_CENTER
+                            && u.orders
+                                .iter()
+                                .any(|order| order.ability == orbital.ability)))
+            })
+            .count();
+        // Past 5:00 (`early_midgame`), lift the opening 1..2 Orbital ceiling using MacroMeta v4's
+        // continuous `eco_targets[ECO_OC_PF]` so Terran scales to pro 3-6+ Orbitals alongside
+        // outer Planetary Fortresses instead of leaving 3rd/4th/5th CCs bare (#458).
+        let midgame_orbital_goal = if self.early_midgame {
+            let total_goal = self.learned_oc_pf_target.unwrap_or(5).clamp(3, 8) as usize;
+            Some(total_goal.saturating_sub(pfs_count).max(3))
+        } else {
+            None
+        };
         let reserve = if booked.is_some() {
             0
-        } else if self.orbital_goal.is_some() && !self.worker_raid && !self.shelter {
+        } else if (self.orbital_goal.is_some() || midgame_orbital_goal.is_some())
+            && !self.worker_raid
+            && !self.shelter
+        {
             self.workers.price().minerals + self.combat.price().minerals
         } else if idle_window {
             self.combat.price().minerals
@@ -74,6 +110,10 @@ impl Frame {
         };
         let minerals = orbital.mineral_cost.checked_sub(base.mineral_cost)?;
         let gas = orbital.vespene_cost.checked_sub(base.vespene_cost)?;
+        let goal_count = booked.map_or_else(
+            || midgame_orbital_goal.unwrap_or_else(|| self.orbital_goal.unwrap_or(1) as usize),
+            |job| job.step.target_count as usize,
+        );
         if orbital.ability == 0
             || orbital.ability > i32::MAX as u32
             || base.mineral_cost == 0
@@ -84,35 +124,41 @@ impl Frame {
                 .allies
                 .values()
                 .any(|u| u.kind == BARRACKS && ready(u))
-            || world
-                .allies
-                .values()
-                .filter(|u| {
-                    live(u)
-                        && (matches!(u.kind, ORBITAL | ORBITAL_FLYING)
-                            || (u.kind == COMMAND_CENTER
-                                && u.orders
-                                    .iter()
-                                    .any(|order| order.ability == orbital.ability)))
-                })
-                .count()
-                >= booked.map_or_else(
-                    || self.orbital_goal.unwrap_or(1) as usize,
-                    |job| job.step.target_count as usize,
-                )
+            || orbitals_count >= goal_count
         {
             return None;
         }
-        let candidates: Vec<_> = self
+        let home = mothman::local::building::home_hall(world).map(|h| (h.x, h.y));
+        let has_ebay = world
+            .allies
+            .values()
+            .any(|u| u.kind == ENGINEERING_BAY && ready(u));
+        // Once >= 3 Orbitals are online and Engineering Bay is ready, let outermost 4th+ bare CCs
+        // fortify into Planetary Fortresses first while inner/macro CCs upgrade to Orbitals.
+        let mut candidates: Vec<_> = self
             .workers
             .physical_slots()
             .filter(|slot| {
-                world
-                    .allies
-                    .get(&slot.producer.0)
-                    .is_some_and(|u| u.kind == COMMAND_CENTER && ready(u))
+                world.allies.get(&slot.producer.0).is_some_and(|u| {
+                    u.kind == COMMAND_CENTER
+                        && ready(u)
+                        && !(orbitals_count >= 3
+                            && has_ebay
+                            && pfs_count < 2
+                            && home.is_some_and(|(hx, hy)| (u.x - hx).hypot(u.y - hy) > 36.0))
+                })
             })
             .collect();
+        if let Some((hx, hy)) = home {
+            candidates.sort_by(|a, b| {
+                let ua = &world.allies[&a.producer.0];
+                let ub = &world.allies[&b.producer.0];
+                (ua.x - hx)
+                    .hypot(ua.y - hy)
+                    .total_cmp(&(ub.x - hx).hypot(ub.y - hy))
+                    .then(a.producer.0.cmp(&b.producer.0))
+            });
+        }
         (!candidates.is_empty()).then_some((
             orbital.ability,
             Resources {
