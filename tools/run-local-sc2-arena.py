@@ -1009,7 +1009,8 @@ def stage_mothman_cache(
         if not exe.is_file():
             raise RuntimeError(f"Expected executable {exe} inside {zip_path}")
         exe.chmod(0o755)
-        if is_cheese or used_base_zip:
+        is_native_rust = (dest / "native_manifest.json").is_file()
+        if (is_cheese or used_base_zip) and not is_native_rust:
             _apply_cheese_to_config_json(dest / "config.json", bot_name, is_cheese, eff_profile)
             _apply_cheese_to_config_json(dest / "bot_config.json", bot_name, is_cheese, eff_profile)
         (dest / "data").mkdir(exist_ok=True)
@@ -1172,7 +1173,8 @@ def clone_bot_dir(
                 except Exception:
                     pass
 
-    if cheese_mode or cheese_profile:
+    is_native_rust = (dst / "native_manifest.json").is_file()
+    if (cheese_mode or cheese_profile) and not is_native_rust:
         _apply_cheese_to_config_json(dst / "config.json", alias_name, True, cheese_profile or "auto")
         _apply_cheese_to_config_json(dst / "bot_config.json", alias_name, True, cheese_profile or "auto")
         if bot_type == "cpplinux":
