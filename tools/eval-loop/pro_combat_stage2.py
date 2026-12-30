@@ -33,12 +33,15 @@ from clips import ReplayCueError, _streams
 from pro_combat_schema import (
     ACTION_TO_IDX,
     ACTOR_FEAT_DIM,
+    ACTOR_FEAT_DIM_V4,
     ACTOR_LIVE_COLS,
     ALLY_FEAT_DIM,
     ALLY_LIVE_COLS,
+    AOE_ABILITY_INDICES,
     ARMED_STATIC_DEFENSE_IDS,
     DEFAULT_SPELL_THRESHOLDS,
     ENEMY_FEAT_DIM,
+    ENEMY_FEAT_DIM_V3,
     ENEMY_LIVE_COLS,
     ENGAGEMENT_RADIUS,
     K_ALLIES,
@@ -58,6 +61,8 @@ from pro_combat_schema import (
     WORKER_V2_ACTIONS,
     WORKER_V2_FEAT_DIM,
     WORKER_V2_LIVE_COLS,
+    approx_max_ehp,
+    approx_shot_damage,
     load_bundle,
     reference_forward,
     reference_worker_forward,
@@ -291,13 +296,22 @@ def load_split_guard(
     return splits, reserved, meta
 
 
+def _is_explicit_synthetic_origin(origin: str) -> bool:
+    low = origin.lower()
+    if len(low) == 64 and all(c in "0123456789abcdef" for c in low):
+        return False
+    return low.startswith(("synthetic", "synth-", "synth_"))
+
+
 def validate_duel_origin(
     origin_match_id: str | None,
     splits: dict[str, str],
     reserved: set[str],
     context: str,
+    *,
+    allow_synthetic: bool = False,
 ) -> str:
-    """Hard leakage guard: accept ONLY canonical train origins not in RESERVED."""
+    """Hard leakage guard: accept ONLY canonical train origins (or explicit synthetic if opted in)."""
     if not origin_match_id or not isinstance(origin_match_id, str):
         raise ValueError(f"Leakage guard: missing origin_match_id in {context}")
     origin = origin_match_id.strip()
@@ -306,12 +320,14 @@ def validate_duel_origin(
             f"Leakage guard: {context} uses RESERVED origin {origin[:16]}"
         )
     fold = splits.get(origin)
-    if fold != "train":
-        raise ValueError(
-            f"Leakage guard: {context} origin {origin[:16]} has fold={fold!r} "
-            "(only 'train' is allowed for Stage-2 training)"
-        )
-    return origin
+    if fold == "train":
+        return origin
+    if allow_synthetic and fold is None and _is_explicit_synthetic_origin(origin):
+        return origin
+    raise ValueError(
+        f"Leakage guard: {context} origin {origin[:16]} has fold={fold!r} "
+        "(only 'train' is allowed for Stage-2 training)"
+    )
 
 
 def extract_replay_outcomes(
@@ -485,7 +501,110 @@ def _resolve_move_target(
     return [ca, sa, math.log1p(stride)], 1.0
 
 
-def parse_traj_jsonl(path: Path, side: int) -> tuple[list[dict[str, Any]], dict[str, int]]:
+def reconstruct_causal_enemy_coord_v3(records: list[dict[str, Any]]) -> None:
+    """Reconstruct strictly causal enemy_feats[:, 16:18] on 50d/16d v3.2 live logs in-place.
+
+    Native 18d rows pass through untouched; legacy 42d/16d rows stay 16d.
+    Col 16: planned_incoming_dmg_frac over same-tick prior units + 8L emitted DirectTarget volleys.
+    Col 17: already_aoe_marked over 44L emitted allied CastPoint AoEs within 3.0t in local frame.
+    """
+    if not records:
+        return
+    needs_recon = any(
+        len(r["actor_feats"]) >= ACTOR_FEAT_DIM_V4 and r["enemy_feats"].shape[-1] == ENEMY_FEAT_DIM
+        for r in records
+    )
+    if not needs_recon:
+        return
+
+    order = sorted(range(len(records)), key=lambda i: int(records[i]["tick"]))
+    active_focus: dict[int, list[tuple[int, float]]] = {}
+    active_aoe_tags: dict[int, int] = {}
+
+    for idx in order:
+        r = records[idx]
+        tk = int(r["tick"])
+        ef = r["enemy_feats"]
+        em = r["enemy_mask"]
+        ek = r["enemy_idx"]
+        etags = r.get("enemy_tags")
+
+        # Prune expired causal coordination windows.
+        if active_focus:
+            expired_keys: list[int] = []
+            for tg, evs in active_focus.items():
+                kept = [(exp, dmg) for exp, dmg in evs if exp >= tk]
+                if kept:
+                    active_focus[tg] = kept
+                else:
+                    expired_keys.append(tg)
+            for tg in expired_keys:
+                del active_focus[tg]
+        if active_aoe_tags:
+            for tg in [t for t, exp in active_aoe_tags.items() if exp < tk]:
+                del active_aoe_tags[tg]
+
+        if ef.shape[-1] == ENEMY_FEAT_DIM:
+            coord = np.zeros((K_ENEMIES, 2), dtype=np.float32)
+            if etags is not None:
+                for k in range(K_ENEMIES):
+                    if float(em[k]) <= 0.5:
+                        continue
+                    et = int(etags[k]) & TAG32_MASK
+                    if et == 0:
+                        continue
+                    evs = active_focus.get(et)
+                    if evs:
+                        e_uid = UNIT_IDS[ek[k]] if 0 <= ek[k] < UNIT_VOCAB_SIZE else 0
+                        ehp = max(float(approx_max_ehp(e_uid)), 1.0)
+                        coord[k, 0] = min(2.0, sum(d for _, d in evs) / ehp)
+                    if et in active_aoe_tags:
+                        coord[k, 1] = 1.0
+            r["enemy_feats"] = np.concatenate([ef, coord], axis=-1).astype(np.float32)
+
+        # Record strictly AFTER filling current row's features (causal ordering).
+        if not r.get("emitted", False):
+            continue
+        chosen = int(r["chosen_action"])
+        if chosen == DIRECT_TARGET_ACTION_IDX:
+            t_tag = r.get("target_tag")
+            if t_tag is None and etags is not None:
+                ts = int(r.get("target_slot", -1))
+                if 0 <= ts < K_ENEMIES and float(em[ts]) > 0.5 and int(etags[ts]) > 0:
+                    t_tag = int(etags[ts])
+            if t_tag is not None and int(t_tag) > 0:
+                tg32 = int(t_tag) & TAG32_MASK
+                dmg = float(approx_shot_damage(int(r.get("unit_kind", 0))))
+                active_focus.setdefault(tg32, []).append((tk + 8, dmg))
+        elif (
+            chosen == 12
+            and int(r.get("ability_idx", -1)) in AOE_ABILITY_INDICES
+            and etags is not None
+        ):
+            mt = r.get("move_target") or [1.0, 0.0, 1.0]
+            ca = float(mt[0])
+            sa = float(mt[1])
+            stride = min(20.0, max(0.0, math.expm1(max(0.0, min(4.0, float(mt[2]))))))
+            c_along = ca * stride
+            c_across = sa * stride
+            ef_cur = r["enemy_feats"]
+            for k in range(K_ENEMIES):
+                if float(em[k]) <= 0.5:
+                    continue
+                et = int(etags[k]) & TAG32_MASK
+                if et == 0:
+                    continue
+                e_along = float(ef_cur[k, 0]) * ENGAGEMENT_RADIUS
+                e_across = float(ef_cur[k, 1]) * ENGAGEMENT_RADIUS
+                if math.hypot(e_along - c_along, e_across - c_across) <= 3.0:
+                    prev_exp = active_aoe_tags.get(et, 0)
+                    if tk + 44 > prev_exp:
+                        active_aoe_tags[et] = tk + 44
+
+
+def parse_traj_jsonl(
+    path: Path, side: int, *, reconstruct_v3_coord: bool = True
+) -> tuple[list[dict[str, Any]], dict[str, int]]:
     """Parse one `p1_pro_traj.jsonl` or `p2_pro_traj.jsonl` file into normalized combat rows."""
     records: list[dict[str, Any]] = []
     stats = {
@@ -550,11 +669,16 @@ def parse_traj_jsonl(path: Path, side: int) -> tuple[list[dict[str, Any]], dict[
                 continue
 
             if (
-                len(actor_feats) != ACTOR_FEAT_DIM
+                not isinstance(actor_feats, list)
+                or len(actor_feats) not in (ACTOR_FEAT_DIM, ACTOR_FEAT_DIM_V4)
                 or len(enemy_idx) != K_ENEMIES
                 or len(enemy_mask) != K_ENEMIES
                 or len(enemy_feats) != K_ENEMIES
-                or any(len(row) != ENEMY_FEAT_DIM for row in enemy_feats)
+                or any(
+                    not isinstance(row, list) or len(row) not in (ENEMY_FEAT_DIM, ENEMY_FEAT_DIM_V3)
+                    for row in enemy_feats
+                )
+                or len({len(row) for row in enemy_feats}) != 1
                 or len(ally_idx) != K_ALLIES
                 or len(ally_mask) != K_ALLIES
                 or len(ally_feats) != K_ALLIES
@@ -565,6 +689,29 @@ def parse_traj_jsonl(path: Path, side: int) -> tuple[list[dict[str, Any]], dict[
             ):
                 stats["malformed_skipped"] += 1
                 continue
+
+            # Optional additive v4/v3 tail fields logged alongside 42d/16d base arrays.
+            af_v4_ext = rec.get("actor_feats_v4")
+            if (
+                len(actor_feats) == ACTOR_FEAT_DIM
+                and isinstance(af_v4_ext, list)
+                and len(af_v4_ext) == ACTOR_FEAT_DIM_V4 - ACTOR_FEAT_DIM
+            ):
+                actor_feats = list(actor_feats) + list(af_v4_ext)
+            ef_v3_ext = rec.get("enemy_feats_v3")
+            if (
+                len(enemy_feats[0]) == ENEMY_FEAT_DIM
+                and isinstance(ef_v3_ext, list)
+                and len(ef_v3_ext) == K_ENEMIES
+                and all(
+                    isinstance(r_ext, list) and len(r_ext) == ENEMY_FEAT_DIM_V3 - ENEMY_FEAT_DIM
+                    for r_ext in ef_v3_ext
+                )
+            ):
+                enemy_feats = [
+                    list(base_r) + list(ext_r)
+                    for base_r, ext_r in zip(enemy_feats, ef_v3_ext)
+                ]
 
             # Reject non-finite values to keep GPU loss strictly finite.
             af_arr = np.asarray(actor_feats, dtype=np.float32)
@@ -607,23 +754,24 @@ def parse_traj_jsonl(path: Path, side: int) -> tuple[list[dict[str, Any]], dict[
             # (with PF props splash=1, struct=1, val=0.70) and Bunker (24) with legacy val=0.10.
             # Upgrade both cleanly on ingest so v2.7-model trains unit_emb[86] & Bunker val=0.30.
             n_legacy_e_bunk = 0
-            for k in range(K_ENEMIES):
-                if float(enemy_mask[k]) <= 0.5:
-                    continue
-                if e_idx_list[k] == bunker_idx:
-                    if (
-                        float(ef_arr[k, 8]) > 0.5
-                        and float(ef_arr[k, 9]) > 0.5
-                        and float(ef_arr[k, 10]) >= 0.65
-                    ):
-                        e_idx_list[k] = pf_idx
-                        stats["legacy_pf_idx_upgraded"] += 1
-                    elif (
-                        float(ef_arr[k, 8]) < 0.5
-                        and 0.05 <= float(ef_arr[k, 10]) < 0.25
-                    ):
-                        ef_arr[k, 10] = 0.30
-                        n_legacy_e_bunk += 1
+            if len(af_arr) == ACTOR_FEAT_DIM and ef_arr.shape[-1] == ENEMY_FEAT_DIM:
+                for k in range(K_ENEMIES):
+                    if float(enemy_mask[k]) <= 0.5:
+                        continue
+                    if e_idx_list[k] == bunker_idx:
+                        if (
+                            float(ef_arr[k, 8]) > 0.5
+                            and float(ef_arr[k, 9]) > 0.5
+                            and float(ef_arr[k, 10]) >= 0.65
+                        ):
+                            e_idx_list[k] = pf_idx
+                            stats["legacy_pf_idx_upgraded"] += 1
+                        elif (
+                            float(ef_arr[k, 8]) < 0.5
+                            and 0.05 <= float(ef_arr[k, 10]) < 0.25
+                        ):
+                            ef_arr[k, 10] = 0.30
+                            n_legacy_e_bunk += 1
             if n_legacy_e_bunk > 0:
                 stats["legacy_bunker_val_upgraded"] += 1
                 ak_v = unit_spec(unit_kind).value_k
@@ -732,7 +880,26 @@ def parse_traj_jsonl(path: Path, side: int) -> tuple[list[dict[str, Any]], dict[
             )
             stats["combat_rows"] += 1
 
+    if reconstruct_v3_coord:
+        reconstruct_causal_enemy_coord_v3(records)
     return records, stats
+
+
+def stack_padded_feature_rows(
+    rows: list[dict[str, Any]], key: str
+) -> np.ndarray:
+    """Stack 1D/2D float32 feature arrays across rows, zero-padding narrower legacy rows."""
+    arrs = [np.asarray(r[key], dtype=np.float32) for r in rows]
+    max_d = max(a.shape[-1] for a in arrs)
+    if all(a.shape[-1] == max_d for a in arrs):
+        return np.stack(arrs, axis=0)
+    padded: list[np.ndarray] = []
+    for a in arrs:
+        if a.shape[-1] < max_d:
+            pad_shape = (*a.shape[:-1], max_d - a.shape[-1])
+            a = np.concatenate([a, np.zeros(pad_shape, dtype=np.float32)], axis=-1)
+        padded.append(a)
+    return np.stack(padded, axis=0)
 
 
 def _is_duel_dir(path: Path) -> bool:
@@ -748,6 +915,8 @@ def discover_duels(
     rollout_dirs: list[Path],
     splits: dict[str, str],
     reserved: set[str],
+    *,
+    allow_synthetic: bool = False,
 ) -> list[dict[str, Any]]:
     """Discover duel directories and enforce strict train-only / non-RESERVED origins."""
     duel_paths: list[tuple[str, Path]] = []
@@ -799,9 +968,26 @@ def discover_duels(
                 f"origin_match_id mismatch between case.json ({c_origin}) and "
                 f"arena.json ({a_origin}) in {duel_dir}"
             )
-        origin = validate_duel_origin(
-            c_origin or a_origin, splits, reserved, str(duel_dir)
+        scenario_id = str(
+            arena_meta.get("id") or case_meta.get("id") or duel_dir.name
         )
+        src_tag = str(case_meta.get("source") or arena_meta.get("source") or "").strip()
+        low_meta = f"{duel_dir} {scenario_id} {src_tag}".lower()
+        if "hsc28" in low_meta or "blind" in low_meta:
+            raise ValueError(
+                f"Leakage guard: forbidden held-out/HSC28/blind marker in {duel_dir}"
+            )
+        raw_origin = c_origin or a_origin
+        if raw_origin is None and allow_synthetic and src_tag.lower().startswith("synthetic-"):
+            origin = f"synthetic:{scenario_id}"
+        else:
+            origin = validate_duel_origin(
+                raw_origin,
+                splits,
+                reserved,
+                str(duel_dir),
+                allow_synthetic=allow_synthetic,
+            )
         secondary_origins: list[str] = []
         for fight in case_meta.get("fights") or ():
             src = fight.get("source") if isinstance(fight, dict) else None
@@ -817,11 +1003,9 @@ def discover_duels(
                         splits,
                         reserved,
                         f"{duel_dir}:fight_source",
+                        allow_synthetic=allow_synthetic,
                     )
                 )
-        scenario_id = str(
-            arena_meta.get("id") or case_meta.get("id") or duel_dir.name
-        )
         duels.append(
             {
                 "arm": arm_name,
@@ -1426,7 +1610,7 @@ def build_live_dataset(
     # negative front trade scores on away/fortified attacks do not starve retreat gradients.
     if 0.0 < cfg.disadv_fort_weight_share < 0.8:
         fort_all_idxs = list(FORTIFIED_GROUND_DEFENSE_IDXS | FORTIFIED_AIR_DEFENSE_IDXS)
-        af_np = np.stack([r["actor_feats"] for r in all_rows], axis=0)
+        af_np = stack_padded_feature_rows(all_rows, "actor_feats")
         ek_np = np.asarray([r["enemy_idx"] for r in all_rows], dtype=np.int64)
         em_np = np.asarray([r["enemy_mask"] for r in all_rows], dtype=np.float32) > 0.5
         has_fort = (np.isin(ek_np, fort_all_idxs) & em_np).any(axis=1)
@@ -1476,7 +1660,7 @@ def build_live_dataset(
             [r["prev_orders"] for r in all_rows], dtype=torch.int64
         ),
         "actor_feats": torch.from_numpy(
-            np.stack([r["actor_feats"] for r in all_rows], axis=0).astype(np.float32)
+            stack_padded_feature_rows(all_rows, "actor_feats")
         ),
         "enemy_kind_idx": torch.tensor(
             [r["enemy_idx"] for r in all_rows], dtype=torch.int64
@@ -1485,7 +1669,7 @@ def build_live_dataset(
             [r["enemy_mask"] for r in all_rows], dtype=torch.float32
         ),
         "enemy_feats": torch.from_numpy(
-            np.stack([r["enemy_feats"] for r in all_rows], axis=0).astype(np.float32)
+            stack_padded_feature_rows(all_rows, "enemy_feats")
         ),
         "ally_kind_idx": torch.tensor(
             [r["ally_idx"] for r in all_rows], dtype=torch.int64

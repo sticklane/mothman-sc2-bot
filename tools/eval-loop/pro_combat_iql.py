@@ -77,6 +77,7 @@ from pro_combat_stage2 import (
     parse_traj_jsonl,
     probe_live_sensitivity,
     register_live_grad_hooks,
+    stack_padded_feature_rows,
     stage2_live_awr_loss,
 )
 from torch import nn
@@ -96,6 +97,7 @@ from train_pro_combat_v2 import (
     verify_zero_leakage,
 )
 from train_pro_combat_v3 import (
+    ACTOR_FEAT_DIM_V4,
     ANGLE_CENTERS_RAD,
     DEFAULT_FIXEDPT_EPS,
     DEFAULT_KL_THRESH,
@@ -868,6 +870,7 @@ def build_live_transitions(
     splits_path: Path = DEFAULT_SPLITS,
     reserved_path: Path = RESERVED_PATH,
     config: IQLConfig | None = None,
+    allow_synthetic: bool = False,
 ) -> tuple[dict[str, torch.Tensor], dict[str, Any]]:
     """Build pure-physics telescoping transition tuples (s_t, a_t, r_t, s_{t+1}, done).
 
@@ -876,7 +879,7 @@ def build_live_transitions(
     """
     cfg = config or IQLConfig()
     splits, reserved, split_meta = load_split_guard(splits_path, reserved_path)
-    duels = discover_duels(rollout_dirs, splits, reserved)
+    duels = discover_duels(rollout_dirs, splits, reserved, allow_synthetic=allow_synthetic)
 
     all_rows: list[dict[str, Any]] = []
     duel_ids: list[int] = []
@@ -1148,18 +1151,19 @@ def build_live_transitions(
     mc_arr = np.asarray(mc_returns, dtype=np.float32)
     done_arr = np.asarray(dones, dtype=np.float32)
 
+    af_stacked = stack_padded_feature_rows(all_rows, "actor_feats")
+    ef_stacked = stack_padded_feature_rows(all_rows, "enemy_feats")
+    em_stacked = np.asarray([r["enemy_mask"] for r in all_rows], dtype=np.float32)
+    race_arr = np.asarray([r["race_idx"] for r in all_rows], dtype=np.int64)
+
     tensors = {
-        "race_idx": torch.tensor([r["race_idx"] for r in all_rows], dtype=torch.int64),
+        "race_idx": torch.from_numpy(race_arr),
         "actor_kind_idx": torch.tensor([r["actor_idx"] for r in all_rows], dtype=torch.int64),
         "prev_orders": torch.tensor([r["prev_orders"] for r in all_rows], dtype=torch.int64),
-        "actor_feats": torch.from_numpy(
-            np.stack([r["actor_feats"] for r in all_rows], axis=0).astype(np.float32)
-        ),
+        "actor_feats": torch.from_numpy(af_stacked),
         "enemy_kind_idx": torch.tensor([r["enemy_idx"] for r in all_rows], dtype=torch.int64),
-        "enemy_mask": torch.tensor([r["enemy_mask"] for r in all_rows], dtype=torch.float32),
-        "enemy_feats": torch.from_numpy(
-            np.stack([r["enemy_feats"] for r in all_rows], axis=0).astype(np.float32)
-        ),
+        "enemy_mask": torch.from_numpy(em_stacked),
+        "enemy_feats": torch.from_numpy(ef_stacked),
         "ally_kind_idx": torch.tensor([r["ally_idx"] for r in all_rows], dtype=torch.int64),
         "ally_mask": torch.tensor([r["ally_mask"] for r in all_rows], dtype=torch.float32),
         "ally_feats": torch.from_numpy(
@@ -1183,16 +1187,54 @@ def build_live_transitions(
         "mc_return": torch.from_numpy(mc_arr),
     }
 
+    synth_origins = sorted(o for o in unique_origins if o.startswith("synthetic:"))
+    train_origins = sorted(o for o in unique_origins if not o.startswith("synthetic:"))
+    hazard_any_frac = (
+        round(float(((af_stacked[:, 42] > 0.5) | (af_stacked[:, 46] > 1e-4)).mean()), 5)
+        if af_stacked.shape[-1] >= ACTOR_FEAT_DIM_V4
+        else 0.0
+    )
+    in_hazard_frac = (
+        round(float((af_stacked[:, 42] > 0.5).mean()), 5)
+        if af_stacked.shape[-1] >= ACTOR_FEAT_DIM_V4
+        else 0.0
+    )
+    slot16_frac = (
+        round(float(((ef_stacked[:, :, 16] > 1e-4) & (em_stacked > 0.5)).any(axis=1).mean()), 5)
+        if ef_stacked.shape[-1] >= 18
+        else 0.0
+    )
+    slot17_frac = (
+        round(float(((ef_stacked[:, :, 17] > 0.5) & (em_stacked > 0.5)).any(axis=1).mean()), 5)
+        if ef_stacked.shape[-1] >= 18
+        else 0.0
+    )
+
     summary = {
         "leakage_audit": {
             **split_meta,
             "duels_loaded": len(duels),
-            "unique_train_origins": len(unique_origins),
+            "unique_train_origins": len(train_origins),
+            "unique_synthetic_origins": len(synth_origins),
             "unique_scenarios": len(unique_scenarios),
             "arms": sorted(unique_arms),
             "validation_origins_used": 0,
             "test_origins_used": 0,
             "reserved_origins_used": 0,
+            "hsc28_origins_used": 0,
+        },
+        "feature_dims": {
+            "actor_feat_dim": int(af_stacked.shape[-1]),
+            "enemy_feat_dim": int(ef_stacked.shape[-1]),
+            "hazard_any_frac": hazard_any_frac,
+            "in_hazard_frac": in_hazard_frac,
+            "slot16_focus_active_frac": slot16_frac,
+            "slot17_aoe_marked_frac": slot17_frac,
+        },
+        "rows_by_race": {
+            "T": int((race_arr == 0).sum()),
+            "P": int((race_arr == 1).sum()),
+            "Z": int((race_arr == 2).sum()),
         },
         "parse_stats": dict(parse_totals),
         "rows_total": n,
@@ -1967,7 +2009,7 @@ def _write_bundle_artifacts(
 
 def run_iql_pipeline(
     rollout_dirs: list[Path],
-    qrerank_out_dir: Path,
+    qrerank_out_dir: Path | None,
     *,
     awr_out_dir: Path | None = None,
     init_weights_path: Path,
@@ -1981,6 +2023,7 @@ def run_iql_pipeline(
     manifest_path: Path = DEFAULT_MANIFEST,
     transitions_cache_path: Path | None = None,
     pro_returns_cache_path: Path | None = None,
+    allow_synthetic: bool = False,
     config: IQLConfig | None = None,
     device_str: str = "auto",
 ) -> dict[str, Any]:
@@ -2004,6 +2047,7 @@ def run_iql_pipeline(
             splits_path=splits_path,
             reserved_path=reserved_path,
             config=cfg,
+            allow_synthetic=allow_synthetic,
         )
         if transitions_cache_path is not None:
             save_transitions_cache(transitions_cache_path, live_trans, live_summary)
@@ -2152,53 +2196,6 @@ def run_iql_pipeline(
         off_val_sub = pro_val_t[sel]
         print(f"Precomputed frozen h2: live={len(live_h2):,}, off_pro={len(off_h2_sub):,}", flush=True)
 
-    # 6. Train twin 51-bin HL-Gauss Q-critics + expectile V(s).
-    q1, q2, v_net, critic_metrics = train_iql_hl_gauss_critic(
-        live_h2,
-        live_act_logits,
-        live_trans,
-        off_h2=off_h2_sub,
-        off_race=off_race_sub,
-        off_act=off_act_sub,
-        off_ret=off_ret_sub,
-        off_valid=off_val_sub,
-        cfg=cfg,
-        device=device,
-    )
-    print(
-        f"IQL+HL-Gauss critic trained: n_step={cfg.n_step} td_rmse={critic_metrics['td_rmse']:.4f} "
-        f"corr(Q,MC)={critic_metrics['corr_q_mc_return']:.4f} "
-        f"corr(V,MC)={critic_metrics['corr_v_mc_return']:.4f} "
-        f"adv_spread_med={critic_metrics['val_sup_adv_spread_med']:.4f}",
-        flush=True,
-    )
-
-    # 7. Distill into compact scalar n_bins=1 ExportQCriticNet matching #309/#313.
-    distill_sources: list[tuple[Any, ...]] = [
-        (live_h2, live_trans["race_idx"], live_act_logits)
-    ]
-    if off_h2_sub is not None and off_race_sub is not None:
-        distill_sources.append((off_h2_sub, off_race_sub, off_logits_sub))
-    q_export, distill_metrics = distill_q_critic(q1, q2, v_net, distill_sources, cfg, device)
-    q_probes = probe_q_critic_behavior(
-        base_net,
-        q_export,
-        live_trans,
-        device,
-        adaptive=True,
-        fixedpt_eps=v3_eps,
-        kl_thresh=v3_kl,
-        min_loops=v3_minl,
-    )
-    print(
-        f"Distilled q_critic: sup_q_rmse={distill_metrics['supported_q_rmse']:.5f} "
-        f"sup_adv_rmse={distill_metrics['supported_adv_rmse']:.5f} "
-        f"v_rmse={distill_metrics['v_rmse']:.5f} "
-        f"wounded_dQ={q_probes.get('q_ret_minus_atk_wounded_delta', 0.0):+.4f} "
-        f"crushed_dQ={q_probes.get('q_ret_minus_atk_crushed_delta', 0.0):+.4f}",
-        flush=True,
-    )
-
     q_rerank_cfg: dict[str, Any] = {
         "beta": float(cfg.rerank_beta),
         "min_pro_prob": float(cfg.rerank_min_pro_prob),
@@ -2208,61 +2205,116 @@ def run_iql_pipeline(
     if cfg.rerank_beta_by_race is not None:
         q_rerank_cfg["beta_by_race"] = [float(v) for v in cfg.rerank_beta_by_race]
 
-    # Also measure distilled student held-out corr(Q, MC) and corr(V, MC) on exact 85/15 duel split.
-    duel_np = live_trans["duel_id"].numpy()
-    uniq_duels = np.unique(duel_np)
-    rng_d = np.random.default_rng(cfg.seed)
-    perm_d = rng_d.permutation(uniq_duels)
-    n_vd = max(1, round(0.15 * len(uniq_duels))) if len(uniq_duels) >= 4 else 0
-    vmask = np.isin(duel_np, perm_d[:n_vd].tolist()) if n_vd > 0 else np.ones(len(duel_np), dtype=bool)
-    vi_np = np.flatnonzero(vmask)
-    q_export.eval()
-    with torch.no_grad():
-        dq, dv = q_export(live_h2[vi_np].to(device), live_trans["race_idx"][vi_np].to(device))
-        dq_tk = dq[torch.arange(len(vi_np), device=device), live_trans["action_label"][vi_np].to(device)].cpu().numpy()
-        dv_np = dv.cpu().numpy()
-        vmc_np = live_trans["mc_return"][vi_np].numpy()
-    if dq_tk.std() > 1e-8 and vmc_np.std() > 1e-8:
-        distill_metrics["distilled_val_corr_q_mc"] = round(float(np.corrcoef(dq_tk, vmc_np)[0, 1]), 5)
-    if dv_np.std() > 1e-8 and vmc_np.std() > 1e-8:
-        distill_metrics["distilled_val_corr_v_mc"] = round(float(np.corrcoef(dv_np, vmc_np)[0, 1]), 5)
+    q1: DistributionalRaceQNet | None = None
+    q2: DistributionalRaceQNet | None = None
+    v_net: ScalarRaceVNet | None = None
+    qrerank_report: dict[str, Any] | None = None
+    need_stage1_critic = (qrerank_out_dir is not None) or (not is_v3_init)
+    if need_stage1_critic:
+        # 6. Train twin 51-bin HL-Gauss Q-critics + expectile V(s).
+        q1, q2, v_net, critic_metrics = train_iql_hl_gauss_critic(
+            live_h2,
+            live_act_logits,
+            live_trans,
+            off_h2=off_h2_sub,
+            off_race=off_race_sub,
+            off_act=off_act_sub,
+            off_ret=off_ret_sub,
+            off_valid=off_val_sub,
+            cfg=cfg,
+            device=device,
+        )
+        print(
+            f"IQL+HL-Gauss critic trained: n_step={cfg.n_step} td_rmse={critic_metrics['td_rmse']:.4f} "
+            f"corr(Q,MC)={critic_metrics['corr_q_mc_return']:.4f} "
+            f"corr(V,MC)={critic_metrics['corr_v_mc_return']:.4f} "
+            f"adv_spread_med={critic_metrics['val_sup_adv_spread_med']:.4f}",
+            flush=True,
+        )
 
-    # 8. Export Candidate 1: v2.8a-qrerank (bit-for-bit v2.7c actor + q_critic + q_rerank).
-    qrerank_bundle = copy.deepcopy(init_bundle)
-    qrerank_bundle["q_critic"] = q_export.export_dict()
-    qrerank_bundle["q_rerank"] = dict(q_rerank_cfg)
-    qrerank_report = _write_bundle_artifacts(
-        qrerank_out_dir,
-        qrerank_bundle,
-        base_net,
-        val_off,
-        live_trans,
-        offline_data_dir,
-        {
-            "variant": "v2.8a-qrerank",
-            "elapsed_sec": round(time.monotonic() - t0, 2),
-            "init_weights_path": str(init_weights_path),
-            "init_weights_sha256": init_sha256,
-            "kl_anchor_path": str(kl_anchor_path),
-            "kl_anchor_sha256": anchor_sha256,
-            "actor_weights_identical_to_init": True,
-            "config": asdict(cfg),
-            "offline_split_audit": offline_audit,
-            "live_transitions_summary": live_summary,
-            "pro_returns_summary": pro_ret_summary,
-            "critic_metrics": critic_metrics,
-            "distill_metrics": distill_metrics,
-            "q_behavior_probes": q_probes,
-        },
-        worker_data_dir=worker_data_dir,
-        worker_v2_data_dir=worker_v2_data_dir,
-    )
-    print(
-        f"Saved v2.8a-qrerank ({qrerank_report['model_size_bytes'] / 1024:.1f} KB, "
-        f"sha={qrerank_report['model_sha256'][:12]}, "
-        f"golden_diff={qrerank_report['golden_parity_max_abs_diff']:.2e})",
-        flush=True,
-    )
+    if qrerank_out_dir is not None:
+        assert q1 is not None and q2 is not None and v_net is not None
+        # 7. Distill into compact scalar n_bins=1 ExportQCriticNet matching #309/#313.
+        distill_sources: list[tuple[Any, ...]] = [
+            (live_h2, live_trans["race_idx"], live_act_logits)
+        ]
+        if off_h2_sub is not None and off_race_sub is not None:
+            distill_sources.append((off_h2_sub, off_race_sub, off_logits_sub))
+        q_export, distill_metrics = distill_q_critic(q1, q2, v_net, distill_sources, cfg, device)
+        q_probes = probe_q_critic_behavior(
+            base_net,
+            q_export,
+            live_trans,
+            device,
+            adaptive=True,
+            fixedpt_eps=v3_eps,
+            kl_thresh=v3_kl,
+            min_loops=v3_minl,
+        )
+        print(
+            f"Distilled q_critic: sup_q_rmse={distill_metrics['supported_q_rmse']:.5f} "
+            f"sup_adv_rmse={distill_metrics['supported_adv_rmse']:.5f} "
+            f"v_rmse={distill_metrics['v_rmse']:.5f} "
+            f"wounded_dQ={q_probes.get('q_ret_minus_atk_wounded_delta', 0.0):+.4f} "
+            f"crushed_dQ={q_probes.get('q_ret_minus_atk_crushed_delta', 0.0):+.4f}",
+            flush=True,
+        )
+
+        # Also measure distilled student held-out corr(Q, MC) and corr(V, MC) on exact 85/15 duel split.
+        duel_np = live_trans["duel_id"].numpy()
+        uniq_duels = np.unique(duel_np)
+        rng_d = np.random.default_rng(cfg.seed)
+        perm_d = rng_d.permutation(uniq_duels)
+        n_vd = max(1, round(0.15 * len(uniq_duels))) if len(uniq_duels) >= 4 else 0
+        vmask = np.isin(duel_np, perm_d[:n_vd].tolist()) if n_vd > 0 else np.ones(len(duel_np), dtype=bool)
+        vi_np = np.flatnonzero(vmask)
+        q_export.eval()
+        with torch.no_grad():
+            dq, dv = q_export(live_h2[vi_np].to(device), live_trans["race_idx"][vi_np].to(device))
+            dq_tk = dq[torch.arange(len(vi_np), device=device), live_trans["action_label"][vi_np].to(device)].cpu().numpy()
+            dv_np = dv.cpu().numpy()
+            vmc_np = live_trans["mc_return"][vi_np].numpy()
+        if dq_tk.std() > 1e-8 and vmc_np.std() > 1e-8:
+            distill_metrics["distilled_val_corr_q_mc"] = round(float(np.corrcoef(dq_tk, vmc_np)[0, 1]), 5)
+        if dv_np.std() > 1e-8 and vmc_np.std() > 1e-8:
+            distill_metrics["distilled_val_corr_v_mc"] = round(float(np.corrcoef(dv_np, vmc_np)[0, 1]), 5)
+
+        # 8. Export Candidate 1: v2.8a-qrerank (bit-for-bit actor + q_critic + q_rerank).
+        qrerank_bundle = copy.deepcopy(init_bundle)
+        qrerank_bundle["q_critic"] = q_export.export_dict()
+        qrerank_bundle["q_rerank"] = dict(q_rerank_cfg)
+        qrerank_report = _write_bundle_artifacts(
+            qrerank_out_dir,
+            qrerank_bundle,
+            base_net,
+            val_off,
+            live_trans,
+            offline_data_dir,
+            {
+                "variant": "v2.8a-qrerank",
+                "elapsed_sec": round(time.monotonic() - t0, 2),
+                "init_weights_path": str(init_weights_path),
+                "init_weights_sha256": init_sha256,
+                "kl_anchor_path": str(kl_anchor_path),
+                "kl_anchor_sha256": anchor_sha256,
+                "actor_weights_identical_to_init": True,
+                "config": asdict(cfg),
+                "offline_split_audit": offline_audit,
+                "live_transitions_summary": live_summary,
+                "pro_returns_summary": pro_ret_summary,
+                "critic_metrics": critic_metrics,
+                "distill_metrics": distill_metrics,
+                "q_behavior_probes": q_probes,
+            },
+            worker_data_dir=worker_data_dir,
+            worker_v2_data_dir=worker_v2_data_dir,
+        )
+        print(
+            f"Saved v2.8a-qrerank ({qrerank_report['model_size_bytes'] / 1024:.1f} KB, "
+            f"sha={qrerank_report['model_sha256'][:12]}, "
+            f"golden_diff={qrerank_report['golden_parity_max_abs_diff']:.2e})",
+            flush=True,
+        )
 
     awr_report: dict[str, Any] | None = None
     if awr_out_dir is not None and is_v3_init:
@@ -2297,7 +2349,7 @@ def run_iql_pipeline(
             device=device,
         )
     elif awr_out_dir is not None and not is_v3_init:
-        assert anchor_net is not None
+        assert anchor_net is not None and q1 is not None and q2 is not None and v_net is not None
         awr_report = _train_iql_awr_actor(
             init_bundle=init_bundle,
             init_weights_path=init_weights_path,
@@ -2506,6 +2558,29 @@ def stage2_v3_live_awr_loss(
     }
 
 
+def _stratified_race_indices(race_t: torch.Tensor, max_rows: int) -> torch.Tensor:
+    """Deterministically sample up to max_rows balanced evenly across T/P/Z races."""
+    n = len(race_t)
+    if n <= max_rows:
+        return torch.arange(n, dtype=torch.long)
+    r_np = race_t.cpu().numpy()
+    per_r = max(1, max_rows // 3)
+    picks: list[np.ndarray] = []
+    for r_i in range(3):
+        idx_r = np.flatnonzero(r_np == r_i)
+        if len(idx_r) == 0:
+            continue
+        if len(idx_r) <= per_r:
+            picks.append(idx_r)
+        else:
+            sel = np.linspace(0, len(idx_r) - 1, per_r, dtype=np.int64)
+            picks.append(idx_r[sel])
+    if not picks:
+        return torch.arange(min(n, max_rows), dtype=torch.long)
+    merged = np.sort(np.concatenate(picks))
+    return torch.from_numpy(merged)
+
+
 @torch.no_grad()
 def evaluate_v3_live_spell_preservation(
     net: ProCombatV3Net,
@@ -2521,10 +2596,9 @@ def evaluate_v3_live_spell_preservation(
     """Verify Stage-2 fine-tuning preserves live P(Cast | Act-13) overall and per spell archetype."""
     net.eval()
     anchor_net.eval()
-    n = min(len(live_data["race_idx"]), max_live_rows)
-    if n == 0:
+    if len(live_data["race_idx"]) == 0:
         return {"live_cast_active13_ratio": 1.0, "live_min_archetype_cast_ratio": 1.0}
-    sl = slice(0, n)
+    sl = _stratified_race_indices(live_data["race_idx"], max_live_rows)
     race = live_data["race_idx"][sl].to(device)
     ak = live_data["actor_kind_idx"][sl].to(device)
     prev = live_data["prev_orders"][sl].to(device)
@@ -2583,14 +2657,13 @@ def probe_v3_live_sensitivity(
     adaptive: bool = True,
     fixedpt_eps: float = DEFAULT_FIXEDPT_EPS,
     min_loops: int = DEFAULT_MIN_LOOPS,
-    max_rows: int = 4096,
-) -> dict[str, float]:
+    max_rows: int = 6000,
+) -> dict[str, Any]:
     """Causal counterfactual probes verifying Stage-2 unlocked live HP/cooldown/energy/elevation/enemy-HP."""
     net.eval()
-    n = min(len(live_data["race_idx"]), max_rows)
-    if n == 0:
+    if len(live_data["race_idx"]) == 0:
         return {}
-    sl = slice(0, n)
+    sl = _stratified_race_indices(live_data["race_idx"], max_rows)
     race = live_data["race_idx"][sl].to(device)
     ak = live_data["actor_kind_idx"][sl].to(device)
     prev = live_data["prev_orders"][sl].to(device)
@@ -2665,6 +2738,34 @@ def probe_v3_live_sensitivity(
             (p_ehi[caster_m, 11:14].sum(dim=-1) - p_elo[caster_m, 11:14].sum(dim=-1)).mean()
         )
 
+    per_race: dict[str, dict[str, float]] = {}
+    r_np = race.cpu().numpy()
+    for r_i, r_name in enumerate(("T", "P", "Z")):
+        rm = torch.from_numpy(r_np == r_i).to(device)
+        if int(rm.sum()) < 8:
+            continue
+        rm_two = rm & two_e
+        r_low_hp = (
+            float(
+                ((t_low[rm_two, 1] - t_low[rm_two, 0]) - (t_full[rm_two, 1] - t_full[rm_two, 0])).mean()
+            )
+            if rm_two.any()
+            else 0.0
+        )
+        per_race[r_name] = {
+            "rows": int(rm.sum()),
+            "wounded_delta_p_retreat": round(
+                float((p_lo[rm, 5:7].sum(dim=-1) - p_hi[rm, 5:7].sum(dim=-1)).mean()), 5
+            ),
+            "wounded_delta_p_attack": round(
+                float((p_lo[rm, 1:4].sum(dim=-1) - p_hi[rm, 1:4].sum(dim=-1)).mean()), 5
+            ),
+            "weapon_cd_delta_p_kite": round(
+                float((p_cd[rm, 5:9].sum(dim=-1) - p_hi[rm, 5:9].sum(dim=-1)).mean()), 5
+            ),
+            "low_enemy_hp_slot1_target_logit_lift": round(r_low_hp, 5),
+        }
+
     return {
         "wounded_delta_p_retreat": round(
             float((p_lo[:, 5:7].sum(dim=-1) - p_hi[:, 5:7].sum(dim=-1)).mean()), 5
@@ -2683,7 +2784,59 @@ def probe_v3_live_sensitivity(
         ),
         "low_enemy_hp_slot1_target_logit_lift": round(low_hp_tgt_lift, 5),
         "caster_high_energy_delta_p_cast": round(energy_cast_delta, 5),
+        "by_race": per_race,
     }
+
+
+@torch.no_grad()
+def audit_q_rerank_beta_sweep(
+    act_logits: torch.Tensor,
+    q_net: ExportQCriticNet,
+    h2: torch.Tensor,
+    race_idx: torch.Tensor,
+    device: torch.device,
+    *,
+    min_pro_prob: float = 0.03,
+    q_clip: float = 1.0,
+    betas: tuple[float, ...] = (1.5, 2.5, 3.0, 3.5, 4.0, 5.0),
+    max_rows: int = 32768,
+) -> dict[str, Any]:
+    """Audit per-race active-13 flip rate & retreat/attack shift across candidate Q-rerank betas."""
+    if len(race_idx) == 0:
+        return {}
+    sl = _stratified_race_indices(race_idx, max_rows)
+    al = act_logits[sl].to(device)
+    r = race_idx[sl].to(device)
+    q_net.eval()
+    qv, vv = q_net(h2[sl].to(device), r)
+    adv = (qv - vv.unsqueeze(-1)).clamp(-q_clip, q_clip)
+    probs13 = F.softmax(al[:, 1:], dim=-1)
+    sup = probs13 >= min_pro_prob
+    base_pick = al[:, 1:].argmax(dim=-1) + 1
+    out: dict[str, Any] = {}
+    for r_i, r_name in enumerate(("T", "P", "Z")):
+        rm = r == r_i
+        if int(rm.sum()) < 8:
+            continue
+        r_res: dict[str, Any] = {}
+        bp = base_pick[rm]
+        base_ret = float(((bp == 5) | (bp == 6)).float().mean())
+        base_atk = float(((bp >= 1) & (bp <= 3)).float().mean())
+        for b in betas:
+            scored = al[rm, 1:] + torch.where(
+                sup[rm], float(b) * adv[rm, 1:], torch.zeros_like(adv[rm, 1:])
+            )
+            npick = scored.argmax(dim=-1) + 1
+            flip_pct = 100.0 * float((npick != bp).float().mean())
+            ret_sh = 100.0 * (float(((npick == 5) | (npick == 6)).float().mean()) - base_ret)
+            atk_sh = 100.0 * (float(((npick >= 1) & (npick <= 3)).float().mean()) - base_atk)
+            r_res[f"beta_{b:.1f}"] = {
+                "flip_pct": round(flip_pct, 2),
+                "retreat_delta_pp": round(ret_sh, 2),
+                "attack_delta_pp": round(atk_sh, 2),
+            }
+        out[r_name] = r_res
+    return out
 
 
 def _train_iql_awr_actor_v3(
@@ -2826,6 +2979,7 @@ def _train_iql_awr_actor_v3(
 
     s2_cfg = Stage2Config(
         kl_weight=cfg.awr_kl_weight,
+        kl_target_weight=0.15,
         cast_kl_mult=cfg.awr_cast_kl_mult,
         dt_kl_mult=cfg.awr_dt_kl_mult,
         aux_in_range_target_weight=0.0,
@@ -3120,6 +3274,15 @@ def _train_iql_awr_actor_v3(
         net, pq_export, live_trans, device,
         adaptive=True, fixedpt_eps=v3_eps, kl_thresh=v3_kl, min_loops=v3_minl,
     )
+    beta_sweep = audit_q_rerank_beta_sweep(
+        pol_live_logits,
+        pq_export,
+        pol_live_h2,
+        live_trans["race_idx"],
+        device,
+        min_pro_prob=cfg.rerank_min_pro_prob,
+        q_clip=cfg.rerank_q_clip,
+    )
 
     awr_bundle = export_v3_bundle(
         net,
@@ -3167,6 +3330,7 @@ def _train_iql_awr_actor_v3(
             "critic_metrics": p_critic_metrics,
             "distill_metrics": p_distill_metrics,
             "q_behavior_probes": pq_probes,
+            "q_rerank_beta_sweep": beta_sweep,
             "live_sensitivity_probes": live_probes,
             "v4_counterfactual_probes": v4_probes,
             "spell_preservation": spell_pres,
@@ -3606,9 +3770,9 @@ def _train_iql_awr_actor(
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--rollout-dirs", type=Path, nargs="+", required=True)
-    parser.add_argument("--qrerank-out-dir", type=Path, required=True)
+    parser.add_argument("--qrerank-out-dir", type=Path, default=None)
     parser.add_argument("--awr-out-dir", type=Path, default=None)
-    parser.add_argument("--init-weights", type=Path, required=True)
+    parser.add_argument("--init-weights", type=Path, default=None)
     parser.add_argument("--kl-anchor", type=Path, default=DEFAULT_BASE_MODEL)
     parser.add_argument("--offline-data", type=Path, default=DEFAULT_OFFLINE_DATA)
     parser.add_argument("--worker-data-dir", type=Path, default=None)
@@ -3619,6 +3783,8 @@ def main() -> None:
     parser.add_argument("--manifest", type=Path, default=DEFAULT_MANIFEST)
     parser.add_argument("--transitions-cache", type=Path, default=None)
     parser.add_argument("--pro-returns-cache", type=Path, default=None)
+    parser.add_argument("--allow-synthetic", action="store_true")
+    parser.add_argument("--build-transitions-only", action="store_true")
     parser.add_argument("--n-step", type=int, default=8)
     parser.add_argument("--death-loss-share", type=float, default=0.50)
     parser.add_argument("--reward-scale", type=float, default=1.50)
@@ -3636,6 +3802,7 @@ def main() -> None:
     parser.add_argument("--awr-epochs", type=int, default=5)
     parser.add_argument("--awr-lr", type=float, default=1.5e-4)
     parser.add_argument("--awr-live-lr-mult", type=float, default=4.0)
+    parser.add_argument("--awr-bc-weight", type=float, default=1.0)
     parser.add_argument("--awr-kl-weight", type=float, default=0.35)
     parser.add_argument("--awr-max-val-jsd", type=float, default=0.015)
     parser.add_argument("--awr-max-val-ll-drift-pct", type=float, default=1.5)
@@ -3673,6 +3840,7 @@ def main() -> None:
         awr_epochs=args.awr_epochs,
         awr_lr=args.awr_lr,
         awr_live_lr_mult=args.awr_live_lr_mult,
+        awr_bc_weight=args.awr_bc_weight,
         awr_kl_weight=args.awr_kl_weight,
         awr_max_val_jsd=args.awr_max_val_jsd,
         awr_max_val_ll_drift_pct=args.awr_max_val_ll_drift_pct,
@@ -3683,6 +3851,28 @@ def main() -> None:
         offline_critic_weight=args.offline_critic_weight,
         seed=args.seed,
     )
+    if args.build_transitions_only:
+        if args.transitions_cache is None:
+            raise ValueError("--build-transitions-only requires --transitions-cache")
+        live_t, live_sum = build_live_transitions(
+            args.rollout_dirs,
+            splits_path=args.splits,
+            reserved_path=args.reserved,
+            config=cfg,
+            allow_synthetic=args.allow_synthetic,
+        )
+        save_transitions_cache(args.transitions_cache, live_t, live_sum)
+        print(
+            f"Saved transitions cache {args.transitions_cache}: "
+            f"rows={live_sum['rows_total']:,}, dims={live_sum['feature_dims']}, "
+            f"by_race={live_sum['rows_by_race']}",
+            flush=True,
+        )
+        return
+    if (args.qrerank_out_dir is None and args.awr_out_dir is None) or args.init_weights is None:
+        raise ValueError(
+            "--init-weights and at least one of --qrerank-out-dir / --awr-out-dir are required"
+        )
     run_iql_pipeline(
         args.rollout_dirs,
         args.qrerank_out_dir,
@@ -3698,6 +3888,7 @@ def main() -> None:
         manifest_path=args.manifest,
         transitions_cache_path=args.transitions_cache,
         pro_returns_cache_path=args.pro_returns_cache,
+        allow_synthetic=args.allow_synthetic,
         config=cfg,
         device_str=args.device,
     )

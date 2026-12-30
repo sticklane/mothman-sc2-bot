@@ -6537,6 +6537,411 @@ def build_endgame_ladder_v29_config() -> dict[str, Any]:
     }
 
 
+def build_hazard_train_v33_suite(
+    maps_dir: Path,
+    arena_mod: Any | None = None,
+) -> dict[str, Any]:
+    """Build 18 dedicated synthetic train-only hazard & Z/P skirmish drills for W13 Stage-2.
+
+    100% synthetic (source="synthetic-hazard-train-v3.3", 0 pro/val/test/RESERVED/HSC28 origins)
+    and disjoint from every Gate B/C/E evaluation suite. Maximizes live ground-hazard density
+    (PsiStorm, CorrosiveBile, PurificationNova, LiberatorAG, LurkerSpines, FungalGrowth,
+    BlindingCloud, ParasiticBomb, TacNukeStrike, WidowMine, StasisTrap, ForceField, KD8Charge)
+    plus Zerg & Protoss short-fight and mineral-defense trades.
+    """
+    arena_mod = arena_mod or load_arena_module()
+    available_maps = discover_maps(maps_dir)
+
+    def _pick_map(idx: int) -> str:
+        return available_maps[idx % len(available_maps)]
+
+    def _ht_open(
+        sid: str,
+        our_race: str,
+        enemy_race: str,
+        p1_mob: dict[str, int],
+        p2_mob: dict[str, int],
+        *,
+        p1_upgs: list[str] | None = None,
+        p2_upgs: list[str] | None = None,
+        p1_energy: dict[str, float] | None = None,
+        p2_energy: dict[str, float] | None = None,
+        p1_pre_armed_nuke: int = 0,
+        category: str = "spellcasters",
+        extra_patterns: list[str] | None = None,
+        map_idx: int = 0,
+        desc: str = "",
+    ) -> dict[str, Any]:
+        p1_e = build_concave_entries(
+            p1_mob, side=1, base_x=3.95, layer_step=1.7, row_step=1.15, spacing=1.1
+        )
+        p2_e = build_concave_entries(
+            p2_mob, side=2, base_x=3.95, layer_step=1.7, row_step=1.15, spacing=1.1
+        )
+        sc: dict[str, Any] = {
+            "id": sid,
+            "our_race": our_race,
+            "enemy_race": enemy_race,
+            "description": desc,
+            "source": "synthetic-hazard-train-v3.3",
+            "tier": "canonical",
+            "category": category,
+            "terrain": "open",
+            "scoring_mode": "combat",
+            "map": _pick_map(map_idx),
+            "duel_seed": _seed_for_id(sid),
+            "max_loops": 1120,
+            "stalemate_no_damage_loops": 336,
+            "disperse_spawns": True,
+            "p1_upgrades": list(p1_upgs or []),
+            "p2_upgrades": list(p2_upgs or []),
+            "p1_units": p1_e,
+            "p2_units": p2_e,
+            "patterns": ["hazard-train-v33", *(extra_patterns or [])],
+        }
+        e1 = dict(caster_energy_map(p1_mob) or {})
+        e1.update(p1_energy or {})
+        e2 = dict(caster_energy_map(p2_mob) or {})
+        e2.update(p2_energy or {})
+        if e1:
+            sc["p1_energy"] = e1
+        if e2:
+            sc["p2_energy"] = e2
+        if p1_pre_armed_nuke > 0:
+            sc["p1_pre_armed_nuke"] = int(p1_pre_armed_nuke)
+        sc["base75689_compat"] = arena_mod.classify_base75689_compat(sc)
+        return sc
+
+    def _ht_mindef(
+        sid: str,
+        our_race: str,
+        enemy_race: str,
+        our_worker: str,
+        p1_def: dict[str, int],
+        p2_raid: dict[str, int],
+        *,
+        p1_structs: list[list[Any]] | None = None,
+        p2_loaded_transports: list[dict[str, Any]] | None = None,
+        p1_upgs: list[str] | None = None,
+        p2_upgs: list[str] | None = None,
+        p1_energy: dict[str, float] | None = None,
+        p2_energy: dict[str, float] | None = None,
+        extra_patterns: list[str] | None = None,
+        map_idx: int = 0,
+        desc: str = "",
+    ) -> dict[str, Any]:
+        p1_e = (
+            [[our_worker, 16, -3.2, 0.0]]
+            + list(p1_structs or [])
+            + build_mineral_line_entries(p1_def, anchor_x=4.5, depth_dir=-1.0)
+        )
+        p2_e = build_mineral_line_entries(p2_raid, anchor_x=11.6, depth_dir=1.0) if p2_raid else []
+        sc: dict[str, Any] = {
+            "id": sid,
+            "our_race": our_race,
+            "enemy_race": enemy_race,
+            "description": desc,
+            "source": "synthetic-hazard-train-v3.3",
+            "tier": "econ-harass",
+            "category": "runby-defense",
+            "terrain": "mineral-line-harass",
+            "scoring_mode": "mineral-defense",
+            "use_main_base": True,
+            "pass_workers_lost_max": 5,
+            "map": _pick_map(map_idx),
+            "duel_seed": _seed_for_id(sid),
+            "max_loops": 1120,
+            "stalemate_no_damage_loops": 336,
+            "disperse_spawns": True,
+            "p1_upgrades": list(p1_upgs or []),
+            "p2_upgrades": list(p2_upgs or []),
+            "p1_units": p1_e,
+            "p2_units": p2_e,
+            "patterns": ["hazard-train-v33", "mineral-defense", *(extra_patterns or [])],
+        }
+        if p2_loaded_transports:
+            sc["p2_loaded_transports"] = p2_loaded_transports
+        e1 = dict(caster_energy_map(p1_def) or {})
+        e1.update(p1_energy or {})
+        e2 = dict(caster_energy_map(p2_raid) or {})
+        e2.update(p2_energy or {})
+        if e1:
+            sc["p1_energy"] = e1
+        if e2:
+            sc["p2_energy"] = e2
+        sc["base75689_compat"] = arena_mod.classify_base75689_compat(sc)
+        return sc
+
+    scenarios: list[dict[str, Any]] = [
+        # 1-4: PsiStorm / EMP / PurificationNova / ForceField hazards
+        _ht_open(
+            "ht33-01-zvp-hydra-ling-bane-vs-ht-storm-immortal",
+            "Zerg",
+            "Protoss",
+            {"hydralisk": 8, "zergling": 12, "baneling": 6, "roach": 6},
+            {"high-templar": 3, "immortal": 2, "stalker": 4, "zealot": 5},
+            p1_upgs=["GroovedSpines", "MuscularAugments", "MetabolicBoost", "CentrifugalHooks", "GlialReconstitution"],
+            p2_upgs=["PsiStorm", "Blink", "Charge"],
+            p2_energy={"high-templar": 125.0},
+            extra_patterns=["psistorm-dodge"],
+            map_idx=0,
+            desc="Hazard Train #1 (ZvP PsiStorm Dodge): Ling/Bane/Hydra/Roach vs 3 High Templar + Immortal/Stalker/Zealot.",
+        ),
+        _ht_open(
+            "ht33-02-tvp-bio-ghost-vs-ht-storm-colossus",
+            "Terran",
+            "Protoss",
+            {"ghost": 3, "marine": 12, "marauder": 6, "medivac": 2},
+            {"high-templar": 3, "colossus": 2, "stalker": 4, "zealot": 4},
+            p1_upgs=["Stim", "CombatShield", "ConcussiveShells"],
+            p2_upgs=["PsiStorm", "ThermalLance", "Blink", "Charge"],
+            p1_energy={"ghost": 125.0, "medivac": 100.0},
+            p2_energy={"high-templar": 125.0},
+            extra_patterns=["psistorm-emp"],
+            map_idx=1,
+            desc="Hazard Train #2 (TvP Storm+EMP): Bio/Ghost/Medivac vs 3 High Templar + 2 Colossi.",
+        ),
+        _ht_open(
+            "ht33-03-pvz-blink-stalker-ht-vs-roach-ravager-bile",
+            "Protoss",
+            "Zerg",
+            {"high-templar": 2, "stalker": 8, "immortal": 2, "zealot": 4},
+            {"ravager": 5, "roach": 10, "hydralisk": 6},
+            p1_upgs=["PsiStorm", "Blink", "Charge"],
+            p2_upgs=["GlialReconstitution", "GroovedSpines"],
+            p1_energy={"high-templar": 125.0},
+            extra_patterns=["psistorm-bile"],
+            map_idx=2,
+            desc="Hazard Train #3 (PvZ Storm vs Bile): Blink Stalker/HT/Immortal vs 5 Ravagers + Roach/Hydra.",
+        ),
+        _ht_open(
+            "ht33-04-pvp-sentry-stalker-disruptor-nova-clash",
+            "Protoss",
+            "Protoss",
+            {"disruptor": 2, "sentry": 2, "stalker": 8, "immortal": 1},
+            {"disruptor": 2, "sentry": 2, "stalker": 8, "zealot": 4},
+            p1_upgs=["Blink"],
+            p2_upgs=["Blink", "Charge"],
+            p1_energy={"sentry": 100.0},
+            p2_energy={"sentry": 100.0},
+            extra_patterns=["disruptor-nova-forcefield"],
+            map_idx=3,
+            desc="Hazard Train #4 (PvP Disruptor Nova + ForceField): Mirror Disruptor/Sentry/Blink Stalker clash.",
+        ),
+        # 5-8: CorrosiveBile / LurkerSpines / BlindingCloud / FungalGrowth / ParasiticBomb
+        _ht_open(
+            "ht33-05-zvz-roach-ravager-bile-dodge-skirmish",
+            "Zerg",
+            "Zerg",
+            {"ravager": 5, "roach": 10, "zergling": 8},
+            {"ravager": 5, "roach": 10, "zergling": 8},
+            p1_upgs=["GlialReconstitution", "MetabolicBoost"],
+            p2_upgs=["GlialReconstitution", "MetabolicBoost"],
+            extra_patterns=["corrosive-bile-dodge"],
+            map_idx=4,
+            desc="Hazard Train #5 (ZvZ Corrosive Bile Dodge): 5v5 Ravager + Roach/Ling mirror with dense Bile circles.",
+        ),
+        _ht_open(
+            "ht33-06-pvz-immortal-zealot-archon-vs-lurker-hydra-viper",
+            "Protoss",
+            "Zerg",
+            {"immortal": 3, "archon": 2, "stalker": 6, "zealot": 4, "observer": 2},
+            {"lurker-mp-burrowed": 4, "viper": 2, "hydralisk": 8, "roach": 4},
+            p1_upgs=["Blink", "Charge"],
+            p2_upgs=["LurkerRange", "AdaptiveTalons", "GroovedSpines", "GlialReconstitution"],
+            p2_energy={"viper": 150.0},
+            category="detection-snipe",
+            extra_patterns=["lurker-blinding-cloud"],
+            map_idx=5,
+            desc="Hazard Train #6 (PvZ Lurker + BlindingCloud): Immortal/Archon/Stalker/Obs vs 4 Lurkers + 2 Vipers.",
+        ),
+        _ht_open(
+            "ht33-07-zvt-ling-bane-hydra-infestor-vs-bio-tank-lib",
+            "Zerg",
+            "Terran",
+            {"infestor": 2, "hydralisk": 8, "baneling": 6, "zergling": 14, "ravager": 3},
+            {"siege-tank-sieged": 3, "liberator": 2, "marine": 12, "marauder": 4, "medivac": 2},
+            p1_upgs=["MetabolicBoost", "CentrifugalHooks", "GroovedSpines"],
+            p2_upgs=["Stim", "CombatShield", "ConcussiveShells", "AdvancedBallistics"],
+            p1_energy={"infestor": 125.0},
+            p2_energy={"medivac": 100.0},
+            extra_patterns=["fungal-liberator-tank"],
+            map_idx=6,
+            desc="Hazard Train #7 (ZvT Fungal + LiberatorAG): Infestor/Ling/Bane/Hydra/Ravager vs Bio/Tank/Liberator.",
+        ),
+        _ht_open(
+            "ht33-08-zvp-corruptor-viper-hydra-vs-carrier-tempest-ht",
+            "Zerg",
+            "Protoss",
+            {"corruptor": 7, "viper": 2, "hydralisk": 8, "queen": 2},
+            {"carrier": 3, "tempest": 2, "high-templar": 2, "stalker": 4},
+            p1_upgs=["GroovedSpines", "MuscularAugments"],
+            p2_upgs=["PsiStorm", "Blink"],
+            p1_energy={"viper": 150.0, "queen": 100.0},
+            p2_energy={"high-templar": 125.0},
+            category="capital-endgame",
+            extra_patterns=["parasitic-bomb-storm-air"],
+            map_idx=7,
+            desc="Hazard Train #8 (ZvP ParasiticBomb + Storm Air): Corruptor/Viper/Hydra vs Carrier/Tempest/HT.",
+        ),
+        # 9-12: Disruptor / Oracle Stasis / WidowMine / LiberatorAG / Ghost Nuke
+        _ht_open(
+            "ht33-09-pvz-stalker-disruptor-oracle-vs-ling-bane-ravager",
+            "Protoss",
+            "Zerg",
+            {"disruptor": 2, "oracle": 2, "stalker": 8, "zealot": 4},
+            {"ravager": 4, "roach": 8, "baneling": 6, "hydralisk": 6},
+            p1_upgs=["Blink", "Charge"],
+            p2_upgs=["GlialReconstitution", "CentrifugalHooks", "GroovedSpines"],
+            p1_energy={"oracle": 100.0},
+            extra_patterns=["nova-stasis-bile"],
+            map_idx=8,
+            desc="Hazard Train #9 (PvZ Nova + Stasis + Bile): Disruptor/Oracle/Stalker vs Ravager/Roach/Bane/Hydra.",
+        ),
+        _ht_open(
+            "ht33-10-tvz-bio-mine-lib-vs-ling-bane-muta",
+            "Terran",
+            "Zerg",
+            {"widow-mine-burrowed": 3, "liberator": 2, "marine": 14, "marauder": 4, "medivac": 2},
+            {"mutalisk": 5, "baneling": 6, "zergling": 16, "hydralisk": 4, "overseer": 2},
+            p1_upgs=["DrillingClaws", "Stim", "CombatShield", "AdvancedBallistics"],
+            p2_upgs=["MetabolicBoost", "CentrifugalHooks", "GroovedSpines"],
+            p1_energy={"medivac": 100.0},
+            category="detection-snipe",
+            extra_patterns=["mine-liberator-muta"],
+            map_idx=9,
+            desc="Hazard Train #10 (TvZ Mine + LiberatorAG): Bio/3 Burrowed Mines/2 Libs vs Muta/Ling/Bane/Overseer.",
+        ),
+        _ht_open(
+            "ht33-11-pvt-stalker-zealot-prism-vs-bio-mine-lib-tank",
+            "Protoss",
+            "Terran",
+            {"stalker": 8, "zealot": 6, "immortal": 2, "warp-prism": 1, "observer": 2},
+            {"widow-mine-burrowed": 3, "liberator": 2, "siege-tank-sieged": 2, "marine": 12, "marauder": 4, "medivac": 2},
+            p1_upgs=["Blink", "Charge"],
+            p2_upgs=["DrillingClaws", "Stim", "CombatShield", "AdvancedBallistics"],
+            p2_energy={"medivac": 100.0},
+            category="detection-snipe",
+            extra_patterns=["mine-lib-tank-dodge"],
+            map_idx=10,
+            desc="Hazard Train #11 (PvT Mine/Lib/Tank Dodge): Stalker/Zealot/Immortal/Obs vs Burrowed Mines + Libs + Tanks.",
+        ),
+        _ht_open(
+            "ht33-12-tvp-ghost-nuke-bio-vs-stalker-ht-archon",
+            "Terran",
+            "Protoss",
+            {"ghost": 3, "marine": 12, "marauder": 6, "medivac": 2},
+            {"high-templar": 2, "archon": 2, "stalker": 6, "zealot": 4, "observer": 1},
+            p1_upgs=["Stim", "CombatShield", "ConcussiveShells"],
+            p2_upgs=["PsiStorm", "Blink", "Charge"],
+            p1_energy={"ghost": 125.0, "medivac": 100.0},
+            p2_energy={"high-templar": 125.0},
+            p1_pre_armed_nuke=2,
+            extra_patterns=["nuke-emp-storm"],
+            map_idx=11,
+            desc="Hazard Train #12 (TvP Armed Nuke + EMP + Storm): 3 Ghosts with 2 armed Nukes + Bio vs HT/Archon/Stalker.",
+        ),
+        # 13-18: Zerg & Protoss Mineral-Defense & Short-Skirmish Trade Lift (3Z, 3P)
+        _ht_mindef(
+            "ht33-13-zvt-mineral-def-queens-lings-vs-hellion-reaper",
+            "Zerg",
+            "Terran",
+            "drone",
+            {"queen": 2, "zergling": 12},
+            {"hellion": 4, "reaper": 3},
+            p1_upgs=["MetabolicBoost"],
+            p1_energy={"queen": 75.0},
+            extra_patterns=["kd8-hellion-reaper-def"],
+            map_idx=0,
+            desc="Hazard Train #13 (ZvT Mineral Defense): 2 Queens + 12 Speedlings defending Drones vs 4 Hellions + 3 Reapers (KD8).",
+        ),
+        _ht_mindef(
+            "ht33-14-zvp-mineral-def-queens-roaches-vs-adept-oracle",
+            "Zerg",
+            "Protoss",
+            "drone",
+            {"queen": 3, "roach": 4},
+            {"adept": 4, "oracle": 1},
+            p1_upgs=["GlialReconstitution"],
+            p2_upgs=["ResonatingGlaives"],
+            p1_energy={"queen": 75.0},
+            p2_energy={"oracle": 100.0},
+            extra_patterns=["adept-oracle-def"],
+            map_idx=1,
+            desc="Hazard Train #14 (ZvP Mineral Defense): 3 Queens + 4 Roaches defending Drones vs 4 Glaive Adepts + Oracle.",
+        ),
+        _ht_mindef(
+            "ht33-15-pvt-mineral-def-stalker-battery-vs-bio-mine-drop",
+            "Protoss",
+            "Terran",
+            "probe",
+            {"stalker": 4, "observer": 1},
+            {"marine": 4},
+            p1_structs=[["shield-battery", 1, 3.6, -2.0], ["pylon", 1, 3.6, -4.2]],
+            p2_loaded_transports=[{"transport": "medivac", "dx": 9.2, "dy": 0.0, "cargo": [["widow-mine", 2], ["marine", 4]]}],
+            p1_upgs=["Blink"],
+            p2_upgs=["DrillingClaws", "Stim"],
+            p1_energy={"shield-battery": 100.0},
+            extra_patterns=["mine-drop-def"],
+            map_idx=2,
+            desc="Hazard Train #15 (PvT Mineral Defense): 4 Blink Stalkers + Battery + Obs defending Probes vs Mine/Bio Drop.",
+        ),
+        _ht_mindef(
+            "ht33-16-pvz-mineral-def-stalker-zealot-battery-vs-ling-bane",
+            "Protoss",
+            "Zerg",
+            "probe",
+            {"stalker": 3, "zealot": 3},
+            {"zergling": 14, "baneling": 6},
+            p1_structs=[["shield-battery", 1, 3.6, 2.0], ["pylon", 1, 3.6, 4.2]],
+            p1_upgs=["Blink", "Charge"],
+            p2_upgs=["MetabolicBoost", "CentrifugalHooks"],
+            p1_energy={"shield-battery": 100.0},
+            extra_patterns=["ling-bane-runby-def"],
+            map_idx=3,
+            desc="Hazard Train #16 (PvZ Mineral Defense): Stalker/Zealot/Battery defending Probes vs Ling/Bane runby.",
+        ),
+        _ht_open(
+            "ht33-17-zvz-ling-bane-queen-short-skirmish",
+            "Zerg",
+            "Zerg",
+            {"zergling": 18, "baneling": 6, "queen": 2},
+            {"zergling": 18, "baneling": 6, "queen": 2},
+            p1_upgs=["MetabolicBoost", "CentrifugalHooks"],
+            p2_upgs=["MetabolicBoost", "CentrifugalHooks"],
+            p1_energy={"queen": 75.0},
+            p2_energy={"queen": 75.0},
+            category="kiting-concave",
+            extra_patterns=["zerg-short-skirmish"],
+            map_idx=4,
+            desc="Hazard Train #17 (ZvZ Short Skirmish): 18 Ling + 6 Bane + 2 Queen mirror split & transfuse micro.",
+        ),
+        _ht_open(
+            "ht33-18-pvp-blink-stalker-immortal-short-skirmish",
+            "Protoss",
+            "Protoss",
+            {"stalker": 9, "immortal": 2},
+            {"stalker": 9, "immortal": 2},
+            p1_upgs=["Blink"],
+            p2_upgs=["Blink"],
+            category="stalker-blink",
+            extra_patterns=["protoss-short-skirmish"],
+            map_idx=5,
+            desc="Hazard Train #18 (PvP Short Skirmish): 9 Blink Stalkers + 2 Immortals mirror focus-fire & wounded Blink.",
+        ),
+    ]
+
+    lint_errs = lint_suite_construct_validity(scenarios, arena_mod=arena_mod)
+    if lint_errs:
+        raise ValueError(f"hazard-train-v3.3 failed construct-validity lint: {lint_errs}")
+    return {
+        "schema_version": 3,
+        "suite_name": "hazard-train-v3.3",
+        "splits_used": ["synthetic-train"],
+        "scenarios": scenarios,
+    }
+
+
 def validate_catalog_file(catalog_path: Path, arena_script: Path = ARENA_SCRIPT) -> list[str]:
     """Load and validate a generated catalog with sc2-tactics-arena.py."""
     arena_mod = load_arena_module(arena_script)
@@ -6586,6 +6991,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--defend-cliffs-out", type=Path, default=None, help="Optional output JSON path for leak-free v2.9 12-drill live defensive win-rate cliffs suite")
     parser.add_argument("--pro-harass-out", type=Path, default=None, help="Optional output JSON path for leak-free v3.0 12-drill pro harass, drops, burrow denial, and endgame caster suite")
     parser.add_argument("--shortfalls-out", type=Path, default=None, help="Optional output JSON path for leak-free W11-v3.1 12-drill shortfall suite (T3 air, siege breach, stealth standoff, active recon/exp-block)")
+    parser.add_argument("--hazard-train-out", type=Path, default=None, help="Optional output JSON path for synthetic train-only W13-v3.3 18-drill live hazard & Z/P skirmish suite")
     parser.add_argument("--endgame-ladder-out", type=Path, default=None, help="Optional output JSON path for v2.9 6-game 25m endgame ladder probe config")
     parser.add_argument("--completed-catalog", type=Path, default=None, help="Path to full-live-1421/completed-catalog.json (required with --legacy-excluded-out)")
     parser.add_argument("--drill-results-csv", type=Path, default=None, help="Path to drill-results.csv (required with --legacy-excluded-out)")
@@ -6605,9 +7011,10 @@ def main(argv: list[str] | None = None) -> int:
         and args.defend_cliffs_out is None
         and args.pro_harass_out is None
         and args.shortfalls_out is None
+        and args.hazard_train_out is None
         and args.endgame_ladder_out is None
     ):
-        parser.error("Specify --out-dir, --train-out, --blind-out, --legacy-excluded-out, --worker-rush-out, --noncombat-out, --fortified-train-out, --fortified-dev-out, --detect-dev-out, --ops-dev-out, --defend-cliffs-out, --pro-harass-out, --shortfalls-out, and/or --endgame-ladder-out")
+        parser.error("Specify --out-dir, --train-out, --blind-out, --legacy-excluded-out, --worker-rush-out, --noncombat-out, --fortified-train-out, --fortified-dev-out, --detect-dev-out, --ops-dev-out, --defend-cliffs-out, --pro-harass-out, --shortfalls-out, --hazard-train-out, and/or --endgame-ladder-out")
     if args.blind_out is not None and args.test_replays_dir is None:
         parser.error("--blind-out requires --test-replays-dir")
     if args.legacy_excluded_out is not None and (args.completed_catalog is None or args.drill_results_csv is None):
@@ -6956,6 +7363,22 @@ def main(argv: list[str] | None = None) -> int:
             "by_scoring_mode": dict(Counter(s["scoring_mode"] for s in sf_sc)),
             "by_compat": dict(Counter(s["base75689_compat"]["tier"] for s in sf_sc)),
             "geometry": suite_gap_summary(sf_sc),
+        }
+
+    if args.hazard_train_out is not None:
+        args.hazard_train_out.parent.mkdir(parents=True, exist_ok=True)
+        ht_suite = build_hazard_train_v33_suite(args.maps_dir)
+        args.hazard_train_out.write_text(json.dumps(ht_suite, indent=2) + "\n", encoding="utf-8")
+        to_validate.append(("hazard-train-v3.3", args.hazard_train_out))
+        ht_sc = ht_suite["scenarios"]
+        summary["hazard_train_v33"] = {
+            "path": str(args.hazard_train_out),
+            "count": len(ht_sc),
+            "by_p1_race": dict(Counter(s["our_race"] for s in ht_sc)),
+            "by_matchup": dict(Counter(f"{s['our_race'][0]}v{s['enemy_race'][0]}" for s in ht_sc)),
+            "by_scoring_mode": dict(Counter(s["scoring_mode"] for s in ht_sc)),
+            "by_compat": dict(Counter(s["base75689_compat"]["tier"] for s in ht_sc)),
+            "geometry": suite_gap_summary(ht_sc),
         }
 
     if args.endgame_ladder_out is not None:

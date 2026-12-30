@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import json
 import math
 import sys
 import tempfile
@@ -20,10 +21,12 @@ import pro_combat_schema as pcs
 from pro_combat_iql import (
     ExportQCriticNet,
     IQLConfig,
+    build_live_transitions,
     extract_h2_backbone,
     load_q_critic_into_net,
     run_iql_pipeline,
 )
+from pro_combat_stage2 import discover_duels, load_split_guard, parse_traj_jsonl
 from test_pro_combat_stage2 import _combat_row, _make_splits_and_reserved, _write_duel
 from train_pro_combat_v3 import (
     ACTOR_FEAT_DIM_V4,
@@ -555,6 +558,115 @@ class TestProCombatV3(unittest.TestCase):
             s2_bundle = load_v3_bundle(s2_model)
             self.assertEqual(s2_bundle["q_critic"]["loop_steps"], 4)
             self.assertIn("step_emb", s2_bundle["q_critic"]["heads"][0])
+
+    def test_w13_parse_traj_50d_causal_coord_and_allow_synthetic_guard(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            sp, rp, shas = _make_splits_and_reserved(tmp)
+            splits, reserved, _ = load_split_guard(sp, rp)
+
+            # 1. Native 50d actor + 16d enemy (v3.2 Rust logger) reconstructs causal cols 16..17 -> 50d/18d
+            r1 = _combat_row(
+                tick=240, unit_tag=(1 << 32) | 101, unit_kind=74, race="P", hp_frac=1.0,
+                x=20.0, y=20.0, chosen_action=3, target_slot=0, target_unit_tag=501,
+            )
+            r1["actor_feats"] = list(r1["actor_feats"]) + [1.0, 0.25, -0.1, -0.1, 0.85, 1.0, 0.0, 0.0]
+            r1["enemy_tags"] = [501, 502, 0, 0, 0, 0, 0, 0]
+            r1["enemy_mask"] = [1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+            r1["enemy_idx"] = [pcs.unit_idx(48), pcs.unit_idx(48), 0, 0, 0, 0, 0, 0]
+
+            # Same-tick AoE CastPoint (PsiStorm idx 17) aimed near enemy slot 1 (local dx=3.2, dy=0.0)
+            r2 = _combat_row(
+                tick=240, unit_tag=(1 << 32) | 102, unit_kind=75, race="P", hp_frac=1.0,
+                x=20.0, y=20.0, chosen_action=12, ability_idx=17,
+            )
+            r2["actor_feats"] = list(r2["actor_feats"]) + [0.0] * 8
+            r2["enemy_tags"] = [501, 502, 0, 0, 0, 0, 0, 0]
+            r2["enemy_mask"] = [1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+            r2["enemy_idx"] = [pcs.unit_idx(48), pcs.unit_idx(48), 0, 0, 0, 0, 0, 0]
+            ef2 = [list(row) for row in r2["enemy_feats"]]
+            ef2[1][0] = 3.2 / 16.0
+            ef2[1][1] = 0.0
+            r2["enemy_feats"] = ef2
+            r2["move_pred"] = [1.0, 0.0, math.log1p(3.2)]
+
+            # Subsequent unit at tick 244 sees BOTH col 16 > 0 on tag 501 AND col 17 == 1.0 on tag 502!
+            r3 = _combat_row(
+                tick=244, unit_tag=(1 << 32) | 103, unit_kind=74, race="P", hp_frac=0.8,
+                x=20.0, y=20.0, chosen_action=1,
+            )
+            r3["actor_feats"] = list(r3["actor_feats"]) + [0.0] * 8
+            r3["enemy_tags"] = [501, 502, 0, 0, 0, 0, 0, 0]
+            r3["enemy_mask"] = [1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+            r3["enemy_idx"] = [pcs.unit_idx(48), pcs.unit_idx(48), 0, 0, 0, 0, 0, 0]
+
+            p_log = tmp / "p1_pro_traj.jsonl"
+            p_log.write_text("\n".join(json.dumps(x) for x in (r1, r2, r3)) + "\n")
+            recs, st = parse_traj_jsonl(p_log, side=1)
+            self.assertEqual(st["malformed_skipped"], 0)
+            self.assertEqual(len(recs), 3)
+            self.assertEqual(recs[0]["actor_feats"].shape, (50,))
+            self.assertEqual(recs[0]["enemy_feats"].shape, (8, 18))
+            # Strict causality: r1 at tick 240 sees 0.0 focus; r2 sees r1's shot on 501; r3 sees both!
+            self.assertEqual(float(recs[0]["enemy_feats"][0, 16]), 0.0)
+            self.assertGreater(float(recs[1]["enemy_feats"][0, 16]), 0.1)
+            self.assertEqual(float(recs[1]["enemy_feats"][1, 17]), 0.0)
+            self.assertGreater(float(recs[2]["enemy_feats"][0, 16]), 0.1)
+            self.assertEqual(float(recs[2]["enemy_feats"][1, 17]), 1.0)
+
+            # 2. Native 50d + 18d passes through untouched
+            r_nat = copy.deepcopy(r1)
+            r_nat["enemy_feats"] = [list(row) + [0.77, 1.0] for row in r1["enemy_feats"]]
+            p_nat = tmp / "p1_nat.jsonl"
+            p_nat.write_text(json.dumps(r_nat) + "\n")
+            recs_nat, st_nat = parse_traj_jsonl(p_nat, side=1)
+            self.assertEqual(st_nat["malformed_skipped"], 0)
+            self.assertAlmostEqual(float(recs_nat[0]["enemy_feats"][0, 16]), 0.77, places=5)
+            self.assertAlmostEqual(float(recs_nat[0]["enemy_feats"][0, 17]), 1.0, places=5)
+
+            # 3. Synthetic train duel accepted ONLY with allow_synthetic=True + source="synthetic-*"
+            synth_dir = tmp / "rollouts_synth" / "hz-01"
+            _write_duel(
+                synth_dir,
+                scenario_id="hz-01",
+                origin_match_id=shas["train_a"],
+                p1_rows=[r1, r2, r3],
+                p2_rows=[],
+                deaths=[],
+            )
+            for fn in ("case.json", "arena.json"):
+                doc = json.loads((synth_dir / fn).read_text())
+                doc["scenarios"][0].pop("origin_match_id", None)
+                doc["scenarios"][0]["source"] = "synthetic-hazard-train"
+                (synth_dir / fn).write_text(json.dumps(doc))
+
+            with self.assertRaises(ValueError):
+                discover_duels([tmp / "rollouts_synth"], splits, reserved, allow_synthetic=False)
+
+            duels_ok = discover_duels([tmp / "rollouts_synth"], splits, reserved, allow_synthetic=True)
+            self.assertEqual(len(duels_ok), 1)
+            self.assertEqual(duels_ok[0]["origin_match_id"], "synthetic:hz-01")
+            lt, lsum = build_live_transitions(
+                [tmp / "rollouts_synth"], splits_path=sp, reserved_path=rp, allow_synthetic=True
+            )
+            self.assertEqual(tuple(lt["actor_feats"].shape), (3, 50))
+            self.assertEqual(tuple(lt["enemy_feats"].shape), (3, 8, 18))
+            self.assertEqual(lsum["feature_dims"]["actor_feat_dim"], 50)
+            self.assertEqual(lsum["feature_dims"]["enemy_feat_dim"], 18)
+            self.assertGreater(lsum["feature_dims"]["in_hazard_frac"], 0.0)
+            self.assertGreater(lsum["feature_dims"]["slot16_focus_active_frac"], 0.0)
+            self.assertGreater(lsum["feature_dims"]["slot17_aoe_marked_frac"], 0.0)
+
+            # 4. Forbidden HSC28/val/RESERVED STILL hard-refused even with allow_synthetic=True!
+            bad_dir = tmp / "rollouts_bad" / "hsc28-leak"
+            _write_duel(bad_dir, scenario_id="hsc28-leak", origin_match_id=shas["train_a"], p1_rows=[r1], p2_rows=[], deaths=[])
+            with self.assertRaises(ValueError):
+                discover_duels([tmp / "rollouts_bad"], splits, reserved, allow_synthetic=True)
+
+            val_dir = tmp / "rollouts_val" / "v1"
+            _write_duel(val_dir, scenario_id="v1", origin_match_id=shas["val_a"], p1_rows=[r1], p2_rows=[], deaths=[])
+            with self.assertRaises(ValueError):
+                discover_duels([tmp / "rollouts_val"], splits, reserved, allow_synthetic=True)
 
 
 if __name__ == "__main__":

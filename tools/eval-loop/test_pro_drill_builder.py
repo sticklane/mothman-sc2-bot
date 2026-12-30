@@ -1733,6 +1733,24 @@ class TestFortifiedAndOutnumberedDrills(unittest.TestCase):
             cat_p.write_text(json.dumps(suite), encoding="utf-8")
             self.assertEqual(pdb.validate_catalog_file(cat_p), [])
 
+    def test_hazard_train_v33_suite_balanced_and_construct_valid(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            maps_dir = Path(tmp) / "maps"
+            maps_dir.mkdir()
+            (maps_dir / "AcropolisAIE.SC2Map").write_bytes(b"")
+            suite = pdb.build_hazard_train_v33_suite(maps_dir)
+            scens = suite["scenarios"]
+            self.assertEqual(len(scens), 18)
+            for s in scens:
+                self.assertEqual(s["source"], "synthetic-hazard-train-v3.3")
+                self.assertNotIn("origin_match_id", s)
+                self.assertTrue(s["base75689_compat"]["compatible"])
+                self.assertFalse(s["base75689_compat"]["quarantine_pro_imitation"])
+            self.assertEqual(pdb.lint_suite_construct_validity(scens, arena_mod=ARENA), [])
+            cat_p = Path(tmp) / "hazard-train-v3.3.json"
+            cat_p.write_text(json.dumps(suite), encoding="utf-8")
+            self.assertEqual(pdb.validate_catalog_file(cat_p), [])
+
 
 if __name__ == "__main__":
     unittest.main()
