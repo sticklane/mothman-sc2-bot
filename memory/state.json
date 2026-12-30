@@ -1,55 +1,46 @@
 {
   "schema": "mothman-state/v1",
-  "rebuilt_at": "2026-12-30T09:12:40Z",
+  "rebuilt_at": "2026-12-30T09:36:25Z",
   "record_counts": {
     "decisions": 33,
-    "waves": 97
+    "waves": 100
   },
   "head_record_ids": {
     "decisions": "dec-20261230-0912-02",
-    "waves": "film-20261230-0912-01"
+    "waves": "wav-20261230-0936-01"
   },
   "live_production": {
-    "wave_id": "W12-v3.2",
-    "deploy_id": "dep-20261230-0605-01",
-    "source_sha": "19f6ff9815b2bd0d05ec982134d33df9de24387e",
-    "package_sha": "a964fafa20023ec6e45865cbfcca35509e8fb08c",
-    "model_sha": "367f5a45623d703cf974d541810ad0015034f60ab2cbf4571b2261e6cf1e7341",
-    "binary_sha": "bad9713334ca2efde2543663384ff72675d2e8b5d62730ce956f984b1fc6b51b",
+    "wave_id": "W13-v3.3",
+    "deploy_id": "dep-20261230-0936-01",
+    "source_sha": "a567c26e719d42b52fd737504f59059cf4764ddb",
+    "package_sha": "8a0fcd15db65eeb6300340d4a8678ac0c2337d81",
+    "model_sha": "f8f97283a7633c099978ec187ee2126b75570bccb62578708e55d2dcf08df7dd",
+    "binary_sha": "a41af5c1bf664ed5e3bf7d884f076596f5b81d4c997aa8b758a50f63336c5c61",
     "competition_id": 38,
-    "deploy_run_id": 52690063025,
-    "readback_run_id": 52690432625,
-    "controls_untouched": true,
-    "deployed_at": "2026-12-30T05:53:55Z",
+    "deploy_run_id": 52721979273,
+    "readback_run_id": 52722334110,
+    "controls_untouched": false,
+    "deployed_at": "2026-12-30T09:34:23Z",
     "rust_accounts_md5": {
-      "Mothman-P": "9a00be4b85d1ffcb01aefcacc30c8a6e",
-      "Mothman-PR": "318598f26282812607a0d1e350da37c4",
-      "Mothman-T": "b5f5ecabcb87449489042dabac4a00b5",
-      "Mothman-TR": "a81c00c4f05fa1fbfa51feaf9c65f060",
-      "Mothman-X": "ce1b8f25878a8afef7bacdb1e0efb941",
-      "Mothman-XR": "2eda2e46d99a2f789e2ab3f3fd071e08",
-      "Mothman-Z": "e0e805f6f1c75554226a8713d677592d",
-      "Mothman-ZR": "0f061634ef36861235a16f94b8740528"
+      "Mothman-P": "8c17eee9e024699c3ff265d5f9075f8b",
+      "Mothman-P2": "07a3ad69d3e0db71c54d388def82fcff",
+      "Mothman-PC": "28f392f0e2892c3a4cf132e0f975618f",
+      "Mothman-PR": "48cefa834c521dcc464d5776ef01f137",
+      "Mothman-T": "c60b995db822f7bd9c0fa5aa23eb1c31",
+      "Mothman-T2": "eb313334e86759447a59dfe7835c0af0",
+      "Mothman-TC": "a6a65110b9c39939f475a694f19db08a",
+      "Mothman-TR": "fc92523cbaf00e52d72f15c2545c3784",
+      "Mothman-X": "5ff5c46f0087ec31a9cac2c8291d5849",
+      "Mothman-X2": "06b944b4bec272be2b8ce3b9931c067e",
+      "Mothman-XC": "4be82420c5b7ac26fa46a69e5609fba4",
+      "Mothman-XR": "4ff64a8571511488a53f5c84f33bf89c",
+      "Mothman-Z": "3ec152a20f67ae434e8cd1bf384ad4f3",
+      "Mothman-Z2": "b7e27beb42581db28d736449b47e6f60",
+      "Mothman-ZC": "2c6fdd0658c286073ec03536277d55c3",
+      "Mothman-ZR": "ea90a58730a8cd1d7dc6d0ffc018bfde"
     }
   },
-  "active_wave": {
-    "wave_id": "W13-v3.3",
-    "parent_wave_id": "W12-v3.2",
-    "runtime_root": null,
-    "status": "in_progress",
-    "scorecard_version": "v3-d3-d6",
-    "opened_at": "2026-12-30T06:06:00Z",
-    "owners": {},
-    "gates": {
-      "ladder18": "passed",
-      "dev27-v2.5b": "passed",
-      "noncombat-v2.5b": "passed",
-      "blind-v5": "passed",
-      "blind-v6": "passed",
-      "film": "passed"
-    },
-    "summary": "Open W13-v3.3: ProCombat v4.1 live-hazard Stage-2, 5 W12 film fixes, 16-bot Rust 4-cohort cutover retiring Racket controls, and latest-only Film Room."
-  },
+  "active_wave": null,
   "sealed_budgets": {
     "hsc28_virgin_2026": {
       "initial": 124,
@@ -252,11 +243,11 @@
       "red_casters": 0
     },
     "openings24": {
-      "wave_id": "W12-v3.2",
-      "gate_id": "gate-20261230-0605-openings24",
+      "wave_id": "W13-v3.3",
+      "gate_id": "gate-20261230-0936-openings48",
       "status": "passed",
       "scorecard_version": "v3-d3-d6",
-      "suite_id": "openings24",
+      "suite_id": "openings48",
       "split_provenance": "ladder"
     }
   },
