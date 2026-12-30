@@ -977,6 +977,13 @@ def discover_duels(
             raise ValueError(
                 f"Leakage guard: forbidden held-out/HSC28/blind marker in {duel_dir}"
             )
+        opp_mode = str(arena_meta.get("opponent_mode") or "").strip().lower()
+        p2_bot_name = str(arena_meta.get("p2_bot") or "").strip().lower()
+        if opp_mode == "dummy" or p2_bot_name == "microdummy":
+            raise ValueError(
+                f"Live-rollout guard: refusing dummy/MicroDummy duel {duel_dir} "
+                "(re-run micro_duels.py with --mode live --rival-arena)"
+            )
         raw_origin = c_origin or a_origin
         if raw_origin is None and allow_synthetic and src_tag.lower().startswith("synthetic-"):
             origin = f"synthetic:{scenario_id}"

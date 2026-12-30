@@ -19,13 +19,18 @@ if str(HERE) not in sys.path:
 from pro_combat_iql import (
     ExportQCriticNet,
     IQLConfig,
+    audit_q_rerank_beta_sweep,
     build_live_transitions,
     expectile_loss,
     extract_h2_backbone,
+    extract_live_summary_features,
     hl_gauss_centers,
     hl_gauss_probs,
     load_q_critic_into_net,
+    merge_transitions_caches,
+    probe_q_critic_behavior,
     run_iql_pipeline,
+    save_transitions_cache,
 )
 from pro_combat_schema import (
     ACTOR_FEAT_DIM,
@@ -434,6 +439,142 @@ class TestProCombatIQL(unittest.TestCase):
             self.assertLess(res["awr"]["golden_parity_max_abs_diff"], 1e-4)
             g_awr = json.loads((awr_dir / "golden_vectors.json").read_text())
             self.assertIn("q_values", g_awr["combat_cases"][-1]["expected_raw"])
+
+    def test_merge_transitions_caches_padding_disjoint_ids_and_leakage_guard(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+
+            def _make_cache(name: str, n_duels: int, rows_per: int, af_d: int, ef_d: int, *, bad_hsc: bool = False) -> Path:
+                n = n_duels * rows_per
+                duel_id = np.repeat(np.arange(n_duels, dtype=np.int64), rows_per)
+                nxt = np.arange(n, dtype=np.int64)
+                for d_i in range(n_duels):
+                    base = d_i * rows_per
+                    for j in range(rows_per - 1):
+                        nxt[base + j] = base + j + 1
+                af = np.zeros((n, af_d), dtype=np.float32)
+                af[:, 37] = 1.0
+                af[:, 38] = 0.8
+                af[:, 40] = 1.0
+                if af_d >= 50:
+                    af[:rows_per, 42] = 1.0
+                ef = np.zeros((n, K_ENEMIES, ef_d), dtype=np.float32)
+                if ef_d >= 18:
+                    ef[:rows_per, 0, 16] = 0.5
+                t = {
+                    "race_idx": torch.tensor([i % 3 for i in range(n)], dtype=torch.int64),
+                    "actor_kind_idx": torch.zeros(n, dtype=torch.int64),
+                    "prev_orders": torch.zeros((n, 3), dtype=torch.int64),
+                    "actor_feats": torch.from_numpy(af),
+                    "enemy_kind_idx": torch.zeros((n, K_ENEMIES), dtype=torch.int64),
+                    "enemy_mask": torch.ones((n, K_ENEMIES), dtype=torch.float32),
+                    "enemy_feats": torch.from_numpy(ef),
+                    "ally_kind_idx": torch.zeros((n, K_ALLIES), dtype=torch.int64),
+                    "ally_mask": torch.zeros((n, K_ALLIES), dtype=torch.float32),
+                    "ally_feats": torch.zeros((n, K_ALLIES, ALLY_FEAT_DIM), dtype=torch.float32),
+                    "action_label": torch.ones(n, dtype=torch.int64),
+                    "move_target": torch.zeros((n, 3), dtype=torch.float32),
+                    "move_mask": torch.zeros(n, dtype=torch.float32),
+                    "target_slot": torch.full((n,), -1, dtype=torch.int64),
+                    "ability_label": torch.full((n,), -1, dtype=torch.int64),
+                    "awr_eligible": torch.ones(n, dtype=torch.float32),
+                    "duel_id": torch.from_numpy(duel_id),
+                    "reward": torch.zeros(n, dtype=torch.float32),
+                    "next_idx": torch.from_numpy(nxt),
+                    "done": torch.zeros(n, dtype=torch.float32),
+                    "gamma_step": torch.full((n,), 0.96, dtype=torch.float32),
+                    "n_step_return": torch.zeros(n, dtype=torch.float32),
+                    "n_step_next_idx": torch.from_numpy(nxt),
+                    "n_step_done": torch.zeros(n, dtype=torch.float32),
+                    "n_step_gamma": torch.full((n,), 0.96, dtype=torch.float32),
+                    "mc_return": torch.zeros(n, dtype=torch.float32),
+                }
+                s = {
+                    "leakage_audit": {
+                        "duels_loaded": n_duels,
+                        "arms": [name],
+                        "validation_origins_used": 0,
+                        "test_origins_used": 0,
+                        "reserved_origins_used": 0,
+                        "hsc28_origins_used": 1 if bad_hsc else 0,
+                    }
+                }
+                p = tmp / f"{name}.npz"
+                save_transitions_cache(p, t, s)
+                return p
+
+            p_prim = _make_cache("prim50", n_duels=3, rows_per=4, af_d=50, ef_d=18)
+            p_ext = _make_cache("ext42", n_duels=5, rows_per=4, af_d=42, ef_d=16)
+            p_bad = _make_cache("bad_hsc", n_duels=2, rows_per=4, af_d=50, ef_d=18, bad_hsc=True)
+
+            merged, msum = merge_transitions_caches(p_prim, [p_ext], extra_max_rows=8, seed=7)
+            self.assertEqual(tuple(merged["actor_feats"].shape), (20, 50))
+            self.assertEqual(tuple(merged["enemy_feats"].shape), (20, K_ENEMIES, 18))
+            # Extra rows must have exact zero hazard & v3 coord padding
+            self.assertEqual(float(merged["actor_feats"][12:, 42:50].abs().max()), 0.0)
+            self.assertEqual(float(merged["enemy_feats"][12:, :, 16:18].abs().max()), 0.0)
+            # Every next_idx must stay within its own duel_id (never crossing caches or duels!)
+            dids = merged["duel_id"].numpy()
+            nxts = merged["next_idx"].numpy()
+            for i in range(len(dids)):
+                self.assertEqual(int(dids[i]), int(dids[nxts[i]]))
+            self.assertEqual(msum["leakage_audit"]["duels_loaded"], 5)
+            self.assertEqual(msum["leakage_audit"]["hsc28_origins_used"], 0)
+            # Per-cache cap list support (e.g. [0, 8])
+            merged2, _ = merge_transitions_caches(p_prim, [p_ext, p_ext], extra_max_rows=[0, 8], seed=13)
+            self.assertEqual(tuple(merged2["actor_feats"].shape), (40, 50))
+            with self.assertRaises(ValueError):
+                merge_transitions_caches(p_prim, [p_ext], extra_max_rows=[0, 8])
+            # Leakage guard rejects HSC28-tainted cache
+            with self.assertRaises(ValueError):
+                merge_transitions_caches(p_prim, [p_bad])
+
+    def test_live_summary_18d_and_stratified_q_probes_and_beta_sweep(self) -> None:
+        n = 60
+        race_sorted = torch.tensor([0] * 20 + [1] * 20 + [2] * 20, dtype=torch.int64)
+        af50 = torch.zeros((n, 50), dtype=torch.float32)
+        af50[:, 37] = 1.0
+        af50[:, 38] = 0.7
+        af50[:, 40] = torch.tensor([1.0 if i % 2 == 0 else 0.0 for i in range(n)])
+        af50[:, 42] = 0.5
+        data = {
+            "race_idx": race_sorted,
+            "actor_kind_idx": torch.zeros(n, dtype=torch.int64),
+            "prev_orders": torch.zeros((n, 3), dtype=torch.int64),
+            "actor_feats": af50,
+            "enemy_kind_idx": torch.zeros((n, K_ENEMIES), dtype=torch.int64),
+            "enemy_mask": torch.ones((n, K_ENEMIES), dtype=torch.float32),
+            "enemy_feats": torch.zeros((n, K_ENEMIES, ENEMY_FEAT_DIM), dtype=torch.float32),
+            "ally_kind_idx": torch.zeros((n, K_ALLIES), dtype=torch.int64),
+            "ally_mask": torch.zeros((n, K_ALLIES), dtype=torch.float32),
+            "ally_feats": torch.zeros((n, K_ALLIES, ALLY_FEAT_DIM), dtype=torch.float32),
+        }
+        s18 = extract_live_summary_features(data)
+        self.assertEqual(tuple(s18.shape), (n, 18))
+        self.assertAlmostEqual(float(s18[0, 10].item()), 0.5, places=5)
+        data42 = dict(data)
+        data42["actor_feats"] = af50[:, :ACTOR_FEAT_DIM]
+        s10 = extract_live_summary_features(data42)
+        self.assertEqual(tuple(s10.shape), (n, 10))
+
+        # Stratified Q-critic probe must cover all 3 races even when max_rows < n on race-sorted input!
+        torch.manual_seed(9)
+        net = ProCombatV2Net(dropout=0.0).eval()
+        qn = ExportQCriticNet(hidden_dim=32, n_bins=1).eval()
+        qp = probe_q_critic_behavior(net, qn, data42, torch.device("cpu"), max_rows=36)
+        self.assertIn("q_kite_minus_atk_cd_delta", qp)
+        self.assertEqual(set(qp["by_race"].keys()), {"T", "P", "Z"})
+
+        h2, al = extract_h2_backbone(net, data42, torch.device("cpu"), return_action_logits=True)
+        assert al is not None
+        bsw = audit_q_rerank_beta_sweep(
+            al, qn, h2, race_sorted, torch.device("cpu"), weapon_ready=af50[:, 40], betas=(2.0, 3.0)
+        )
+        self.assertEqual(set(bsw.keys()), {"T", "P", "Z"})
+        for rn in ("T", "P", "Z"):
+            entry = bsw[rn]["beta_2.0"]
+            for k in ("flip_pct", "retreat_delta_pp", "attack_delta_pp", "dt_delta_pp", "fwd_delta_pp", "cast_delta_pp", "rdy_to_mv_delta_pp"):
+                self.assertIn(k, entry)
 
 
 if __name__ == "__main__":

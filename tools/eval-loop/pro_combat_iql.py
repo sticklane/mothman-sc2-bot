@@ -167,6 +167,7 @@ class IQLConfig:
     cql_ood_alpha: float = 0.02
     cql_ood_prob_thresh: float = 0.01
     cql_ood_margin: float = 0.10
+    cql_ood_exclude_cast: bool = True
     offline_critic_weight: float = 0.50
     critic_epochs: int = 25
     critic_batch_size: int = 1024
@@ -200,6 +201,8 @@ class IQLConfig:
     awr_noop_weight_share: float = 0.32
     awr_bc_weight: float = 1.0
     awr_kl_weight: float = 0.35
+    awr_kl_target_weight: float = 0.0
+    awr_per_race_norm: bool = True
     awr_cast_kl_mult: float = 4.0
     awr_dt_kl_mult: float = 1.5
     awr_max_val_jsd: float = 0.005
@@ -1277,11 +1280,211 @@ def load_transitions_cache(cache_path: Path) -> tuple[dict[str, torch.Tensor], d
         audit.get("validation_origins_used") != 0
         or audit.get("test_origins_used") != 0
         or audit.get("reserved_origins_used") != 0
+        or int(audit.get("hsc28_origins_used") or 0) != 0
     ):
         raise ValueError(f"Refusing transitions cache with invalid leakage_audit: {audit}")
     raw = np.load(cache_path, allow_pickle=False)
     tensors = {k: torch.from_numpy(raw[k]) for k in raw.files}
     return tensors, summary
+
+
+def _subsample_whole_duels(
+    tensors: dict[str, torch.Tensor],
+    max_rows: int,
+    *,
+    seed: int = 2026,
+) -> dict[str, torch.Tensor]:
+    """Deterministically subsample whole duels while remapping Bellman next_idx pointers cleanly."""
+    n = len(tensors["action_label"])
+    if max_rows <= 0 or n <= max_rows:
+        return tensors
+    duel_np = tensors["duel_id"].numpy()
+    uniq_duels = np.unique(duel_np)
+    rng = np.random.default_rng(seed)
+    perm_duels = rng.permutation(uniq_duels)
+    duel_to_idx: dict[int, np.ndarray] = {}
+    for d_id in uniq_duels:
+        duel_to_idx[int(d_id)] = np.flatnonzero(duel_np == d_id)
+
+    chosen_chunks: list[np.ndarray] = []
+    total = 0
+    for d_id in perm_duels:
+        idx = duel_to_idx[int(d_id)]
+        if total > 0 and total + len(idx) > max_rows:
+            continue
+        chosen_chunks.append(idx)
+        total += len(idx)
+        if total >= max_rows:
+            break
+    if not chosen_chunks:
+        chosen_chunks.append(duel_to_idx[int(perm_duels[0])])
+    keep_idx = np.sort(np.concatenate(chosen_chunks))
+    old_to_new = np.full(n, -1, dtype=np.int64)
+    old_to_new[keep_idx] = np.arange(len(keep_idx), dtype=np.int64)
+    keep_t = torch.from_numpy(keep_idx)
+
+    out: dict[str, torch.Tensor] = {}
+    for k, v in tensors.items():
+        if k in ("next_idx", "n_step_next_idx"):
+            old_ptrs = v[keep_t].numpy()
+            mapped = old_to_new[old_ptrs]
+            # Fallback to self only if a malformed pointer crossed a duel (should never happen).
+            fallback = np.arange(len(keep_idx), dtype=np.int64)
+            mapped = np.where(mapped >= 0, mapped, fallback)
+            out[k] = torch.from_numpy(mapped)
+        else:
+            out[k] = v[keep_t]
+    return out
+
+
+def _pad_last_dim(t: torch.Tensor, target_dim: int) -> torch.Tensor:
+    cur = int(t.shape[-1])
+    if cur == target_dim:
+        return t
+    if cur > target_dim:
+        raise ValueError(f"Cannot shrink feature dim from {cur} to {target_dim}")
+    pad_shape = (*t.shape[:-1], target_dim - cur)
+    return torch.cat([t, torch.zeros(pad_shape, dtype=t.dtype)], dim=-1)
+
+
+def merge_transitions_caches(
+    primary_path: Path,
+    extra_paths: list[Path],
+    *,
+    extra_max_rows: int | list[int] = 0,
+    seed: int = 2026,
+) -> tuple[dict[str, torch.Tensor], dict[str, Any]]:
+    """Merge verified train-only transition caches with feature zero-padding and disjoint IDs."""
+    prim_t, prim_sum = load_transitions_cache(primary_path)
+    if not extra_paths:
+        return prim_t, prim_sum
+
+    if isinstance(extra_max_rows, int):
+        caps = [extra_max_rows] * len(extra_paths)
+    else:
+        if len(extra_max_rows) != len(extra_paths):
+            raise ValueError(
+                f"extra_max_rows length ({len(extra_max_rows)}) must match extra_paths ({len(extra_paths)})"
+            )
+        caps = [int(c) for c in extra_max_rows]
+
+    parts_t: list[dict[str, torch.Tensor]] = [prim_t]
+    parts_meta: list[dict[str, Any]] = [
+        {"name": primary_path.name, "rows": len(prim_t["action_label"]), "role": "primary"}
+    ]
+    all_arms = set((prim_sum.get("leakage_audit") or {}).get("arms") or [])
+    total_duels = int((prim_sum.get("leakage_audit") or {}).get("duels_loaded") or 0)
+
+    for i, (ep, cap_i) in enumerate(zip(extra_paths, caps, strict=True)):
+        ext_t, ext_sum = load_transitions_cache(ep)
+        ext_t = _subsample_whole_duels(ext_t, cap_i, seed=seed + 31 * (i + 1))
+        parts_t.append(ext_t)
+        parts_meta.append(
+            {"name": ep.name, "rows": len(ext_t["action_label"]), "role": "extra"}
+        )
+        all_arms.update((ext_sum.get("leakage_audit") or {}).get("arms") or [])
+        total_duels += len(np.unique(ext_t["duel_id"].numpy()))
+
+    max_af_dim = max(int(p["actor_feats"].shape[-1]) for p in parts_t)
+    max_ef_dim = max(int(p["enemy_feats"].shape[-1]) for p in parts_t)
+    common_keys = [k for k in prim_t if all(k in p for p in parts_t)]
+
+    cat_lists: dict[str, list[torch.Tensor]] = {k: [] for k in common_keys}
+    row_offset = 0
+    duel_offset = 0
+    for p in parts_t:
+        n_p = len(p["action_label"])
+        for k in common_keys:
+            v = p[k]
+            if k == "actor_feats":
+                v = _pad_last_dim(v, max_af_dim)
+            elif k == "enemy_feats":
+                v = _pad_last_dim(v, max_ef_dim)
+            elif k in ("next_idx", "n_step_next_idx"):
+                v = v + row_offset
+            elif k == "duel_id":
+                v = v + duel_offset
+            cat_lists[k].append(v)
+        row_offset += n_p
+        duel_offset += int(p["duel_id"].max().item()) + 1 if n_p > 0 else 1
+
+    merged = {k: torch.cat(vs, dim=0) for k, vs in cat_lists.items()}
+    af_np = merged["actor_feats"].numpy()
+    ef_np = merged["enemy_feats"].numpy()
+    em_np = merged["enemy_mask"].numpy()
+    race_np = merged["race_idx"].numpy()
+    rew_np = merged["reward"].numpy()
+    mc_np = merged["mc_return"].numpy()
+    elig_np = merged["awr_eligible"].numpy()
+    done_np = merged["done"].numpy()
+
+    haz_any = (
+        round(float(((af_np[:, 42] > 0.5) | (af_np[:, 46] > 1e-4)).mean()), 5)
+        if af_np.shape[-1] >= ACTOR_FEAT_DIM_V4
+        else 0.0
+    )
+    in_haz = (
+        round(float((af_np[:, 42] > 0.5).mean()), 5)
+        if af_np.shape[-1] >= ACTOR_FEAT_DIM_V4
+        else 0.0
+    )
+    s16 = (
+        round(float(((ef_np[:, :, 16] > 1e-4) & (em_np > 0.5)).any(axis=1).mean()), 5)
+        if ef_np.shape[-1] >= 18
+        else 0.0
+    )
+    s17 = (
+        round(float(((ef_np[:, :, 17] > 0.5) & (em_np > 0.5)).any(axis=1).mean()), 5)
+        if ef_np.shape[-1] >= 18
+        else 0.0
+    )
+
+    merged_audit = dict(prim_sum.get("leakage_audit") or {})
+    merged_audit.update(
+        {
+            "duels_loaded": total_duels,
+            "arms": sorted(all_arms),
+            "validation_origins_used": 0,
+            "test_origins_used": 0,
+            "reserved_origins_used": 0,
+            "hsc28_origins_used": 0,
+        }
+    )
+    merged_sum = {
+        "leakage_audit": merged_audit,
+        "merged_caches": parts_meta,
+        "feature_dims": {
+            "actor_feat_dim": int(af_np.shape[-1]),
+            "enemy_feat_dim": int(ef_np.shape[-1]),
+            "hazard_any_frac": haz_any,
+            "in_hazard_frac": in_haz,
+            "slot16_focus_active_frac": s16,
+            "slot17_aoe_marked_frac": s17,
+        },
+        "rows_by_race": {
+            "T": int((race_np == 0).sum()),
+            "P": int((race_np == 1).sum()),
+            "Z": int((race_np == 2).sum()),
+        },
+        "rows_total": len(race_np),
+        "rows_awr_eligible": int((elig_np > 0.5).sum()),
+        "terminal_frac": round(float(done_np.mean()), 5),
+        "reward_stats": {
+            "mean": round(float(rew_np.mean()), 5),
+            "std": round(float(rew_np.std()), 5),
+            "nonzero_frac": round(float((np.abs(rew_np) > 1e-6).mean()), 5),
+            "p05": round(float(np.percentile(rew_np, 5)), 5),
+            "p95": round(float(np.percentile(rew_np, 95)), 5),
+        },
+        "mc_return_stats": {
+            "mean": round(float(mc_np.mean()), 5),
+            "std": round(float(mc_np.std()), 5),
+            "p10": round(float(np.percentile(mc_np, 10)), 5),
+            "p50": round(float(np.percentile(mc_np, 50)), 5),
+            "p90": round(float(np.percentile(mc_np, 90)), 5),
+        },
+    }
+    return merged, merged_sum
 
 
 def train_iql_hl_gauss_critic(
@@ -1458,6 +1661,9 @@ def train_iql_hl_gauss_critic(
             q2_outs = q2.forward_steps(b_h2, b_r)
             loss_q = b_h2.new_zeros(())
             ood_m = (b_pi < cfg.cql_ood_prob_thresh) if cfg.cql_ood_alpha > 0.0 else None
+            if ood_m is not None and cfg.cql_ood_exclude_cast:
+                ood_m = ood_m.clone()
+                ood_m[:, 11:14] = False
             v_floor = (
                 (v_pred_live.detach() - cfg.cql_ood_margin).clamp(cfg.v_min, cfg.v_max).unsqueeze(-1)
                 if ood_m is not None
@@ -1774,15 +1980,15 @@ def probe_q_critic_behavior(
     fixedpt_eps: float = DEFAULT_FIXEDPT_EPS,
     kl_thresh: float = DEFAULT_KL_THRESH,
     min_loops: int = DEFAULT_MIN_LOOPS,
-) -> dict[str, float]:
-    """Counterfactual checks verifying learned Q(s, a) prefers retreat when wounded/crushed and fire when ready."""
+) -> dict[str, Any]:
+    """Stratified T/P/Z counterfactual checks on learned Q(s, a) for wounded, weapon-CD, and crushed states."""
     actor_net.eval()
     q_net.eval()
-    n = min(len(live_data["race_idx"]), max_rows)
-    if n == 0:
+    n_total = len(live_data["race_idx"])
+    if n_total == 0:
         return {}
-    sl = slice(0, n)
-    sub = {k: v[sl] for k, v in live_data.items() if isinstance(v, torch.Tensor) and len(v) >= n}
+    sl = _stratified_race_indices(live_data["race_idx"], max_rows)
+    sub = {k: v[sl] for k, v in live_data.items() if isinstance(v, torch.Tensor) and len(v) == n_total}
 
     def _eval_q(af_mod: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         d = dict(sub)
@@ -1800,20 +2006,26 @@ def probe_q_critic_behavior(
         qv, vv = q_net(h2.to(device), d["race_idx"].to(device))
         return qv.cpu(), vv.cpu()
 
-    # 1. Wounded (hp=0.20) vs Healthy (hp=0.95): Q(Retreat) - Q(Attack) should rise when wounded!
+    # 1. Wounded (hp=0.20) vs Healthy (hp=0.95) & weapon on CD (wready=0) vs ready (wready=1)
     af_hi = sub["actor_feats"].clone()
     af_hi[:, 37] = 1.0
     af_hi[:, 38] = 0.95
     af_hi[:, 40] = 1.0
     af_lo = af_hi.clone()
     af_lo[:, 38] = 0.20
+    af_cd = af_hi.clone()
+    af_cd[:, 40] = 0.0
     q_hi, v_hi = _eval_q(af_hi)
     q_lo, v_lo = _eval_q(af_lo)
+    q_cd, _ = _eval_q(af_cd)
 
     atk_hi = q_hi[:, 1:4].mean(dim=-1)
     ret_hi = q_hi[:, 5:7].mean(dim=-1)
+    kite_hi = q_hi[:, 5:9].mean(dim=-1)
     atk_lo = q_lo[:, 1:4].mean(dim=-1)
     ret_lo = q_lo[:, 5:7].mean(dim=-1)
+    atk_cd = q_cd[:, 1:4].mean(dim=-1)
+    kite_cd = q_cd[:, 5:9].mean(dim=-1)
 
     # 2. Crushed away-from-home (val_adv=-0.65, home_dist=0.70) vs Winning (val_adv=+0.50)
     af_cr = af_hi.clone()
@@ -1826,6 +2038,29 @@ def probe_q_critic_behavior(
     q_cr, v_cr = _eval_q(af_cr)
     q_win, v_win = _eval_q(af_win)
 
+    cr_diff = q_cr[:, 5:7].mean(dim=-1) - q_cr[:, 1:4].mean(dim=-1)
+    win_diff = q_win[:, 5:7].mean(dim=-1) - q_win[:, 1:4].mean(dim=-1)
+    r_np = sub["race_idx"].numpy()
+    by_race: dict[str, dict[str, float]] = {}
+    for ri, rn in enumerate(("T", "P", "Z")):
+        rm = torch.from_numpy(r_np == ri)
+        if int(rm.sum()) < 8:
+            continue
+        by_race[rn] = {
+            "rows": int(rm.sum()),
+            "v_healthy_mean": round(float(v_hi[rm].mean()), 5),
+            "v_wounded_mean": round(float(v_lo[rm].mean()), 5),
+            "q_ret_minus_atk_wounded_delta": round(
+                float(((ret_lo[rm] - atk_lo[rm]) - (ret_hi[rm] - atk_hi[rm])).mean()), 5
+            ),
+            "q_kite_minus_atk_cd_delta": round(
+                float(((kite_cd[rm] - atk_cd[rm]) - (kite_hi[rm] - atk_hi[rm])).mean()), 5
+            ),
+            "q_ret_minus_atk_crushed_delta": round(
+                float((cr_diff[rm] - win_diff[rm]).mean()), 5
+            ),
+        }
+
     return {
         "v_healthy_mean": round(float(v_hi.mean()), 5),
         "v_wounded_mean": round(float(v_lo.mean()), 5),
@@ -1836,21 +2071,13 @@ def probe_q_critic_behavior(
         "q_ret_minus_atk_wounded_delta": round(
             float(((ret_lo - atk_lo) - (ret_hi - atk_hi)).mean()), 5
         ),
-        "q_ret_minus_atk_winning": round(
-            float((q_win[:, 5:7].mean(dim=-1) - q_win[:, 1:4].mean(dim=-1)).mean()), 5
+        "q_kite_minus_atk_cd_delta": round(
+            float(((kite_cd - atk_cd) - (kite_hi - atk_hi)).mean()), 5
         ),
-        "q_ret_minus_atk_crushed": round(
-            float((q_cr[:, 5:7].mean(dim=-1) - q_cr[:, 1:4].mean(dim=-1)).mean()), 5
-        ),
-        "q_ret_minus_atk_crushed_delta": round(
-            float(
-                (
-                    (q_cr[:, 5:7].mean(dim=-1) - q_cr[:, 1:4].mean(dim=-1))
-                    - (q_win[:, 5:7].mean(dim=-1) - q_win[:, 1:4].mean(dim=-1))
-                ).mean()
-            ),
-            5,
-        ),
+        "q_ret_minus_atk_winning": round(float(win_diff.mean()), 5),
+        "q_ret_minus_atk_crushed": round(float(cr_diff.mean()), 5),
+        "q_ret_minus_atk_crushed_delta": round(float((cr_diff - win_diff).mean()), 5),
+        "by_race": by_race,
     }
 
 
@@ -2022,6 +2249,8 @@ def run_iql_pipeline(
     packs_dir: Path = DEFAULT_PACKS,
     manifest_path: Path = DEFAULT_MANIFEST,
     transitions_cache_path: Path | None = None,
+    extra_transitions_caches: list[Path] | None = None,
+    extra_cache_max_rows: int | list[int] = 0,
     pro_returns_cache_path: Path | None = None,
     allow_synthetic: bool = False,
     config: IQLConfig | None = None,
@@ -2038,9 +2267,23 @@ def run_iql_pipeline(
     print(f"Experiment 8A IQL + HL-Gauss using device: {device}", flush=True)
 
     # 1. Load or build verified train-only live transitions (zero heuristic shaping).
+    extra_list = [p for p in (extra_transitions_caches or []) if p is not None]
     if transitions_cache_path is not None and transitions_cache_path.is_file():
-        live_trans, live_summary = load_transitions_cache(transitions_cache_path)
-        print(f"Loaded verified live transitions cache: {transitions_cache_path}", flush=True)
+        if extra_list:
+            live_trans, live_summary = merge_transitions_caches(
+                transitions_cache_path,
+                extra_list,
+                extra_max_rows=extra_cache_max_rows,
+                seed=cfg.seed,
+            )
+            print(
+                f"Merged verified live transitions caches: primary={transitions_cache_path.name} "
+                f"+ {[p.name for p in extra_list]} (rows={live_summary['rows_total']:,})",
+                flush=True,
+            )
+        else:
+            live_trans, live_summary = load_transitions_cache(transitions_cache_path)
+            print(f"Loaded verified live transitions cache: {transitions_cache_path}", flush=True)
     else:
         live_trans, live_summary = build_live_transitions(
             rollout_dirs,
@@ -2052,6 +2295,13 @@ def run_iql_pipeline(
         if transitions_cache_path is not None:
             save_transitions_cache(transitions_cache_path, live_trans, live_summary)
             print(f"Saved verified live transitions cache: {transitions_cache_path}", flush=True)
+            if extra_list:
+                live_trans, live_summary = merge_transitions_caches(
+                    transitions_cache_path,
+                    extra_list,
+                    extra_max_rows=extra_cache_max_rows,
+                    seed=cfg.seed,
+                )
     print(
         f"Live transitions: {live_summary['rows_total']:,} rows, "
         f"duels={live_summary['leakage_audit']['duels_loaded']}, "
@@ -2164,6 +2414,7 @@ def run_iql_pipeline(
     assert live_act_logits is not None
 
     off_h2_sub: torch.Tensor | None = None
+    off_af_sub: torch.Tensor | None = None
     off_logits_sub: torch.Tensor | None = None
     off_race_sub: torch.Tensor | None = None
     off_act_sub: torch.Tensor | None = None
@@ -2190,6 +2441,7 @@ def run_iql_pipeline(
             kl_thresh=v3_kl,
             min_loops=v3_minl,
         )
+        off_af_sub = off_sub["actor_feats"]
         off_race_sub = off_sub["race_idx"]
         off_act_sub = off_sub["action_label"]
         off_ret_sub = pro_ret_t[sel]
@@ -2330,6 +2582,7 @@ def run_iql_pipeline(
             live_trans=live_trans,
             live_summary=live_summary,
             off_h2_sub=off_h2_sub,
+            off_af_sub=off_af_sub,
             off_race_sub=off_race_sub,
             off_act_sub=off_act_sub,
             off_ret_sub=off_ret_sub,
@@ -2383,7 +2636,7 @@ def run_iql_pipeline(
 
 
 def extract_live_summary_features(data: dict[str, torch.Tensor]) -> torch.Tensor:
-    """Build 10-dim compact live-obs summary (exact zeros on Stage-1 offline rows)."""
+    """Build compact live-obs (+8d hazard when 50d) summary for Stage-2a teacher critic."""
     af = data["actor_feats"].float()
     ef = data["enemy_feats"].float()
     em = data["enemy_mask"].float()
@@ -2404,10 +2657,13 @@ def extract_live_summary_features(data: dict[str, torch.Tensor]) -> torch.Tensor
     f_hp_min = ff[:, :, 8].masked_fill(~f_live_m, 1e9).min(dim=1).values * f_has
     f_hp_mean = ((ff[:, :, 8] * f_live_m.float()).sum(dim=1) / f_cnt.clamp_min(1.0)) * f_has
 
-    return torch.cat(
-        [a_live, torch.stack([e_hp_min, e_hp_mean, e_sh_mean, f_hp_min, f_hp_mean], dim=-1)],
-        dim=-1,
-    )
+    parts = [
+        a_live,
+        torch.stack([e_hp_min, e_hp_mean, e_sh_mean, f_hp_min, f_hp_mean], dim=-1),
+    ]
+    if af.shape[-1] >= ACTOR_FEAT_DIM_V4:
+        parts.append(af[:, 42:ACTOR_FEAT_DIM_V4])
+    return torch.cat(parts, dim=-1)
 
 
 def live_column_norms_v3(net: ProCombatV3Net) -> dict[str, float]:
@@ -2796,17 +3052,19 @@ def audit_q_rerank_beta_sweep(
     race_idx: torch.Tensor,
     device: torch.device,
     *,
+    weapon_ready: torch.Tensor | None = None,
     min_pro_prob: float = 0.03,
     q_clip: float = 1.0,
-    betas: tuple[float, ...] = (1.5, 2.5, 3.0, 3.5, 4.0, 5.0),
+    betas: tuple[float, ...] = (1.5, 2.0, 2.5, 3.0, 3.5, 4.0, 5.0),
     max_rows: int = 32768,
 ) -> dict[str, Any]:
-    """Audit per-race active-13 flip rate & retreat/attack shift across candidate Q-rerank betas."""
+    """Audit per-race active-13 flip rate & full action-family shifts across Q-rerank betas."""
     if len(race_idx) == 0:
         return {}
     sl = _stratified_race_indices(race_idx, max_rows)
     al = act_logits[sl].to(device)
     r = race_idx[sl].to(device)
+    wr = weapon_ready[sl].to(device) if weapon_ready is not None else None
     q_net.eval()
     qv, vv = q_net(h2[sl].to(device), r)
     adv = (qv - vv.unsqueeze(-1)).clamp(-q_clip, q_clip)
@@ -2822,6 +3080,15 @@ def audit_q_rerank_beta_sweep(
         bp = base_pick[rm]
         base_ret = float(((bp == 5) | (bp == 6)).float().mean())
         base_atk = float(((bp >= 1) & (bp <= 3)).float().mean())
+        base_dt = float((bp == 3).float().mean())
+        base_fwd = float((bp == 4).float().mean())
+        base_cast = float(((bp >= 11) & (bp <= 13)).float().mean())
+        wr_r = (wr[rm] >= 0.5) if wr is not None else None
+        base_rdy_mv = (
+            float(((bp[wr_r] >= 4) & (bp[wr_r] <= 8)).float().mean())
+            if wr_r is not None and int(wr_r.sum()) >= 8
+            else None
+        )
         for b in betas:
             scored = al[rm, 1:] + torch.where(
                 sup[rm], float(b) * adv[rm, 1:], torch.zeros_like(adv[rm, 1:])
@@ -2830,11 +3097,21 @@ def audit_q_rerank_beta_sweep(
             flip_pct = 100.0 * float((npick != bp).float().mean())
             ret_sh = 100.0 * (float(((npick == 5) | (npick == 6)).float().mean()) - base_ret)
             atk_sh = 100.0 * (float(((npick >= 1) & (npick <= 3)).float().mean()) - base_atk)
-            r_res[f"beta_{b:.1f}"] = {
+            dt_sh = 100.0 * (float((npick == 3).float().mean()) - base_dt)
+            fwd_sh = 100.0 * (float((npick == 4).float().mean()) - base_fwd)
+            cast_sh = 100.0 * (float(((npick >= 11) & (npick <= 13)).float().mean()) - base_cast)
+            entry: dict[str, float] = {
                 "flip_pct": round(flip_pct, 2),
                 "retreat_delta_pp": round(ret_sh, 2),
                 "attack_delta_pp": round(atk_sh, 2),
+                "dt_delta_pp": round(dt_sh, 2),
+                "fwd_delta_pp": round(fwd_sh, 2),
+                "cast_delta_pp": round(cast_sh, 2),
             }
+            if base_rdy_mv is not None and wr_r is not None:
+                new_rdy_mv = float(((npick[wr_r] >= 4) & (npick[wr_r] <= 8)).float().mean())
+                entry["rdy_to_mv_delta_pp"] = round(100.0 * (new_rdy_mv - base_rdy_mv), 2)
+            r_res[f"beta_{b:.1f}"] = entry
         out[r_name] = r_res
     return out
 
@@ -2851,6 +3128,7 @@ def _train_iql_awr_actor_v3(
     live_trans: dict[str, torch.Tensor],
     live_summary: dict[str, Any],
     off_h2_sub: torch.Tensor | None,
+    off_af_sub: torch.Tensor | None = None,
     off_race_sub: torch.Tensor | None,
     off_act_sub: torch.Tensor | None,
     off_ret_sub: torch.Tensor | None,
@@ -2879,18 +3157,23 @@ def _train_iql_awr_actor_v3(
         v_min=cfg.v_min, v_max=cfg.v_max, n_bins=cfg.n_bins, device=device
     )
 
-    # 1. Stage-2a: Live-Aware IQL Teacher Critic on [h2_stage1 (128d), live_summary (10d)]
-    #    so pure-physics advantages A_live(s,a) genuinely condition on live HP/cooldown/energy/elevation!
-    live_sum_10 = extract_live_summary_features(live_trans)
-    live_h2_aug = torch.cat([live_h2, live_sum_10], dim=-1)
-    off_h2_aug = (
-        torch.cat(
-            [off_h2_sub, torch.zeros((len(off_h2_sub), live_sum_10.size(1)), dtype=off_h2_sub.dtype)],
-            dim=-1,
-        )
-        if off_h2_sub is not None
-        else None
-    )
+    # 1. Stage-2a: Live+Hazard-Aware IQL Teacher Critic on [h2_stage1 (128d), live_summary (10|18d)]
+    #    so pure-physics advantages A_live(s,a) cleanly separate hazard escape vs normal skirmish!
+    live_sum = extract_live_summary_features(live_trans)
+    live_h2_aug = torch.cat([live_h2, live_sum], dim=-1)
+    if off_h2_sub is not None:
+        off_live_zeros = torch.zeros((len(off_h2_sub), 10), dtype=off_h2_sub.dtype)
+        if live_sum.size(1) == 18:
+            if off_af_sub is not None and off_af_sub.shape[-1] >= ACTOR_FEAT_DIM_V4:
+                off_haz = off_af_sub[:, 42:ACTOR_FEAT_DIM_V4].to(off_h2_sub.dtype)
+            else:
+                off_haz = torch.zeros((len(off_h2_sub), 8), dtype=off_h2_sub.dtype)
+            off_sum = torch.cat([off_live_zeros, off_haz], dim=-1)
+        else:
+            off_sum = off_live_zeros
+        off_h2_aug: torch.Tensor | None = torch.cat([off_h2_sub, off_sum], dim=-1)
+    else:
+        off_h2_aug = None
     q1_t, q2_t, v_t, live_teacher_metrics = train_iql_hl_gauss_critic(
         live_h2_aug,
         live_act_logits,
@@ -2904,7 +3187,8 @@ def _train_iql_awr_actor_v3(
         device=device,
     )
     print(
-        f"Stage-2a Live-Aware Teacher IQL (138d): td_rmse={live_teacher_metrics['td_rmse']:.4f} "
+        f"Stage-2a Live-Aware Teacher IQL ({live_h2_aug.size(1)}d): "
+        f"td_rmse={live_teacher_metrics['td_rmse']:.4f} "
         f"corr(Q,MC)={live_teacher_metrics['corr_q_mc_return']:.4f} "
         f"corr(V,MC)={live_teacher_metrics['corr_v_mc_return']:.4f}",
         flush=True,
@@ -2929,9 +3213,17 @@ def _train_iql_awr_actor_v3(
 
     elig_mask = live_trans["awr_eligible"].numpy() > 0.5
     act_arr = live_trans["action_label"].numpy()
+    race_arr = live_trans["race_idx"].numpy()
     adv_mu = float(adv_arr[elig_mask].mean())
     adv_sd = max(float(adv_arr[elig_mask].std()), 1e-4)
     adv_std = np.clip((adv_arr - adv_mu) / adv_sd, -cfg.awr_adv_clip, cfg.awr_adv_clip)
+    if cfg.awr_per_race_norm:
+        for r_i in range(3):
+            m_r = elig_mask & (race_arr == r_i)
+            if int(m_r.sum()) >= 16:
+                mu_r = float(adv_arr[m_r].mean())
+                sd_r = max(float(adv_arr[m_r].std()), 1e-4)
+                adv_std[m_r] = np.clip((adv_arr[m_r] - mu_r) / sd_r, -cfg.awr_adv_clip, cfg.awr_adv_clip)
     raw_w = np.clip(
         np.exp(adv_std / max(cfg.awr_beta, 1e-3)),
         cfg.awr_min_weight,
@@ -2955,6 +3247,13 @@ def _train_iql_awr_actor_v3(
             if ns > 1e-6 and as_ > 1e-6:
                 raw_w[nm] *= (cfg.awr_noop_weight_share * tot) / ns
                 raw_w[am] *= ((1.0 - cfg.awr_noop_weight_share) * tot) / as_
+    if cfg.awr_per_race_norm:
+        for r_i in range(3):
+            m_r = elig_mask & (race_arr == r_i)
+            if int(m_r.sum()) >= 16:
+                mr = float(raw_w[m_r].mean())
+                if mr > 1e-6:
+                    raw_w[m_r] /= mr
     awr_w = np.where(elig_mask, raw_w / max(float(raw_w[elig_mask].mean()), 1e-6), 0.0).astype(
         np.float32
     )
@@ -2979,7 +3278,7 @@ def _train_iql_awr_actor_v3(
 
     s2_cfg = Stage2Config(
         kl_weight=cfg.awr_kl_weight,
-        kl_target_weight=0.15,
+        kl_target_weight=cfg.awr_kl_target_weight,
         cast_kl_mult=cfg.awr_cast_kl_mult,
         dt_kl_mult=cfg.awr_dt_kl_mult,
         aux_in_range_target_weight=0.0,
@@ -3280,6 +3579,7 @@ def _train_iql_awr_actor_v3(
         pol_live_h2,
         live_trans["race_idx"],
         device,
+        weapon_ready=live_trans["actor_feats"][:, 40],
         min_pro_prob=cfg.rerank_min_pro_prob,
         q_clip=cfg.rerank_q_clip,
     )
@@ -3782,6 +4082,8 @@ def main() -> None:
     parser.add_argument("--packs-dir", type=Path, default=DEFAULT_PACKS)
     parser.add_argument("--manifest", type=Path, default=DEFAULT_MANIFEST)
     parser.add_argument("--transitions-cache", type=Path, default=None)
+    parser.add_argument("--extra-transitions-caches", type=Path, nargs="*", default=[])
+    parser.add_argument("--extra-cache-max-rows", type=str, default="0")
     parser.add_argument("--pro-returns-cache", type=Path, default=None)
     parser.add_argument("--allow-synthetic", action="store_true")
     parser.add_argument("--build-transitions-only", action="store_true")
@@ -3804,6 +4106,10 @@ def main() -> None:
     parser.add_argument("--awr-live-lr-mult", type=float, default=4.0)
     parser.add_argument("--awr-bc-weight", type=float, default=1.0)
     parser.add_argument("--awr-kl-weight", type=float, default=0.35)
+    parser.add_argument("--awr-kl-target-weight", type=float, default=0.0)
+    parser.add_argument("--no-awr-per-race-norm", action="store_true")
+    parser.add_argument("--cql-ood-alpha", type=float, default=0.02)
+    parser.add_argument("--cql-include-cast-ood", action="store_true")
     parser.add_argument("--awr-max-val-jsd", type=float, default=0.015)
     parser.add_argument("--awr-max-val-ll-drift-pct", type=float, default=1.5)
     parser.add_argument("--pro-return-workers", type=int, default=4)
@@ -3842,6 +4148,10 @@ def main() -> None:
         awr_live_lr_mult=args.awr_live_lr_mult,
         awr_bc_weight=args.awr_bc_weight,
         awr_kl_weight=args.awr_kl_weight,
+        awr_kl_target_weight=args.awr_kl_target_weight,
+        awr_per_race_norm=not args.no_awr_per_race_norm,
+        cql_ood_alpha=args.cql_ood_alpha,
+        cql_ood_exclude_cast=not args.cql_include_cast_ood,
         awr_max_val_jsd=args.awr_max_val_jsd,
         awr_max_val_ll_drift_pct=args.awr_max_val_ll_drift_pct,
         pro_return_workers=args.pro_return_workers,
@@ -3873,6 +4183,9 @@ def main() -> None:
         raise ValueError(
             "--init-weights and at least one of --qrerank-out-dir / --awr-out-dir are required"
         )
+    raw_caps = [int(p.strip()) for p in str(args.extra_cache_max_rows).split(",") if p.strip()]
+    extra_caps: int | list[int] = raw_caps[0] if len(raw_caps) <= 1 else raw_caps
+
     run_iql_pipeline(
         args.rollout_dirs,
         args.qrerank_out_dir,
@@ -3887,6 +4200,8 @@ def main() -> None:
         packs_dir=args.packs_dir,
         manifest_path=args.manifest,
         transitions_cache_path=args.transitions_cache,
+        extra_transitions_caches=args.extra_transitions_caches,
+        extra_cache_max_rows=extra_caps,
         pro_returns_cache_path=args.pro_returns_cache,
         allow_synthetic=args.allow_synthetic,
         config=cfg,

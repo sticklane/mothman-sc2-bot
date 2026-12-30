@@ -54,6 +54,7 @@ from pro_combat_stage2 import (
     kl_categorical,
     live_column_norms,
     load_bundle_into_net,
+    load_split_guard,
     parse_traj_jsonl,
     register_live_grad_hooks,
     stage2_live_awr_loss,
@@ -1676,6 +1677,34 @@ class TestProCombatStage2(unittest.TestCase):
             g_names = {c["name"] for c in golden["combat_cases"]}
             self.assertIn("live_synth_terran_vs_bunker_cannon_fortified", g_names)
             self.assertIn("live_synth_zerg_vs_planetary_fortress_outnumbered", g_names)
+
+    def test_discover_duels_rejects_dummy_microdummy_rollouts(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            sp, rp, shas = _make_splits_and_reserved(tmp)
+            splits, reserved, _ = load_split_guard(sp, rp)
+            duel_dir = tmp / "arm_dummy" / "d1"
+            _write_duel(
+                duel_dir,
+                scenario_id="d1",
+                origin_match_id=shas["train_a"],
+                p1_rows=[_combat_row(tick=220, unit_tag=(1 << 32) | 1, unit_kind=48, race="T")],
+                p2_rows=[],
+                deaths=[],
+            )
+            arena_p = duel_dir / "arena.json"
+            doc = json.loads(arena_p.read_bytes())
+            doc["scenarios"][0]["opponent_mode"] = "dummy"
+            doc["scenarios"][0]["p2_bot"] = "MicroDummy"
+            arena_p.write_text(json.dumps(doc))
+            with self.assertRaisesRegex(ValueError, "dummy/MicroDummy"):
+                discover_duels([tmp / "arm_dummy"], splits, reserved)
+
+            doc["scenarios"][0]["opponent_mode"] = "self"
+            doc["scenarios"][0]["p2_bot"] = "Mothman-T"
+            arena_p.write_text(json.dumps(doc))
+            ok = discover_duels([tmp / "arm_dummy"], splits, reserved)
+            self.assertEqual(len(ok), 1)
 
 
 if __name__ == "__main__":
