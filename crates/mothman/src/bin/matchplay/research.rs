@@ -33,6 +33,7 @@ pub const CHARGE: u32 = 86;
 pub const BLINK: u32 = 87;
 pub const ADRENAL_GLANDS: u32 = 65;
 pub const BURROW: u32 = 64;
+pub const PNEUMATIZED_CARAPACE: u32 = 62;
 pub const METABOLIC_BOOST: u32 = 66;
 pub const CENTRIFUGAL_HOOKS: u32 = 75;
 pub const GLIAL: u32 = 2;
@@ -54,6 +55,7 @@ pub enum Site {
     Structure(OpeningBuilding),
     BarracksLab,
     FactoryLab,
+    StarportLab,
     ZergHall,
 }
 
@@ -63,6 +65,7 @@ impl Site {
             Self::Structure(building) => building.kind(),
             Self::BarracksLab => BARRACKS_TECH_LAB,
             Self::FactoryLab => 39,
+            Self::StarportLab => STARPORT_TECH_LAB,
             Self::ZergHall => OpeningBuilding::Hatchery.kind(),
         }
     }
@@ -79,6 +82,19 @@ fn attached_to_factory(world: &World, lab: u64) -> bool {
     lab != 0
         && world.allies.values().any(|u| {
             u.kind == OpeningBuilding::Factory.kind()
+                && u.add_on_tag == lab
+                && u.health > 0.
+                && u.progress >= 1.
+                && !u.flying
+                && !u.hallucination
+                && !world.dead_units.contains(&u.tag)
+        })
+}
+
+fn attached_to_starport(world: &World, lab: u64) -> bool {
+    lab != 0
+        && world.allies.values().any(|u| {
+            u.kind == OpeningBuilding::Starport.kind()
                 && u.add_on_tag == lab
                 && u.health > 0.
                 && u.progress >= 1.
@@ -118,6 +134,7 @@ impl Goal {
                         ) => u.powered,
                         Site::BarracksLab => attached_to_barracks(world, u.tag),
                         Site::FactoryLab => attached_to_factory(world, u.tag),
+                        Site::StarportLab => attached_to_starport(world, u.tag),
                         _ => true,
                     }
             })
@@ -239,7 +256,10 @@ impl Step {
             return Some(Self::Study(goal, slot));
         }
         let Site::Structure(building) = goal.facility else {
-            if matches!(goal.facility, Site::FactoryLab | Site::ZergHall) {
+            if matches!(
+                goal.facility,
+                Site::FactoryLab | Site::StarportLab | Site::ZergHall
+            ) {
                 return None;
             }
             let lab = CombatProduction::observe_barracks_lab(world, data)?;

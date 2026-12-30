@@ -392,6 +392,7 @@ pub struct Frame {
     pub(super) learned_worker_target: Option<u32>,
     pub(super) learned_gas_target: Option<u32>,
     pub(super) learned_oc_pf_target: Option<u32>,
+    pub(super) spotter_points: Vec<(f32, f32)>,
     active_eco_saturation: u32,
     food_used: u32,
     pub(super) building_placement_blocked: bool,
@@ -568,6 +569,12 @@ mod opening_job_tests;
 impl Frame {
     pub(super) fn trigger_air_warning(&mut self) {
         self.air_warning = true;
+    }
+
+    /// Enable state-continuous early-midgame macro behavior once an opening book hands off
+    /// cleanly (or at `MACRO_META_MIN_TICK`), without breaking `0..5m` rush/scripted openings.
+    pub(super) fn set_early_midgame(&mut self, enabled: bool) {
+        self.early_midgame = self.early_midgame || enabled;
     }
 
     pub(super) fn hire_target(&self) -> u32 {
@@ -989,6 +996,7 @@ impl Frame {
             learned_worker_target: None,
             learned_gas_target: None,
             learned_oc_pf_target: None,
+            spotter_points: Vec::new(),
             active_eco_saturation: 0,
             food_used: world.food_used,
             building_placement_blocked: false,
@@ -2391,11 +2399,23 @@ impl Frame {
                 Some(site)
             } else if self.shelter {
                 state.sheltered_target(game, world, data, self.race, &self.supply)?
+            } else if let Some(target) = self.prepared_supply {
+                Some(target)
+            } else if self.race == WorkerRace::Terran
+                && world.food_cap >= 54
+                && !self.threatened
+                && !self.worker_raid
+                && let Some(spot) = state.spotter_target(
+                    game,
+                    world,
+                    self.race,
+                    &self.supply,
+                    &self.spotter_points,
+                )?
+            {
+                Some(spot)
             } else {
-                match self.prepared_supply {
-                    Some(target) => Some(target),
-                    None => state.target(game, world, data, self.race, &self.supply)?,
-                }
+                state.target(game, world, data, self.race, &self.supply)?
             };
             if let Some(target) = target {
                 return Ok(self
@@ -2410,7 +2430,7 @@ impl Frame {
         let trigger = self.rush.map_or_else(
             || {
                 if self.race == WorkerRace::Zerg {
-                    14
+                    if self.book_order.is_some() { 17 } else { 14 }
                 } else {
                     self.tech.trigger_supply()
                 }

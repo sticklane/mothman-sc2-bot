@@ -30,6 +30,7 @@ pub const MACRO_META_V4_FEAT_DIM: usize = 74;
 pub const MACRO_META_STEP_LOOPS: u32 = 112;
 pub const MACRO_META_HYSTERESIS_LOOPS: u32 = 224;
 pub const MACRO_META_MIN_TICK: u32 = 6720; // 5:00 - strict zero-drift opening guard.
+pub const MACRO_META_EARLY_MIN_TICK: u32 = 1344; // 1:00 - in-distribution v4 early recon/eco floor.
 pub const NUM_POSTURES: usize = 5;
 pub const NUM_THREATS: usize = 2;
 pub const NUM_INTENTS: usize = 7;
@@ -839,16 +840,37 @@ impl MacroMetaController {
         self.observe_slice(tick, home_threat, features)
     }
 
+    /// Evaluate `MacroMeta v4` from `1:00` (`MACRO_META_EARLY_MIN_TICK`) onward once the
+    /// opponent's race is resolved (strictly matching `macro_meta_v4.npz` training coverage).
+    pub fn observe_v4_early(
+        &mut self,
+        tick: u32,
+        home_threat: bool,
+        features: &[f32; MACRO_META_V4_FEAT_DIM],
+    ) -> MacroMetaAdvice {
+        self.observe_slice_from(tick, MACRO_META_EARLY_MIN_TICK, home_threat, features)
+    }
+
     pub fn observe_slice(
         &mut self,
         tick: u32,
         home_threat: bool,
         features: &[f32],
     ) -> MacroMetaAdvice {
+        self.observe_slice_from(tick, MACRO_META_MIN_TICK, home_threat, features)
+    }
+
+    fn observe_slice_from(
+        &mut self,
+        tick: u32,
+        min_tick: u32,
+        home_threat: bool,
+        features: &[f32],
+    ) -> MacroMetaAdvice {
         let Some(model) = &self.model else {
             return MacroMetaAdvice::default();
         };
-        if tick < MACRO_META_MIN_TICK {
+        if tick < min_tick {
             return MacroMetaAdvice::default();
         }
         let step = model.step_loops.max(1);
@@ -1033,6 +1055,13 @@ impl MacroMetaTracker {
 
     pub fn set_enemy_nat_pad(&mut self, pad: (f32, f32)) {
         self.enemy_nat_pad = Some(pad);
+    }
+
+    /// Update the resolved opponent race once scouting observes an enemy unit/building.
+    pub fn set_opponent(&mut self, race: Sc2Race) {
+        if race != Sc2Race::Random {
+            self.enemy_race = Some(race);
+        }
     }
 
     /// Supply canonical enemy natural & enemy-side expansion pads (e.g. from `MapGraph`)
@@ -1872,6 +1901,10 @@ fn unit_cost_val(kind: u32, data: &UnitData) -> f32 {
     data.units
         .get(&kind)
         .map_or(100.0, |k| (k.mineral_cost + k.vespene_cost) as f32)
+}
+
+pub fn race_from_unit_kind(kind: u32) -> Option<Sc2Race> {
+    infer_race_from_kind(kind)
 }
 
 fn infer_race_from_kind(kind: u32) -> Option<Sc2Race> {

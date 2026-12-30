@@ -207,6 +207,127 @@ impl FirstSupply {
         }
         Ok(None)
     }
+
+    /// Route a routine needed Terran Supply Depot to a safe outer perimeter spotter point
+    /// (> 18t from own town halls, <= 42t from home) when fewer than 3 perimeter Depots exist.
+    /// Returns `Ok(None)` immediately when satisfied or unavailable so callers fall back cleanly.
+    pub fn spotter_target(
+        &mut self,
+        game: &mut LocalGame,
+        world: &World,
+        race: WorkerRace,
+        supply: &SupplyProduction,
+        spotter_points: &[(f32, f32)],
+    ) -> Result<Option<SupplyTarget>, Box<dyn Error>> {
+        if race != WorkerRace::Terran || spotter_points.is_empty() {
+            return Ok(None);
+        }
+        let Some(hall) = super::building::home_hall(world) else {
+            return Ok(None);
+        };
+        let halls: Vec<(f32, f32)> = world
+            .allies
+            .values()
+            .filter(|u| {
+                matches!(u.kind, 18 | 130 | 132)
+                    && u.health > 0.
+                    && !u.flying
+                    && !u.hallucination
+                    && !world.dead_units.contains(&u.tag)
+            })
+            .map(|u| (u.x, u.y))
+            .collect();
+        if halls.is_empty() {
+            return Ok(None);
+        }
+        let min_hall_dist = |px: f32, py: f32| {
+            halls
+                .iter()
+                .map(|&(hx, hy)| (px - hx).hypot(py - hy))
+                .fold(f32::INFINITY, f32::min)
+        };
+        let existing_spotters: Vec<(f32, f32)> = world
+            .allies
+            .values()
+            .filter(|u| {
+                matches!(u.kind, 19 | 47)
+                    && u.health > 0.
+                    && !u.hallucination
+                    && !world.dead_units.contains(&u.tag)
+                    && min_hall_dist(u.x, u.y) > 18.0
+            })
+            .map(|u| (u.x, u.y))
+            .collect();
+        if existing_spotters.len() >= 3 {
+            return Ok(None);
+        }
+        let Some(builder) =
+            super::building::nearby_builder(world, (hall.x, hall.y), supply.producer_tags())
+        else {
+            return Ok(None);
+        };
+        let mut candidates = Vec::new();
+        for &(px, py) in spotter_points {
+            let home_d = (px - hall.x).hypot(py - hall.y);
+            if !(19.0..=42.0).contains(&home_d) || min_hall_dist(px, py) <= 19.0 {
+                continue;
+            }
+            if existing_spotters
+                .iter()
+                .any(|&(sx, sy)| (sx - px).hypot(sy - py) < 12.0)
+            {
+                continue;
+            }
+            let enemy_near = world.enemies.values().any(|e| {
+                e.health > 0.
+                    && !e.hallucination
+                    && !world.dead_units.contains(&e.tag)
+                    && (e.x - px).hypot(e.y - py) <= 16.0
+            });
+            if enemy_near {
+                continue;
+            }
+            let cx = px.round();
+            let cy = py.round();
+            for (dx, dy) in [
+                (0., 0.),
+                (2., 0.),
+                (-2., 0.),
+                (0., 2.),
+                (0., -2.),
+                (2., 2.),
+                (-2., -2.),
+                (2., -2.),
+                (-2., 2.),
+            ] {
+                let pt = (cx + dx, cy + dy);
+                if min_hall_dist(pt.0, pt.1) > 19.0 {
+                    candidates.push(pt);
+                }
+            }
+            if candidates.len() >= 27 {
+                break;
+            }
+        }
+        world
+            .placement_failures
+            .exclude(supply.ability(), &mut candidates);
+        if candidates.is_empty() {
+            return Ok(None);
+        }
+        let answers = game.placements(supply.ability(), builder.0, &candidates)?;
+        self.placements_checked += candidates.len();
+        if let Some(BuildingPlacement { builder, x, y }) = super::building::ranked_placement(
+            game,
+            &world.allies[&builder.0],
+            &candidates,
+            answers,
+        )? {
+            self.placement = Some((x, y));
+            return Ok(Some(SupplyTarget::Placement { builder, x, y }));
+        }
+        Ok(None)
+    }
 }
 
 // Both starting structures occupy two tiles per side. Search from the

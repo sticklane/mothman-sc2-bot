@@ -30,6 +30,7 @@ pub const BATTLECRUISER: u32 = 57;
 const NUKE_UNIT: u32 = 58;
 pub const LIBERATOR: u32 = 689;
 const LIBERATOR_AG: u32 = 734;
+pub const CYCLONE: u32 = 692;
 pub const WIDOW_MINE: u32 = 498;
 const WIDOW_MINE_BURROWED: u32 = 500;
 const STARGATE: u32 = 67;
@@ -149,6 +150,10 @@ impl CombatProduction {
 
     pub fn observe_widow_mine(world: &World, data: &UnitData) -> Option<Self> {
         Self::observe_unit(world, data, WIDOW_MINE, FACTORY, WorkerRace::Terran)
+    }
+
+    pub fn observe_cyclone(world: &World, data: &UnitData) -> Option<Self> {
+        Self::observe_unit(world, data, CYCLONE, FACTORY, WorkerRace::Terran)
     }
 
     pub fn observe_liberator(world: &World, data: &UnitData) -> Option<Self> {
@@ -944,7 +949,7 @@ impl CombatProduction {
                     pending_count = pending_count.saturating_add(1);
                 }
             }
-            if !matches!(kind, SIEGE_TANK | MARAUDER | RAVEN)
+            if !matches!(kind, SIEGE_TANK | MARAUDER | RAVEN | CYCLONE)
                 && (unit.kind == tech_kind
                     || matches!((tech_kind, unit.kind), (62, 133) | (92, 102)))
                 && completed
@@ -973,12 +978,16 @@ impl CombatProduction {
             }
             let ready = completed && !unit.flying && (race != WorkerRace::Protoss || unit.powered);
             let has_required_addon = match kind {
-                SIEGE_TANK | MARAUDER | GHOST | RAVEN | BATTLECRUISER => has_tech_lab(world, unit),
+                SIEGE_TANK | MARAUDER | GHOST | RAVEN | BATTLECRUISER | CYCLONE => {
+                    has_tech_lab(world, unit)
+                }
                 _ if is_addon => unit.add_on_tag == 0,
                 _ => true,
             };
-            if matches!(kind, SIEGE_TANK | MARAUDER | GHOST | RAVEN | BATTLECRUISER)
-                && ready
+            if matches!(
+                kind,
+                SIEGE_TANK | MARAUDER | GHOST | RAVEN | BATTLECRUISER | CYCLONE
+            ) && ready
                 && has_required_addon
             {
                 tech_lab_producer_ready = true;
@@ -991,7 +1000,7 @@ impl CombatProduction {
             }
         }
         let prerequisites_ready = match kind {
-            SIEGE_TANK | MARAUDER | RAVEN => tech_lab_producer_ready,
+            SIEGE_TANK | MARAUDER | RAVEN | CYCLONE => tech_lab_producer_ready,
             GHOST | BATTLECRUISER => tech_building_ready && tech_lab_producer_ready,
             _ => tech_building_ready,
         };
@@ -1285,6 +1294,10 @@ pub fn attached_to_barracks(world: &World, lab: u64) -> bool {
                 && complete(u)
                 && !u.flying
         })
+}
+
+pub fn has_completed_tech_lab(world: &World, producer: &Unit) -> bool {
+    has_tech_lab(world, producer)
 }
 
 fn has_tech_lab(world: &World, factory: &Unit) -> bool {

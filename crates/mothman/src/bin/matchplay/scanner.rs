@@ -47,12 +47,7 @@ pub(super) fn propose_with_cloak(
     );
 }
 
-/// Orbital energy arbitration order:
-/// cloak/burrow reveal, then blocked-expansion-pad reveal, then fogged Siege Tank reveal,
-/// then MacroMeta v4 learned surplus info-scan on dark `active_recon_target`, then MULE
-/// (holding 50e reserve when cloak/artillery threat is active). Non-cloak info-scans require
-/// surplus energy (>= 100e, or >= 125e under cloak threat) and respect `recent_info_scan`
-/// so fresh 50e Orbitals always prioritize MULE economy while combat/cloak scans stay instant.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn propose_with_recon(
     world: &World,
@@ -61,6 +56,40 @@ pub(super) fn propose_with_recon(
     cloak_threat: bool,
     recent_scan: bool,
     recent_info_scan: bool,
+    blocked_pad: Option<(f32, f32)>,
+    info_scan: Option<((f32, f32), f32)>,
+    external: &mut Vec<Candidate>,
+) {
+    propose_with_recon_schedule(
+        world,
+        previous,
+        data,
+        cloak_threat,
+        recent_scan,
+        recent_info_scan,
+        false,
+        blocked_pad,
+        info_scan,
+        external,
+    );
+}
+
+/// Orbital energy arbitration order:
+/// cloak/burrow reveal, then blocked-expansion-pad reveal, then fogged Siege Tank reveal,
+/// then MacroMeta v4 learned info-scan on dark `active_recon_target`, then MULE
+/// (holding 50e reserve when cloak/artillery threat is active). When `scheduled_info_scan`
+/// is armed (2+ Orbitals, >= 5:30, no cloak threat, >= 80s since last scan), one 50e pro
+/// info-scan fires cleanly before MULEs resume; otherwise surplus energy (>= 75e/100e)
+/// is required so early MULE economy is never starved.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn propose_with_recon_schedule(
+    world: &World,
+    previous: Option<&World>,
+    data: &UnitData,
+    cloak_threat: bool,
+    recent_scan: bool,
+    recent_info_scan: bool,
+    scheduled_info_scan: bool,
     blocked_pad: Option<(f32, f32)>,
     info_scan: Option<((f32, f32), f32)>,
     external: &mut Vec<Candidate>,
@@ -84,7 +113,8 @@ pub(super) fn propose_with_recon(
             )
         } else if !recent_scan
             && !recent_info_scan
-            && let Some((x, y)) = info_scan_point(world, orbital, cloak_threat, info_scan)
+            && let Some((x, y)) =
+                info_scan_point(world, orbital, cloak_threat, scheduled_info_scan, info_scan)
         {
             (SCAN, Target::Point { x, y }, 2)
         } else if let Some(patch) = mineral_target(world, orbital, cloak_threat) {
@@ -135,6 +165,7 @@ fn info_scan_point(
     world: &World,
     orbital: &Unit,
     cloak_threat: bool,
+    scheduled_info_scan: bool,
     info_scan: Option<((f32, f32), f32)>,
 ) -> Option<(f32, f32)> {
     let ((rx, ry), prob) = info_scan?;
@@ -159,10 +190,12 @@ fn info_scan_point(
         return None;
     }
     // Never starve MULE economy or combat scan reserves on non-cloak info scans:
-    // require surplus energy (>= 75e on high demand >= 0.65, >= 100e on moderate demand,
-    // >= 125e under cloak threat) so fresh 50e Orbitals always drop MULEs or hold combat scan first.
+    // allow a single scheduled 50e pro info-scan once 2+ Orbitals are online (>= 5:30)
+    // and recon has been stale (>= 80s); otherwise require surplus energy.
     let min_energy = if cloak_threat {
         2.5 * ENERGY
+    } else if scheduled_info_scan && world.tick >= 7392 && prob >= 0.45 {
+        ENERGY
     } else if prob >= 0.65 {
         1.5 * ENERGY
     } else {
@@ -849,5 +882,26 @@ mod tests {
         );
         assert_eq!(orders.len(), 1);
         assert_eq!(orders[0].ability, SCAN);
+
+        // 5. Scheduled pro info-scan (>= 5:30, no cloak threat) fires at 50e once stale,
+        //    so Terran first info-scan happens on time (~5:30-7:00) without starving early MULEs.
+        world.tick = 7400;
+        world.allies.get_mut(&1).unwrap().energy = ENERGY;
+        orders.clear();
+        propose_with_recon_schedule(
+            &world,
+            None,
+            &data,
+            false,
+            false,
+            false,
+            true,
+            None,
+            Some(((25.0, 0.0), 0.50)),
+            &mut orders,
+        );
+        assert_eq!(orders.len(), 1);
+        assert_eq!(orders[0].ability, SCAN);
+        assert_eq!(orders[0].target, Target::Point { x: 25.0, y: 0.0 });
     }
 }

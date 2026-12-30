@@ -50,6 +50,8 @@ mod study;
 mod support_tech;
 #[path = "threats.rs"]
 mod threats;
+#[path = "worker_scout.rs"]
+mod worker_scout;
 
 use mothman::{
     actions::{Action, Target},
@@ -403,7 +405,7 @@ pub fn play(
         }
     }
     let shadow_book = maxout_book.or(shadow_book);
-    let play_book = play_book || maxout_book.is_some();
+    let mut play_book = play_book || maxout_book.is_some();
     use mothman::defense::Directive;
     if steady && directive.replace(Directive::SteadyFire).is_some() {
         return Err("choose one combat directive".into());
@@ -413,7 +415,7 @@ pub fn play(
         .transpose()?;
     // Activate the book after the initial frame without collecting a second
     // per-frame study alongside the maxout checkpoints and book trace.
-    let study_start = study_start.or(maxout_book.map(|_| 4));
+    let mut study_start = study_start.or(maxout_book.map(|_| 4));
     let prefix = maxout && matches!(mode, launch::Mode::Computer { .. });
     if (through_contact || through_limit) && !prefix {
         return Err("continued play requires a seeded computer drill".into());
@@ -447,6 +449,12 @@ pub fn play(
     }
     let (map, data) = game.load()?;
     let opponent = game.opponent_requested();
+    let mut resolved_opponent =
+        opponent.filter(|&r| r != mothman::transport::game::Sc2Race::Random);
+    let mut enemy_race_reveal_tick: Option<u32> = None;
+    let mut auto_pro_book = false;
+    let mut is_tactical_drill = false;
+    let mut worker_scout = worker_scout::WorkerScout::default();
     if let Some(book) = maxout_book {
         // A concrete roster race fixes the guest's race without exposing a
         // Random choice through transport metadata.
@@ -658,6 +666,9 @@ pub fn play(
                     if let Ok(u) = game.upgrade(research::BURROW) {
                         special_upgrades.push(research::Project::new(research::Site::ZergHall, u));
                     }
+                    if let Ok(u) = game.upgrade(research::PNEUMATIZED_CARAPACE) {
+                        special_upgrades.push(research::Project::new(research::Site::ZergHall, u));
+                    }
                     for id in [research::LURKER_RANGE, research::ADAPTIVE_TALONS] {
                         if let Ok(u) = game.upgrade(id) {
                             special_upgrades.push(research::Project::new(
@@ -782,20 +793,59 @@ pub fn play(
             }
             let home_pos = mothman::local::building::home_hall(&world).map(|h| (h.x, h.y));
             let mg = mothman::local::map_graph::MapGraph::from_initial_world(
-                own, opponent, &world, &map,
+                own,
+                resolved_opponent,
+                &world,
+                &map,
             );
             let mut tracker = mothman::local::macro_meta::MacroMetaTracker::new(
-                own, opponent, rush_goal, home_pos, &map,
+                own,
+                resolved_opponent,
+                rush_goal,
+                home_pos,
+                &map,
             );
             let (opp_nat_pad, opp_exp_pads) = mg.enemy_expansion_pads();
             tracker.set_enemy_expansion_pads(opp_nat_pad, opp_exp_pads);
             macro_tracker = Some(tracker);
             map_graph = Some(mg);
             rush = rush_goal.then(|| rush::State::new(own));
+            is_tactical_drill = world.tick <= 224
+                && shadow_book.is_none()
+                && (world.food_used > 20
+                    || world.minerals > 400
+                    || world.vespene > 100
+                    || !world.enemies.is_empty());
+            if shadow_book.is_none()
+                && !is_tactical_drill
+                && !maxout
+                && use_gas
+                && expand
+                && !rush_goal
+                && !fixed_pool
+                && !guard_expansion
+                && !pylon_only
+                && !natural_battery
+                && pool.is_none()
+            {
+                let opp_wr = resolved_opponent.and_then(|r| match r {
+                    mothman::transport::game::Sc2Race::Terran => Some(WorkerRace::Terran),
+                    mothman::transport::game::Sc2Race::Protoss => Some(WorkerRace::Protoss),
+                    mothman::transport::game::Sc2Race::Zerg => Some(WorkerRace::Zerg),
+                    mothman::transport::game::Sc2Race::Random => None,
+                });
+                if let Some(book) = mothman::books::catalog().matchup_macro_book(own, opp_wr) {
+                    books = Some(book_trace::Trace::new_live(book, timing_attack));
+                    script = macro_plan::book_order::Opening::new(Some(book));
+                    play_book = true;
+                    study_start.get_or_insert(4);
+                    auto_pro_book = true;
+                }
+            }
             let defend_natural = own == WorkerRace::Protoss
                 && expand
                 && !rush_goal
-                && opponent == Some(mothman::transport::game::Sc2Race::Zerg);
+                && resolved_opponent == Some(mothman::transport::game::Sc2Race::Zerg);
             let forward = if defend_natural {
                 mothman::local::building::opening_expansion(&mut game, &world, &data, own)?
                     .and_then(|site| mothman::local::wall::plan_natural(&map, &world, &data, site))
@@ -814,6 +864,70 @@ pub fn play(
         }
         world.wall.clone_from(&stats.wall);
         let race = race.ok_or("missing initial race")?;
+        if !is_tactical_drill
+            && world.tick <= 224
+            && shadow_book.is_none()
+            && (world.food_used > 20
+                || world.minerals > 400
+                || world.vespene > 100
+                || !world.enemies.is_empty())
+        {
+            is_tactical_drill = true;
+            if auto_pro_book {
+                auto_pro_book = false;
+                play_book = false;
+                script.force_release(world.tick, "drill_spawn");
+            }
+        }
+        if resolved_opponent.is_none()
+            && let Some(revealed) = world
+                .enemies
+                .values()
+                .filter(|e| !e.hallucination && !world.dead_units.contains(&e.tag))
+                .find_map(|e| mothman::local::macro_meta::race_from_unit_kind(e.kind))
+        {
+            resolved_opponent = Some(revealed);
+            enemy_race_reveal_tick = Some(world.tick);
+            if let Some(tracker) = macro_tracker.as_mut() {
+                tracker.set_opponent(revealed);
+            }
+            if let Some(mg) = map_graph.as_mut() {
+                mg.set_opponent(revealed);
+            }
+            if auto_pro_book && script.release.is_none() {
+                let opp_wr = match revealed {
+                    mothman::transport::game::Sc2Race::Terran => Some(WorkerRace::Terran),
+                    mothman::transport::game::Sc2Race::Protoss => Some(WorkerRace::Protoss),
+                    mothman::transport::game::Sc2Race::Zerg => Some(WorkerRace::Zerg),
+                    mothman::transport::game::Sc2Race::Random => None,
+                };
+                if let Some(book) = mothman::books::catalog().matchup_macro_book(race, opp_wr) {
+                    if let Some(trace) = books.as_mut() {
+                        trace.switch_book(book, world.tick, "enemy_race_revealed");
+                    }
+                    script.switch_book(book);
+                }
+            }
+            if race == WorkerRace::Protoss
+                && revealed == mothman::transport::game::Sc2Race::Zerg
+                && expand
+                && !rush_goal
+                && !is_tactical_drill
+                && world
+                    .allies
+                    .values()
+                    .filter(|u| matches!(u.kind, 62 | 133))
+                    .count()
+                    == 0
+                && let Some(site) =
+                    mothman::local::building::opening_expansion(&mut game, &world, &data, race)?
+                && let Some(nat_wall) =
+                    mothman::local::wall::plan_natural(&map, &world, &data, site)
+            {
+                stats.wall = Some(nat_wall);
+                world.wall.clone_from(&stats.wall);
+            }
+        }
         let twelve_pool = pool.is_some();
         let rush_commit = rush.as_mut().and_then(|state| state.observe(world.tick));
         let macro_gas = use_gas && rush_commit.is_none();
@@ -1060,9 +1174,15 @@ pub fn play(
         let rem_res_ratio = map_graph
             .as_ref()
             .map_or(1.0, |mg| mg.remaining_mineral_ratio());
+        let early_meta_eligible = auto_pro_book && resolved_opponent.is_some();
+        let meta_min_tick = if early_meta_eligible {
+            mothman::local::macro_meta::MACRO_META_EARLY_MIN_TICK
+        } else {
+            mothman::local::macro_meta::MACRO_META_MIN_TICK
+        };
         if let Some(tracker) = macro_tracker.as_mut() {
             let eval_due = world.tick % mothman::local::macro_meta::MACRO_META_STEP_LOOPS == 0;
-            let past_min = world.tick >= mothman::local::macro_meta::MACRO_META_MIN_TICK;
+            let past_min = world.tick >= meta_min_tick;
             if eval_due
                 || (past_min
                     && macro_meta.has_model()
@@ -1070,24 +1190,39 @@ pub fn play(
             {
                 let feats = tracker.extract_features_v4(&world, &data, &structures, rem_res_ratio);
                 if past_min {
-                    meta_adv =
-                        macro_meta.observe_v4(world.tick, threatened || feats[47] > 0.5, &feats);
+                    meta_adv = if early_meta_eligible {
+                        macro_meta.observe_v4_early(
+                            world.tick,
+                            threatened || feats[47] > 0.5,
+                            &feats,
+                        )
+                    } else {
+                        macro_meta.observe_v4(world.tick, threatened || feats[47] > 0.5, &feats)
+                    };
                 }
             }
         }
-        let mut ops_directives = if world.tick >= mothman::local::ops_pointer::OPS_POINTER_MIN_TICK
-        {
+        let ops_min_tick = if early_meta_eligible {
+            mothman::local::ops_pointer::OPS_POINTER_EARLY_MIN_TICK
+        } else {
+            mothman::local::ops_pointer::OPS_POINTER_MIN_TICK
+        };
+        let mut ops_directives = if world.tick >= ops_min_tick {
             last_ops_directives
         } else {
             operations::squads::OpsDirectives::default()
         };
-        if world.tick >= mothman::local::ops_pointer::OPS_POINTER_MIN_TICK
+        if world.tick >= ops_min_tick
             && let Some(mg) = map_graph.as_ref()
         {
             let ops_due = world.tick % mothman::local::ops_pointer::OPS_POINTER_STEP_LOOPS == 0;
             if ops_due || threatened {
                 let (nf, gf, mask) = mg.extract_ops_features_v2(&world, &data, &structures);
-                let ops_adv = ops_pointer.observe_v2(world.tick, threatened, &nf, &gf, &mask);
+                let ops_adv = if early_meta_eligible {
+                    ops_pointer.observe_v2_early(world.tick, threatened, &nf, &gf, &mask)
+                } else {
+                    ops_pointer.observe_v2(world.tick, threatened, &nf, &gf, &mask)
+                };
                 let node_pos =
                     |opt: Option<usize>| opt.and_then(|i| mg.nodes().get(i)).map(|n| n.pos);
                 let next_expand_pt = node_pos(ops_adv.next_expand_node);
@@ -1191,7 +1326,16 @@ pub fn play(
         if meta_adv.tech_priority {
             frame.macro_tech_priority = true;
         }
-        if world.tick >= mothman::local::macro_meta::MACRO_META_MIN_TICK {
+        let past_opening =
+            (auto_pro_book && script.release.is_some() && resolved_opponent.is_some())
+                || world.tick >= mothman::local::macro_meta::MACRO_META_MIN_TICK;
+        frame.set_early_midgame(past_opening);
+        if race == WorkerRace::Terran
+            && let Some(mg) = map_graph.as_ref()
+        {
+            frame.spotter_points = mg.perimeter_watch_points();
+        }
+        if past_opening {
             frame.trim_workers =
                 world.food_used >= 192 && (world.minerals >= 1500 || meta_adv.want_trim_workers);
             frame.remax_infra =
@@ -1355,7 +1499,6 @@ pub fn play(
                 .ok_or("missing support tech data")?;
             tech_stats.observe(world.tick, &tech);
             frame.threatened = threatened;
-            let past_opening = world.tick >= mm::MACRO_META_MIN_TICK;
             // Pace concurrent new tech structures (prevents Protoss/Terran sinking 1500m into
             // 4 simultaneous tech buildings while starving Nexus/Gateway scaling, #425).
             let tech_building_in_progress = world.allies.values().any(|u| {
@@ -1578,8 +1721,12 @@ pub fn play(
                         } else {
                             0.0
                         };
-                        let (p, scale) =
-                            terran_viking_comp_params(world.tick, opponent, eff_enemy_air, meta_aa);
+                        let (p, scale) = terran_viking_comp_params(
+                            world.tick,
+                            resolved_opponent,
+                            eff_enemy_air,
+                            meta_aa,
+                        );
                         push_soft(
                             &mut frame,
                             "t_viking",
@@ -1590,13 +1737,35 @@ pub fn play(
                             macro_plan::SoftMacroAction::Support(vik),
                         );
                     }
+                    if resolved_opponent == Some(mothman::transport::game::Sc2Race::Terran)
+                        && let Some(cyc) = support_tech::Plan::observe_cyclone(&world, &data)
+                        && cyc.unit.total_units() < 3
+                    {
+                        let existing = cyc.unit.total_units() as f32;
+                        let p = if meta_adv.active {
+                            meta_adv.intent_probs[mm::INTENT_ARMY_DEF].max(0.50)
+                        } else {
+                            0.50
+                        };
+                        push_soft(
+                            &mut frame,
+                            "t_cyclone",
+                            p,
+                            existing,
+                            1.4,
+                            true,
+                            macro_plan::SoftMacroAction::Support(cyc),
+                        );
+                    }
                     if let Some(gh) = support_tech::Plan::observe_ghost(&world, &data) {
                         ghost_total = ghost_total.max(gh.unit.total_units());
                         let existing = gh.unit.total_units() as f32;
                         let p = if meta_adv.active {
                             meta_adv.comp_probs[mm::COMP_GHOST_EMP]
                                 .max(meta_adv.endgame_probs[mm::EG_TECH_SWITCH] * 0.70)
-                        } else if opponent != Some(mothman::transport::game::Sc2Race::Terran) {
+                        } else if resolved_opponent
+                            != Some(mothman::transport::game::Sc2Race::Terran)
+                        {
                             0.22
                         } else {
                             0.0
@@ -1634,7 +1803,7 @@ pub fn play(
                         let existing = lib.unit.total_units() as f32;
                         let (p, scale) = terran_liberator_comp_params(
                             world.tick,
-                            opponent,
+                            resolved_opponent,
                             meta_adv.active,
                             meta_adv.comp_probs[mm::COMP_LIBERATOR],
                             meta_adv.endgame_probs[mm::EG_STARVE_MAP_SPLIT],
@@ -1656,7 +1825,7 @@ pub fn play(
                         let existing = rav.unit.total_units() as f32;
                         let (p, scale, allow_threat) = terran_raven_comp_params(
                             world.tick,
-                            opponent,
+                            resolved_opponent,
                             detect_alert,
                             meta_adv.active,
                             meta_adv.comp_probs[mm::COMP_RAVEN],
@@ -1797,6 +1966,7 @@ pub fn play(
                         has_armory,
                         has_armory,
                         bio_invest.max(300),
+                        false,
                     ) {
                         let p = if meta_adv.active {
                             meta_adv.research_probs[mm::RES_ATK_ARM_1]
@@ -2032,7 +2202,7 @@ pub fn play(
                     if let Some((p, scale)) = terran_rax_lab_plan(
                         rax_total,
                         rax_labs,
-                        opponent,
+                        resolved_opponent,
                         enemy_armored_ground,
                         meta_lab_p,
                     ) && let Some(lab) =
@@ -2163,6 +2333,7 @@ pub fn play(
                         has_twilight,
                         has_twilight,
                         ground_invest.max(300),
+                        false,
                     ) {
                         let p = if meta_adv.active {
                             meta_adv.research_probs[mm::RES_ATK_ARM_1]
@@ -2250,12 +2421,19 @@ pub fn play(
                         && let Some(ht) = support_tech::Plan::observe_high_templar(&world, &data)
                     {
                         let existing = ht.unit.total_units() as f32;
+                        let pvz_archon_floor =
+                            if resolved_opponent == Some(mothman::transport::game::Sc2Race::Zerg) {
+                                0.62
+                            } else {
+                                0.0
+                            };
                         let p = if meta_adv.active {
                             (meta_adv.comp_probs[mm::COMP_HT_STORM_ARCHON] * 1.25)
                                 .min(0.95)
                                 .max(meta_adv.research_probs[mm::RES_SPLASH_TECH] * 0.85)
+                                .max(pvz_archon_floor)
                         } else {
-                            0.55
+                            0.55_f32.max(pvz_archon_floor)
                         };
                         push_soft(
                             &mut frame,
@@ -2578,7 +2756,6 @@ pub fn play(
         {
             use mothman::local::macro_meta::{self as mm, soft_spend_utility};
             frame.threatened = threatened;
-            let past_opening = world.tick >= mm::MACRO_META_MIN_TICK;
             let zerg_halls = world
                 .allies
                 .values()
@@ -2593,9 +2770,10 @@ pub fn play(
             if zerg_halls >= 2
                 && (past_opening
                     || (!world.enemies.is_empty()
-                        && opponent == Some(mothman::transport::game::Sc2Race::Protoss)))
+                        && resolved_opponent == Some(mothman::transport::game::Sc2Race::Protoss)))
             {
-                let q_target = if opponent == Some(mothman::transport::game::Sc2Race::Protoss)
+                let q_target = if resolved_opponent
+                    == Some(mothman::transport::game::Sc2Race::Protoss)
                     || meta_adv.need_aa
                 {
                     (zerg_halls as u32 + 3).clamp(5, 6)
@@ -2851,7 +3029,7 @@ pub fn play(
                     let bane_scale = (backbone_supply / 6.0).clamp(1.2, 4.0);
                     let p = if meta_adv.active {
                         meta_adv.comp_probs[mm::COMP_BANELING]
-                    } else if opponent == Some(mothman::transport::game::Sc2Race::Terran) {
+                    } else if resolved_opponent == Some(mothman::transport::game::Sc2Race::Terran) {
                         0.45
                     } else {
                         0.20
@@ -2901,12 +3079,21 @@ pub fn play(
                     && let Some(lurk) = support_tech::Plan::observe_lurker(&world, &data)
                 {
                     let existing = lurk.unit.total_units() as f32;
+                    let zvp_lurker_floor = if resolved_opponent
+                        == Some(mothman::transport::game::Sc2Race::Protoss)
+                        && world.tick >= 10_752
+                    {
+                        0.72
+                    } else {
+                        0.0
+                    };
                     let p = if meta_adv.active {
                         meta_adv.comp_probs[mm::COMP_LURKER]
                             .max(meta_adv.research_probs[mm::RES_SPLASH_TECH] * 0.85)
                             .max(meta_adv.intent_probs[mm::INTENT_TECH_UPG] * 0.65)
+                            .max(zvp_lurker_floor)
                     } else {
-                        0.62
+                        0.62_f32.max(zvp_lurker_floor)
                     };
                     push_soft(
                         &mut frame,
@@ -3115,6 +3302,15 @@ pub fn play(
                                 0.52
                             },
                         ),
+                        research::PNEUMATIZED_CARAPACE => (
+                            has_lair || (world.tick >= 4032 && world.vespene >= 100),
+                            "z_ol_speed",
+                            if meta_adv.active {
+                                meta_adv.intel_probs[mm::INTEL_VISION_PERIMETER_SPREAD].max(0.55)
+                            } else {
+                                0.55
+                            },
+                        ),
                         research::ADRENAL_GLANDS => (
                             has_hive,
                             "z_adrenal",
@@ -3184,6 +3380,7 @@ pub fn play(
                     has_lair,
                     has_hive,
                     zerg_invest.max(300),
+                    resolved_opponent == Some(mothman::transport::game::Sc2Race::Terran),
                 ) {
                     let p = if meta_adv.active {
                         meta_adv.research_probs[mm::RES_ATK_ARM_1]
@@ -3830,6 +4027,32 @@ pub fn play(
                 }
             }
         }
+        let scout_enabled = active
+            && !is_tactical_drill
+            && !maxout
+            && shadow_book.is_none()
+            && !fixed_pool
+            && !guard_expansion
+            && !pylon_only
+            && !natural_battery;
+        if scout_enabled {
+            let watch_pts = map_graph
+                .as_ref()
+                .map(|mg| mg.perimeter_watch_points())
+                .unwrap_or_default();
+            worker_scout.propose(
+                &world,
+                &data,
+                &map,
+                race,
+                resolved_opponent,
+                rush_goal,
+                true,
+                &watch_pts,
+                &slots,
+                &mut external,
+            );
+        }
         if race == WorkerRace::Terran
             && let Some(before) = previous.as_deref()
         {
@@ -3863,9 +4086,10 @@ pub fn play(
                 &mut external,
             );
         }
-        rallies.propose(&world, &data, &map, Some(&routes), &mut external);
+        let constrained_rallies =
+            rallies.propose(&world, &data, &map, Some(&routes), &mut external);
         if let Some(hub) = ops_directives.rally_hub {
-            rallies.propose_dynamic_hub(&world, hub, &mut external);
+            rallies.propose_dynamic_hub(&world, hub, &constrained_rallies, &mut external);
         }
         let recent_scan = stats
             .scans
@@ -3894,19 +4118,27 @@ pub fn play(
                     .scans
                     .last()
                     .is_some_and(|t| world.tick.saturating_sub(*t) < info_scan_cooldown);
+                let scheduled_info_scan = orbital_count >= 2
+                    && world.tick >= 7392
+                    && !detect_alert
+                    && stats
+                        .scans
+                        .last()
+                        .is_none_or(|t| world.tick.saturating_sub(*t) >= 1792);
                 let info_scan = ops_directives.active_recon_target.map(|pt| {
                     (
                         pt,
                         meta_adv.intel_probs[mothman::local::macro_meta::INTEL_ORBITAL_INFO_SCAN],
                     )
                 });
-                scanner::propose_with_recon(
+                scanner::propose_with_recon_schedule(
                     &world,
                     previous.as_deref(),
                     &data,
                     detect_alert,
                     recent_scan,
                     recent_info_scan,
+                    scheduled_info_scan,
                     active_blocked_pad,
                     info_scan,
                     &mut external,
@@ -3990,6 +4222,15 @@ pub fn play(
                     &map,
                     home_pt,
                     &squad_combat,
+                    &active_front_tags,
+                    &transport_owned,
+                    ops_directives,
+                    &mut external,
+                )
+            } else if active && auto_pro_book && resolved_opponent.is_some() {
+                squad_mgr.propose_early_recon(
+                    &world,
+                    &data,
                     &active_front_tags,
                     &transport_owned,
                     ops_directives,
@@ -4555,7 +4796,10 @@ pub fn play(
                         {
                             recent_warps.push((world.tick, (*x, *y)));
                         }
-                        if matches!(*ability, 421 | 422 | 454 | 455 | 518 | 519) {
+                        if matches!(
+                            *ability,
+                            421 | 422 | 454 | 455 | 487 | 488 | 518 | 519 | 3682 | 3683
+                        ) {
                             for &tag in tags {
                                 addon_attempt_cooldown.insert(tag, world.tick.saturating_add(112));
                             }
@@ -4650,7 +4894,7 @@ pub fn play(
                         shades.record(world.tick, action);
                     }
                     egress.accepted(&world, action);
-                    rallies.record(action);
+                    rallies.record(world.tick, action);
                     let army = origin.is_some_and(|o| o.source == operations::ARMY);
                     routes.accepted(&world, action, army);
                     operations.record(action, army);
@@ -4847,6 +5091,9 @@ pub fn play(
         "twelve_pool":pool.is_some(), "batch_waves":batch_waves,
         "auto_opening":auto_opening, "macro_greed":macro_greed, "timing_attack":timing_attack,
         "opponent_requested":opponent.map(|r| format!("{r:?}")),
+        "enemy_race_resolved":resolved_opponent.map(|r| format!("{r:?}")),
+        "enemy_race_reveal_tick":enemy_race_reveal_tick,
+        "worker_scout_tick":worker_scout.dispatched_tick(),
         "worker_cap_release":pool.as_ref().and_then(|s|s.release), "opening_exit":pool.and_then(|s|s.exit),
         "requested":requested,"race":format!("{race:?}"),
         "expand":expand,"expansion_base":expansion_base,"neural":neural,"cohesion":cohesion,
@@ -4888,9 +5135,18 @@ pub fn play(
         }
     }
     if let Some(trace) = books {
-        report["book_trace"] = trace.finish();
+        let active_id = trace.active_id().to_owned();
+        let initial_id = trace.initial_id().to_owned();
+        let switches = trace.switches().to_vec();
+        let has_trace = trace.has_trace();
+        report["opening_id"] = json!(active_id);
+        report["initial_opening_id"] = json!(initial_id);
+        report["opening_switches"] = json!(switches);
+        if has_trace {
+            report["book_trace"] = trace.finish();
+        }
         if play_book {
-            report["play_book"] = json!(shadow_book.unwrap().id);
+            report["play_book"] = json!(shadow_book.map_or(active_id.as_str(), |b| b.id.as_str()));
             report["book_release"] = json!(script.release);
         }
         if book_gas {
@@ -4972,12 +5228,19 @@ fn pick_upgrade_chain_step(
     tier2_ready: bool,
     tier3_ready: bool,
     investment: u32,
+    prefer_armor_first: bool,
 ) -> Option<research::Step> {
     let wep = next_upgrade_project(weapons, world, stats, tier2_ready, tier3_ready);
     let arm = next_upgrade_project(armor, world, stats, tier2_ready, tier3_ready);
     let ordered = match (wep, arm) {
         (Some((wi, wg)), Some((ai, ag))) => {
-            if wi <= ai {
+            if prefer_armor_first {
+                if ai <= wi {
+                    [Some(ag), Some(wg)]
+                } else {
+                    [Some(wg), Some(ag)]
+                }
+            } else if wi <= ai {
                 [Some(wg), Some(ag)]
             } else {
                 [Some(ag), Some(wg)]

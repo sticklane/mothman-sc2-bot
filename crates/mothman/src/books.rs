@@ -332,6 +332,10 @@ impl Catalog {
         &self.books
     }
 
+    pub fn followups(&self) -> &[Playbook] {
+        &self.followups
+    }
+
     /// The catalog exports standard openings as followups alongside reactive branches.
     pub fn macro_books(&self) -> impl Iterator<Item = &Playbook> {
         self.followups.iter().filter(|book| {
@@ -348,6 +352,29 @@ impl Catalog {
             .iter()
             .chain(&self.followups)
             .find(|book| book.id.eq_ignore_ascii_case(id))
+    }
+
+    /// Select the pro macro opening for `(own, enemy)`. When `enemy` is `None`
+    /// (unresolved `Random` opponent), returns the race's safe universal opener
+    /// whose initial steps align across all three matchups until scouting reveals race.
+    pub fn matchup_macro_book(
+        &self,
+        own: WorkerRace,
+        enemy: Option<WorkerRace>,
+    ) -> Option<&Playbook> {
+        use WorkerRace::{Protoss, Terran, Zerg};
+        let id = match (own, enemy) {
+            (Zerg, Some(Terran)) => "ZvT-16-HATCH-MACRO",
+            (Zerg, Some(Protoss) | None) => "ZvP-16-HATCH-ROACH-HYDRA",
+            (Zerg, Some(Zerg)) => "ZvZ-16-HATCH-BANE-ROACH",
+            (Terran, Some(Zerg)) => "TvZ-REAPER-FE-111-BIO-TANK",
+            (Terran, Some(Terran)) => "TvT-DOUBLE-GAS-111-RAVEN-TANK",
+            (Terran, Some(Protoss) | None) => "TvP-REAPER-FE-3RAX-STIM",
+            (Protoss, Some(Zerg)) => "PvZ-19-NEXUS-STARGATE-ORACLE-ARCHON",
+            (Protoss, Some(Terran) | None) => "PvT-19-NEXUS-BLINK-COLOSSUS",
+            (Protoss, Some(Protoss)) => "PvP-2GATE-EXPAND-BLINK-IMMORTAL",
+        };
+        self.lookup(id)
     }
 
     fn validate(&self) -> Result<(), String> {
@@ -566,5 +593,24 @@ mod tests {
                 .unwrap_err()
                 .contains("invalid step 0")
         );
+    }
+
+    #[test]
+    fn matchup_macro_book_resolves_all_nine_matchups_and_random_fallbacks() {
+        use WorkerRace::{Protoss, Terran, Zerg};
+        let cat = catalog();
+        for own in [Zerg, Terran, Protoss] {
+            let unknown = cat.matchup_macro_book(own, None).expect("universal opener");
+            assert_eq!(unknown.race, own);
+            assert!(unknown.cheese_meta.is_none());
+            for enemy in [Zerg, Terran, Protoss] {
+                let book = cat
+                    .matchup_macro_book(own, Some(enemy))
+                    .expect("matchup opener");
+                assert_eq!(book.race, own);
+                assert_eq!(book.matchup.races(), (own, enemy));
+                assert!(book.cheese_meta.is_none());
+            }
+        }
     }
 }

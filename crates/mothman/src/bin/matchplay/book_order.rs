@@ -110,6 +110,9 @@ impl Job {
             Factory,
             Starport,
             EngineeringBay,
+            Armory,
+            GhostAcademy,
+            Bunker,
             Gateway,
             Forge,
             Stargate,
@@ -117,18 +120,25 @@ impl Job {
             RoboticsBay,
             TwilightCouncil,
             CyberneticsCore,
+            TemplarArchive,
             ShieldBattery,
+            PhotonCannon,
             EvolutionChamber,
             BanelingNest,
             RoachWarren,
             SpawningPool,
+            HydraliskDen,
+            LurkerDen,
+            SpineCrawler,
+            SporeCrawler,
         ]
         .into_iter()
         .find(|building| building.kind() == kind)
     }
 
-    // Use the book's own recipe for ordinary production. Larva, town
-    // halls and units needing an attached add-on have dedicated checks.
+    // Use the book's own recipe for ordinary production, including Tech Lab
+    // units (`siege-tank`, `marauder`, `cyclone`, `raven`). Larva and town
+    // halls use dedicated checks.
     pub(super) fn product(
         self,
         world: &World,
@@ -140,17 +150,21 @@ impl Job {
             || !self.ready
             || !matches!(step.kind, StepKind::Train | StepKind::Addon)
             || matches!(step.producer_slot.as_str(), "larva" | "townhall")
-            || step
-                .prereqs
-                .iter()
-                .any(|p| p.ends_with("-techlab") || p.ends_with("-reactor"))
         {
             return None;
         }
         let kind = symbols::kind(&step.target_sym)?;
         let producer = symbols::kind(&step.producer_slot)?;
         let mut plan = CombatProduction::observe_unit(world, data, kind, producer, race)?;
-        if race == WorkerRace::Terran && step.kind == StepKind::Train {
+        let needs_tech_lab = step.prereqs.iter().any(|p| p.ends_with("-techlab"));
+        if step.kind == StepKind::Train && needs_tech_lab {
+            plan.retain_producers(|slot| {
+                world
+                    .allies
+                    .get(&slot.producer.0)
+                    .is_some_and(|u| has_completed_tech_lab(world, u))
+            });
+        } else if race == WorkerRace::Terran && step.kind == StepKind::Train {
             plan = plan.with_reactor_lane(world);
         }
         (plan.ability() == symbols::command(&step.target_sym)?).then_some(plan)
@@ -200,6 +214,25 @@ impl Opening {
         }
     }
 
+    /// Re-anchor the opening release ceiling and continuation goals after switching
+    /// to the true matchup playbook (e.g. when a Random opponent's race is revealed).
+    pub fn switch_book(&mut self, book: &'static mothman::books::Playbook) {
+        self.through = book
+            .steps
+            .iter()
+            .filter(|s| s.trigger.kind == TriggerKind::Supply)
+            .map(|s| s.trigger.threshold)
+            .fold(50., f64::max);
+        self.original = Some(book.id.clone());
+        self.goals = super::continuation::Goals::new(Some(book));
+        self.research = None;
+    }
+
+    pub fn force_release(&mut self, tick: u32, reason: &'static str) {
+        self.goals.stop();
+        self.release.get_or_insert((tick, reason));
+    }
+
     pub fn observe(&mut self, world: &World, job: Option<Job>, danger: bool) -> Option<Job> {
         if danger {
             self.goals.stop();
@@ -220,6 +253,7 @@ impl Opening {
 pub(super) enum Choice<'a> {
     Save,
     Orbital(u32, Resources, Vec<ProductionSlot>),
+    Lair(u32, Resources, ProductionSlot),
     Worker(&'a WorkerProduction, u32),
     Supply(&'a SupplyProduction, SupplyTarget),
     Gas(&'a GasProduction),
@@ -233,6 +267,7 @@ impl Choice<'_> {
         match self {
             Self::Save => "save",
             Self::Orbital(..) => "orbital",
+            Self::Lair(..) => "lair",
             Self::Worker(..) => "worker",
             Self::Supply(..) => "supply",
             Self::Gas(..) => "gas",
@@ -254,6 +289,15 @@ impl Choice<'_> {
                     upgrade: None,
                 })
                 .map(|r| PurchasePlan::Morph(r, ability, HallMorph::Orbital)),
+            Self::Lair(ability, price, slot) => ledger
+                .reserve(Purchase {
+                    price,
+                    count: 1,
+                    candidates: &[slot],
+                    claim: Claim::Producer,
+                    upgrade: None,
+                })
+                .map(|r| PurchasePlan::Morph(r, ability, HallMorph::Lair)),
             Self::Worker(workers, target) => workers
                 .reserve_workers(
                     ledger,
@@ -467,7 +511,15 @@ impl Frame {
                 "cybernetics-core" => Site::Structure(OpeningBuilding::CyberneticsCore),
                 "twilight-council" => Site::Structure(OpeningBuilding::TwilightCouncil),
                 "barracks-techlab" => Site::BarracksLab,
+                "factory-techlab" => Site::FactoryLab,
+                "starport-techlab" => Site::StarportLab,
                 "spawning-pool" => Site::Structure(OpeningBuilding::SpawningPool),
+                "evolution-chamber" => Site::Structure(OpeningBuilding::EvolutionChamber),
+                "baneling-nest" => Site::Structure(OpeningBuilding::BanelingNest),
+                "roach-warren" => Site::Structure(OpeningBuilding::RoachWarren),
+                "hatchery" | "lair" | "hive" | "townhall" => Site::ZergHall,
+                "engineering-bay" => Site::Structure(OpeningBuilding::EngineeringBay),
+                "forge" => Site::Structure(OpeningBuilding::Forge),
                 _ => return Ok(()),
             };
             let upgrade = match opening.research {
@@ -485,7 +537,7 @@ impl Frame {
             && (job.step.kind != StepKind::Addon || plan.open_slots().next().is_some())
         {
             self.book_product = if job.step.kind == StepKind::Addon {
-                mothman::local::building::available_lab(game, world, plan)?
+                self.available_lab_for(game, world, &plan)?
             } else {
                 Some(plan)
             };
@@ -496,6 +548,15 @@ impl Frame {
             self.book_site =
                 ProductionBuilding::observe_batch(world, data, kind, job.step.target_count)
                     .map(|plan| (kind, plan));
+        }
+        if job.step.kind == StepKind::Expand && job.step.target_count > 2 && self.natural.is_some()
+        {
+            self.natural = ProductionBuilding::observe_goal(
+                world,
+                data,
+                OpeningBuilding::expansion(self.race),
+                job.step.target_count,
+            );
         }
         if job.step.target_count > 1
             && self
@@ -682,6 +743,25 @@ impl Frame {
             }
             return Ok(None);
         }
+        if data
+            .units
+            .get(&100)
+            .is_some_and(|unit| unit.ability == ability)
+            && self.race == WorkerRace::Zerg
+            && let Some(roach_tech::Plan::Lair {
+                ability: lair_ability,
+                price,
+                slot,
+            }) = roach_tech::Plan::lair(self, world, data, None)
+        {
+            if save(price) {
+                return Ok(Some(Choice::Save));
+            }
+            if bank.minerals >= price.minerals && bank.gas >= price.gas {
+                return Ok(Some(Choice::Lair(lair_ability, price, slot)));
+            }
+            return Ok(None);
+        }
         if let Some(Step::Study(goal, slot)) = self.mobility.as_ref()
             && goal.upgrade.ability == ability
             && goal.upgrade.gas <= bank.gas
@@ -790,6 +870,98 @@ mod tests {
                 supply_halves: 4
             }
         );
+    }
+
+    #[test]
+    fn all_followup_structures_and_techlab_units_resolve_cleanly() {
+        let cat = mothman::books::catalog();
+        for book in cat.followups() {
+            for step in &book.steps {
+                if step.kind == StepKind::Build
+                    && !matches!(
+                        step.target_sym.as_str(),
+                        "pylon" | "supply-depot" | "assimilator" | "refinery" | "extractor"
+                    )
+                {
+                    let job = Job {
+                        step,
+                        following: &[],
+                        triggered: true,
+                        ready: true,
+                    };
+                    assert!(
+                        job.building().is_some(),
+                        "unhandled followup structure {} in {}",
+                        step.target_sym,
+                        book.id
+                    );
+                }
+            }
+        }
+        // Verify Tech Lab unit step (`siege-tank` / `cyclone` / `raven` / `marauder`) resolves via Job::product
+        // ONLY on producers with a completed Tech Lab!
+        let tvt = cat.lookup("TvT-DOUBLE-GAS-111-RAVEN-TANK").unwrap();
+        let cyc_step = tvt
+            .steps
+            .iter()
+            .find(|s| s.target_sym == "cyclone")
+            .expect("TvT cyclone step");
+        let job = Job {
+            step: cyc_step,
+            following: &[],
+            triggered: true,
+            ready: true,
+        };
+        let mut data = UnitData::default();
+        data.units.insert(
+            692,
+            mothman::world::UnitType {
+                ability: 597,
+                mineral_cost: 150,
+                vespene_cost: 100,
+                food_required: 3.0,
+                ..Default::default()
+            },
+        );
+        let mut world = World::default();
+        world.allies.insert(
+            10,
+            mothman::world::Unit {
+                tag: 10,
+                kind: 27,
+                health: 1250.0,
+                progress: 1.0,
+                add_on_tag: 11,
+                ..Default::default()
+            },
+        );
+        world.allies.insert(
+            11,
+            mothman::world::Unit {
+                tag: 11,
+                kind: 39, // FactoryTechLab (40 is FactoryReactor)
+                health: 400.0,
+                progress: 1.0,
+                ..Default::default()
+            },
+        );
+        let plan = job
+            .product(&world, &data, WorkerRace::Terran)
+            .expect("cyclone product with Factory Tech Lab");
+        assert_eq!(plan.ability(), 597);
+        assert_eq!(plan.open_slots().count(), 1);
+
+        // With FactoryReactor (40) or no addon, slot count drops to 0.
+        world.allies.get_mut(&11).unwrap().kind = 40;
+        let plan_reactor = job
+            .product(&world, &data, WorkerRace::Terran)
+            .expect("cyclone plan observes zero slots with reactor");
+        assert_eq!(plan_reactor.open_slots().count(), 0);
+        world.allies.get_mut(&10).unwrap().add_on_tag = 0;
+        let plan_bare = job
+            .product(&world, &data, WorkerRace::Terran)
+            .expect("cyclone plan observes zero slots without tech lab");
+        assert_eq!(plan_bare.open_slots().count(), 0);
     }
 
     #[test]

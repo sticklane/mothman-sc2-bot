@@ -5,7 +5,10 @@ use mothman::{
     scheduler::Candidate,
     world::{MapInfo, Unit, UnitData, Wall, World},
 };
-use std::{collections::BTreeMap, num::NonZeroU32};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    num::NonZeroU32,
+};
 
 const RALLY: u32 = 3673;
 const RALLY_UNITS_HATCH: u32 = 3673;
@@ -20,13 +23,15 @@ const EGG: u32 = 103;
 const DRONE_TRAIN_ABILITY: u32 = 1342;
 const OVERLORD_TRAIN_ABILITY: u32 = 1344;
 const MIN_DYNAMIC_RALLY_TICK: u32 = 6720;
+const DYNAMIC_RALLY_COOLDOWN_LOOPS: u32 = 48;
+const EXIT_DEDUP_DIST: f32 = 2.5;
 const FACES: [(f32, f32); 4] = [(1., 0.), (0., 1.), (-1., 0.), (0., -1.)];
 // Leave room for a large ground unit next to a three-tile building.
 const CLEARANCE: f32 = 0.75;
 const EXIT: f32 = 1.5 + CLEARANCE;
 
 #[derive(Default)]
-pub struct Rallies(BTreeMap<u64, Target>);
+pub struct Rallies(BTreeMap<u64, (Target, u32)>);
 
 fn exit(u: &Unit, blockers: &[&Unit], map: &MapInfo, wall: Option<&Wall>) -> Option<Target> {
     let center = match wall {
@@ -74,6 +79,9 @@ fn exit(u: &Unit, blockers: &[&Unit], map: &MapInfo, wall: Option<&Wall>) -> Opt
 }
 
 impl Rallies {
+    /// Propose constrained-exit rallies for crowded/wall production buildings and return
+    /// the set of all completed buildings whose exit is constrained (even if momentarily idle)
+    /// so `propose_dynamic_hub` never ping-pongs their rally point back and forth.
     pub fn propose(
         &self,
         world: &World,
@@ -81,7 +89,8 @@ impl Rallies {
         map: &MapInfo,
         routes: Option<&super::operations::routes::Routes>,
         external: &mut Vec<Candidate>,
-    ) {
+    ) -> BTreeSet<u64> {
+        let mut constrained = BTreeSet::new();
         let wall_at = |u: &Unit| {
             world
                 .wall
@@ -101,13 +110,11 @@ impl Rallies {
                     && !u.hallucination
                     && !u.flying
                     && !world.dead_units.contains(&u.tag)
-                    && !u.orders.is_empty()
                     && u.progress >= 1.
-                    && !external.iter().any(|c| c.tags.contains(&u.tag))
             })
             .collect();
         if units.is_empty() {
-            return;
+            return constrained;
         }
         // Foundations count. Moving units do not force rally changes.
         let blockers: Vec<_> = world
@@ -124,9 +131,23 @@ impl Rallies {
             .collect();
         units.sort_unstable_by_key(|u| u.tag);
         for u in units {
-            if let Some(target) = exit(u, &blockers, map, wall_at(u))
-                && self.0.get(&u.tag) != Some(&target)
-            {
+            let Some(target) = exit(u, &blockers, map, wall_at(u)) else {
+                continue;
+            };
+            constrained.insert(u.tag);
+            if u.orders.is_empty() || external.iter().any(|c| c.tags.contains(&u.tag)) {
+                continue;
+            }
+            let already_close = self
+                .0
+                .get(&u.tag)
+                .is_some_and(|&(prev, _)| match (prev, target) {
+                    (Target::Point { x, y }, Target::Point { x: tx, y: ty }) => {
+                        (x - tx).hypot(y - ty) < EXIT_DEDUP_DIST
+                    }
+                    _ => prev == target,
+                });
+            if !already_close {
                 external.push(Candidate {
                     source: 3,
                     intent: Intent::Routine,
@@ -138,14 +159,18 @@ impl Rallies {
                 });
             }
         }
+        constrained
     }
-    /// Past 5:00 (`tick >= 6720`), dynamically rally completed production buildings and
-    /// Zerg combat eggs (103, excluding Drone/Overlord eggs) to the safe `rally_hub`
-    /// chosen by `OpsPointer` / `MapGraph`, keeping `0..5m` openings 100% untouched.
+    /// Past 5:00 (`tick >= 6720`), dynamically rally completed unconstrained production buildings
+    /// and Zerg combat eggs (103, excluding Drone/Overlord eggs) to the safe `rally_hub`
+    /// chosen by `OpsPointer` / `MapGraph`, keeping `0..5m` openings 100% untouched and skipping
+    /// any building in `constrained` (plus a 48L per-building re-rally cooldown) to prevent
+    /// `RALLY_BUILDING (3673)` burst APM ping-pong.
     pub fn propose_dynamic_hub(
         &self,
         world: &World,
         hub: (f32, f32),
+        constrained: &BTreeSet<u64>,
         external: &mut Vec<Candidate>,
     ) {
         if world.tick < MIN_DYNAMIC_RALLY_TICK {
@@ -164,10 +189,14 @@ impl Rallies {
                     && !u.flying
                     && u.progress >= 1.
                     && !world.dead_units.contains(&u.tag)
+                    && !constrained.contains(&u.tag)
                     && !external.iter().any(|c| c.tags.contains(&u.tag))
-                    && self.0.get(&u.tag).is_none_or(|prev| match *prev {
-                        Target::Point { x, y } => (x - hub.0).hypot(y - hub.1) > 4.0,
-                        _ => true,
+                    && self.0.get(&u.tag).is_none_or(|&(prev, last_tick)| {
+                        world.tick.saturating_sub(last_tick) >= DYNAMIC_RALLY_COOLDOWN_LOOPS
+                            && match prev {
+                                Target::Point { x, y } => (x - hub.0).hypot(y - hub.1) > 4.0,
+                                _ => true,
+                            }
                     })
             })
             .map(|u| u.tag)
@@ -216,7 +245,7 @@ impl Rallies {
     }
 
     // Budget omissions and rejections must not consume a proposal.
-    pub fn record(&mut self, action: &Action) {
+    pub fn record(&mut self, tick: u32, action: &Action) {
         if let Action::UnitCommand {
             ability: RALLY,
             tags,
@@ -225,7 +254,7 @@ impl Rallies {
         } = action
         {
             for &tag in tags {
-                self.0.insert(tag, *target);
+                self.0.insert(tag, (*target, tick));
             }
         }
     }
@@ -351,12 +380,15 @@ mod tests {
         proposals.clear();
         rallies.propose(&world, &data, &map, None, &mut proposals);
         assert_eq!(proposals[0].target, target);
-        rallies.record(&Action::UnitCommand {
-            ability: RALLY,
-            tags: vec![1],
-            target,
-            queue: false,
-        });
+        rallies.record(
+            100,
+            &Action::UnitCommand {
+                ability: RALLY,
+                tags: vec![1],
+                target,
+                queue: false,
+            },
+        );
         proposals.clear();
         rallies.propose(&world, &data, &map, None, &mut proposals);
         assert!(proposals.is_empty());
@@ -369,6 +401,63 @@ mod tests {
         proposals.clear();
         rallies.propose(&world, &data, &map, None, &mut proposals);
         assert!(proposals.is_empty());
+    }
+
+    #[test]
+    fn dynamic_hub_skips_constrained_exits_and_enforces_cooldown() {
+        let (mut world, data, map) = fixture();
+        world.tick = MIN_DYNAMIC_RALLY_TICK;
+        // Building 1 is a crowded Gateway (blocked west face); Building 20 is an open Barracks.
+        foundation(&mut world, 2, 3., 7.);
+        world.allies.insert(
+            20,
+            Unit {
+                tag: 20,
+                kind: BARRACKS,
+                health: 1000.,
+                progress: 1.,
+                x: 11.5,
+                y: 11.5,
+                radius: 1.5,
+                ..Unit::default()
+            },
+        );
+        let mut rallies = Rallies::default();
+        let mut proposals = vec![];
+        let constrained = rallies.propose(&world, &data, &map, None, &mut proposals);
+        assert!(constrained.contains(&1));
+        assert!(!constrained.contains(&20));
+        rallies.propose_dynamic_hub(&world, (40., 40.), &constrained, &mut proposals);
+        assert_eq!(proposals.len(), 2);
+        assert_eq!(proposals[0].tags, vec![1]);
+        assert_eq!(proposals[1].tags, vec![20]);
+        for p in &proposals {
+            rallies.record(
+                world.tick,
+                &Action::UnitCommand {
+                    ability: p.ability,
+                    tags: p.tags.clone(),
+                    target: p.target,
+                    queue: false,
+                },
+            );
+        }
+
+        // 4 loops later with hub moved 10t: zero ping-pong on constrained Gateway 1 AND
+        // 48L cooldown holds unconstrained Barracks 20 until tick >= 6768!
+        world.tick += 4;
+        proposals.clear();
+        let constrained = rallies.propose(&world, &data, &map, None, &mut proposals);
+        rallies.propose_dynamic_hub(&world, (50., 50.), &constrained, &mut proposals);
+        assert!(proposals.is_empty());
+
+        // After 48L cooldown expires, unconstrained Barracks 20 cleanly updates to new hub,
+        // while constrained Gateway 1 STILL never ping-pongs!
+        world.tick += DYNAMIC_RALLY_COOLDOWN_LOOPS;
+        let constrained = rallies.propose(&world, &data, &map, None, &mut proposals);
+        rallies.propose_dynamic_hub(&world, (50., 50.), &constrained, &mut proposals);
+        assert_eq!(proposals.len(), 1);
+        assert_eq!(proposals[0].tags, vec![20]);
     }
 
     #[test]

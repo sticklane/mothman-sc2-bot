@@ -21,6 +21,7 @@ pub const OPS_POINTER_NAME: &str = "pro-ops-pointer-v1";
 pub const OPS_POINTER_NAME_V2: &str = "pro-ops-pointer-v2";
 pub const OPS_POINTER_STEP_LOOPS: u32 = 56;
 pub const OPS_POINTER_MIN_TICK: u32 = 6720; // 5:00 - strict opening guard
+pub const OPS_POINTER_EARLY_MIN_TICK: u32 = 2688; // 2:00 - exact v2 training start tick
 pub const NUM_OPS_TASKS: usize = 6;
 pub const NUM_OPS_TASKS_V2: usize = 8;
 pub const NUM_REINFORCE_MODES: usize = 3;
@@ -638,10 +639,49 @@ impl OpsPointerController {
         global_feats: &[f32; OPS_GLOBAL_FEAT_DIM_V2],
         node_mask: &[f32; MAX_MAP_NODES],
     ) -> OpsPointerAdvice {
+        self.observe_v2_from(
+            tick,
+            OPS_POINTER_MIN_TICK,
+            home_threat,
+            node_feats,
+            global_feats,
+            node_mask,
+        )
+    }
+
+    /// Evaluate `OpsPointer v2` from `2:00` (`OPS_POINTER_EARLY_MIN_TICK`) onward once the
+    /// opponent's race is resolved (matching `ops_pointer_v2.npz` training coverage).
+    pub fn observe_v2_early(
+        &mut self,
+        tick: u32,
+        home_threat: bool,
+        node_feats: &[[f32; OPS_NODE_FEAT_DIM_V2]; MAX_MAP_NODES],
+        global_feats: &[f32; OPS_GLOBAL_FEAT_DIM_V2],
+        node_mask: &[f32; MAX_MAP_NODES],
+    ) -> OpsPointerAdvice {
+        self.observe_v2_from(
+            tick,
+            OPS_POINTER_EARLY_MIN_TICK,
+            home_threat,
+            node_feats,
+            global_feats,
+            node_mask,
+        )
+    }
+
+    fn observe_v2_from(
+        &mut self,
+        tick: u32,
+        min_tick: u32,
+        home_threat: bool,
+        node_feats: &[[f32; OPS_NODE_FEAT_DIM_V2]; MAX_MAP_NODES],
+        global_feats: &[f32; OPS_GLOBAL_FEAT_DIM_V2],
+        node_mask: &[f32; MAX_MAP_NODES],
+    ) -> OpsPointerAdvice {
         let Some(model) = &self.model else {
             return OpsPointerAdvice::default();
         };
-        if tick < OPS_POINTER_MIN_TICK {
+        if tick < min_tick {
             return OpsPointerAdvice::default();
         }
         let step = model.step_loops.max(1);

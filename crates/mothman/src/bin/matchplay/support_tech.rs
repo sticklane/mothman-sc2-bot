@@ -180,6 +180,15 @@ impl Plan {
         })
     }
 
+    pub fn observe_cyclone(world: &World, data: &UnitData) -> Option<Self> {
+        Some(Self {
+            kind: OpeningBuilding::Factory,
+            lab: None,
+            building: ProductionBuilding::observe(world, data, OpeningBuilding::Factory)?,
+            unit: CombatProduction::observe_cyclone(world, data)?,
+        })
+    }
+
     pub fn observe_liberator(world: &World, data: &UnitData) -> Option<Self> {
         Some(Self {
             kind: OpeningBuilding::Starport,

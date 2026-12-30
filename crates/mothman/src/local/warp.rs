@@ -83,7 +83,7 @@ fn sites_with_map(
     focus: Option<(f32, f32)>,
     recent_warps: &[(u32, (f32, f32))],
 ) -> Vec<(f32, f32)> {
-    let post_opening = world.tick >= MACRO_META_MIN_TICK;
+    let post_opening = world.tick >= MACRO_META_MIN_TICK || world.upgrades.contains(&84);
     // 1. Check if any friendly Nexus is under active local threat -> defensive fast-warp first!
     let threatened_base: Option<(f32, f32)> = world
         .allies
@@ -310,7 +310,7 @@ pub fn prepare_with_map<'a>(
     cooldown_until: &mut u32,
     lines: impl Iterator<Item = &'a mut CombatProduction>,
 ) -> Result<(), Box<dyn Error>> {
-    let post_opening = world.tick >= MACRO_META_MIN_TICK;
+    let post_opening = world.tick >= MACRO_META_MIN_TICK || world.upgrades.contains(&84);
     // Fast-path skip (#425/#430): never query SC2 when on gate-reload throttle, supply-capped
     // (< 2 free supply), or when no Warp-In line is actually affordable right now.
     if world.tick < *cooldown_until {

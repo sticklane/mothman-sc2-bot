@@ -355,6 +355,46 @@ impl MapGraph {
         &self.nodes
     }
 
+    pub fn set_opponent(&mut self, race: Sc2Race) {
+        if race != Sc2Race::Random {
+            self.enemy_race = Some(race);
+        }
+    }
+
+    /// Canonical non-main perimeter watch points (watchtowers, flanking expansions, and
+    /// map-center approach perches) ordered for early Overlord spread and Terran spotters.
+    pub fn perimeter_watch_points(&self) -> Vec<(f32, f32)> {
+        let mut pts: Vec<(u8, f32, usize, (f32, f32))> = self
+            .nodes
+            .iter()
+            .filter(|n| {
+                n.index != 0
+                    && n.index != 1
+                    && n.index != 2
+                    && n.dist_own_main >= 24.0
+                    && n.dist_enemy_main >= 22.0
+            })
+            .map(|n| {
+                let tier = if n.is_watchtower {
+                    0
+                } else if n.kind == NodeKind::Expansion && n.dist_own_main < n.dist_enemy_main {
+                    1
+                } else if n.kind == NodeKind::CenterOrTower {
+                    2
+                } else {
+                    3
+                };
+                (tier, n.dist_own_main, n.index, n.pos)
+            })
+            .collect();
+        pts.sort_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then_with(|| a.1.total_cmp(&b.1))
+                .then(a.2.cmp(&b.2))
+        });
+        pts.into_iter().map(|(_, _, _, p)| p).collect()
+    }
+
     pub fn own_main(&self) -> (f32, f32) {
         self.own_main
     }

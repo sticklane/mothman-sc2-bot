@@ -1184,6 +1184,34 @@ impl SquadManager {
         owned
     }
 
+    /// Pre-5:00 early utility & recon hook (called only once enemy race is resolved and
+    /// pro openings are active): immediately morphs Gateways -> WarpGates once upgrade 84
+    /// finishes (~3:45), triggers Battery Overcharge under early pressure, and runs Sentry
+    /// Hallucinate Phoenix, Adept Shade recon, Oracle Revelation/Stasis Ward, and Overseer
+    /// Changeling without touching any `0..5m` combat squad allocations.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn propose_early_recon(
+        &mut self,
+        world: &World,
+        data: &UnitData,
+        active_front_tags: &BTreeSet<u64>,
+        transport_owned: &BTreeSet<u64>,
+        directives: OpsDirectives,
+        external: &mut Vec<Candidate>,
+    ) -> BTreeSet<u64> {
+        let mut owned = BTreeSet::new();
+        self.propose_utilities(
+            world,
+            data,
+            active_front_tags,
+            transport_owned,
+            directives,
+            &mut owned,
+            external,
+        );
+        owned
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn propose_utilities(
         &mut self,
@@ -1224,7 +1252,8 @@ impl SquadManager {
             }
         }
 
-        // (b) Protoss spent-HT (< 35 energy or damaged) -> Archon Morph (1766) in safe pairs.
+        // (b) Protoss spent-HT (< 35 energy, damaged, or pre-Storm Archon comp) -> Archon Morph (1766).
+        let has_storm = world.upgrades.contains(&52);
         if now.saturating_sub(self.last_archon_tick) >= 24 {
             let mut spent_hts: Vec<&Unit> = world
                 .allies
@@ -1234,7 +1263,8 @@ impl SquadManager {
                         && alive(world, u)
                         && !active_front_tags.contains(&u.tag)
                         && !transport_owned.contains(&u.tag)
-                        && (u.energy < 35.0
+                        && (!has_storm
+                            || u.energy < 35.0
                             || u.health + u.shield < (u.health_max + u.shield_max) * 0.45)
                         && u.orders.first().is_none_or(|o| o.ability != MORPH_ARCHON)
                 })
@@ -2190,6 +2220,48 @@ mod tests {
         assert!(
             !owned.contains(&20) && !cleanup.members.contains(&20),
             "Stasis-trapped unit must never be assigned to Cleanup squad"
+        );
+    }
+
+    #[test]
+    fn early_recon_morphs_warpgate_before_five_min_and_pre_storm_hts_into_archon() {
+        let mut world = World {
+            tick: 5200,
+            ..Default::default()
+        };
+        world.upgrades.push(84); // WarpGateResearch complete (~3:52), Psi Storm (52) NOT researched
+        let mut gate = unit(10, 62, 20.0, 20.0);
+        gate.powered = true;
+        world.allies.insert(10, gate);
+        let mut ht1 = unit(20, 75, 24.0, 20.0);
+        ht1.energy = 50.0;
+        let mut ht2 = unit(21, 75, 26.0, 20.0);
+        ht2.energy = 50.0;
+        world.allies.insert(20, ht1);
+        world.allies.insert(21, ht2);
+        let data = UnitData::default();
+        let mut mgr = SquadManager::default();
+        let mut ext = Vec::new();
+        let owned = mgr.propose_early_recon(
+            &world,
+            &data,
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            OpsDirectives::default(),
+            &mut ext,
+        );
+        assert!(
+            ext.iter()
+                .any(|c| c.ability == MORPH_WARP_GATE && c.tags == vec![10]),
+            "Gateway must immediately morph to WarpGate once upgrade 84 finishes before 5:00"
+        );
+        assert!(
+            owned.contains(&20)
+                && owned.contains(&21)
+                && ext
+                    .iter()
+                    .any(|c| c.ability == MORPH_ARCHON && c.tags == vec![20, 21]),
+            "Fresh 50e HT pairs without Psi Storm must morph into Archon immediately"
         );
     }
 }
