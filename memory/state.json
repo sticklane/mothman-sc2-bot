@@ -1,67 +1,38 @@
 {
   "schema": "mothman-state/v1",
-  "rebuilt_at": "2026-12-30T01:10:00Z",
+  "rebuilt_at": "2026-12-30T01:40:10Z",
   "record_counts": {
     "decisions": 28,
-    "waves": 76
+    "waves": 79
   },
   "head_record_ids": {
     "decisions": "q-20261230-0110-01",
-    "waves": "gate-20261230-0110-parity"
+    "waves": "wav-20261230-0140-01"
   },
   "live_production": {
-    "wave_id": "W08B-v2.8b",
-    "deploy_id": "dep-20261229-1744-01",
-    "source_sha": "691fe7c94bad24709bb740d8c23a6befa4abeab7",
-    "package_sha": "6aa20c6f626ffe80549d7956e71311337e57123a",
-    "model_sha": "45b97457a94d1fe71012c97b91ea89121769f1766e7660d7a569d6b087338f26",
-    "binary_sha": "f47f71e3bbbfd5fc06e95acdc0f815c5e3d3bd723d800d9e8cd89248ead72d0a",
+    "wave_id": "W10-v3.0",
+    "deploy_id": "dep-20261230-0140-01",
+    "source_sha": "2c438909f9e493f483a330b5a67353b6a263f9e6",
+    "package_sha": "bc6b86b9b998bcfdb71e756b29d384d7624a5c28",
+    "model_sha": "3f0aa79f4f529fb123f4559ee791f08636928848ffa95575b52a8e6e7e2770a5",
+    "binary_sha": "a2bcbb0d78b2f1dc7e95db5e0ab96122a817a66ced980c1c1fa7f614b1818944",
     "competition_id": 38,
-    "deploy_run_id": 52576702134,
-    "readback_run_id": 52577091533,
+    "deploy_run_id": 52655831288,
+    "readback_run_id": 52656148162,
     "controls_untouched": true,
-    "deployed_at": "2026-12-29T17:39:14Z",
+    "deployed_at": "2026-12-30T01:37:31Z",
     "rust_accounts_md5": {
-      "Mothman-P": "c8730d097b89aaecaa0c6d1d4230619f",
-      "Mothman-PR": "ed728b06a2e3bbea5ca2cf863dfe3b4e",
-      "Mothman-T": "e7dea519ef6a2514ab28be612d005a3c",
-      "Mothman-TR": "d80600b5ae9cd1e0c325dc52b7e868fd",
-      "Mothman-X": "2b18ba9f13c40ee062ce5c7af33362df",
-      "Mothman-XR": "c110488618898bbfcfb82f4ea696637c",
-      "Mothman-Z": "48675e4a895ff833bc0490faf8e34601",
-      "Mothman-ZR": "b0b74cda63cd7eb73f6c653345d9a428"
+      "Mothman-P": "8c77df9080fb3b98f98dccbe7fbe41af",
+      "Mothman-PR": "c5dd6698689c28227e6bfddc926ef0cb",
+      "Mothman-T": "40f1ef3687b63aae2b9c9ab1726920c7",
+      "Mothman-TR": "4ae1b77eaed6d98ce2225c1bcf157b48",
+      "Mothman-X": "54ca566c9e6481672afe7c4a6378c501",
+      "Mothman-XR": "3e84e898aa43f4bb1783f2b784f79948",
+      "Mothman-Z": "c7698935690822543dbd4fea9eeebe91",
+      "Mothman-ZR": "3d84365c033d84bd90251315dac1c21a"
     }
   },
-  "active_wave": {
-    "wave_id": "W10-v3.0",
-    "parent_wave_id": "W08B-v2.8b",
-    "runtime_root": "eval-loop/runtime/checks/pro-combat-v3.0",
-    "status": "in_progress",
-    "scorecard_version": "v3-d3-d6",
-    "opened_at": "2026-12-29T18:00:00Z",
-    "owners": {
-      "bot-architect": "crates/mothman/**",
-      "drill-auditor": "tools/eval-loop/{pro_combat_extract,pro_macro_extract,pro_ops_extract,pro_drill_builder,combat_dps_audit}.py",
-      "film-reviewer": "v3.0 visual film sign-off",
-      "model-researcher": "tools/eval-loop/{train_pro_combat_v3,train_pro_macro_meta,train_pro_ops_pointer}.py",
-      "verifier": "v3.0 full release gates + AI Arena ship"
-    },
-    "gates": {
-      "parity": "passed",
-      "ladder18": "passed",
-      "endgame6": "pending",
-      "openings24": "pending",
-      "h2h-6suites": "pending",
-      "noncombat-d7": "pending",
-      "blind5-6": "pending",
-      "film": "passed",
-      "blind-v5": "passed",
-      "blind-v6": "passed",
-      "dev27-v2.5b": "passed",
-      "noncombat-v2.5b": "passed"
-    },
-    "summary": "Open unified Wave W10-v3.0 (consolidating W09-v2.9): ProCombat v3, MacroMeta v3, OpsPointer v1, soft-utility squads/macro, and 12 live cliff fixes."
-  },
+  "active_wave": null,
   "sealed_budgets": {
     "hsc28_virgin_2026": {
       "initial": 124,
@@ -264,12 +235,12 @@
       "red_casters": 0
     },
     "openings24": {
-      "wave_id": "W08B-v2.8b",
-      "gate_id": "gate-20261229-1715-openings24",
+      "wave_id": "W10-v3.0",
+      "gate_id": "gate-20261230-0140-openings24",
       "status": "passed",
       "scorecard_version": "v3-d3-d6",
       "suite_id": "openings24",
-      "split_provenance": "opening"
+      "split_provenance": "ladder"
     }
   },
   "open_questions": [
