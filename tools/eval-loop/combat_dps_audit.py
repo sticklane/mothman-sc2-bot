@@ -1280,11 +1280,59 @@ GAS_STRUCT_ALL_TYPES: frozenset[str] = frozenset({
 GHOST_UNIT_TYPES: frozenset[str] = frozenset({"Ghost", "GhostAlternate", "GhostNova"})
 WIDOW_MINE_UNIT_TYPES: frozenset[str] = frozenset({"WidowMine", "WidowMineBurrowed"})
 DRILL_CLAWS_UPGRADE_NAMES: frozenset[str] = frozenset({"DrillClaws", "DrillingClaws"})
+OVERLORD_SPEED_UPGRADE_NAMES: frozenset[str] = frozenset({"overlordspeed", "PneumatizedCarapace"})
 PERSONAL_CLOAKING_MIN_GHOSTS: int = 2
 DRILL_CLAWS_MIN_MINES: int = 3
 GAS_5M_TICK: int = 6720
 GAS_7M_TICK: int = 9408
 BURST_BUCKET_LOOPS: int = 224
+
+# Base75689 (SC2 4.10) replay.game.events m_abilLink mappings for burst attribution.
+BASE75689_ABIL_LINK_FAMILIES: dict[int, str] = {
+    42: "Move",
+    45: "Attack",
+    102: "RallyBuilding",
+    119: "Harvest",
+    120: "Harvest",
+    121: "Harvest",
+    147: "TrainOrMorph",
+    155: "TrainOrMorph",
+    159: "TrainOrMorph",
+    172: "TrainOrMorph",
+    184: "TrainOrMorph",
+    193: "TrainOrMorph",
+}
+POST50_ATTACK_LINKS: frozenset[int] = frozenset({45, 46, 47, 48})
+POST50_MOVE_LINKS: frozenset[int] = frozenset({42, 43})
+
+
+def classify_game_cmd_family(
+    abil: dict[str, Any] | None,
+    *,
+    base_build: int = 75689,
+    abil_catalog: dict[tuple[int, int], Any] | None = None,
+) -> str:
+    """Map an SC2 replay.game.events m_abil dict into a readable command family."""
+    if not isinstance(abil, dict):
+        return "Smart"
+    link = abil.get("m_abilLink")
+    cmd_idx = abil.get("m_abilCmdIndex")
+    if not isinstance(link, int):
+        return "Smart"
+    if base_build == 75689 and link in BASE75689_ABIL_LINK_FAMILIES:
+        return BASE75689_ABIL_LINK_FAMILIES[link]
+    if abil_catalog and isinstance(cmd_idx, int):
+        spec = abil_catalog.get((link, cmd_idx))
+        if spec is not None:
+            name = getattr(spec, "name", None) or str(spec)
+            if name:
+                return str(name)
+    if base_build != 75689:
+        if link in POST50_MOVE_LINKS and cmd_idx == 0:
+            return "Move"
+        if link in POST50_ATTACK_LINKS and cmd_idx == 0:
+            return "Attack"
+    return f"Abil:{link}:{cmd_idx if cmd_idx is not None else 0}"
 
 # Verified from 358 non-HSC28 pro replays (Dallas 2025, EWC 2025, FEL 2025, HSC27, IEM Katowice 2024).
 PRO_APM_BENCHMARKS: dict[str, dict[str, Any]] = {
@@ -1340,14 +1388,19 @@ def extract_apm_burst_metrics(
     game_events: Any,
     our_user_id: int,
     end_tick: int,
+    *,
+    base_build: int = 75689,
+    abil_catalog: dict[tuple[int, int], Any] | None = None,
 ) -> dict[str, Any]:
-    """Compute SC2 APM, effective Cmds/min, Peak 10s bursts, and Camera/min from game events."""
+    """Compute SC2 APM, effective Cmds/min, Peak 10s bursts, ability breakdown, and Camera/min."""
     n_cmd = 0
     n_sel = 0
     n_grp = 0
     n_cam = 0
     cmd_buckets: Counter[int] = Counter()
     apm_buckets: Counter[int] = Counter()
+    bucket_abilities: dict[int, Counter[str]] = defaultdict(Counter)
+    last_abil: dict[str, Any] | None = None
 
     for ev in game_events or ():
         uid = (ev.get("_userid") or {}).get("m_userId")
@@ -1355,10 +1408,33 @@ def extract_apm_burst_metrics(
             continue
         et = ev.get("_event")
         bucket = int(ev.get("_gameloop") or 0) // BURST_BUCKET_LOOPS
-        if et in GAME_CMD_EVENTS:
+        if et == "NNet.Game.SCommandManagerResetEvent":
+            last_abil = None
+        elif et == "NNet.Game.SCmdEvent":
             n_cmd += 1
             cmd_buckets[bucket] += 1
             apm_buckets[bucket] += 1
+            ab = ev.get("m_abil")
+            data = ev.get("m_data") or {}
+            if "TargetPoint" in data or "TargetUnit" in data:
+                last_abil = ab
+            else:
+                last_abil = None
+            fam = classify_game_cmd_family(
+                ab, base_build=base_build, abil_catalog=abil_catalog
+            )
+            bucket_abilities[bucket][fam] += 1
+        elif et in (
+            "NNet.Game.SCmdUpdateTargetPointEvent",
+            "NNet.Game.SCmdUpdateTargetUnitEvent",
+        ):
+            n_cmd += 1
+            cmd_buckets[bucket] += 1
+            apm_buckets[bucket] += 1
+            fam = classify_game_cmd_family(
+                last_abil, base_build=base_build, abil_catalog=abil_catalog
+            )
+            bucket_abilities[bucket][fam] += 1
         elif et == "NNet.Game.SSelectionDeltaEvent":
             n_sel += 1
             apm_buckets[bucket] += 1
@@ -1368,6 +1444,14 @@ def extract_apm_burst_metrics(
         elif et == "NNet.Game.SCameraUpdateEvent":
             n_cam += 1
 
+    empty_breakdown: dict[str, Any] = {
+        "bucket_sec": None,
+        "total_cmds": 0,
+        "rally_cmds": 0,
+        "rally_pct": 0.0,
+        "top_abilities": [],
+        "by_ability": {},
+    }
     if end_tick <= 0:
         return {
             "apm": 0.0,
@@ -1381,10 +1465,33 @@ def extract_apm_burst_metrics(
             "selection_events": 0,
             "control_group_events": 0,
             "camera_events": 0,
+            "peak_10s_ability_breakdown": empty_breakdown,
         }
 
     dur_min = float(end_tick) / (LOOPS_PER_SEC * 60.0)
-    peak_10s_cmds = float(max(cmd_buckets.values()) * 6) if cmd_buckets else 0.0
+    peak_10s_cmds = 0.0
+    breakdown = empty_breakdown
+    if cmd_buckets:
+        peak_b, peak_n = max(cmd_buckets.items(), key=lambda kv: (kv[1], -kv[0]))
+        peak_10s_cmds = float(peak_n * 6)
+        ab_cnt = bucket_abilities.get(peak_b) or Counter()
+        rally_n = int(ab_cnt.get("RallyBuilding", 0))
+        top5 = [
+            {
+                "ability": ab_name,
+                "count": int(cnt),
+                "pct": round(100.0 * cnt / max(1, peak_n), 1),
+            }
+            for ab_name, cnt in ab_cnt.most_common(5)
+        ]
+        breakdown = {
+            "bucket_sec": int(peak_b * 10),
+            "total_cmds": int(peak_n),
+            "rally_cmds": rally_n,
+            "rally_pct": round(100.0 * rally_n / max(1, peak_n), 1),
+            "top_abilities": top5,
+            "by_ability": dict(ab_cnt.most_common()),
+        }
     peak_10s_apm = float(max(apm_buckets.values()) * 6) if apm_buckets else 0.0
     return {
         "apm": round((n_cmd + n_sel + n_grp) / dur_min, 1),
@@ -1398,6 +1505,7 @@ def extract_apm_burst_metrics(
         "selection_events": n_sel,
         "control_group_events": n_grp,
         "camera_events": n_cam,
+        "peak_10s_ability_breakdown": breakdown,
     }
 
 
@@ -1425,6 +1533,7 @@ def extract_early_gas_and_hygiene_metrics(
     cloak_wasted = bool(cloak_done and ghost_count < PERSONAL_CLOAKING_MIN_GHOSTS)
     drill_done = bool(upgrade_names & DRILL_CLAWS_UPGRADE_NAMES)
     drill_wasted = bool(drill_done and widow_mine_count < DRILL_CLAWS_MIN_MINES)
+    overlord_speed_done = bool(upgrade_names & OVERLORD_SPEED_UPGRADE_NAMES)
     wasted: list[str] = []
     if cloak_wasted:
         wasted.append("PersonalCloaking")
@@ -1438,6 +1547,7 @@ def extract_early_gas_and_hygiene_metrics(
         "personal_cloaking_wasted": cloak_wasted,
         "drill_claws_researched": drill_done,
         "drill_claws_wasted": drill_wasted,
+        "overlord_speed_researched": overlord_speed_done,
         "ghost_count": int(ghost_count),
         "widow_mine_count": int(widow_mine_count),
         "wasted_upgrades": wasted,
@@ -2025,12 +2135,35 @@ def parse_replay_upgrades_and_endgame(
                             own_workers_life[idx_l] = (b0, t)
 
             our_uid = pid_to_uid.get(our_pid, our_pid - 1)
+            base_build = int((header.get("m_version") or {}).get("m_baseBuild") or 75689)
+            abil_cat = None
+            try:
+                import pro_combat_extract as PCE
+
+                abil_cat = PCE.ability_catalog(base_build)
+            except (ImportError, OSError, KeyError, ValueError, RuntimeError):
+                abil_cat = None
+            opp_race = "Unknown"
+            for idx_p, pl in enumerate((details or {}).get("m_playerList") or (), 1):
+                slot_raw = pl.get("m_workingSetSlotId")
+                pid_p = (int(slot_raw) if slot_raw is not None else (idx_p - 1)) + 1
+                if pid_p != our_pid:
+                    opp_race = _decode_str(pl.get("m_race")) or "Unknown"
+                    break
+            matchup_str = (
+                f"{our_race[0]}v{opp_race[0]}"
+                if our_race in ("Protoss", "Terran", "Zerg")
+                and opp_race in ("Protoss", "Terran", "Zerg")
+                else "Unknown"
+            )
             game_raw = archive.read_file("replay.game.events")
             apm_burst = (
                 extract_apm_burst_metrics(
                     proto.decode_replay_game_events(game_raw),
                     our_uid,
                     end_tick,
+                    base_build=base_build,
+                    abil_catalog=abil_cat,
                 )
                 if game_raw
                 else None
@@ -2096,6 +2229,8 @@ def parse_replay_upgrades_and_endgame(
         return {
             "replay": rpath.name,
             "our_race": our_race,
+            "opp_race": opp_race,
+            "matchup": matchup_str,
             "opponent": opp_name,
             "result": result_str,
             "end_tick": end_tick,
@@ -2406,13 +2541,53 @@ def _ladder_replay_worker(job: tuple[str, str]) -> dict[str, Any] | None:
     return parse_replay_upgrades_and_endgame(Path(rp_str), bot_prefix=bot_prefix)
 
 
+def _summarize_peak_ability_group(a_rows: list[dict[str, Any]]) -> dict[str, Any]:
+    """Aggregate peak-10s ability family shares across a list of apm_burst records."""
+    tot_cmds = 0
+    rally_cmds = 0
+    rally_pcts: list[float] = []
+    ab_totals: Counter[str] = Counter()
+    for row in a_rows:
+        bd = row.get("peak_10s_ability_breakdown")
+        if not isinstance(bd, dict):
+            continue
+        t_c = int(bd.get("total_cmds") or 0)
+        if t_c <= 0:
+            continue
+        tot_cmds += t_c
+        rally_cmds += int(bd.get("rally_cmds") or 0)
+        rally_pcts.append(float(bd.get("rally_pct") or 0.0))
+        for ab_name, cnt in (bd.get("by_ability") or {}).items():
+            ab_totals[str(ab_name)] += int(cnt)
+    top5 = [
+        {
+            "ability": ab_name,
+            "count": int(cnt),
+            "pct": round(100.0 * cnt / max(1, tot_cmds), 1),
+        }
+        for ab_name, cnt in ab_totals.most_common(5)
+    ]
+    return {
+        "games_with_breakdown": len(rally_pcts),
+        "total_peak_cmds": tot_cmds,
+        "rally_cmds": rally_cmds,
+        "rally_share_pct": round(100.0 * rally_cmds / max(1, tot_cmds), 1) if tot_cmds else 0.0,
+        "rally_pct_median": round(quantile(rally_pcts, 0.50), 1) if rally_pcts else 0.0,
+        "top_5_abilities": top5,
+    }
+
+
 def summarize_apm_burst_and_hygiene(
     records: list[dict[str, Any]],
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Aggregate APM/burst/camera telemetry and early-gas/wasted-upgrade/ShieldBattery hygiene."""
     by_race: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    by_matchup: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for rec in records:
         by_race[str(rec.get("our_race") or "Unknown")].append(rec)
+        mu = str(rec.get("matchup") or "")
+        if mu and mu != "Unknown":
+            by_matchup[mu].append(rec)
 
     apm_burst_audit: dict[str, Any] = {}
     for label, recs in (
@@ -2446,11 +2621,27 @@ def summarize_apm_burst_and_hygiene(
                 **_iqr_summary(p10a, ndigits=1),
                 "max": round(max(p10a), 1),
             },
+            "peak_10s_ability_breakdown": _summarize_peak_ability_group(a_rows),
         }
         pro_ref = PRO_APM_BENCHMARKS.get(label)
         if pro_ref:
             entry["pro_ref"] = dict(pro_ref)
         apm_burst_audit[label] = entry
+
+    if by_matchup:
+        mu_summary: dict[str, Any] = {}
+        for mu, recs in sorted(by_matchup.items()):
+            a_rows = [r["apm_burst"] for r in recs if r.get("apm_burst")]
+            if not a_rows:
+                continue
+            p10c = [float(a["peak_10s_cmds_per_min"]) for a in a_rows]
+            mu_summary[mu] = {
+                "games": len(a_rows),
+                "peak_10s_cmds_per_min": _iqr_summary(p10c, ndigits=1),
+                "peak_10s_ability_breakdown": _summarize_peak_ability_group(a_rows),
+            }
+        if mu_summary:
+            apm_burst_audit["by_matchup"] = mu_summary
 
     macro_hygiene_audit: dict[str, Any] = {}
     for label, recs in (
@@ -2739,6 +2930,42 @@ def render_upgrade_endgame_markdown(report: dict[str, Any]) -> str:
                 f"| {b_p10c}/{p_p10c} | {b_p10a} | {b_cam}/{p_cam} |"
             )
         lines.append("")
+
+        has_bd = any(
+            ((apm_audit.get(lbl) or {}).get("peak_10s_ability_breakdown") or {}).get("total_peak_cmds", 0) > 0
+            for lbl in ("All", "Protoss", "Terran", "Zerg")
+        )
+        if has_bd:
+            lines.append("### Peak 10s Burst Ability Breakdown (RallyBuilding 3673 & Top 5)")
+            lines.append("")
+            lines.append("| Group | n | Peak10s Cmds/m | RallyBuilding % | Top 5 Burst Abilities |")
+            lines.append("| :--- | ---: | ---: | ---: | :--- |")
+            for lbl in ("All", "Protoss", "Terran", "Zerg"):
+                row = apm_audit.get(lbl)
+                if not row:
+                    continue
+                bd = row.get("peak_10s_ability_breakdown") or {}
+                if not bd.get("total_peak_cmds"):
+                    continue
+                top_str = ", ".join(
+                    f"{t['ability']} {t['pct']:.1f}%" for t in (bd.get("top_5_abilities") or [])
+                )
+                lines.append(
+                    f"| {lbl} | {row['games']} | {row['peak_10s_cmds_per_min']['median']:.0f} "
+                    f"| {bd['rally_share_pct']:.1f}% | {top_str} |"
+                )
+            for mu, mrow in sorted((apm_audit.get("by_matchup") or {}).items()):
+                bd = mrow.get("peak_10s_ability_breakdown") or {}
+                if not bd.get("total_peak_cmds"):
+                    continue
+                top_str = ", ".join(
+                    f"{t['ability']} {t['pct']:.1f}%" for t in (bd.get("top_5_abilities") or [])
+                )
+                lines.append(
+                    f"| {mu} | {mrow['games']} | {mrow['peak_10s_cmds_per_min']['median']:.0f} "
+                    f"| {bd['rally_share_pct']:.1f}% | {top_str} |"
+                )
+            lines.append("")
 
     hyg_audit = report.get("macro_hygiene_audit") or {}
     if hyg_audit:

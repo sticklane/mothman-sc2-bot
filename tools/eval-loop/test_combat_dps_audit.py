@@ -557,6 +557,76 @@ class TestCombatDpsAudit(unittest.TestCase):
         self.assertIn("3.00 (pro 3.74)", md)
         self.assertTrue(all(ord(ch) <= 127 for ch in md))
 
+    def test_peak_10s_ability_breakdown_tracks_rally_spam_and_matchups(self) -> None:
+        # 6-minute game (8064 loops). Peak 10s bucket at t=6720..6943 (300s):
+        # 10 RallyBuilding SCmdEvent + 70 RallyBuilding SCmdUpdateTargetPointEvent = 80 Rally cmds,
+        # plus 15 Attack SCmdEvent + 5 Move SCmdEvent = 100 total cmds -> 600/m, 80.0% RallyBuilding.
+        evs: list[dict[str, object]] = []
+        for i in range(10):
+            evs.append({
+                "_event": "NNet.Game.SCmdEvent",
+                "_userid": {"m_userId": 0},
+                "_gameloop": 6720 + i * 2,
+                "m_abil": {"m_abilLink": 102, "m_abilCmdIndex": 0},
+                "m_data": {"TargetPoint": {"x": 100, "y": 100}},
+            })
+            for j in range(7):
+                evs.append({
+                    "_event": "NNet.Game.SCmdUpdateTargetPointEvent",
+                    "_userid": {"m_userId": 0},
+                    "_gameloop": 6720 + i * 2 + 1,
+                })
+        for i in range(15):
+            evs.append({
+                "_event": "NNet.Game.SCmdEvent",
+                "_userid": {"m_userId": 0},
+                "_gameloop": 6800 + i,
+                "m_abil": {"m_abilLink": 45, "m_abilCmdIndex": 0},
+                "m_data": {"TargetPoint": {"x": 200, "y": 200}},
+            })
+        for i in range(5):
+            evs.append({
+                "_event": "NNet.Game.SCmdEvent",
+                "_userid": {"m_userId": 0},
+                "_gameloop": 6850 + i,
+                "m_abil": {"m_abilLink": 42, "m_abilCmdIndex": 0},
+                "m_data": {"TargetPoint": {"x": 150, "y": 150}},
+            })
+        apm = CDA.extract_apm_burst_metrics(evs, our_user_id=0, end_tick=8064, base_build=75689)
+        bd = apm["peak_10s_ability_breakdown"]
+        self.assertEqual(bd["bucket_sec"], 300)
+        self.assertEqual(bd["total_cmds"], 100)
+        self.assertEqual(bd["rally_cmds"], 80)
+        self.assertAlmostEqual(bd["rally_pct"], 80.0, places=1)
+        self.assertEqual(bd["top_abilities"][0]["ability"], "RallyBuilding")
+        self.assertEqual(bd["top_abilities"][1]["ability"], "Attack")
+        self.assertEqual(bd["top_abilities"][2]["ability"], "Move")
+
+        apm_audit, _ = CDA.summarize_apm_burst_and_hygiene([
+            {"our_race": "Protoss", "matchup": "PvZ", "apm_burst": apm, "macro_hygiene": {}},
+        ])
+        self.assertAlmostEqual(
+            apm_audit["Protoss"]["peak_10s_ability_breakdown"]["rally_share_pct"], 80.0, places=1
+        )
+        self.assertAlmostEqual(
+            apm_audit["by_matchup"]["PvZ"]["peak_10s_ability_breakdown"]["rally_share_pct"],
+            80.0,
+            places=1,
+        )
+        md = CDA.render_upgrade_endgame_markdown({
+            "replays_audited": 1,
+            "upgrade_audit": {},
+            "endgame_audit": {},
+            "intel_audit": {},
+            "eco_curve_audit": {},
+            "apm_burst_audit": apm_audit,
+            "macro_hygiene_audit": {},
+        })
+        self.assertIn("Peak 10s Burst Ability Breakdown", md)
+        self.assertIn("RallyBuilding 80.0%", md)
+        self.assertIn("| PvZ |", md)
+        self.assertTrue(all(ord(ch) <= 127 for ch in md))
+
 
 if __name__ == "__main__":
     unittest.main()

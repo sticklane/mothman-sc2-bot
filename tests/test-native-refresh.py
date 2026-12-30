@@ -321,6 +321,9 @@ class RefreshTest(unittest.TestCase):
             (evidence["profiles"]["Mothman-Z2"], {"pairs": []}),
             (pair, {"seed": pair["seed"] + 1}),
             (pair["candidate"], {"archive_sha256": "0" * 64}),
+            (pair["candidate"], {"result": "Defeat"}),
+            (pair["candidate"], {"rejections": {"41/1": 9}}),
+            (pair["metrics"], {"workers": {"previous": 40, "candidate": 20, "delta": -20}}),
             (pair["previous"], {"replay_sha256": ""}),
         ):
             with (

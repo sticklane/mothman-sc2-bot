@@ -1798,6 +1798,13 @@ class TestFortifiedAndOutnumberedDrills(unittest.TestCase):
             ):
                 self.assertIn(req_u, all_units)
             self.assertEqual(pdb.lint_suite_construct_validity(scens, arena_mod=ARENA), [])
+            pg02 = next(s for s in scens if s["id"] == "pg34-02-pvp-stalker-immortal-battery-vs-glaive-adepts")
+            pg02_p2 = pdb._count_unit_entries(pg02["p2_units"])
+            self.assertEqual(pg02_p2.get("adept"), 15)
+            pg02_v1 = pdb.roster_value(pdb._count_unit_entries(pg02["p1_units"]))
+            pg02_v2 = pdb.roster_value(pg02_p2)
+            self.assertGreaterEqual(pg02_v1 / pg02_v2, 1.0)
+            self.assertLessEqual(pg02_v1 / pg02_v2, 1.25)
             cat_p = Path(tmp) / "prod-gaps-v3.4.json"
             cat_p.write_text(json.dumps(suite), encoding="utf-8")
             self.assertEqual(pdb.validate_catalog_file(cat_p), [])

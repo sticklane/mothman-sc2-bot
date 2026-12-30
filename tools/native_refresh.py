@@ -372,9 +372,10 @@ def live(get, *, participation):
     return rows
 
 
-def check_openings(folder, report):
+def check_openings(folder, report, *, strict_pro_openings=False):
     """Check the portable summary at publication, without local replay access."""
     sys.path.insert(0, str(ROOT / "tools/eval-loop"))
+    from rust_evidence import check_opening_health
     from rust_lane import STARTS
 
     path = folder / "plan.json"
@@ -402,6 +403,12 @@ def check_openings(folder, report):
                 > 0
             ):
                 raise ValueError(f"Unverified candidate opening for {name}")
+            check_opening_health(
+                name,
+                pair,
+                cheese_profiles=CHEESE,
+                strict_pro_openings=strict_pro_openings,
+            )
             prev = pair["previous"]
             if transition is None:
                 if (
