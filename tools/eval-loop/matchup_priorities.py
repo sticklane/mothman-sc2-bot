@@ -228,13 +228,15 @@ MATCHUPS = ("PvP", "PvT", "PvZ", "TvP", "TvT", "TvZ", "ZvP", "ZvT", "ZvZ")
 RACE_SUBTOTALS = ("P", "T", "Z")
 RACE_LABELS = {"P": "Protoss (P)", "T": "Terran (T)", "Z": "Zerg (Z)"}
 COHORT_BOTS = {
-    "rust": frozenset(f"Mothman-{r}{s}" for r in "PTZX" for s in ("", "R")),
+    "rust": frozenset(f"Mothman-{r}{s}" for r in "PTZX" for s in ("", "2", "C", "R")),
     "rust_standard": frozenset(f"Mothman-{r}" for r in "PTZX"),
-    "rust_rush": frozenset(f"Mothman-{r}R" for r in "PTZX"),
-    "racket_control": frozenset(
-        f"Mothman-{r}{s}" for r in "PTZX" for s in ("2", "C")
-    ),
+    "rust_macro_greed": frozenset(f"Mothman-{r}2" for r in "PTZX"),
+    "rust_cheese": frozenset(f"Mothman-{r}C" for r in "PTZX"),
+    "rust_timing": frozenset(f"Mothman-{r}R" for r in "PTZX"),
 }
+HISTORICAL_RACKET_BOTS = frozenset(
+    f"Mothman-{r}{s}" for r in "PTZX" for s in ("2", "C")
+)
 
 
 def windows(games):
@@ -299,7 +301,7 @@ def rolling_matchups(games, rated):
     for cohort, members in COHORT_BOTS.items():
         by_key = defaultdict(list)
         for g in pool:
-            if g["bot"] not in members:
+            if g.get("engine") == "racket" or g["bot"] not in members:
                 continue
             mu = g.get("mu", "")
             if mu in MATCHUPS:
@@ -308,6 +310,22 @@ def rolling_matchups(games, rated):
         cohorts[cohort] = {
             key: _window_scores(
                 by_key[key], rated, MATCHUP_WINDOWS, include_all=True
+            )
+            for key in (*MATCHUPS, *RACE_SUBTOTALS)
+        }
+
+    racket_by_key = defaultdict(list)
+    for g in pool:
+        if g.get("engine") != "racket" or g["bot"] not in HISTORICAL_RACKET_BOTS:
+            continue
+        mu = g.get("mu", "")
+        if mu in MATCHUPS:
+            racket_by_key[mu].append(g)
+            racket_by_key[mu[0]].append(g)
+    if racket_by_key:
+        cohorts["racket_control"] = {
+            key: _window_scores(
+                racket_by_key[key], rated, MATCHUP_WINDOWS, include_all=True
             )
             for key in (*MATCHUPS, *RACE_SUBTOTALS)
         }
@@ -376,8 +394,14 @@ def matchup_rolling_panel(report):
     cohorts = rm["cohorts"]
     rust = cohorts.get("rust", {})
     rust_std = cohorts.get("rust_standard", {})
-    rust_rush = cohorts.get("rust_rush", {})
+    rust_greed = cohorts.get("rust_macro_greed", {})
+    rust_cheese = cohorts.get("rust_cheese", {})
+    rust_timing = cohorts.get("rust_timing") or cohorts.get("rust_rush", {})
     racket_ctrl = cohorts.get("racket_control", {})
+    show_racket = any(
+        isinstance(rec, dict) and rec.get("count", 0) > 0
+        for rec in racket_ctrl.values()
+    )
 
     rows = []
     for key in (*MATCHUPS, *RACE_SUBTOTALS):
@@ -388,23 +412,29 @@ def matchup_rolling_panel(report):
             label_html = escape(label)
         r_rec = rust.get(key, {})
         rs_rec = rust_std.get(key, {})
-        rr_rec = rust_rush.get(key, {})
-        rc_rec = racket_ctrl.get(key, {})
-        r_all = r_rec.get("scores", {}).get("all")
-        rc_all = rc_rec.get("scores", {}).get("all")
-        delta_cell = (
-            f"<td>{r_all - rc_all:+d}</td>"
-            if isinstance(r_all, int) and isinstance(rc_all, int)
-            else "<td>&mdash;</td>"
-        )
+        rg_rec = rust_greed.get(key, {})
+        rc_cheese_rec = rust_cheese.get(key, {})
+        rt_rec = rust_timing.get(key, {})
+        extra_cells = ""
+        if show_racket:
+            rc_rec = racket_ctrl.get(key, {})
+            r_all = r_rec.get("scores", {}).get("all")
+            rc_all = rc_rec.get("scores", {}).get("all")
+            delta_cell = (
+                f"<td>{r_all - rc_all:+d}</td>"
+                if isinstance(r_all, int) and isinstance(rc_all, int)
+                else "<td>&mdash;</td>"
+            )
+            extra_cells = f"{_fmt_all_cell(rc_rec)}{delta_cell}"
         rows.append(
             f"<tr><th>{label_html}</th>"
             f"{_fmt_window_cells(r_rec, MATCHUP_WINDOWS)}"
             f"{_fmt_all_cell(r_rec)}"
             f"{_fmt_all_cell(rs_rec)}"
-            f"{_fmt_all_cell(rr_rec)}"
-            f"{_fmt_all_cell(rc_rec)}"
-            f"{delta_cell}</tr>"
+            f"{_fmt_all_cell(rg_rec)}"
+            f"{_fmt_all_cell(rc_cheese_rec)}"
+            f"{_fmt_all_cell(rt_rec)}"
+            f"{extra_cells}</tr>"
         )
 
     bot_section = ""
@@ -429,14 +459,17 @@ def matchup_rolling_panel(report):
             f"</tr></thead><tbody>{''.join(bot_rows)}</tbody></table></div></details>"
         )
 
+    extra_headers = (
+        "<th>Racket Control</th><th>Rust-Ctrl</th>" if show_racket else ""
+    )
     date = escape(str(report.get("at", ""))[:19].replace("T", " "))
     return (
         f'<details open><summary>Synthetic Elo by matchup across releases</summary>'
         f"<p>External games through {date} UTC, ordered by start time. Regularized opponent-pregame synthetic Elo by played matchup and race subtotal across the active rolling horizon (parentheses show sample size).</p>"
         f'<div style="overflow-x:auto"><table><thead><tr>'
         f"<th>Matchup</th><th>Rust L15</th><th>Rust L25</th><th>Rust L50</th>"
-        f"<th>Rust All</th><th>Rust Std</th><th>Rust Rush</th>"
-        f"<th>Racket Control</th><th>Rust-Ctrl</th>"
+        f"<th>Rust All</th><th>Standard</th><th>Greedy Macro</th>"
+        f"<th>Cheese</th><th>Timing</th>{extra_headers}"
         f"</tr></thead><tbody>{''.join(rows)}</tbody></table></div>"
         f"{bot_section}</details>"
     )

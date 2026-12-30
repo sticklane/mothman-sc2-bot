@@ -1,4 +1,4 @@
-"""Refresh the eight existing Rust entries while keeping the Racket controls fixed."""
+"""Refresh all sixteen Rust competition 38 entries across the four playstyle pools."""
 
 import argparse
 import fcntl
@@ -11,15 +11,101 @@ import sys
 import zipfile
 from pathlib import Path
 
+from crates.mothman.tools import native_archive
 from tools.native_deploy import ROOT, ROSTER
 from tools.native_register import OWNER, is_active, page, verify_archive
 from tools.native_rollout import V1_SLOTS
 
-RUSH = {f"Mothman-{race}R": 1602 + i for i, race in enumerate("ZTPX")}
-SLOTS = ROSTER | RUSH
-RUST = {name: bot for bot, (name, _) in V1_SLOTS.items()} | RUSH
-CONTROLS = SLOTS.keys() - RUST.keys()
+STANDARD = {name: bot for bot, (name, _) in V1_SLOTS.items()}
+TIMING_ATTACK = {f"Mothman-{race}R": 1602 + i for i, race in enumerate("ZTPX")}
+RUSH = TIMING_ATTACK
+MACRO_GREED = {f"Mothman-{race}2": 1505 + i for i, race in enumerate("ZTPX")}
+CHEESE = {f"Mothman-{race}C": 1518 + i for i, race in enumerate("ZTPX")}
+MIGRATABLE_RACKET_SLOTS = frozenset(MACRO_GREED.keys() | CHEESE.keys())
+SLOTS = ROSTER | TIMING_ATTACK
+RUST = dict(SLOTS)
+CONTROLS = set()
 DIRECTORY = ROOT / "ladder/refresh"
+
+
+def is_native_archive(path):
+    """Return True if path is a Rust native archive containing native_manifest.json."""
+    if path.is_symlink() or not path.is_file():
+        return False
+    with zipfile.ZipFile(path) as archive:
+        return "native_manifest.json" in archive.namelist()
+
+
+def is_rush_to_timing_migration(name, prev_manifest, cand_manifest):
+    """Allow the one-time W13 cutover on ZR/TR/PR/XR from legacy rush_goal -> timing_attack."""
+    if name not in TIMING_ATTACK:
+        return False
+    prev_policy = prev_manifest.get("policy") or {}
+    cand_policy = cand_manifest.get("policy") or {}
+    return (
+        prev_policy == {"rush_goal": True, "gas": True, "expand": True}
+        and prev_manifest.get("cheese_mode") is True
+        and prev_manifest.get("cheese_profile") == native_archive.RUSH_PROFILE
+        and cand_policy.get("timing_attack") is True
+        and cand_policy.get("rush_goal", False) is False
+        and cand_manifest.get("cheese_mode", False) is False
+        and prev_manifest.get("name") == cand_manifest.get("name") == name
+        and prev_manifest.get("race") == cand_manifest.get("race")
+        and prev_manifest.get("caps") == cand_manifest.get("caps")
+        and prev_manifest.get("fairplay_profile")
+        == cand_manifest.get("fairplay_profile")
+        and prev_manifest.get("format_version")
+        == cand_manifest.get("format_version")
+        == 1
+    )
+
+
+def slot_transition_kind(folder, name):
+    """Return 'racket' (2/C from Racket), 'rush-goal' (R from legacy Rush), or None (steady-state)."""
+    prev_path = folder / "previous" / f"{name}.zip"
+    cand_path = folder / "candidate" / f"{name}.zip"
+    if not is_native_archive(prev_path):
+        return "racket"
+    with zipfile.ZipFile(prev_path) as zp, zipfile.ZipFile(cand_path) as zc:
+        prev_manifest = json.loads(zp.read("native_manifest.json"))
+        cand_manifest = json.loads(zc.read("native_manifest.json"))
+    if is_rush_to_timing_migration(name, prev_manifest, cand_manifest):
+        return native_archive.RUSH_PROFILE
+    return None
+
+
+def verify_racket_archive(path, name):
+    """Validate a retired Racket BotZip retained as rollback baseline during one-time migration."""
+    if path.is_symlink() or path.parent.is_symlink() or not path.is_file():
+        raise ValueError(f"Expected a regular retired Racket archive for {name}")
+    base = native_archive.base_profile_name(name)
+    race = native_archive.RACES[base]
+    with zipfile.ZipFile(path) as archive:
+        names = set(archive.namelist())
+        if "native_manifest.json" in names or name not in names:
+            raise ValueError(f"Invalid retired Racket archive layout for {name}")
+        configs = []
+        for member in native_archive.CONFIG_NAMES:
+            if member not in names:
+                raise ValueError(f"Missing {member} in retired Racket archive {name}")
+            cfg = json.loads(
+                archive.read(member), object_pairs_hook=native_archive.unique_object
+            )
+            if not isinstance(cfg, dict):
+                raise TypeError(f"Invalid {member} in retired Racket archive {name}")
+            configs.append(cfg)
+        if configs[0] != configs[1]:
+            raise ValueError(f"Mismatched configs in retired Racket archive {name}")
+        cfg = configs[0]
+        bot_path = cfg.get("BotPath")
+        if (
+            cfg.get("BotName") != name
+            or cfg.get("BotRace") != race
+            or not isinstance(bot_path, str)
+            or not bot_path.endswith(".rkt")
+            or bot_path not in names
+        ):
+            raise ValueError(f"Unexpected Racket metadata for {name}")
 
 
 def fingerprint(path):
@@ -51,9 +137,12 @@ def snapshot(ratings):
 
 
 def smoke_pairs():
-    for seed, rush in enumerate(RUSH, start=6791):
-        standard = rush[:-1]
-        for bot, opponent in ((standard, rush), (rush, standard)):
+    pairings = [
+        *((f"Mothman-{race}", f"Mothman-{race}R") for race in "ZTPX"),
+        *((f"Mothman-{race}2", f"Mothman-{race}C") for race in "ZTPX"),
+    ]
+    for seed, (left, right) in enumerate(pairings, start=6791):
+        for bot, opponent in ((left, right), (right, left)):
             yield {
                 "bot": bot,
                 "opponent": opponent,
@@ -63,7 +152,7 @@ def smoke_pairs():
 
 
 def smoke(packages, maps, output):
-    """Test both sides of each standard and rush pairing on frozen packages."""
+    """Test both sides of all 16 Rust playstyle profiles on frozen packages."""
     output = output.resolve()
     output.mkdir()
     ladder = output / "ladder"
@@ -109,7 +198,9 @@ def smoke(packages, maps, output):
     )
     summary = output / "runs/verified/summary.json"
     check_matches(json.loads(summary.read_bytes()), expected)
-    print(f"Verified all eight Rust profiles on both sides. Evidence in {summary}")
+    print(
+        f"Verified all sixteen Rust profiles on both sides. Evidence in {summary}"
+    )
 
 
 def check_matches(results, expected):
@@ -144,7 +235,9 @@ def check_matches(results, expected):
                 not report
                 or report["mode"] != "join"
                 or report["player_id"] != side
-                or report.get("rush_goal", False) is not (bot in RUSH)
+                or report.get("rush_goal", False) is not (bot in CHEESE)
+                or report.get("macro_greed", False) is not (bot in MACRO_GREED)
+                or report.get("timing_attack", False) is not (bot in TIMING_ATTACK)
                 or not report["stats"]["charged_events"]
                 or report["stats"]["rejected"]
                 or not 0 <= row["game_steps"] - report["end_tick"] < 4
@@ -193,7 +286,9 @@ def select(folder, action, *, smoke=False):
     source = plan["source"]
     # Unselected accounts must still match the previous release. Both
     # complete sets of archives and all profile evidence remain mandatory.
-    request = re.fullmatch(r"(refresh|restore)-((?:[a-z]+-)*)([0-9a-f]{12})", action)
+    request = re.fullmatch(
+        r"(refresh|restore)-((?:[a-z][a-z0-9]*-)*)([0-9a-f]{12})", action
+    )
     if (
         not re.fullmatch("[0-9a-f]{40}", source)
         or not request
@@ -216,21 +311,32 @@ def select(folder, action, *, smoke=False):
         raise ValueError("Refresh would change a Racket control")
     binaries = set()
     for name in RUST:
-        manifests = []
-        for group in ("previous", "candidate"):
-            path = folder / group / f"{name}.zip"
+        prev_path = folder / "previous" / f"{name}.zip"
+        cand_path = folder / "candidate" / f"{name}.zip"
+        for group, path in (("previous", prev_path), ("candidate", cand_path)):
             if path.parent.is_symlink() or fingerprint(path) != plan[group][name]:
                 raise ValueError(f"Unpinned {group} archive for {name}")
+        if smoke:
+            verify_archive(cand_path, name)
+        with zipfile.ZipFile(cand_path) as z:
+            cand_manifest = json.loads(z.read("native_manifest.json"))
+        binaries.add(cand_manifest.pop("matchplay_sha256"))
+        if is_native_archive(prev_path):
             if smoke:
-                verify_archive(path, name)
-            with zipfile.ZipFile(path) as z:
-                manifest = json.loads(z.read("native_manifest.json"))
-            binary = manifest.pop("matchplay_sha256")
-            if group == "candidate":
-                binaries.add(binary)
-            manifests.append(manifest)
-        if manifests[0] != manifests[1]:
-            raise ValueError(f"Refresh changed the profile of {name}")
+                verify_archive(prev_path, name, allow_legacy_rush=name in TIMING_ATTACK)
+            with zipfile.ZipFile(prev_path) as z:
+                prev_manifest = json.loads(z.read("native_manifest.json"))
+            prev_manifest.pop("matchplay_sha256")
+            if prev_manifest != cand_manifest and not is_rush_to_timing_migration(
+                name, prev_manifest, cand_manifest
+            ):
+                raise ValueError(f"Refresh changed the profile of {name}")
+        else:
+            if name not in MIGRATABLE_RACKET_SLOTS:
+                raise ValueError(
+                    f"Non-native previous archive is not allowed for {name}"
+                )
+            verify_racket_archive(prev_path, name)
     if len(binaries) != 1:
         raise ValueError("Expected one shared candidate executable")
     rollback = request[1] == "restore"
@@ -281,20 +387,72 @@ def check_openings(folder, report):
     ):
         raise ValueError("Expected matched openings for this exact Rust plan")
     for name, profile in report["profiles"].items():
+        transition = slot_transition_kind(folder, name)
         pairs = profile["pairs"]
         if tuple((p["map"], p["opponent"], p["seed"]) for p in pairs) != STARTS:
             raise ValueError(f"Missing matched openings for {name}")
         for pair in pairs:
-            for arm in ("previous", "candidate"):
-                record = pair[arm]
+            cand = pair["candidate"]
+            if (
+                cand["archive_sha256"] != plan["candidate"][name]["sha256"]
+                or not re.fullmatch("[0-9a-f]{64}", cand["replay_sha256"])
+                or not re.fullmatch("[0-9a-f]{64}", cand["game_sha256"])
+                or not 0 < pair["comparison_tick"] <= cand["end_tick"]
+                or not pair["metrics"]["accepted_unit_orders_per_minute"]["candidate"]
+                > 0
+            ):
+                raise ValueError(f"Unverified candidate opening for {name}")
+            prev = pair["previous"]
+            if transition is None:
                 if (
-                    record["archive_sha256"] != plan[arm][name]["sha256"]
-                    or not re.fullmatch("[0-9a-f]{64}", record["replay_sha256"])
-                    or not re.fullmatch("[0-9a-f]{64}", record["game_sha256"])
-                    or not 0 < pair["comparison_tick"] <= record["end_tick"]
-                    or not pair["metrics"]["accepted_unit_orders_per_minute"][arm] > 0
+                    prev["archive_sha256"] != plan["previous"][name]["sha256"]
+                    or not re.fullmatch("[0-9a-f]{64}", prev["replay_sha256"])
+                    or not re.fullmatch("[0-9a-f]{64}", prev["game_sha256"])
+                    or not 0 < pair["comparison_tick"] <= prev["end_tick"]
+                    or not pair["metrics"]["accepted_unit_orders_per_minute"][
+                        "previous"
+                    ]
+                    > 0
                 ):
-                    raise ValueError(f"Unverified {arm} opening for {name}")
+                    raise ValueError(f"Unverified previous opening for {name}")
+            elif transition == "racket":
+                if (
+                    name not in MIGRATABLE_RACKET_SLOTS
+                    or prev.get("migrated_from_racket") is not True
+                    or prev.get("archive_sha256") != plan["previous"][name]["sha256"]
+                ):
+                    raise ValueError(
+                        f"Unverified Racket migration opening record for {name}"
+                    )
+            else:
+                # One-time W13 Rush -> Timing cutover on ZR/TR/PR/XR: accept either
+                # candidate-only transition record or full verified previous record.
+                is_transition_rec = (
+                    prev.get("migrated_from_profile") == native_archive.RUSH_PROFILE
+                    and prev.get("archive_sha256") == plan["previous"][name]["sha256"]
+                )
+                is_full_prev = (
+                    prev.get("archive_sha256") == plan["previous"][name]["sha256"]
+                    and isinstance(prev.get("replay_sha256"), str)
+                    and re.fullmatch("[0-9a-f]{64}", prev["replay_sha256"])
+                    and isinstance(prev.get("game_sha256"), str)
+                    and re.fullmatch("[0-9a-f]{64}", prev["game_sha256"])
+                    and isinstance(prev.get("end_tick"), int)
+                    and 0 < pair["comparison_tick"] <= prev["end_tick"]
+                    and (
+                        pair["metrics"]["accepted_unit_orders_per_minute"].get(
+                            "previous"
+                        )
+                        or 0
+                    )
+                    > 0
+                )
+                if name not in TIMING_ATTACK or not (
+                    is_transition_rec or is_full_prev
+                ):
+                    raise ValueError(
+                        f"Unverified Rush-to-Timing migration opening record for {name}"
+                    )
 
 
 def certify(folder, runs):
@@ -343,7 +501,7 @@ def publish(folder, action, get, upload):
         print("Verified", name, *current[name], flush=True)
     if live(get, participation=True) != current:
         raise ValueError("Roster changed during final readback")
-    print("Verified all 16 entries active and all eight Racket controls unchanged")
+    print("Verified all 16 competition 38 Rust entries active")
 
 
 def sync(folder, action, ratings, state):

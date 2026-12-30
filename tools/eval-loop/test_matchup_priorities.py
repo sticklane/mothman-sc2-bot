@@ -267,12 +267,15 @@ class MatchupTests(unittest.TestCase):
             current.unlink()
             page = scorecard.ladder(runtime)
             self.assertIn("0 of 16 entries", page)
-            self.assertIn("Rust cheese", page)
+            self.assertIn("<th>Timing</th>", page)
+            self.assertIn("<th>Greedy Macro</th>", page)
+            self.assertIn("<th>Cheese</th>", page)
 
     def test_rolling_matchups_cohorts_windows_and_missing_pregame_ratings(self):
         rows = []
         # 30 Mothman-P PvT games (newest 15 wins, older 15 losses) + 10 Mothman-PR PvT wins
-        # + 5 Mothman-X games rolled as PvZ + 20 Mothman-P2 PvT losses (racket control).
+        # + 5 Mothman-X games rolled as PvZ + 12 Mothman-P2 PvT (Rust Greedy Macro)
+        # + 8 Mothman-PC PvT (Rust Cheese/Timing) + 20 historical Racket Mothman-P2 PvT losses.
         for i in range(30):
             rows.append(
                 game(
@@ -305,11 +308,32 @@ class MatchupTests(unittest.TestCase):
                     "after_upload": False,
                 }
             )
+        for i in range(12):
+            rows.append(
+                game(350 + i, mu="PvT", elo=1600, result="win")
+                | {
+                    "bot": "Mothman-P2",
+                    "engine": "rust",
+                    "at": f"2026-12-20T03:{i:02d}:00Z",
+                    "after_upload": False,
+                }
+            )
+        for i in range(8):
+            rows.append(
+                game(380 + i, mu="PvT", elo=1600, result="win")
+                | {
+                    "bot": "Mothman-PC",
+                    "engine": "rust",
+                    "at": f"2026-12-20T04:{i:02d}:00Z",
+                    "after_upload": False,
+                }
+            )
         for i in range(20):
             rows.append(
                 game(400 + i, mu="PvT", elo=1600, result="loss")
                 | {
                     "bot": "Mothman-P2",
+                    "engine": "racket",
                     "at": f"2026-12-20T00:{i:02d}:00Z",
                     "after_upload": False,
                 }
@@ -317,18 +341,26 @@ class MatchupTests(unittest.TestCase):
         rated = {str(g["id"]): g for g in rows}
         rm = priority.rolling_matchups(rows, rated)
 
-        # Cohort counts and Random played-race attribution
-        self.assertEqual(rm["cohorts"]["rust"]["PvT"]["count"], 40)
+        # Cohort counts (all 4 Rust playstyle pools + preserved historical Racket control)
+        self.assertEqual(rm["cohorts"]["rust"]["PvT"]["count"], 60)
         self.assertEqual(rm["cohorts"]["rust_standard"]["PvT"]["count"], 30)
-        self.assertEqual(rm["cohorts"]["rust_rush"]["PvT"]["count"], 10)
+        self.assertEqual(rm["cohorts"]["rust_timing"]["PvT"]["count"], 10)
+        self.assertEqual(rm["cohorts"]["rust_macro_greed"]["PvT"]["count"], 12)
+        self.assertEqual(rm["cohorts"]["rust_cheese"]["PvT"]["count"], 8)
         self.assertEqual(rm["cohorts"]["racket_control"]["PvT"]["count"], 20)
         self.assertEqual(rm["cohorts"]["rust"]["PvZ"]["count"], 5)
-        self.assertEqual(rm["cohorts"]["rust"]["P"]["count"], 45)
+        self.assertEqual(rm["cohorts"]["rust"]["P"]["count"], 65)
         self.assertEqual(rm["cohorts"]["rust_standard"]["P"]["count"], 35)
 
         # Exact MLE parity with estimate() on ordered slices
         rust_pvt = sorted(
-            [g for g in rows if g["bot"] in ("Mothman-P", "Mothman-PR") and g["mu"] == "PvT"],
+            [
+                g
+                for g in rows
+                if g.get("engine") != "racket"
+                and g["bot"] in ("Mothman-P", "Mothman-PR", "Mothman-P2", "Mothman-PC")
+                and g["mu"] == "PvT"
+            ],
             key=lambda g: (g["at"], g["id"]),
             reverse=True,
         )
@@ -341,7 +373,7 @@ class MatchupTests(unittest.TestCase):
             rm["cohorts"]["rust"]["PvT"]["scores"]["all"],
             priority.estimate(rust_pvt)["elo"],
         )
-        # Rust PvT outperforms Racket control PvT
+        # Rust PvT outperforms historical Racket control PvT
         self.assertGreater(
             rm["cohorts"]["rust"]["PvT"]["scores"]["all"],
             rm["cohorts"]["racket_control"]["PvT"]["scores"]["all"],
@@ -370,6 +402,9 @@ class MatchupTests(unittest.TestCase):
         )
         self.assertIn("Synthetic Elo by matchup across releases", html_ok)
         self.assertIn("Protoss (P)", html_ok)
+        self.assertIn("Greedy Macro", html_ok)
+        self.assertIn("<th>Cheese</th>", html_ok)
+        self.assertIn("<th>Timing</th>", html_ok)
         self.assertIn("Rust-Ctrl", html_ok)
         self.assertIn("Per-bot rolling synthetic Elo by opponent race", html_ok)
         delta = (
@@ -377,6 +412,18 @@ class MatchupTests(unittest.TestCase):
             - rm["cohorts"]["racket_control"]["PvT"]["scores"]["all"]
         )
         self.assertIn(f"<td>{delta:+d}</td>", html_ok)
+
+        # Pure 16-Rust snapshot (no historical Racket games) hides Racket Control column cleanly.
+        rust_only_rows = [g for g in rows if g.get("engine") != "racket"]
+        rm_rust_only = priority.rolling_matchups(rust_only_rows, rated)
+        self.assertNotIn("racket_control", rm_rust_only["cohorts"])
+        html_rust_only = priority.matchup_rolling_panel(
+            {"at": "2026-12-20T05:00:00Z", "rolling_matchups": rm_rust_only}
+        )
+        self.assertNotIn("Rust-Ctrl", html_rust_only)
+        self.assertIn("Greedy Macro", html_rust_only)
+        self.assertIn("<th>Cheese</th>", html_rust_only)
+        self.assertIn("<th>Timing</th>", html_rust_only)
 
         html_gap = priority.matchup_rolling_panel(
             {"at": "2026-12-20T03:00:00Z", "rolling_matchups": rm_gap}

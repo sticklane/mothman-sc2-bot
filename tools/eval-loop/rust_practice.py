@@ -21,7 +21,12 @@ ARMS = ("previous", "candidate")
 
 
 def freeze(folder, out, expected, *, entry=False):
-    from tools.native_refresh import RUST, select, verify_archive
+    from tools.native_refresh import (
+        RUST,
+        select,
+        slot_transition_kind,
+        verify_archive,
+    )
 
     pins = json.loads((folder / "plan.json").read_bytes())
     if plan(folder, ROOT) != expected:
@@ -29,9 +34,21 @@ def freeze(folder, out, expected, *, entry=False):
     select(folder, "refresh-" + pins["source"][:12])
     profiles = {}
     for name in RUST:
+        transition = slot_transition_kind(folder, name)
         arms = {}
         for side in ARMS:
-            package = verify_archive(folder / side / f"{name}.zip", name)
+            source = folder / side / f"{name}.zip"
+            if side == "previous" and transition is not None and not (
+                entry and transition != "racket"
+            ):
+                digest = hashlib.sha256(source.read_bytes()).hexdigest()
+                if digest != pins[side][name]["sha256"]:
+                    raise ValueError(f"changed {side} archive for {name}")
+                arms[side] = None
+                continue
+            package = verify_archive(
+                source, name, allow_legacy_rush=(side == "previous")
+            )
             digest = hashlib.sha256(package).hexdigest()
             if digest != pins[side][name]["sha256"]:
                 raise ValueError(f"changed {side} archive for {name}")
@@ -102,13 +119,23 @@ def practice(out, folder, number, expected, jobs):
         directory = out / name
         directory.mkdir()
         arms = profiles[name]
-        paths = [play(directory, side, arms[side], fixture) for side in ARMS]
-        row = dict(
-            compare_pair(*paths),
-            profile=name,
-            policy=arms["candidate"][2]["policy"],
-            archives={side: arms[side][1] for side in ARMS},
-        )
+        if arms["previous"] is None:
+            cand_path = play(directory, "candidate", arms["candidate"], fixture)
+            row = dict(
+                compare_pair(cand_path, cand_path),
+                profile=name,
+                migration=True,
+                policy=arms["candidate"][2]["policy"],
+                archives={"previous": None, "candidate": arms["candidate"][1]},
+            )
+        else:
+            paths = [play(directory, side, arms[side], fixture) for side in ARMS]
+            row = dict(
+                compare_pair(*paths),
+                profile=name,
+                policy=arms["candidate"][2]["policy"],
+                archives={side: arms[side][1] for side in ARMS},
+            )
         save(directory / "pair.json", row)
         print(
             name,

@@ -664,14 +664,17 @@ def sanitize_elo_snapshot(raw):
         if not isinstance(b, dict) or not isinstance(b.get("name"), str):
             continue
         elo = b.get("elo")
-        bots.append(
-            {
-                "name": b["name"],
-                "elo": elo if type(elo) is int and elo > 0 else None,
-                "updated": b["updated"] if isinstance(b.get("updated"), str) else None,
-                "engine": b["engine"] if isinstance(b.get("engine"), str) else None,
-            }
-        )
+        entry = {
+            "name": b["name"],
+            "elo": elo if type(elo) is int and elo > 0 else None,
+            "updated": b["updated"] if isinstance(b.get("updated"), str) else None,
+            "engine": b["engine"] if isinstance(b.get("engine"), str) else None,
+        }
+        if isinstance(b.get("cohort"), str):
+            entry["cohort"] = b["cohort"]
+        if isinstance(b.get("cohort_label"), str):
+            entry["cohort_label"] = b["cohort_label"]
+        bots.append(entry)
     rolling = {}
     if isinstance(raw.get("rolling"), dict):
         for bot, rec in sorted(raw["rolling"].items()):
@@ -738,7 +741,15 @@ def elo_snapshot(arena_root=ARENA):
             "at": report.get("at") or at.isoformat(),
             "target": report.get("target", matchup_priorities.TARGET),
             "bots": [
-                dict(b, engine=scorecard.ENGINES.get(b["name"]))
+                dict(
+                    b,
+                    engine=b.get("engine") or scorecard.ENGINES.get(b["name"]),
+                    cohort=b.get("cohort") or scorecard.COHORTS.get(b["name"]),
+                    cohort_label=b.get("cohort_label")
+                    or scorecard.COHORT_LABELS.get(
+                        b.get("cohort") or scorecard.COHORTS.get(b["name"])
+                    ),
+                )
                 for b in bots
             ],
             "rolling": report.get("rolling") or {},

@@ -22,18 +22,24 @@ RACES = {
 }
 V2_NAMES = {f"{name}2": name for name in RACES}
 RUSH_NAMES = tuple(f"{name}R" for name in RACES)
+TIMING_NAMES = RUSH_NAMES
+CHEESE_NAMES = {f"{name}C": name for name in RACES}
 CHEESE_NAME = "Mothman-ZC"
 RANDOM_CHEESE_NAME = "Mothman-XC"
 CHEESE_PROFILE = "zvp-12pool-ling-flood"
 AUTO_PROFILE = "auto"
 RUSH_PROFILE = "rush-goal"
+MACRO_GREED_PROFILE = "macro-greed"
+TIMING_ATTACK_PROFILE = "timing-attack"
 STRATEGY = {
     None: "Native matchplay. Racket v1, v2, and cheese strategies are not included.",
     CHEESE_PROFILE: "Experimental native 12 Pool. The chosen opening runs without matchup selection.",
     AUTO_PROFILE: "Experimental matchup selection. Use native 12 Pool in ZvP and standard play otherwise.",
-    RUSH_PROFILE: "Native rush opening for the race played.",
+    RUSH_PROFILE: "Native 1-base cheese/rush opening for the race played.",
+    MACRO_GREED_PROFILE: "Native greedy macro economy and tech scaling profile.",
+    TIMING_ATTACK_PROFILE: "Native pro 2-base timing attack profile.",
 }
-# Active v1 and v2 slots in .github/workflows/deploy-aiarena.yml.
+# All 16 active AI Arena competition 38 slots (4 playstyle pools x 4 races).
 LADDER_NAMES = {
     1458: "Mothman-Z",
     1459: "Mothman-T",
@@ -43,8 +49,16 @@ LADDER_NAMES = {
     1506: "Mothman-T2",
     1507: "Mothman-P2",
     1508: "Mothman-X2",
+    1518: "Mothman-ZC",
+    1519: "Mothman-TC",
+    1520: "Mothman-PC",
+    1521: "Mothman-XC",
+    1602: "Mothman-ZR",
+    1603: "Mothman-TR",
+    1604: "Mothman-PR",
+    1605: "Mothman-XR",
 }
-LADDER_CHEESE_IDS = {1518, 1519, 1520, 1521}
+LADDER_CHEESE_IDS = frozenset()
 ROOT = Path(__file__).resolve().parents[3]
 LADDER_SOURCE = ROOT / "ladder"
 FAIRPLAY_SOURCE = ROOT / "lib/fairplay/fairplay-types.rkt"
@@ -77,19 +91,27 @@ def unique_object(pairs):
     return result
 
 
+def base_profile_name(name):
+    if name in RACES:
+        return name
+    if name in V2_NAMES:
+        return V2_NAMES[name]
+    if name in CHEESE_NAMES:
+        return CHEESE_NAMES[name]
+    if name in RUSH_NAMES:
+        return name[:-1]
+    raise ValueError(f"unsupported Mothman profile name {name!r}")
+
+
 def ladder_name(bot_id):
     if type(bot_id) is not int:
         raise ValueError("ladder bot ID must be an integer")
-    if bot_id in LADDER_CHEESE_IDS:
-        raise ValueError(
-            f"ladder bot ID {bot_id} has no supported native release profile"
-        )
     if bot_id not in LADDER_NAMES:
         raise ValueError(f"unsupported ladder bot ID {bot_id}")
     return LADDER_NAMES[bot_id]
 
 
-def load_profile(source, *, name=None, cheese_profile=None):
+def load_profile(source, *, name=None, cheese_profile=None, rush_goal=False):
     with source.open("rb") as stream, zipfile.ZipFile(stream) as archive:
         configs = []
         for member in CONFIG_NAMES:
@@ -120,6 +142,8 @@ def load_profile(source, *, name=None, cheese_profile=None):
         valid_names = {source_name, f"{base}2"}
         if source_name in RACES:
             valid_names.add(f"{source_name}R")
+            if rush_goal:
+                valid_names.add(f"{source_name}C")
         if source_name == "Mothman-Z":
             valid_names.add(CHEESE_NAME)
         if source_name == "Mothman-X" and cheese_profile == AUTO_PROFILE:
@@ -279,12 +303,25 @@ def json_bytes(data):
     return (json.dumps(data, indent=2, sort_keys=True) + "\n").encode("utf-8")
 
 
-def standard_policy(race, *, gas, expand, support_tech=False, wait_for_support=False):
+def standard_policy(
+    race,
+    *,
+    gas,
+    expand,
+    support_tech=False,
+    wait_for_support=False,
+    macro_greed=False,
+    timing_attack=False,
+):
     policy = {"gas": gas, "expand": expand}
     if support_tech and race != "Zerg":
         policy["support_tech"] = True
     if wait_for_support:
         policy["wait_for_support"] = True
+    if macro_greed:
+        policy["macro_greed"] = True
+    if timing_attack:
+        policy["timing_attack"] = True
     return policy
 
 
@@ -300,39 +337,92 @@ def build_archive(
     support_tech=False,
     wait_for_support=False,
     rush_goal=False,
+    macro_greed=False,
+    timing_attack=False,
     cheese_profile=None,
     ladder_bot_id=None,
 ):
     if any(
         type(enabled) is not bool
-        for enabled in (gas, expand, support_tech, wait_for_support, rush_goal)
+        for enabled in (
+            gas,
+            expand,
+            support_tech,
+            wait_for_support,
+            rush_goal,
+            macro_greed,
+            timing_attack,
+        )
     ):
         raise ValueError("native archive policy flags must be booleans")
+    if sum((rush_goal, macro_greed, timing_attack)) > 1:
+        raise ValueError(
+            "choose at most one of --rush-goal, --macro-greed, or --timing-attack"
+        )
     if support_tech and not gas:
         raise ValueError("--support-tech requires --gas")
     if wait_for_support and not gas:
         raise ValueError("--wait-for-support requires --gas")
-    if wait_for_support and name in (CHEESE_NAME, RANDOM_CHEESE_NAME):
-        raise ValueError("--wait-for-support requires a standard profile")
     if ladder_bot_id is not None:
         if name is not None:
             raise ValueError("choose either --ladder-bot-id or --name")
         name = ladder_name(ladder_bot_id)
         if profile_source is None:
-            profile_source = LADDER_SOURCE / f"{V2_NAMES.get(name, name)}.zip"
+            profile_source = LADDER_SOURCE / f"{base_profile_name(name)}.zip"
     if profile_source is None:
         raise ValueError("--profile-source is required without --ladder-bot-id")
-    if name in RUSH_NAMES:
-        if not (rush_goal and gas and expand):
+    if wait_for_support and name in CHEESE_NAMES:
+        raise ValueError("--wait-for-support requires a standard profile")
+    if name in TIMING_NAMES:
+        if timing_attack:
+            if not (gas and expand):
+                raise ValueError(
+                    f"{name} with --timing-attack requires --gas and --expand"
+                )
+            if cheese_profile is not None:
+                raise ValueError(
+                    "--timing-attack cannot be combined with --cheese-profile"
+                )
+        elif rush_goal:
+            if not (gas and expand):
+                raise ValueError(f"{name} requires --rush-goal, --gas, and --expand")
+            if cheese_profile is not None or support_tech or wait_for_support:
+                raise ValueError(
+                    f"{name} uses only --rush-goal, --gas, and --expand as policy flags"
+                )
+        else:
+            raise ValueError(
+                f"{name} requires --timing-attack (or legacy --rush-goal), --gas, and --expand"
+            )
+    elif timing_attack:
+        raise ValueError(
+            "--timing-attack requires a matching Mothman timing archive name"
+        )
+    elif rush_goal:
+        if name not in CHEESE_NAMES:
+            raise ValueError(
+                "--rush-goal requires a matching Mothman cheese or rush archive name"
+            )
+        if not (gas and expand):
             raise ValueError(f"{name} requires --rush-goal, --gas, and --expand")
         if cheese_profile is not None or support_tech or wait_for_support:
             raise ValueError(
                 f"{name} uses only --rush-goal, --gas, and --expand as policy flags"
             )
-    elif rush_goal:
-        raise ValueError("--rush-goal requires a matching Mothman rush archive name")
+    if macro_greed:
+        if name not in V2_NAMES:
+            raise ValueError(
+                "--macro-greed requires a matching Mothman v2 archive name"
+            )
+        if not (gas and expand):
+            raise ValueError(f"{name} with --macro-greed requires --gas and --expand")
+        if cheese_profile is not None:
+            raise ValueError("--macro-greed cannot be combined with --cheese-profile")
     profile, profile_digest = load_profile(
-        profile_source, name=name, cheese_profile=cheese_profile
+        profile_source,
+        name=name,
+        cheese_profile=cheese_profile,
+        rush_goal=rush_goal,
     )
     name = profile["BotName"] if name is None else name
     race = profile["BotRace"]
@@ -344,12 +434,20 @@ def build_archive(
         expand=expand,
         support_tech=support_tech,
         wait_for_support=wait_for_support,
+        macro_greed=macro_greed,
+        timing_attack=timing_attack,
     )
     cheese = {}
+    strategy_key = cheese_profile
     if rush_goal:
         policy = {"rush_goal": True, **policy}
         cheese_profile = RUSH_PROFILE
+        strategy_key = cheese_profile
         cheese = {"cheese_mode": True, "cheese_profile": cheese_profile}
+    elif macro_greed:
+        strategy_key = MACRO_GREED_PROFILE
+    elif timing_attack:
+        strategy_key = TIMING_ATTACK_PROFILE
     elif name in (CHEESE_NAME, RANDOM_CHEESE_NAME):
         required_profile = CHEESE_PROFILE if name == CHEESE_NAME else AUTO_PROFILE
         if cheese_profile != required_profile:
@@ -360,6 +458,8 @@ def build_archive(
             True
         )
         cheese = {"cheese_mode": True, "cheese_profile": cheese_profile}
+    elif name in CHEESE_NAMES:
+        raise ValueError(f"{name} requires --rush-goal")
     elif cheese_profile is not None:
         raise ValueError(
             f"--cheese-profile requires --name {CHEESE_NAME} or {RANDOM_CHEESE_NAME}"
@@ -376,7 +476,7 @@ def build_archive(
     manifest = {
         "format_version": 1,
         "scope": "Local loopback guest prototype",
-        "strategy": STRATEGY[cheese_profile],
+        "strategy": STRATEGY[strategy_key],
         "name": name,
         "race": race,
         "matchplay_sha256": digest(binary_data),
@@ -422,23 +522,33 @@ def main():
     identity = parser.add_mutually_exclusive_group()
     identity.add_argument(
         "--name",
-        choices=(*RACES, *V2_NAMES, CHEESE_NAME, RANDOM_CHEESE_NAME, *RUSH_NAMES),
-        help="archive entry point name, including same-race v2, cheese, and rush aliases",
+        choices=(*RACES, *V2_NAMES, *CHEESE_NAMES, *RUSH_NAMES),
+        help="archive entry point name across all 16 standard, greedy macro, cheese/timing, and rush slots",
     )
     identity.add_argument(
-        "--ladder-bot-id", type=int, help="active v1 or v2 AI Arena bot ID"
+        "--ladder-bot-id", type=int, help="active AI Arena competition 38 bot ID"
     )
     parser.add_argument(
         "--cheese-profile",
         choices=(CHEESE_PROFILE, AUTO_PROFILE),
-        help="fixed 12 Pool for ZC or matchup selection for XC",
+        help="legacy fixed 12 Pool for ZC or matchup selection for XC",
     )
     parser.add_argument("--fairplay-source", type=Path, default=FAIRPLAY_SOURCE)
     parser.add_argument("--gas", action="store_true", help="bake in native gas mining")
     parser.add_argument(
         "--rush-goal",
         action="store_true",
-        help="bake in the native rush opening for the matching rush archive",
+        help="bake in the native 1-base cheese/rush opening for the matching archive",
+    )
+    parser.add_argument(
+        "--macro-greed",
+        action="store_true",
+        help="bake in the greedy macro profile for the matching v2 archive",
+    )
+    parser.add_argument(
+        "--timing-attack",
+        action="store_true",
+        help="bake in the pro 2-base timing attack profile for the matching R archive",
     )
     parser.add_argument(
         "--support-tech",
@@ -469,6 +579,8 @@ def main():
                 support_tech=args.support_tech,
                 wait_for_support=args.wait_for_support,
                 rush_goal=args.rush_goal,
+                macro_greed=args.macro_greed,
+                timing_attack=args.timing_attack,
                 cheese_profile=args.cheese_profile,
                 ladder_bot_id=args.ladder_bot_id,
             )

@@ -182,7 +182,10 @@ def run_match(
     reserve=False,
     steady=False,
     twelve_pool=False,
+    auto_opening=False,
     rush_goal=False,
+    macro_greed=False,
+    timing_attack=False,
     batch_waves=False,
     pursue_worker=False,
     yield_ground=False,
@@ -330,8 +333,30 @@ def run_match(
             raise ValueError(
                 f"{policy} requires Protoss, gas and expansion guards without another combat directive"
             )
-    if type(rush_goal) is not bool or (rush_goal and (twelve_pool or guard_expansion)):
+    if any(
+        type(flag) is not bool
+        for flag in (auto_opening, macro_greed, timing_attack)
+    ):
+        raise ValueError("playstyle profile flags must be booleans")
+    if sum((rush_goal, macro_greed, timing_attack)) > 1:
+        raise ValueError("choose at most one playstyle profile")
+    if (macro_greed or timing_attack) and (twelve_pool or auto_opening):
+        raise ValueError("macro_greed and timing_attack exclude 12 Pool and auto opening")
+    if rush_goal and (twelve_pool or auto_opening or guard_expansion):
         raise ValueError("rush goal requires sole opening control")
+    if type(rush_goal) is not bool:
+        raise ValueError("rush goal requires sole opening control")
+    if auto_opening and (
+        race != "Random"
+        or not gas
+        or not expand
+        or cohesion
+        or twelve_pool
+        or wait_for_support
+    ):
+        raise ValueError(
+            "auto_opening requires Random with gas and expansion and no conflicting opening flag"
+        )
     if type(batch_waves) is not bool or (batch_waves and not twelve_pool):
         raise ValueError("batching requires a 12 Pool opening")
     if type(twelve_pool) is not bool or (
@@ -475,7 +500,10 @@ def run_match(
         *([model_flag] if model_flag is not None else []),
         *(["--cohesion"] if cohesion else []),
         *(["--twelve-pool"] if twelve_pool else []),
+        *(["--auto-opening"] if auto_opening else []),
         *(["--rush-goal"] if rush_goal else []),
+        *(["--macro-greed"] if macro_greed else []),
+        *(["--timing-attack"] if timing_attack else []),
         *(["--batch-waves"] if batch_waves else []),
         *(["--finish-site"] if finish_site else []),
         *(["--guard-expansion"] if guard_expansion else []),
@@ -568,8 +596,11 @@ def run_match(
             ("shadow_models", shadow_models is not None),
             ("reinforce_models", reinforce_models is not None),
             ("cohesion", cohesion),
-            ("twelve_pool", twelve_pool),
+            *([] if auto_opening else [("twelve_pool", twelve_pool)]),
+            ("auto_opening", auto_opening),
             ("rush_goal", rush_goal),
+            ("macro_greed", macro_greed),
+            ("timing_attack", timing_attack),
             ("batch_waves", batch_waves),
             ("intercept", intercept),
             ("pursue_worker", pursue_worker),
@@ -841,7 +872,10 @@ def main():
         help="Let assault groups intercept nearby defenders while attacking unarmed buildings",
     )
     parser.add_argument("--twelve-pool", action="store_true")
+    parser.add_argument("--auto-opening", action="store_true")
     parser.add_argument("--rush-goal", action="store_true")
+    parser.add_argument("--macro-greed", action="store_true")
+    parser.add_argument("--timing-attack", action="store_true")
     parser.add_argument("--batch-waves", action="store_true")
     parser.add_argument(
         "--recall",
@@ -902,7 +936,10 @@ def main():
             reinforce_models=args.reinforce_models,
             cohesion=args.cohesion,
             twelve_pool=args.twelve_pool,
+            auto_opening=args.auto_opening,
             rush_goal=args.rush_goal,
+            macro_greed=args.macro_greed,
+            timing_attack=args.timing_attack,
             batch_waves=args.batch_waves,
             detachment=args.detachment,
             intercept=args.intercept,

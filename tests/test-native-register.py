@@ -147,7 +147,7 @@ class RegistrationTests(unittest.TestCase):
 
     def test_check_verifies_launcher_embedded_zip_hashes(self):
         archiver = register.native_archive
-        name = "Mothman-ZR"
+        name = "Mothman-ZC"
         binary = b"fixture binary"
         caps = {"apm": 3.0, "epm": 2.0, "burst_apm": 4.0}
         config = archiver.json_bytes(
@@ -190,7 +190,7 @@ class RegistrationTests(unittest.TestCase):
             ):
                 self.assertEqual(register.verify_archive(path, name), path.read_bytes())
                 with self.assertRaisesRegex(ValueError, "Unexpected ZIP members"):
-                    register.verify_archive(path, "Mothman-TR")
+                    register.verify_archive(path, "Mothman-TC")
 
 
 if __name__ == "__main__":

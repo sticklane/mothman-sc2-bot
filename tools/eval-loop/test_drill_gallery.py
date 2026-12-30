@@ -251,10 +251,16 @@ class GalleryTests(TestCase):
             )
         )
 
-        # Verify sanitized snapshot computes rolling_matchups and strips private fields/games.
+        # Verify sanitized snapshot computes rolling_matchups, tags all 16 Rust cohorts, and strips private fields/games.
         snap = gallery.elo_snapshot(arena_root)
         self.assertEqual(snap["at"], stamp)
         self.assertEqual(len(snap["bots"]), len(scorecard.REPLAY_ENTRIES))
+        bots_by_name = {b["name"]: b for b in snap["bots"]}
+        self.assertTrue(all(b["engine"] == "rust" for b in snap["bots"]))
+        self.assertEqual(bots_by_name["Mothman-P"]["cohort_label"], "Standard")
+        self.assertEqual(bots_by_name["Mothman-PR"]["cohort_label"], "Timing")
+        self.assertEqual(bots_by_name["Mothman-P2"]["cohort_label"], "Greedy Macro")
+        self.assertEqual(bots_by_name["Mothman-PC"]["cohort_label"], "Cheese")
         self.assertNotIn("games", snap)
         self.assertNotIn("private_path", snap)
         self.assertNotIn("PrivateOpp", json.dumps(snap))

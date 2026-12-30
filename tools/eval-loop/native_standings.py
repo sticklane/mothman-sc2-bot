@@ -6,7 +6,7 @@ import re
 from pathlib import Path
 
 from native_round_robin import digest, write_json
-from scorecard import ENGINES, utc_time
+from scorecard import COHORTS, ENGINES, utc_time
 
 COMPETITION = 38
 BOT_IDS = {
@@ -77,6 +77,7 @@ def verified_snapshot(summary, expected, run_id, at):
             "name": name,
             "id": bot_id,
             "engine": ENGINES[name],
+            "cohort": COHORTS[name],
             "race": race["label"],
             "active": True,
             "updated": updated,

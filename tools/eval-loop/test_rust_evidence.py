@@ -143,3 +143,53 @@ class RustEvidenceTests(unittest.TestCase):
             with self.subTest(field=field), self.assertRaises(ValueError):
                 self.write(path, {**game, field: invalid})
                 check_game(path, fixture, self.manifest, "candidate")
+
+    def test_migration_certifies_candidate_for_racket_and_rush_to_timing_cutover(self):
+        for transition, expected_prev in (
+            ("racket", {"archive_sha256": "previous", "migrated_from_racket": True}),
+            (
+                "rush-goal",
+                {"archive_sha256": "previous", "migrated_from_profile": "rush-goal"},
+            ),
+        ):
+            with self.subTest(transition=transition):
+                manifests = {
+                    (self.name, "previous"): {"transition": transition},
+                    (self.name, "candidate"): self.manifest,
+                }
+                with (
+                    patch("rust_evidence.package_manifests", return_value=manifests),
+                    patch("rust_evidence.RUST", {self.name: 1604}),
+                    patch("rust_evidence.resolve_map", return_value=self.level),
+                    patch("rust_evidence.check_game") as check,
+                    patch("rust_evidence.compare_pair") as compare,
+                    patch(
+                        "rust_evidence.pair_summary",
+                        side_effect=lambda _: {
+                            "first_changed_order": None,
+                            "metrics": {
+                                "accepted_unit_orders_per_minute": {
+                                    "previous": 1.0,
+                                    "candidate": 2.0,
+                                    "delta": 1.0,
+                                }
+                            },
+                            **{side: {} for side in ARMS},
+                        },
+                    ),
+                    patch("rust_evidence.select"),
+                ):
+                    compare.return_value = {
+                        arm: {"apm": {"accepted_unit_orders_per_minute": 2.0}}
+                        for arm in ("before", "after")
+                    }
+                    verified = verify(self.folder, self.runs)
+                self.assertEqual(verified["pair_count"], 3)
+                self.assertEqual(check.call_count, 3)
+                pair = verified["profiles"][self.name]["pairs"][0]
+                self.assertTrue(pair["migration"])
+                self.assertEqual(pair["previous"], expected_prev)
+                self.assertEqual(pair["candidate"]["archive_sha256"], "candidate")
+                self.assertIsNone(
+                    pair["metrics"]["accepted_unit_orders_per_minute"]["previous"]
+                )

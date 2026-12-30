@@ -449,7 +449,7 @@ class ReviewTest(unittest.TestCase):
         )
         page = ladder(self.root)
         self.assertIn("1 of 16 entries at 1,700 or higher", page)
-        for heading in ("Rust v1", "Racket v2", "Racket cheese", "Rust cheese"):
+        for heading in ("Standard", "Greedy Macro", "Cheese", "Timing"):
             self.assertIn(f"<th>{heading}</th>", page)
         self.assertIn("inherited their existing AI Arena account Elo", page)
         self.assertIn("Mothman-ZR</td><td>Unranked</td>", page)
@@ -459,6 +459,20 @@ class ReviewTest(unittest.TestCase):
         self.assertNotIn("games against other teams", page)
         self.assertNotIn("actions/runs", page)
         self.assertNotIn("1,750", page)
+
+        # Historical 8-Rust / 8-Racket snapshots remain valid and preserve legacy headings.
+        legacy_racket_bots = {
+            name: row | {"engine": "racket" if name[-1] in ("2", "C") else "rust"}
+            for name, row in bots.items()
+        }
+        (folder / "expanded.json").write_text(
+            json.dumps(
+                {"at": at, "competition_id": 38, "bots": list(legacy_racket_bots.values())}
+            )
+        )
+        legacy_page = ladder(self.root)
+        for heading in ("Rust v1", "Racket v2", "Racket cheese", "Rust cheese"):
+            self.assertIn(f"<th>{heading}</th>", legacy_page)
 
     def test_incomplete_or_mislabeled_expanded_standings_do_not_replace_legacy(self):
         folder = self.root / "ratings"
@@ -487,7 +501,7 @@ class ReviewTest(unittest.TestCase):
                 self.assertEqual(standings(self.root)["run_id"], 1)
         page = ladder(self.root)
         self.assertIn("0 of 12 entries at 1,700 or higher", page)
-        self.assertNotIn("Rust cheese", page)
+        self.assertNotIn("<th>Timing</th>", page)
 
     def test_ladder_uses_date(self):
         location = self.root.parent.parent / "prod_aiarena/run_2/aiarena-replays"

@@ -12,7 +12,7 @@ from rust_lane import STARTS
 from rust_outcome import compare_pair
 from rust_practice import ARENA, ARMS
 
-from tools.native_refresh import RUST, select
+from tools.native_refresh import RUST, select, slot_transition_kind
 
 CAPS = ("apm", "epm", "burst_apm")
 DIFFICULTY = 3
@@ -28,8 +28,13 @@ def package_manifests(folder, pins):
     select(folder, "refresh-" + pins["source"][:12])
     manifests = {}
     for name in RUST:
+        transition = slot_transition_kind(folder, name)
         for side in ARMS:
-            with zipfile.ZipFile(folder / side / f"{name}.zip") as package:
+            source = folder / side / f"{name}.zip"
+            if side == "previous" and transition is not None:
+                manifests[name, side] = {"transition": transition}
+                continue
+            with zipfile.ZipFile(source) as package:
                 manifest = json.loads(package.read("native_manifest.json"))
                 binary = hashlib.sha256(package.read("matchplay")).hexdigest()
             if binary != manifest["matchplay_sha256"]:
@@ -62,7 +67,17 @@ def check_game(path, fixture, manifest, archive_hash):
         if game.get(key) != value:
             raise ValueError(f"{path}: unexpected {key}")
     policy = manifest["policy"]
-    for key in ("gas", "expand", "wait_for_support", "rush_goal"):
+    policy_keys = (
+        "gas",
+        "expand",
+        "wait_for_support",
+        "rush_goal",
+        "auto_opening",
+        "macro_greed",
+        "timing_attack",
+        *([] if policy.get("auto_opening") else ["twelve_pool"]),
+    )
+    for key in policy_keys:
         if game.get(key, False) is not policy.get(key, False):
             raise ValueError(f"{path}: unexpected {key}")
     if isinstance(game.get("support_tech"), dict) != policy.get("support_tech", False):
@@ -174,7 +189,11 @@ def verify(folder, runs):
         raise ValueError("Missing scheduled Rust opening batches")
 
     profiles = {name: {"pairs": []} for name in sorted(RUST)}
-    binaries = {manifest["matchplay_sha256"] for manifest in manifests.values()}
+    binaries = {
+        manifest["matchplay_sha256"]
+        for manifest in manifests.values()
+        if isinstance(manifest, dict) and "matchplay_sha256" in manifest
+    }
     for number, (level, opponent, seed) in enumerate(STARTS):
         run = batches[number]
         fixture = (level, sha256(resolve_map(ARENA, level)), opponent, seed)
@@ -182,6 +201,50 @@ def verify(folder, runs):
             if sha256(run / binary) != binary:
                 raise ValueError(f"{run}: frozen executable hash differs")
         for name, profile in profiles.items():
+            prev_manifest = manifests[name, "previous"]
+            transition = (
+                "racket"
+                if prev_manifest is None
+                else prev_manifest.get("transition")
+            )
+            if transition is not None:
+                cand_path = run / name / "candidate.json"
+                cand_hash = sha256(cand_path)
+                check_game(
+                    cand_path,
+                    fixture,
+                    manifests[name, "candidate"],
+                    pins["candidate"][name]["sha256"],
+                )
+                row = compare_pair(cand_path, cand_path)
+                if sha256(cand_path) != cand_hash:
+                    raise ValueError(
+                        f"{run}/{name}: game report changed during verification"
+                    )
+                if row["after"]["apm"]["accepted_unit_orders_per_minute"] <= 0:
+                    raise ValueError(f"{run}/{name}: missing accepted unit orders")
+                evidence = dict(pair_summary(row), run=str(run), migration=True)
+                evidence["first_changed_order"] = None
+                for metric in evidence["metrics"].values():
+                    metric["previous"] = None
+                    metric["delta"] = None
+                if transition == "racket":
+                    evidence["previous"] = {
+                        "archive_sha256": pins["previous"][name]["sha256"],
+                        "migrated_from_racket": True,
+                    }
+                else:
+                    evidence["previous"] = {
+                        "archive_sha256": pins["previous"][name]["sha256"],
+                        "migrated_from_profile": transition,
+                    }
+                evidence["candidate"].update(
+                    game_sha256=cand_hash,
+                    archive_sha256=pins["candidate"][name]["sha256"],
+                    binary_sha256=manifests[name, "candidate"]["matchplay_sha256"],
+                )
+                profile["pairs"].append(evidence)
+                continue
             paths = [run / name / f"{side}.json" for side in ARMS]
             hashes = [sha256(path) for path in paths]
             for side, path in zip(ARMS, paths, strict=True):

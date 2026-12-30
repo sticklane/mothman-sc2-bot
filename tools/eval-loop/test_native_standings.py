@@ -64,8 +64,13 @@ class NativeStandingsTests(unittest.TestCase):
         self.assertEqual(report["run_id"], RUN_ID)
         by_name = {row["name"]: row for row in report["bots"]}
         self.assertEqual(by_name["Mothman-X2"]["elo"], 1425)
-        self.assertEqual(by_name["Mothman-X2"]["engine"], "racket")
+        self.assertEqual(by_name["Mothman-X2"]["engine"], "rust")
+        self.assertEqual(by_name["Mothman-X2"]["cohort"], "macro_greed")
+        self.assertEqual(by_name["Mothman-ZC"]["engine"], "rust")
+        self.assertEqual(by_name["Mothman-ZC"]["cohort"], "cheese")
         self.assertEqual(by_name["Mothman-XR"]["engine"], "rust")
+        self.assertEqual(by_name["Mothman-XR"]["cohort"], "timing_attack")
+        self.assertEqual(by_name["Mothman-Z"]["cohort"], "standard")
         self.assertIsNone(by_name["Mothman-XR"]["elo"])
         self.assertEqual(by_name["Mothman-XR"]["seed_elo"], 1600)
 

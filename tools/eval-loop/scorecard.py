@@ -138,15 +138,30 @@ ENTRIES = {
     for race in "PTZX"
     for suffix, version in (("", "v1"), ("2", "v2"), ("C", "vc"))
 }
+COHORT_BY_SUFFIX = {
+    "": "standard",
+    "2": "macro_greed",
+    "C": "cheese",
+    "R": "timing_attack",
+}
+COHORT_LABELS = {
+    "standard": "Standard",
+    "macro_greed": "Greedy Macro",
+    "cheese": "Cheese",
+    "timing_attack": "Timing",
+}
+LEGACY_RACKET_SLOTS = frozenset(
+    f"Mothman-{race}{suffix}" for race in "PTZX" for suffix in ("2", "C")
+)
 ENGINES = {
-    f"Mothman-{race}{suffix}": engine
+    f"Mothman-{race}{suffix}": "rust"
     for race in "PTZX"
-    for suffix, engine in (
-        ("", "rust"),
-        ("2", "racket"),
-        ("C", "racket"),
-        ("R", "rust"),
-    )
+    for suffix in ("", "2", "C", "R")
+}
+COHORTS = {
+    f"Mothman-{race}{suffix}": cohort
+    for race in "PTZX"
+    for suffix, cohort in COHORT_BY_SUFFIX.items()
 }
 RUSH_ENTRIES = ENGINES.keys() - ENTRIES.keys()
 
@@ -218,12 +233,15 @@ def expanded_ratings(bots):
         if not isinstance(bot, dict):
             return None
         name, rating = bot.get("name"), bot.get("elo")
+        allowed_engines = (
+            ("rust", "racket") if name in LEGACY_RACKET_SLOTS else ("rust",)
+        )
         if (
             not isinstance(name, str)
             or name not in ENGINES
             or name in rows
             or bot.get("active") is not True
-            or bot.get("engine") != ENGINES[name]
+            or bot.get("engine") not in allowed_engines
             or (rating is not None and (type(rating) is not int or rating < 0))
         ):
             return None
@@ -365,12 +383,20 @@ def latest_report(root, target):
     bots = latest["bots"]
     ratings = {b["name"]: b["elo"] for b in bots}
     expanded = latest.get("roster_size") == len(ENGINES)
+    has_racket_controls = any(b.get("engine") == "racket" for b in bots)
     columns = (
         (
             ("", "Rust v1"),
             ("2", "Racket v2"),
             ("C", "Racket cheese"),
             ("R", "Rust cheese"),
+        )
+        if expanded and has_racket_controls
+        else (
+            ("", "Standard"),
+            ("2", "Greedy Macro"),
+            ("C", "Cheese"),
+            ("R", "Timing"),
         )
         if expanded
         else (("", "Standard v1"), ("2", "Standard v2"), ("C", "Cheese"))

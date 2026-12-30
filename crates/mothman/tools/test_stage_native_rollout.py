@@ -45,11 +45,10 @@ class NativeRolloutStagingTests(unittest.TestCase):
             ),
         ):
             stage_native_v1.stage(binary, self.slots)
-        bot_ids = native_archive.LADDER_NAMES | {
-            1518: "Mothman-ZC",
-            1519: "Mothman-TC",
-            1520: "Mothman-PC",
-            1521: "Mothman-XC",
+        bot_ids = {
+            bot_id: name
+            for bot_id, name in native_archive.LADDER_NAMES.items()
+            if bot_id < 1600
         }
         self.snapshot = {
             "competition_id": 38,

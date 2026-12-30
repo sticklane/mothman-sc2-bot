@@ -104,6 +104,60 @@ class NativeMatch(unittest.TestCase):
             with self.assertRaises(ValueError):
                 run_match(*args, rush_goal=True)
 
+    def test_playstyle_flags_macro_greed_timing_attack_and_auto_opening(self):
+        args = self.arguments()
+        for bad in (
+            {"rush_goal": True, "macro_greed": True},
+            {"rush_goal": True, "timing_attack": True},
+            {"macro_greed": True, "timing_attack": True},
+            {"gas": True, "expand": True, "macro_greed": True, "auto_opening": True},
+            {"gas": True, "expand": True, "timing_attack": True, "auto_opening": True},
+            {"gas": True, "expand": True, "auto_opening": True, "wait_for_support": True},
+        ):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                run_match(*args, **bad)
+        with patch("native_match.subprocess.run") as launch:
+            launch.return_value = self.response(
+                gas=True, expand=True, macro_greed=True, timing_attack=False
+            )
+            run_match(*args, gas=True, expand=True, macro_greed=True)
+            self.assertIn("--macro-greed", launch.call_args.args[0])
+
+            launch.return_value = self.response(
+                gas=True,
+                expand=True,
+                support_tech={},
+                wait_for_support=True,
+                timing_attack=True,
+                macro_greed=False,
+            )
+            run_match(
+                *args,
+                gas=True,
+                expand=True,
+                support_tech=True,
+                wait_for_support=True,
+                timing_attack=True,
+            )
+            cmd = launch.call_args.args[0]
+            self.assertIn("--timing-attack", cmd)
+            self.assertIn("--wait-for-support", cmd)
+
+            # Auto opening tolerates dynamic twelve_pool=True on Zerg roll
+            launch.return_value = self.response(
+                gas=True,
+                expand=True,
+                auto_opening=True,
+                twelve_pool=True,
+            )
+            run_match(
+                *args,
+                gas=True,
+                expand=True,
+                auto_opening=True,
+            )
+            self.assertIn("--auto-opening", launch.call_args.args[0])
+
     def test_batch_waves_requires_explicit_build_and_matching_report(self):
         args = list(self.arguments())
         args[2], args[5] = "Zerg", "Protoss"

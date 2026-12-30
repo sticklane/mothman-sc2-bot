@@ -23,10 +23,11 @@ def read(path):
 
 def roster(snapshot):
     """Use a single verified_snapshot report, never stitch together different runs."""
-    ids = {name: bot_id for bot_id, name in native_archive.LADDER_NAMES.items()}
-    ids.update(
-        {"Mothman-ZC": 1518, "Mothman-TC": 1519, "Mothman-PC": 1520, "Mothman-XC": 1521}
-    )
+    ids = {
+        name: bot_id
+        for bot_id, name in native_archive.LADDER_NAMES.items()
+        if bot_id < 1600
+    }
     if snapshot["competition_id"] != 38 or not snapshot["run_id"]:
         raise ValueError("Expected a verified competition 38 snapshot")
     hashes = {}

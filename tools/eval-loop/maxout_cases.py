@@ -8,7 +8,9 @@ from pathlib import Path
 from maxout_duel import CAPS, POLICY_FLAGS
 from native_match import RACES
 
-from tools.native_refresh import RUST, verify_archive
+from tools.native_refresh import RUSH, STANDARD, verify_archive
+
+RUST = STANDARD | RUSH
 
 FIXED_RACES = RACES[:-1]
 CAP_KEYS = ("apm", "epm", "burst_apm")

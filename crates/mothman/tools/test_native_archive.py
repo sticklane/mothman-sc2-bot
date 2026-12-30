@@ -361,14 +361,22 @@ class NativeArchiveTests(unittest.TestCase):
                         manifest["policy"], {"gas": False, "expand": False}
                     )
 
-    def test_ladder_selection_fails_closed_for_unknown_cheese_and_conflicting_sources(
+    def test_ladder_selection_fails_closed_for_unknown_and_conflicting_sources(
         self,
     ):
         self.write_profile()
-        for bot_id in (1457, 1518, 1519, 1520, 1521, 9123, True, "1461"):
+        for bot_id in (1457, 9123, True, "1461"):
             with (
                 self.subTest(bot_id=bot_id),
                 self.assertRaisesRegex(ValueError, "ladder bot ID"),
+            ):
+                native_archive.build_archive(
+                    self.binary, self.source, self.output, ladder_bot_id=bot_id
+                )
+        for bot_id in (1518, 1519, 1520, 1521, 1602, 1603, 1604, 1605):
+            with (
+                self.subTest(bot_id=bot_id),
+                self.assertRaises(ValueError),
             ):
                 native_archive.build_archive(
                     self.binary, self.source, self.output, ladder_bot_id=bot_id
@@ -394,6 +402,91 @@ class NativeArchiveTests(unittest.TestCase):
                 cheese_profile="auto",
             )
         self.assertFalse(self.output.exists())
+
+    def test_all_16_playstyle_pools_macro_greed_cheese_and_timing_attack(self):
+        specs = [
+            (1458, "Mothman-Z", "Zerg", {"gas": True, "expand": True, "wait_for_support": True}, {"gas": True, "expand": True, "wait_for_support": True}, False, None),
+            (1459, "Mothman-T", "Terran", {"gas": True, "expand": True, "support_tech": True, "wait_for_support": True}, {"gas": True, "expand": True, "support_tech": True, "wait_for_support": True}, False, None),
+            (1460, "Mothman-P", "Protoss", {"gas": True, "expand": True, "support_tech": True, "wait_for_support": True}, {"gas": True, "expand": True, "support_tech": True, "wait_for_support": True}, False, None),
+            (1461, "Mothman-X", "Random", {"gas": True, "expand": True, "support_tech": True, "wait_for_support": True}, {"gas": True, "expand": True, "support_tech": True, "wait_for_support": True}, False, None),
+            (1505, "Mothman-Z2", "Zerg", {"gas": True, "expand": True, "support_tech": True, "wait_for_support": True, "macro_greed": True}, {"gas": True, "expand": True, "wait_for_support": True, "macro_greed": True}, False, None),
+            (1506, "Mothman-T2", "Terran", {"gas": True, "expand": True, "support_tech": True, "wait_for_support": True, "macro_greed": True}, {"gas": True, "expand": True, "support_tech": True, "wait_for_support": True, "macro_greed": True}, False, None),
+            (1507, "Mothman-P2", "Protoss", {"gas": True, "expand": True, "support_tech": True, "wait_for_support": True, "macro_greed": True}, {"gas": True, "expand": True, "support_tech": True, "wait_for_support": True, "macro_greed": True}, False, None),
+            (1508, "Mothman-X2", "Random", {"gas": True, "expand": True, "support_tech": True, "wait_for_support": True, "macro_greed": True}, {"gas": True, "expand": True, "support_tech": True, "wait_for_support": True, "macro_greed": True}, False, None),
+            (1518, "Mothman-ZC", "Zerg", {"gas": True, "expand": True, "rush_goal": True}, {"rush_goal": True, "gas": True, "expand": True}, True, "rush-goal"),
+            (1519, "Mothman-TC", "Terran", {"gas": True, "expand": True, "rush_goal": True}, {"rush_goal": True, "gas": True, "expand": True}, True, "rush-goal"),
+            (1520, "Mothman-PC", "Protoss", {"gas": True, "expand": True, "rush_goal": True}, {"rush_goal": True, "gas": True, "expand": True}, True, "rush-goal"),
+            (1521, "Mothman-XC", "Random", {"gas": True, "expand": True, "rush_goal": True}, {"rush_goal": True, "gas": True, "expand": True}, True, "rush-goal"),
+            (1602, "Mothman-ZR", "Zerg", {"gas": True, "expand": True, "support_tech": True, "wait_for_support": True, "timing_attack": True}, {"gas": True, "expand": True, "wait_for_support": True, "timing_attack": True}, False, None),
+            (1603, "Mothman-TR", "Terran", {"gas": True, "expand": True, "support_tech": True, "wait_for_support": True, "timing_attack": True}, {"gas": True, "expand": True, "support_tech": True, "wait_for_support": True, "timing_attack": True}, False, None),
+            (1604, "Mothman-PR", "Protoss", {"gas": True, "expand": True, "support_tech": True, "wait_for_support": True, "timing_attack": True}, {"gas": True, "expand": True, "support_tech": True, "wait_for_support": True, "timing_attack": True}, False, None),
+            (1605, "Mothman-XR", "Random", {"gas": True, "expand": True, "support_tech": True, "wait_for_support": True, "timing_attack": True}, {"gas": True, "expand": True, "support_tech": True, "wait_for_support": True, "timing_attack": True}, False, None),
+        ]
+        with (
+            patch.object(native_archive, "LADDER_SOURCE", self.root),
+            patch.object(
+                native_archive, "load_binary", return_value=self.binary.read_bytes()
+            ),
+            patch.object(
+                native_archive, "load_caps", return_value=("pro", ("540", "260", "900"))
+            ),
+        ):
+            for base, race in native_archive.RACES.items():
+                self.source = self.root / f"{base}.zip"
+                self.config.update(BotName=base, BotRace=race)
+                self.write_profile()
+            for bot_id, name, race, kwargs, exp_policy, exp_cheese, exp_prof in specs:
+                with self.subTest(bot_id=bot_id, name=name):
+                    result = native_archive.build_archive(
+                        self.binary, None, self.output, ladder_bot_id=bot_id, **kwargs
+                    )
+                    self.assertEqual(result.name, f"{name}.zip")
+                    extracted = self.root / f"ext-{name}"
+                    with zipfile.ZipFile(result) as archive:
+                        manifest = json.loads(archive.read("native_manifest.json"))
+                        archive.extractall(extracted)
+                    self.assertEqual(manifest["ladder_bot_id"], bot_id)
+                    self.assertEqual(manifest["race"], race)
+                    self.assertEqual(manifest["policy"], exp_policy)
+                    self.assertIs(manifest.get("cheese_mode", False), exp_cheese)
+                    self.assertEqual(manifest.get("cheese_profile"), exp_prof)
+                    entry = extracted / name
+                    entry.chmod(0o755)
+                    preview = json.loads(
+                        subprocess.check_output(
+                            [entry, "--dry-run"], text=True, timeout=5
+                        )
+                    )
+                    self.assertEqual(preview["status"], "DRY_RUN_OK")
+                    self.assertEqual(preview["policy"], exp_policy)
+                    launched = subprocess.run(
+                        [entry, "--GamePort", "5002"],
+                        check=False,
+                        capture_output=True,
+                        text=True,
+                        timeout=5,
+                    )
+                    self.assertEqual(launched.returncode, 19)
+                    argv = launched.stdout.splitlines()
+                    for flag in exp_policy:
+                        self.assertIn(f"--{flag.replace('_', '-')}", argv)
+
+            # Mutual exclusion and bad-slot rejections
+            for bad_kwargs in (
+                {"ladder_bot_id": 1505, "gas": True, "expand": True, "macro_greed": True, "rush_goal": True},
+                {"ladder_bot_id": 1505, "gas": True, "expand": True, "macro_greed": True, "timing_attack": True},
+                {"ladder_bot_id": 1458, "gas": True, "expand": True, "macro_greed": True},
+                {"ladder_bot_id": 1505, "gas": False, "expand": True, "macro_greed": True},
+                {"ladder_bot_id": 1459, "gas": True, "expand": True, "timing_attack": True},
+                {"ladder_bot_id": 1518, "gas": True, "expand": True, "timing_attack": True},
+                {"ladder_bot_id": 1518, "gas": True, "expand": True, "support_tech": True, "rush_goal": True},
+                {"ladder_bot_id": 1521, "gas": True, "expand": True, "wait_for_support": True, "rush_goal": True},
+                {"ladder_bot_id": 1602, "gas": False, "expand": True, "timing_attack": True},
+            ):
+                with self.subTest(bad_kwargs=bad_kwargs), self.assertRaises(ValueError):
+                    native_archive.build_archive(
+                        self.binary, None, self.output / "bad", **bad_kwargs
+                    )
 
     def test_explicit_zc_profile_binds_manager_launcher_to_twelve_pool(self):
         self.config.update(
@@ -700,7 +793,6 @@ class NativeArchiveTests(unittest.TestCase):
             {"name": None},
             {"name": "Mothman-X"},
             {"name": "Mothman-X2"},
-            {"name": "Mothman-XC"},
             {"name": "Mothman-ZR"},
             {"rush_goal": False},
             {"gas": False},

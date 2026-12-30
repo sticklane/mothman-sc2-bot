@@ -225,7 +225,7 @@ def verify_pairs(games):
         ):
             raise ValueError(f"Unexpected release pair in {game['replay']}")
         seen.add(name)
-    if seen != {name for name, engine in ENGINES.items() if engine == "rust"}:
+    if seen != {f"Mothman-{race}{suffix}" for race in "ZTPX" for suffix in ("", "R")}:
         raise ValueError("Incomplete Rust release roster")
 
 

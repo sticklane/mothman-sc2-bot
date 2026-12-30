@@ -26,6 +26,7 @@ RUSH_RACES = {
     "Mothman-PR": "P",
     "Mothman-XR": "R",
 }
+RUSH_SLOTS = {f"Mothman-{race}R": 1602 + i for i, race in enumerate("ZTPX")}
 RUSH_POLICY = {"rush_goal": True, "gas": True, "expand": True}
 UPLOAD = """mutation ($input: UploadBotInput!) {
   uploadBot(input: $input) { bot { id } errors { field messages } }
@@ -119,17 +120,47 @@ def mutation(data, field):
     return result
 
 
-def verify_archive(path, name):
-    rush = name in RUSH_RACES
-    race = native_archive.RACES[name[:-1] if rush else name]
+def expected_archive_spec(name, *, legacy_rush=False):
+    """Return expected (race, config, policy, cheese_mode, allowed_ladder_ids) for any of the 16 Rust slots."""
+    base = native_archive.base_profile_name(name)
+    race = native_archive.RACES[base]
     config = {"BotName": name, "BotRace": race, "BotPath": name}
-    if rush:
-        config.update(CheeseMode=True, CheeseProfile=native_archive.RUSH_PROFILE)
-        policy = RUSH_POLICY
-    else:
+    if name in RUSH_RACES:
+        if legacy_rush:
+            config.update(CheeseMode=True, CheeseProfile=native_archive.RUSH_PROFILE)
+            return race, config, RUSH_POLICY, True, (None, RUSH_SLOTS[name])
         policy = native_archive.standard_policy(
-            race, gas=True, expand=True, support_tech=True, wait_for_support=True
+            race,
+            gas=True,
+            expand=True,
+            support_tech=True,
+            wait_for_support=True,
+            timing_attack=True,
         )
+        return race, config, policy, False, (None, RUSH_SLOTS[name])
+    if name in native_archive.V2_NAMES:
+        policy = native_archive.standard_policy(
+            race,
+            gas=True,
+            expand=True,
+            support_tech=True,
+            wait_for_support=True,
+            macro_greed=True,
+        )
+        return race, config, policy, False, (None, ROSTER[name])
+    if name in native_archive.CHEESE_NAMES:
+        config.update(CheeseMode=True, CheeseProfile=native_archive.RUSH_PROFILE)
+        return race, config, RUSH_POLICY, True, (None, ROSTER[name])
+    policy = native_archive.standard_policy(
+        race, gas=True, expand=True, support_tech=True, wait_for_support=True
+    )
+    return race, config, policy, False, (ROSTER[name],)
+
+
+def verify_archive(path, name, *, allow_legacy_rush=False):
+    specs = [expected_archive_spec(name)]
+    if allow_legacy_rush and name in RUSH_RACES:
+        specs.append(expected_archive_spec(name, legacy_rush=True))
     expected = {name, "matchplay", "native_manifest.json", *native_archive.CONFIG_NAMES}
     if path.is_symlink() or path.parent.is_symlink():
         raise ValueError(f"Expected a regular native archive for {name}")
@@ -151,22 +182,30 @@ def verify_archive(path, name):
         manifest = json.loads(
             manifest_data, object_pairs_hook=native_archive.unique_object
         )
-        if (
-            json.loads(config_data, object_pairs_hook=native_archive.unique_object)
-            != config
-            or archive.read("bot_config.json") != config_data
-            or not isinstance(manifest, dict)
-            or manifest.get("format_version") != 1
-            or manifest.get("name") != name
-            or manifest.get("race") != race
-            or manifest.get("cheese_mode", False) is not rush
-            or manifest.get("cheese_profile") != config.get("CheeseProfile")
-            or manifest.get("policy") != policy
-            or any(value is not True for value in manifest["policy"].values())
-            or (rush and "ladder_bot_id" in manifest)
-            or (not rush and manifest.get("ladder_bot_id") != ROSTER[name])
-        ):
+        parsed_config = json.loads(
+            config_data, object_pairs_hook=native_archive.unique_object
+        )
+        matched = None
+        for spec in specs:
+            race, config, policy, cheese_mode, allowed_ids = spec
+            if (
+                parsed_config == config
+                and archive.read("bot_config.json") == config_data
+                and isinstance(manifest, dict)
+                and manifest.get("format_version") == 1
+                and manifest.get("name") == name
+                and manifest.get("race") == race
+                and manifest.get("cheese_mode", False) is cheese_mode
+                and manifest.get("cheese_profile") == config.get("CheeseProfile")
+                and manifest.get("policy") == policy
+                and all(value is True for value in manifest["policy"].values())
+                and manifest.get("ladder_bot_id") in allowed_ids
+            ):
+                matched = spec
+                break
+        if matched is None:
             raise ValueError(f"Invalid registration metadata for {name}")
+        race, config, policy, _, _ = matched
         fairplay, caps = native_archive.load_caps(native_archive.FAIRPLAY_SOURCE, race)
         expected_caps = dict(zip(("apm", "epm", "burst_apm"), map(float, caps)))
         if (

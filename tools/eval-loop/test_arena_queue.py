@@ -127,5 +127,6 @@ class Monitor(unittest.TestCase):
 
     def test_rust_profiles(self):
         self.assertEqual(
-            q.RUST, {"Mothman-" + race + s for race in "TPZX" for s in ("", "R")}
+            q.RUST,
+            {"Mothman-" + race + s for race in "TPZX" for s in ("", "2", "C", "R")},
         )

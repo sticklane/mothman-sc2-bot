@@ -19,6 +19,8 @@ POLICY_FLAGS = (
     "support_tech",
     "wait_for_support",
     "rush_goal",
+    "macro_greed",
+    "timing_attack",
     "twelve_pool",
     "auto_opening",
 )
