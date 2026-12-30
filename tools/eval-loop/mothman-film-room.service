@@ -4,7 +4,7 @@ Description=Mothman private replay and drill review
 [Service]
 WorkingDirectory=%h/sc2-local-arena/eval-scheduler-ws
 Environment=PYTHONPATH=%h/sc2-local-arena/pylibs:%h/sc2-local-arena/eval-scheduler-ws/tools
-ExecStart=/usr/bin/python3 -Bu tools/eval-loop/drill_gallery.py serve
+ExecStart=/usr/bin/python3 -Bu tools/eval-loop/drill_gallery.py serve --latest-only
 Restart=on-failure
 RestartSec=10
 UMask=0077

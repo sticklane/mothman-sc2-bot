@@ -299,6 +299,66 @@ class AccessTests(unittest.TestCase):
             3,
         )
 
+    def test_only_active_clip_notes_exposed_and_monotonic_id_after_wave_reset(self):
+        self.sign()
+        self.data = [
+            {
+                "id": 10,
+                "clip": "demo",
+                "name": "clip",
+                "body": "active clip note",
+                "loop": 24,
+                "owner": "one",
+                "request_id": "d" * 36,
+                "resolution": None,
+                "report": None,
+                "version": 1,
+            },
+            {
+                "id": 11,
+                "clip": "retired-v26",
+                "name": "old-clip",
+                "body": "retired wave note",
+                "loop": 24,
+                "owner": "one",
+                "request_id": "e" * 36,
+                "resolution": None,
+                "report": None,
+                "version": 1,
+            },
+        ]
+        state_res = self.client.get("/state")
+        self.assertEqual(state_res.status_code, 200)
+        self.assertEqual([n["id"] for n in state_res.json["notes"]], [10])
+        comments_res = self.client.get("/comments.json")
+        self.assertEqual(comments_res.status_code, 200)
+        self.assertEqual([n["id"] for n in comments_res.json], [10])
+        # Withdrawing a retired-wave note is rejected.
+        self.assertEqual(
+            self.client.post(
+                "/status",
+                headers=self.headers,
+                json={"status": "withdraw", "id": 11},
+            ).status_code,
+            403,
+        )
+
+        # After wave reset clears notes.json, new note IDs stay strictly above watermarks.
+        self.data = []
+        self.library["min_note_id"] = 42
+
+        def read_with_meta(_session, _bucket, name, default=None):
+            if name == "notes_meta.json":
+                return ({"min_note_id": 55}, "1")
+            return (copy.deepcopy(self.data), "2")
+
+        with patch.object(app, "read", side_effect=read_with_meta):
+            posted = self.client.post(
+                "/comment", headers=self.headers, json=self.note
+            )
+        self.assertEqual(posted.status_code, 200)
+        self.assertEqual([n["id"] for n in posted.json], [56])
+
     def test_film_allowed_emails_env_merges_with_site_policy(self):
         class FakeResp:
             def raise_for_status(self):

@@ -113,3 +113,31 @@ class BridgeTest(unittest.TestCase):
             bridge.followups(self.root)
             self.assertEqual(send.call_count, 2)
             self.assertEqual(send.call_args.kwargs["pairs"], {("trial", "drill")})
+
+    def test_monotonic_wave_reset_and_active_playlist_followup_filter(self):
+        with self.db:
+            bridge.merge(self.db, [dict(self.note, id=1, clip="old-clip", report={"job": "old-job"})])
+            # New wave assigns strictly higher remote id=2 after archival of old notes.
+            wave2 = dict(
+                self.note,
+                id=2,
+                request_id="b" * 36,
+                clip="new-clip",
+                scenario="new-drill",
+                report={"job": "new-job"},
+            )
+            self.assertFalse(bridge.merge(self.db, [wave2]))
+        (self.root / "playlist.json").write_text(json.dumps(["new-clip"]))
+        folder = self.root / "followup"
+        folder.mkdir()
+        clips = [
+            {"key": "old-fu", "job": "old-job", "name": "drill"},
+            {"key": "new-fu", "job": "new-job", "name": "new-drill"},
+        ]
+        (folder / "index.json").write_text(json.dumps({"clips": clips}))
+        with patch.object(bridge, "publish", return_value={"new-fu"}) as send:
+            bridge.followups(self.root)
+            send.assert_called_once()
+            self.assertEqual(
+                send.call_args.kwargs["pairs"], {("new-job", "new-drill")}
+            )

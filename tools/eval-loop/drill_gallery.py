@@ -551,9 +551,12 @@ def connect(root):
     return db
 
 
-def notes(root):
+def notes(root, *, active_keys=None):
     with closing(connect(root)) as db:
-        return film_feedback.read_notes(db)
+        rows = film_feedback.read_notes(db)
+    if active_keys is None:
+        return rows
+    return [row for row in rows if row.get("clip") in active_keys]
 
 
 def add_note(root, rows, request, scenarios=None):
@@ -766,10 +769,10 @@ def state_snapshot(repo_root=None):
     return mem.web_state_snapshot(target)
 
 
-def handler(root, arena_root=ARENA, repo_root=None):
+def handler(root, arena_root=ARENA, repo_root=None, *, latest_only=False):
     requests = FilmRequests(root)
     index = json.loads((root / "index.json").read_text())
-    rows = film_media.library(root, index)
+    rows = film_media.library(root, index, latest_only=latest_only)
     scenarios = film_feedback.catalog()
     movies = film_media.videos(rows)
     folders = [
@@ -898,17 +901,19 @@ def handler(root, arena_root=ARENA, repo_root=None):
                     }
                 )
             if url == "/state":
+                followup_rows = refresh()
                 return self.send(
                     {
-                        "followup": refresh(),
+                        "followup": followup_rows,
                         "ready": movies | available(rows),
                         "renders": requests.snapshot(),
                         "views": available(views),
-                        "notes": notes(root),
+                        "notes": notes(root, active_keys=rows),
                     }
                 )
             if url == "/comments.json":
-                return self.send(notes(root))
+                refresh()
+                return self.send(notes(root, active_keys=rows))
             m = re.fullmatch(
                 r"/media/([0-9a-f]{24}(?:-[1-9][0-9]*)?)\.(webp|jpg|mp4|SC2Replay)", url
             )
@@ -961,6 +966,11 @@ def handler(root, arena_root=ARENA, repo_root=None):
                     if request["status"] not in ("withdraw", "reopen"):
                         raise ValueError("Invalid status")
                     with closing(connect(root)) as db, db:
+                        clip_row = db.execute(
+                            "SELECT clip FROM notes WHERE id=?", (request["id"],)
+                        ).fetchone()
+                        if not clip_row or clip_row["clip"] not in rows:
+                            raise ValueError("Note is not active in current gallery")
                         film_feedback.update(
                             db,
                             request["id"],
@@ -970,7 +980,7 @@ def handler(root, arena_root=ARENA, repo_root=None):
                     add_note(root, rows, request, scenarios)
             except (ValueError, TypeError, KeyError):
                 return self.send_error(400)
-            return self.send(notes(root))
+            return self.send(notes(root, active_keys=rows))
 
     return Review
 
@@ -981,6 +991,11 @@ if __name__ == "__main__":
     parser.add_argument("--root", type=Path, default=ROOT)
     parser.add_argument("--jobs", type=int, default=4)
     parser.add_argument("--port", type=int, default=8794)
+    parser.add_argument(
+        "--latest-only",
+        action="store_true",
+        help="Serve only active latest-version playlist clips and their notes",
+    )
     args = parser.parse_args()
     os.environ.setdefault("PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION", "python")
     if args.action == "index":
@@ -988,6 +1003,9 @@ if __name__ == "__main__":
     elif args.action in ("render", "views"):
         render(args.root, args.jobs, views_only=args.action == "views")
     else:
+        latest_only = args.latest_only or os.environ.get(
+            "MOTHMAN_GALLERY_LATEST_ONLY", ""
+        ).strip().lower() in ("1", "true", "yes")
         ThreadingHTTPServer(
-            ("127.0.0.1", args.port), handler(args.root)
+            ("127.0.0.1", args.port), handler(args.root, latest_only=latest_only)
         ).serve_forever()

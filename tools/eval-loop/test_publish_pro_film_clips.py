@@ -262,6 +262,94 @@ class PublishProFilmClipsTests(unittest.TestCase):
             clips = json.loads((root / "pro-comparison/index.json").read_text(encoding="utf-8"))["clips"]
             self.assertEqual({(c["name"], c["arm"]) for c in clips}, {("note-02", "v2.1.2"), ("note-07", "v2.2")})
 
+    def test_replace_playlist_and_latest_only_local_gallery_filter_old_clips_and_notes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            root = base / "gallery"
+            root.mkdir()
+            legacy_key = "111111111111111111111111"
+            orig_index = {
+                "clips": [
+                    {
+                        "key": legacy_key,
+                        "name": "legacy-drill",
+                        "description": "Legacy clip",
+                        "collection": "Catalog",
+                        "category": "kiting-concave",
+                        "race": "Terran",
+                        "enemy": "Protoss",
+                        "result": "Win",
+                        "reason": "ko",
+                        "start": 80,
+                        "end": 220,
+                        "p1": {"Marine": 8},
+                        "p2": {"Stalker": 4},
+                        "center": [80.0, 80.0],
+                        "fronts": [],
+                        "replay": str(base / "none.SC2Replay"),
+                        "sha": "0" * 64,
+                        "report": str(base / "none.json"),
+                        "map": "AcropolisAIE.SC2Map",
+                        "recorded": 100,
+                    }
+                ],
+                "missing": [],
+            }
+            (root / "index.json").write_text(json.dumps(orig_index), encoding="utf-8")
+            (root / "playlist.json").write_text(json.dumps([legacy_key]), encoding="utf-8")
+
+            arm_new = base / "runs/v33"
+            _make_case(arm_new, "v33-clip", replay_bytes=b"v33-bytes", p1_policy="pro-hybrid", p2_policy="pro-hybrid")
+            summary = pub.publish_pro_comparison(
+                root,
+                [pub.ArmSpec("v3.3", arm_new)],
+                replace_active_playlist=True,
+            )
+            self.assertEqual(summary["playlist_length"], 1)
+            self.assertIsNotNone(summary["archived_playlist"])
+            self.assertTrue(Path(summary["archived_playlist"]).is_file())
+            self.assertEqual(json.loads(Path(summary["archived_playlist"]).read_text()), [legacy_key])
+
+            new_key = json.loads((root / "pro-comparison/index.json").read_text())["clips"][0]["key"]
+            self.assertEqual(json.loads((root / "playlist.json").read_text()), [new_key])
+
+            # Seed one note on legacy clip and one on new wave clip in comments.sqlite.
+            with closing(gallery.connect(root)) as db, db:
+                db.execute(
+                    "INSERT INTO notes(clip,name,loop,body,created) VALUES(?,?,?,?,?)",
+                    (legacy_key, "legacy-drill", 100, "old wave note", 1),
+                )
+                db.execute(
+                    "INSERT INTO notes(clip,name,loop,body,created) VALUES(?,?,?,?,?)",
+                    (new_key, "v33-clip", 100, "latest wave note", 2),
+                )
+
+            server = ThreadingHTTPServer(
+                ("127.0.0.1", 0), gallery.handler(root, latest_only=True)
+            )
+            port = server.server_address[1]
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                idx = json.loads(
+                    urllib.request.urlopen(f"http://127.0.0.1:{port}/index").read()
+                )
+                self.assertEqual([c["key"] for c in idx["clips"]], [new_key])
+                st = json.loads(
+                    urllib.request.urlopen(f"http://127.0.0.1:{port}/state").read()
+                )
+                self.assertEqual([n["body"] for n in st["notes"]], ["latest wave note"])
+                cmts = json.loads(
+                    urllib.request.urlopen(f"http://127.0.0.1:{port}/comments.json").read()
+                )
+                self.assertEqual([n["body"] for n in cmts], ["latest wave note"])
+            finally:
+                server.shutdown()
+                server.server_close()
+
+            # Audit trail in local comments.sqlite remains intact (both notes preserved).
+            self.assertEqual(len(gallery.notes(root)), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

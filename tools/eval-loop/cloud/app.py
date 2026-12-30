@@ -294,13 +294,43 @@ def public(notes):
     ]
 
 
+def active_clip_keys(doc=None):
+    data = library() if doc is None else doc
+    return {
+        row["key"]
+        for row in data.get("clips", ())
+        if isinstance(row, dict) and isinstance(row.get("key"), str)
+    }
+
+
+def active_notes(notes, doc=None):
+    keys = active_clip_keys(doc)
+    return [n for n in notes if isinstance(n, dict) and n.get("clip") in keys]
+
+
+def note_id_floor(notes, doc):
+    """Return highest previously used note ID across active notes, notes_meta, and library."""
+    max_active = max(
+        (n["id"] for n in notes if isinstance(n, dict) and type(n.get("id")) is int),
+        default=0,
+    )
+    lib_floor = doc.get("min_note_id", 0) if isinstance(doc, dict) else 0
+    if type(lib_floor) is not int or lib_floor < 0:
+        lib_floor = 0
+    meta, _ = read(api(), NOTES, "notes_meta.json", {})
+    meta_floor = meta.get("min_note_id", 0) if isinstance(meta, dict) else 0
+    if type(meta_floor) is not int or meta_floor < 0:
+        meta_floor = 0
+    return max(max_active, lib_floor, meta_floor)
+
+
 @app.get("/state")
 @app.get("/comments.json")
 def state():
-    notes = public(read(api(), NOTES, "notes.json", [])[0])
+    doc = library()
+    notes = public(active_notes(read(api(), NOTES, "notes.json", [])[0], doc))
     if request.path == "/comments.json":
         return jsonify(notes)
-    doc = library()
     return jsonify(
         notes=notes,
         ready=doc["ready"],
@@ -416,6 +446,8 @@ def new_note(data):
 @app.post("/status")
 def change():
     data = body()
+    doc = library()
+    keys = active_clip_keys(doc)
     incoming = new_note(data) if request.path == "/comment" else None
     for _ in range(5):
         notes, generation = read(api(), NOTES, "notes.json", [])
@@ -425,12 +457,11 @@ def change():
                 and n["request_id"] == incoming["request_id"]
                 for n in notes
             ):
-                return jsonify(public(notes))
+                return jsonify(public(active_notes(notes, doc)))
             if len(notes) >= 3000:
                 abort(429)
-            notes.insert(
-                0, dict(incoming, id=max((n["id"] for n in notes), default=0) + 1)
-            )
+            next_id = note_id_floor(notes, doc) + 1
+            notes.insert(0, dict(incoming, id=next_id))
         else:
             if (
                 data.get("status") not in ("withdraw", "reopen")
@@ -441,7 +472,9 @@ def change():
                 (
                     i
                     for i in notes
-                    if i["id"] == data["id"] and i["owner"] == g.user["sub"]
+                    if i["id"] == data["id"]
+                    and i["owner"] == g.user["sub"]
+                    and i.get("clip") in keys
                 ),
                 None,
             )
@@ -452,7 +485,7 @@ def change():
             n["report"] = None
         try:
             put(api(), NOTES, "notes.json", generation, notes)
-            return jsonify(public(notes))
+            return jsonify(public(active_notes(notes, doc)))
         except Conflict:
             continue
     abort(409)

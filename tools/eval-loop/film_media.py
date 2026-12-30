@@ -5,7 +5,7 @@ import re
 from pathlib import Path
 
 
-def library(root, index):
+def library(root, index, *, latest_only=False):
     from film_highlights import highlights
 
     bonus = root / "featured-drills/index.json"
@@ -33,9 +33,15 @@ def library(root, index):
             key = g.get("match_id", g["key"])
             if key in order:
                 g["position"] = order.index(key) + 1
+        if latest_only and order:
+            rows = {
+                k: v for k, v in rows.items() if v.get("position") is not None
+            }
         rows = dict(
             sorted(rows.items(), key=lambda kv: kv[1].get("position", len(order) + 1))
         )
+    elif latest_only and pro_cmp:
+        rows = {g["key"]: g for g in pro_cmp}
     return rows
 
 

@@ -114,16 +114,31 @@ def exchange(session, root):
         print(f"Applied current feedback and acknowledged {len(messages)} events")
 
 
+def _active_local_clip_keys(root):
+    playlist = root / "playlist.json"
+    if playlist.is_file():
+        order = json.loads(playlist.read_bytes())
+        if isinstance(order, list) and order:
+            return {str(k) for k in order}
+    return None
+
+
 def followups(root):
     index = root / "followup/index.json"
     if not index.is_file():
         return
-    # An automatic upload may only include pairs linked to a hosted note.
+    active_clips = _active_local_clip_keys(root)
+    # An automatic upload may only include pairs linked to an active hosted note.
     with closing(drill_gallery.connect(root)) as db:
-        matches = db.execute("""SELECT scenario, report FROM cloud_notes c
+        matches = db.execute("""SELECT n.clip, f.scenario, r.report FROM cloud_notes c
+            JOIN notes n ON c.local=n.id
             JOIN feedback f ON c.local=f.note JOIN results r ON r.note=f.note
             WHERE f.resolution IS NULL""")
-        pairs = {(json.loads(r["report"]).get("job"), r["scenario"]) for r in matches}
+        pairs = {
+            (json.loads(r["report"]).get("job"), r["scenario"])
+            for r in matches
+            if active_clips is None or r["clip"] in active_clips
+        }
     clips = json.loads(index.read_bytes())["clips"]
     keys = {c["key"] for c in clips if (c["job"], c["name"]) in pairs}
     if not keys:

@@ -15,6 +15,7 @@ import os
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
 from typing import Any
@@ -245,6 +246,34 @@ def prepend_playlist(root: Path, new_keys: list[str]) -> list[Any]:
     return merged
 
 
+def replace_playlist(
+    root: Path, new_keys: list[str], *, archive: bool = True
+) -> tuple[list[str], Path | None]:
+    """Replace active playlist.json with ONLY new_keys, archiving prior entries off-site."""
+    playlist_path = root / "playlist.json"
+    new_unique: list[str] = []
+    seen: set[str] = set()
+    for key in new_keys:
+        if key not in seen:
+            seen.add(key)
+            new_unique.append(key)
+    archived_path: Path | None = None
+    if archive and playlist_path.is_file():
+        existing = json.loads(playlist_path.read_text(encoding="utf-8"))
+        if existing and existing != new_unique:
+            archive_dir = root / "archive"
+            archive_dir.mkdir(parents=True, exist_ok=True)
+            stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+            digest_tag = hashlib.sha256(
+                json.dumps(existing, separators=(",", ":")).encode()
+            ).hexdigest()[:8]
+            archived_path = archive_dir / f"playlist-{stamp}-{digest_tag}.json"
+            if not archived_path.exists():
+                save(archived_path, existing)
+    save(playlist_path, new_unique)
+    return new_unique, archived_path
+
+
 def render_sidecar_clips(
     sidecar_root: Path,
     clips: list[dict[str, Any]],
@@ -280,9 +309,14 @@ def publish_pro_comparison(
     render: bool = False,
     jobs: int = 4,
     prepend_to_playlist: bool = False,
+    replace_active_playlist: bool = False,
     renderer: Any = render_one,
 ) -> dict[str, Any]:
     """Index paired pro comparison runs into <root>/pro-comparison/ without touching other indices."""
+    if prepend_to_playlist and replace_active_playlist:
+        raise ValueError(
+            "Choose at most one of prepend_to_playlist or replace_active_playlist"
+        )
     clips = collect_comparison_clips(
         arms,
         scenario_filters=scenario_filters,
@@ -317,7 +351,12 @@ def publish_pro_comparison(
     save(index_path, {"clips": final_clips})
 
     playlist_len: int | None = None
-    if prepend_to_playlist and clips:
+    archived_playlist: str | None = None
+    if replace_active_playlist and clips:
+        playlist, archived = replace_playlist(root, [c["key"] for c in clips])
+        playlist_len = len(playlist)
+        archived_playlist = str(archived) if archived is not None else None
+    elif prepend_to_playlist and clips:
         playlist = prepend_playlist(root, [c["key"] for c in clips])
         playlist_len = len(playlist)
 
@@ -329,6 +368,7 @@ def publish_pro_comparison(
         "rendered": render,
         "missing_renders": missing_renders,
         "playlist_length": playlist_len,
+        "archived_playlist": archived_playlist,
     }
 
 
@@ -369,10 +409,16 @@ def main(argv: list[str] | None = None) -> int:
         help="Pre-render primary and multi-front WebP/JPG assets into pro-comparison/media/",
     )
     parser.add_argument("--jobs", type=int, default=4, help="Parallel render workers")
-    parser.add_argument(
+    playlist_mode = parser.add_mutually_exclusive_group()
+    playlist_mode.add_argument(
         "--prepend-playlist",
         action="store_true",
         help="Prepend published clip keys to playlist.json while preserving existing entries below",
+    )
+    playlist_mode.add_argument(
+        "--replace-playlist",
+        action="store_true",
+        help="Replace active playlist.json with ONLY this wave's clip keys (archiving old playlist)",
     )
     args = parser.parse_args(argv)
     os.environ.setdefault("PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION", "python")
@@ -387,6 +433,7 @@ def main(argv: list[str] | None = None) -> int:
         render=args.render,
         jobs=args.jobs,
         prepend_to_playlist=args.prepend_playlist,
+        replace_active_playlist=args.replace_playlist,
     )
     print(json.dumps(summary, indent=2))
     return 1 if summary["missing_renders"] else 0
