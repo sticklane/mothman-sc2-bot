@@ -2955,6 +2955,10 @@ impl Frame {
         // continuous utility scale scored from MacroMeta v3 + universal economic physics
         // (diminishing marginal returns, affordability, gas/mineral alignment).
         // Zero hardcoded priority ladders or magic supply cutoffs!
+        // Post-5:00 placement-failure fast path: once any non-urgent building site search fails
+        // on a crowded late-game base, skip remaining site searches for this tick and arm the
+        // 64L placement cooldown instead of firing 4-8 cascaded SC2 RPCs per tick (e02 latency).
+        let mut site_blocked = world.tick >= 6720 && self.building_placement_blocked;
         if !counter_air
             && build_natural == super::natural::Action::Wait
             && !self.soft_candidates.is_empty()
@@ -3114,29 +3118,42 @@ impl Frame {
                             plan.decide(game, world, data, cur_bank, false, self.shelter)?
                         {
                             return Ok(product.reserve_idle(ledger).map(PurchasePlan::Army));
-                        } else if !plan.building.goal_already_complete()
+                        } else if !site_blocked
+                            && !plan.building.goal_already_complete()
                             && !plan.building.observed_pending()
                             && plan.building.needs_site()
                             && plan.building.prerequisites_ready()
                             && plan.building.open_slots().next().is_some()
-                            && let Some(site) =
-                                production_site(game, world, data, &plan.building, self.shelter)?
                         {
-                            return Ok(plan
-                                .building
-                                .reserve(ledger, site)
-                                .map(|r| PurchasePlan::Building(plan.kind(), r)));
+                            if let Some(site) =
+                                production_site(game, world, data, &plan.building, self.shelter)?
+                            {
+                                return Ok(plan
+                                    .building
+                                    .reserve(ledger, site)
+                                    .map(|r| PurchasePlan::Building(plan.kind(), r)));
+                            }
+                            if world.tick >= 6720 {
+                                decision.placement = Some(false);
+                                site_blocked = true;
+                            }
                         }
                     }
                     SoftMacroAction::Upgrade(step) => match step {
                         Step::Study(goal, slot) => return Ok(goal.reserve(*slot, ledger)),
                         Step::Build(kind, bld) => {
-                            if let Some(site) =
-                                production_site(game, world, data, bld, self.shelter)?
-                            {
-                                return Ok(bld
-                                    .reserve(ledger, site)
-                                    .map(|r| PurchasePlan::Building(*kind, r)));
+                            if !site_blocked {
+                                if let Some(site) =
+                                    production_site(game, world, data, bld, self.shelter)?
+                                {
+                                    return Ok(bld
+                                        .reserve(ledger, site)
+                                        .map(|r| PurchasePlan::Building(*kind, r)));
+                                }
+                                if world.tick >= 6720 {
+                                    decision.placement = Some(false);
+                                    site_blocked = true;
+                                }
                             }
                         }
                         Step::Attach(lab) => {
@@ -3205,18 +3222,25 @@ impl Frame {
                 plan.decide(game, world, data, med_bank, false, self.shelter)?
             {
                 return Ok(product.reserve_idle(ledger).map(PurchasePlan::Army));
-            } else if need_starport
+            } else if !site_blocked
+                && need_starport
                 && plan.building.prerequisites_ready()
                 && plan.building.open_slots().next().is_some()
                 && med_bank.minerals >= plan.building.price().minerals
                 && med_bank.gas >= plan.building.price().gas
-                && let Some(site) =
-                    production_site(game, world, data, &plan.building, self.shelter)?
             {
-                return Ok(plan
-                    .building
-                    .reserve(ledger, site)
-                    .map(|r| PurchasePlan::Building(OpeningBuilding::Starport, r)));
+                if let Some(site) =
+                    production_site(game, world, data, &plan.building, self.shelter)?
+                {
+                    return Ok(plan
+                        .building
+                        .reserve(ledger, site)
+                        .map(|r| PurchasePlan::Building(OpeningBuilding::Starport, r)));
+                }
+                if world.tick >= 6720 {
+                    decision.placement = Some(false);
+                    site_blocked = true;
+                }
             }
         }
         if !counter_air
@@ -3241,20 +3265,27 @@ impl Frame {
                 plan.decide(game, world, data, h_bank, false, self.shelter)?
             {
                 return Ok(product.reserve_idle(ledger).map(PurchasePlan::Army));
-            } else if !plan.building.goal_already_complete()
+            } else if !site_blocked
+                && !plan.building.goal_already_complete()
                 && !plan.building.observed_pending()
                 && plan.building.needs_site()
                 && plan.building.prerequisites_ready()
                 && plan.building.open_slots().next().is_some()
                 && h_bank.minerals >= plan.building.price().minerals
                 && h_bank.gas >= plan.building.price().gas
-                && let Some(site) =
-                    production_site(game, world, data, &plan.building, self.shelter)?
             {
-                return Ok(plan
-                    .building
-                    .reserve(ledger, site)
-                    .map(|r| PurchasePlan::Building(OpeningBuilding::HydraliskDen, r)));
+                if let Some(site) =
+                    production_site(game, world, data, &plan.building, self.shelter)?
+                {
+                    return Ok(plan
+                        .building
+                        .reserve(ledger, site)
+                        .map(|r| PurchasePlan::Building(OpeningBuilding::HydraliskDen, r)));
+                }
+                if world.tick >= 6720 {
+                    decision.placement = Some(false);
+                    site_blocked = true;
+                }
             }
         }
         if !counter_air
@@ -3277,10 +3308,18 @@ impl Frame {
                 match step {
                     Step::Study(goal, slot) => return Ok(goal.reserve(*slot, ledger)),
                     Step::Build(kind, bld) => {
-                        if let Some(site) = production_site(game, world, data, bld, self.shelter)? {
-                            return Ok(bld
-                                .reserve(ledger, site)
-                                .map(|r| PurchasePlan::Building(*kind, r)));
+                        if !site_blocked {
+                            if let Some(site) =
+                                production_site(game, world, data, bld, self.shelter)?
+                            {
+                                return Ok(bld
+                                    .reserve(ledger, site)
+                                    .map(|r| PurchasePlan::Building(*kind, r)));
+                            }
+                            if world.tick >= 6720 {
+                                decision.placement = Some(false);
+                                site_blocked = true;
+                            }
                         }
                     }
                     Step::Attach(_) => {}
@@ -3298,10 +3337,18 @@ impl Frame {
                 match step {
                     Step::Study(goal, slot) => return Ok(goal.reserve(*slot, ledger)),
                     Step::Build(kind, bld) => {
-                        if let Some(site) = production_site(game, world, data, bld, self.shelter)? {
-                            return Ok(bld
-                                .reserve(ledger, site)
-                                .map(|r| PurchasePlan::Building(*kind, r)));
+                        if !site_blocked {
+                            if let Some(site) =
+                                production_site(game, world, data, bld, self.shelter)?
+                            {
+                                return Ok(bld
+                                    .reserve(ledger, site)
+                                    .map(|r| PurchasePlan::Building(*kind, r)));
+                            }
+                            if world.tick >= 6720 {
+                                decision.placement = Some(false);
+                                site_blocked = true;
+                            }
                         }
                     }
                     Step::Attach(_) => {}
@@ -3320,20 +3367,27 @@ impl Frame {
                 plan.decide(game, world, data, s_bank, false, self.shelter)?
             {
                 return Ok(product.reserve_idle(ledger).map(PurchasePlan::Army));
-            } else if !plan.building.goal_already_complete()
+            } else if !site_blocked
+                && !plan.building.goal_already_complete()
                 && !plan.building.observed_pending()
                 && plan.building.needs_site()
                 && plan.building.prerequisites_ready()
                 && plan.building.open_slots().next().is_some()
                 && s_bank.minerals >= plan.building.price().minerals
                 && s_bank.gas >= plan.building.price().gas
-                && let Some(site) =
-                    production_site(game, world, data, &plan.building, self.shelter)?
             {
-                return Ok(plan
-                    .building
-                    .reserve(ledger, site)
-                    .map(|r| PurchasePlan::Building(plan.kind(), r)));
+                if let Some(site) =
+                    production_site(game, world, data, &plan.building, self.shelter)?
+                {
+                    return Ok(plan
+                        .building
+                        .reserve(ledger, site)
+                        .map(|r| PurchasePlan::Building(plan.kind(), r)));
+                }
+                if world.tick >= 6720 {
+                    decision.placement = Some(false);
+                    site_blocked = true;
+                }
             }
         }
         // Pro composition counter units (Ghost, Viking, Widow Mine, High Templar, Warp Prism,
@@ -3349,20 +3403,26 @@ impl Frame {
                 plan.decide(game, world, data, c_bank, false, self.shelter)?
             {
                 return Ok(product.reserve_idle(ledger).map(PurchasePlan::Army));
-            } else if !plan.building.goal_already_complete()
+            } else if !site_blocked
+                && !plan.building.goal_already_complete()
                 && !plan.building.observed_pending()
                 && plan.building.needs_site()
                 && plan.building.prerequisites_ready()
                 && plan.building.open_slots().next().is_some()
                 && c_bank.minerals >= plan.building.price().minerals
                 && c_bank.gas >= plan.building.price().gas
-                && let Some(site) =
-                    production_site(game, world, data, &plan.building, self.shelter)?
             {
-                return Ok(plan
-                    .building
-                    .reserve(ledger, site)
-                    .map(|r| PurchasePlan::Building(plan.kind(), r)));
+                if let Some(site) =
+                    production_site(game, world, data, &plan.building, self.shelter)?
+                {
+                    return Ok(plan
+                        .building
+                        .reserve(ledger, site)
+                        .map(|r| PurchasePlan::Building(plan.kind(), r)));
+                }
+                if world.tick >= 6720 {
+                    decision.placement = Some(false);
+                }
             }
         }
         // 0-supply static defense anchors (Nat/3rd Shield Batteries, outer Cannons, Bunkers,

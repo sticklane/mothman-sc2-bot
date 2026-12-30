@@ -55,6 +55,13 @@ impl Operations {
         force: &mut Vec<&Unit>,
         external: &mut Vec<Candidate>,
     ) {
+        // Near-maxed armies (>= 188 supply, strictly past 5:00) have zero supply room to wait
+        // for reinforcements to beat `Pause.supply`; clear staging and commit instead of stalling
+        // permanently at 200/200 (fixes e02/m15/m13 QueenBot Spine-Crawler staging deadlock).
+        if world.tick >= 6720 && world.food_used >= 188 {
+            self.staging.clear();
+            return;
+        }
         let (Some(home), Some(goal)) = (self.home, self.objective) else {
             return;
         };

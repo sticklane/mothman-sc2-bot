@@ -744,27 +744,35 @@ impl Operations {
         } else {
             if self.wave.is_none() && !self.wave_aborted {
                 external.extend(self.flank(map, data, goal, &visible, &mut force));
-                self.muster
-                    .plan(world.tick, data, origin, &visible, &mut force);
-                self.retreat.observe_defenders(&visible, data);
-                for site in lost {
-                    if let Some(order) = self.retreat.plan(world, data, map, &force, &visible, site)
-                    {
-                        external.push(order);
-                    }
+                // Near-maxed armies (>= 188 supply, strictly past 5:00) have zero supply room
+                // to muster or pull back for reinforcements; commit and remax from bank.
+                let maxed_commit = world.tick >= 6720 && world.food_used >= 188;
+                if !maxed_commit {
+                    self.muster
+                        .plan(world.tick, data, origin, &visible, &mut force);
                 }
-                external.extend(contact::screen(
-                    map,
-                    data,
-                    &self.retreat,
-                    (origin, goal),
-                    &visible,
-                    &mut force,
-                    |enemy| {
-                        super::siege_mode::covers(world, data, enemy)
-                            || guard::reinforcing(world, data, army, &visible, enemy)
-                    },
-                ));
+                self.retreat.observe_defenders(&visible, data);
+                if !maxed_commit {
+                    for site in lost {
+                        if let Some(order) =
+                            self.retreat.plan(world, data, map, &force, &visible, site)
+                        {
+                            external.push(order);
+                        }
+                    }
+                    external.extend(contact::screen(
+                        map,
+                        data,
+                        &self.retreat,
+                        (origin, goal),
+                        &visible,
+                        &mut force,
+                        |enemy| {
+                            super::siege_mode::covers(world, data, enemy)
+                                || guard::reinforcing(world, data, army, &visible, enemy)
+                        },
+                    ));
+                }
             }
             self.diversion
                 .redirect(world, data, &mut force, goal, external);
@@ -874,11 +882,16 @@ impl Operations {
         self.structures.retain(|tag, site| {
             !world.dead_units.contains(tag)
                 && (world.visibility(site.position.0, site.position.1) != Some(2)
-                    || world.enemies.contains_key(tag))
+                    || world
+                        .enemies
+                        .get(tag)
+                        .is_some_and(|e| e.cloak != 1 && !matches!(e.kind, 87 | 137 | 138)))
         });
         for enemy in world.enemies.values() {
             if enemy.health > 0.0
                 && !enemy.hallucination
+                && enemy.cloak != 1
+                && !matches!(enemy.kind, 87 | 137 | 138)
                 && enemy_visible(world, enemy)
                 && data
                     .units

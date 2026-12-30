@@ -40,6 +40,8 @@ pub struct FirstBuilding {
     route: Option<ExpansionRoute>,
     #[serde(skip)]
     preferred_expansion: Option<(f32, f32)>,
+    #[serde(skip)]
+    expansion_fail_cooldown_until: u32,
     kind: u32,
     trigger_supply: u32,
     cost: (u32, u32),
@@ -248,6 +250,16 @@ impl FirstBuilding {
         if !self.can_place(world, building) {
             return Ok(None);
         }
+        // Post-5:00 expansion placement failure cooldown: when all remaining expansion pads
+        // are covered by enemy creep/bases, back off 96L (~4.3s) instead of firing 4-8 SC2
+        // placement/pathing RPCs every tick (fixes e02 10.26ms/step latency, zero <5:00 impact).
+        if building.is_expansion()
+            && compare_routes
+            && world.tick >= 6720
+            && world.tick < self.expansion_fail_cooldown_until
+        {
+            return Ok(None);
+        }
         let Some(hall) = home_hall(world) else {
             return Ok(None);
         };
@@ -263,7 +275,11 @@ impl FirstBuilding {
         {
             return Ok(Some(site));
         }
-        self.find_from(game, world, data, building, hall, compare_routes)
+        let found = self.find_from(game, world, data, building, hall, compare_routes)?;
+        if found.is_none() && building.is_expansion() && compare_routes && world.tick >= 6720 {
+            self.expansion_fail_cooldown_until = world.tick.saturating_add(96);
+        }
+        Ok(found)
     }
 
     fn find_from(
@@ -410,6 +426,13 @@ impl FirstBuilding {
                     .filter_map(|(p, ok)| ok.then_some(p))
                     .collect()
             };
+            if legal.is_empty() {
+                if let Some(search) = &mut self.search {
+                    search.legal = 0;
+                    search.reachable = 0;
+                }
+                return Ok(None);
+            }
             let mut paths = game.path_distances(builder.0, &legal)?;
             if let Some(search) = &mut self.search {
                 search.legal = legal.len();
@@ -541,6 +564,9 @@ impl FirstBuilding {
                     start..legal.len()
                 })
                 .collect::<Vec<_>>();
+            if legal.is_empty() {
+                continue;
+            }
             let paths = game.path_distances(tag, &legal)?;
             if let Some((x, y, path)) = first_reachable_per_line(&legal, &paths, legal_per_group)
                 && best.is_none_or(|(_, distance)| path < distance)

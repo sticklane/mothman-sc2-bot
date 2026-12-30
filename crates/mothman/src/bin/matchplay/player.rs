@@ -532,6 +532,8 @@ pub fn play(
     let mut final_score = None;
     let mut last_buffs = std::collections::HashSet::new();
     let mut seen_cloak_burrow = false;
+    let mut prev_live_overseers: usize = 0;
+    let mut recon_overseer_cooldown_until: u32 = 0;
     let mut anchor_probe_cooldown: std::collections::BTreeMap<(u64, u32), u32> =
         std::collections::BTreeMap::new();
     let mut rejected_ability_cooldown: std::collections::BTreeMap<u32, u32> =
@@ -2871,7 +2873,25 @@ pub fn play(
                         macro_plan::SoftMacroAction::Support(bl),
                     );
                 }
+                let live_overseers = world
+                    .allies
+                    .values()
+                    .filter(|u| {
+                        u.kind == mothman::economy::OVERSEER
+                            && u.health > 0.0
+                            && !u.hallucination
+                            && !world.dead_units.contains(&u.tag)
+                    })
+                    .count();
+                update_recon_overseer_cooldown(
+                    world.tick,
+                    live_overseers,
+                    &mut prev_live_overseers,
+                    &mut recon_overseer_cooldown_until,
+                    seen_cloak_burrow,
+                );
                 if has_lair
+                    && world.tick >= recon_overseer_cooldown_until
                     && let recon_p = meta_adv.intel_probs[mm::INTEL_CHANGELING_DROP]
                         .max(meta_adv.intel_probs[mm::INTEL_OBSERVER_OR_OVERSEER_RECON])
                     && let Some(ovs) =
@@ -3589,41 +3609,117 @@ pub fn play(
                 });
             }
             // Ground-hazard worker evacuation (Nuke 7, Storm 1, Liberator AG 8/9, Bile 11, Stasis 732):
-            // immediately evacuate workers standing inside any active ground hazard circle.
+            // immediately evacuate workers standing inside any active ground hazard circle,
+            // preferring a safe mineral patch at the same base (mineral-walk + resume mining)
+            // and never re-issuing MOVE to workers already exiting the hazard (fixes cliff29-06).
             if !world.effects.is_empty()
                 || world.enemies.values().any(|e| matches!(e.kind, 732 | 733))
             {
+                let mut hz_circles: Vec<((f32, f32), f32)> = Vec::new();
+                for ef in &world.effects {
+                    if let Some(r) = ef.ground_hazard_radius() {
+                        for &(ex, ey) in &ef.positions {
+                            hz_circles.push(((ex, ey), r as f32));
+                        }
+                    }
+                }
+                for e in world.enemies.values() {
+                    if matches!(e.kind, 732 | 733)
+                        && e.health > 0.0
+                        && !world.dead_units.contains(&e.tag)
+                    {
+                        hz_circles.push(((e.x, e.y), 4.5));
+                    }
+                }
+                let pt_in_hz = |px: f32, py: f32, ur: f32| -> bool {
+                    hz_circles
+                        .iter()
+                        .any(|&((hx, hy), hr)| (px - hx).hypot(py - hy) < hr + ur)
+                };
                 let ((lo_x, lo_y), (hi_x, hi_y)) = map.playable;
                 for u in world.allies.values() {
                     if mothman::perception::worker(u)
                         && !u.flying
+                        && !mothman::perception::in_stasis(u)
                         && !world.dead_units.contains(&u.tag)
                         && !slots.iter().any(|s| s.producer.0 == u.tag)
-                        && mothman::defense::in_ground_hazard(&world, u)
+                        && pt_in_hz(u.x, u.y, u.radius)
                     {
-                        let hz_pt = world
-                            .effects
-                            .iter()
-                            .filter_map(|ef| {
-                                let r = ef.ground_hazard_radius()? as f32;
-                                ef.positions
-                                    .iter()
-                                    .copied()
-                                    .find(|&(ex, ey)| (u.x - ex).hypot(u.y - ey) < r + u.radius)
-                                    .map(|p| (p, r))
+                        // Skip workers already moving to a destination clear of all ground hazards.
+                        let already_exiting = u.orders.first().is_some_and(|o| {
+                            (matches!(o.ability, 16 | 3794)
+                                && o.point
+                                    .is_some_and(|(px, py)| !pt_in_hz(px, py, u.radius + 0.5)))
+                                || (matches!(o.ability, 1 | 295 | 298 | 1183 | 3666)
+                                    && world
+                                        .neutral
+                                        .get(&o.target)
+                                        .is_some_and(|p| !pt_in_hz(p.x, p.y, u.radius + 0.5)))
+                        });
+                        if already_exiting {
+                            continue;
+                        }
+                        // Prefer mineral-walking to a safe patch at the local base so mining continues.
+                        let safe_patch = world
+                            .allies
+                            .values()
+                            .filter(|h| {
+                                mothman::perception::town_hall(h, &world)
+                                    && h.progress >= 1.0
+                                    && (h.x - u.x).hypot(h.y - u.y) <= 14.5
                             })
-                            .next()
-                            .or_else(|| {
+                            .min_by(|a, b| {
+                                (a.x - u.x)
+                                    .hypot(a.y - u.y)
+                                    .total_cmp(&(b.x - u.x).hypot(b.y - u.y))
+                                    .then(a.tag.cmp(&b.tag))
+                            })
+                            .and_then(|hall| {
                                 world
-                                    .enemies
+                                    .neutral
                                     .values()
-                                    .find(|e| {
-                                        matches!(e.kind, 732 | 733)
-                                            && (u.x - e.x).hypot(u.y - e.y) < 4.5 + u.radius
+                                    .filter(|p| {
+                                        p.mineral_contents > 0
+                                            && !world.dead_units.contains(&p.tag)
+                                            && (p.x - hall.x).hypot(p.y - hall.y) <= 11.5
+                                            && !pt_in_hz(p.x, p.y, u.radius + 0.75)
+                                            && hz_circles.iter().all(|&((hx, hy), hr)| {
+                                                mothman::perception::clears(
+                                                    (f64::from(p.x), f64::from(p.y)),
+                                                    (f64::from(hall.x), f64::from(hall.y)),
+                                                    (f64::from(hx), f64::from(hy)),
+                                                    f64::from(hr + u.radius),
+                                                )
+                                            })
                                     })
-                                    .map(|e| ((e.x, e.y), 4.5))
+                                    .min_by(|a, b| {
+                                        (a.x - u.x)
+                                            .hypot(a.y - u.y)
+                                            .total_cmp(&(b.x - u.x).hypot(b.y - u.y))
+                                            .then(a.tag.cmp(&b.tag))
+                                    })
                             });
-                        if let Some(((hx, hy), hr)) = hz_pt {
+                        if let Some(patch) = safe_patch {
+                            external.push(Candidate {
+                                source: SUPPORT,
+                                intent: mothman::arbitration::Intent::Escape,
+                                ability: 3666,
+                                tags: vec![u.tag],
+                                target: Target::Unit(patch.tag),
+                                value: 3,
+                                events: std::num::NonZeroU32::MIN,
+                            });
+                            continue;
+                        }
+                        if let Some(&((hx, hy), hr)) = hz_circles
+                            .iter()
+                            .filter(|&&((hx, hy), hr)| (u.x - hx).hypot(u.y - hy) < hr + u.radius)
+                            .min_by(|a, b| {
+                                (u.x - a.0.0)
+                                    .hypot(u.y - a.0.1)
+                                    .total_cmp(&(u.x - b.0.0).hypot(u.y - b.0.1))
+                            })
+                        {
                             let dx = u.x - hx;
                             let dy = u.y - hy;
                             let len = dx.hypot(dy);
@@ -3632,7 +3728,7 @@ pub fn play(
                             } else {
                                 (1.0, 0.0)
                             };
-                            let step_r = hr + 2.5;
+                            let step_r = hr + u.radius + 2.0;
                             let tx = (hx + ux * step_r).clamp(lo_x as f32 + 1.0, hi_x as f32 - 1.0);
                             let ty = (hy + uy * step_r).clamp(lo_y as f32 + 1.0, hi_y as f32 - 1.0);
                             external.push(Candidate {
@@ -3962,19 +4058,47 @@ pub fn play(
                         let db = (b.0 - det.x).hypot(b.1 - det.y);
                         da.total_cmp(&db)
                     });
+                    // Active AA-threat retreat guard (fixes e05 16-Overseer recon feed):
+                    // peel away from nearby Queen/Spore/Turret/Stalker AA before hovering to die,
+                    // unless strictly required to illuminate a live hidden threat with friendly
+                    // army actively fighting next to it.
+                    let needed_over_hidden = hidden_anchor.is_some_and(|(hx, hy)| {
+                        (hx - det.x).hypot(hy - det.y) <= 13.0
+                            && army
+                                .iter()
+                                .filter_map(|t| world.allies.get(t))
+                                .any(|a| a.health > 0.0 && (a.x - hx).hypot(a.y - hy) <= 12.0)
+                    });
+                    if !needed_over_hidden
+                        && let Some((rx, ry)) =
+                            detector_aa_retreat_point(&world, &data, &map, det, home_pt)
+                    {
+                        let already_peeling = det.orders.first().is_some_and(|o| {
+                            o.ability == 16
+                                && o.point
+                                    .is_some_and(|(px, py)| (px - rx).hypot(py - ry) <= 3.5)
+                        });
+                        if !already_peeling {
+                            external.push(Candidate {
+                                source: operations::ESCORT,
+                                intent: mothman::arbitration::Intent::Escape,
+                                ability: 16,
+                                target: Target::Point { x: rx, y: ry },
+                                tags: vec![det.tag],
+                                value: 2,
+                                events: std::num::NonZeroU32::MIN,
+                            });
+                        }
+                        continue;
+                    }
                     // Dedicate the 2nd+ mobile detector to active fog-of-war recon onto
                     // `ops_directives.active_recon_target` when MacroMeta v4 requests recon (#457),
-                    // keeping the 1st detector safely escorting the main army!
+                    // keeping the 1st detector safely escorting the main army and holding 6.0t
+                    // standoff (well inside 11.0t sight range, outside Queen/Spore/Turret AA).
                     let recon_anchor = if det_idx >= 1
                         && want_det_recon
                         && let Some(rgoal) = ops_directives.active_recon_target
-                        && !world.enemies.values().any(|e| {
-                            e.health > 0.0
-                                && !e.hallucination
-                                && !world.dead_units.contains(&e.tag)
-                                && (e.x - det.x).hypot(e.y - det.y) <= 9.5
-                                && data.units.get(&e.kind).is_some_and(|k| k.air_range > 0.0)
-                        }) {
+                    {
                         Some(rgoal)
                     } else {
                         None
@@ -3982,7 +4106,7 @@ pub fn play(
                     let (anchor, standoff) = if let Some(pt) = hidden_anchor {
                         (Some(pt), 3.0_f32)
                     } else if let Some(rgoal) = recon_anchor {
-                        (Some(rgoal), 2.5_f32)
+                        (Some(rgoal), 6.0_f32)
                     } else {
                         (
                             front_clusters
@@ -4249,10 +4373,17 @@ pub fn play(
                 front_directive,
             );
         }
-        // Universal physics guard: never let any external MOVE order touch an immobile,
-        // morphing, cocoon, or burrowed unit (eliminates Zerg `16/2` NotSupported, #430),
-        // and never let ATTACK (23) touch unarmed Changelings (12..=17) or deployed LiberatorAG (734).
+        // Universal physics guard: never command Stasis-frozen units (buff 11 -> 23/2 rejects
+        // in cliff29-10), never let external MOVE touch immobile/morphing/cocoon/burrowed units
+        // (eliminates Zerg `16/2` NotSupported, #430), and never let ATTACK (23) touch unarmed
+        // Changelings (12..=17) or deployed LiberatorAG (734).
         for order in &mut external {
+            order.tags.retain(|t| {
+                world
+                    .allies
+                    .get(t)
+                    .is_some_and(|u| !mothman::perception::in_stasis(u))
+            });
             if matches!(order.ability, 16 | 3794) {
                 order.tags.retain(|t| {
                     world
@@ -4747,6 +4878,99 @@ fn terminal_clock_valid(tick: u32, expected: u32) -> bool {
     tick <= expected.saturating_add(4) && tick >= expected.saturating_sub(4)
 }
 
+const RECON_OVERSEER_REPLACE_COOLDOWN_LOOPS: u32 = 2016; // ~90s at Faster
+
+/// Track live Zerg Overseer count and impose a ~90s non-emergency replace cooldown whenever a
+/// recon Overseer dies without live enemy cloak/burrow observed (fixes e05 16-Overseer feed).
+fn update_recon_overseer_cooldown(
+    tick: u32,
+    live_overseers: usize,
+    prev_live_overseers: &mut usize,
+    cooldown_until: &mut u32,
+    seen_cloak_burrow: bool,
+) {
+    if live_overseers < *prev_live_overseers && !seen_cloak_burrow {
+        *cooldown_until =
+            (*cooldown_until).max(tick.saturating_add(RECON_OVERSEER_REPLACE_COOLDOWN_LOOPS));
+    }
+    *prev_live_overseers = live_overseers;
+}
+
+/// Compute a safe homeward AA-peel destination for a mobile detector (Raven/Observer/Overseer)
+/// whenever visible enemy anti-air enters danger margin (`air_range + 3.5t`, min `10.5t`) or
+/// hits the detector while within `14.0t`. Returns `None` when clear of AA danger.
+fn detector_aa_retreat_point(
+    world: &World,
+    data: &UnitData,
+    map: &MapInfo,
+    det: &mothman::world::Unit,
+    home_pt: Option<(f32, f32)>,
+) -> Option<(f32, f32)> {
+    let max_v = (det.health_max + det.shield_max).max(1.0);
+    let wounded = (det.health + det.shield) < max_v * 0.90;
+    let mut sx = 0.0_f32;
+    let mut sy = 0.0_f32;
+    let mut count = 0usize;
+    for e in world.enemies.values() {
+        if e.health <= 0.0
+            || e.hallucination
+            || world.dead_units.contains(&e.tag)
+            || !mothman::perception::enemy_visible(world, e)
+        {
+            continue;
+        }
+        let Some(k) = data.units.get(&e.kind) else {
+            continue;
+        };
+        if k.air_range <= 0.0 {
+            continue;
+        }
+        let d = (e.x - det.x).hypot(e.y - det.y);
+        let danger_r = (k.air_range + det.radius + e.radius + 3.5).max(10.5);
+        if d <= danger_r || (wounded && d <= 14.0) {
+            sx += e.x;
+            sy += e.y;
+            count += 1;
+        }
+    }
+    if count == 0 {
+        return None;
+    }
+    let cx = sx / count as f32;
+    let cy = sy / count as f32;
+    let mut dx = det.x - cx;
+    let mut dy = det.y - cy;
+    let dlen = dx.hypot(dy);
+    if dlen > 0.05 {
+        dx /= dlen;
+        dy /= dlen;
+    } else {
+        dx = 1.0;
+        dy = 0.0;
+    }
+    if let Some((hx, hy)) = home_pt {
+        let hdx = hx - det.x;
+        let hdy = hy - det.y;
+        let hlen = hdx.hypot(hdy);
+        if hlen > 1.0 {
+            dx = dx * 0.65 + (hdx / hlen) * 0.35;
+            dy = dy * 0.65 + (hdy / hlen) * 0.35;
+            let nlen = dx.hypot(dy).max(0.05);
+            dx /= nlen;
+            dy /= nlen;
+        }
+    }
+    let ((lo_x, lo_y), (hi_x, hi_y)) = map.playable;
+    let x_min = (lo_x as f32 + 1.5).min(hi_x as f32 - 1.5);
+    let x_max = (hi_x as f32 - 1.5).max(x_min);
+    let y_min = (lo_y as f32 + 1.5).min(hi_y as f32 - 1.5);
+    let y_max = (hi_y as f32 - 1.5).max(y_min);
+    Some((
+        (det.x + dx * 7.0).clamp(x_min, x_max),
+        (det.y + dy * 7.0).clamp(y_min, y_max),
+    ))
+}
+
 #[cfg(test)]
 mod rejection_tests {
     use super::*;
@@ -4907,5 +5131,73 @@ mod rejection_tests {
         assert!(terminal_clock_valid(7712, 7716));
         assert!(!terminal_clock_valid(7721, 7716));
         assert!(!terminal_clock_valid(7711, 7716));
+    }
+
+    #[test]
+    fn recon_overseer_aa_retreat_and_non_emergency_cooldown() {
+        let mut prev = 0usize;
+        let mut cd_until = 0u32;
+        update_recon_overseer_cooldown(7000, 2, &mut prev, &mut cd_until, false);
+        assert_eq!(cd_until, 0);
+        // Losing a recon Overseer without enemy cloak/burrow sets ~90s cooldown.
+        update_recon_overseer_cooldown(7500, 1, &mut prev, &mut cd_until, false);
+        assert_eq!(cd_until, 7500 + RECON_OVERSEER_REPLACE_COOLDOWN_LOOPS);
+        // Emergency cloak/burrow loss does NOT extend non-emergency cooldown.
+        let mut prev_emg = 2usize;
+        let mut cd_emg = 0u32;
+        update_recon_overseer_cooldown(7500, 1, &mut prev_emg, &mut cd_emg, true);
+        assert_eq!(cd_emg, 0);
+
+        let mut world = World::default();
+        let mut data = UnitData::default();
+        data.units.insert(
+            126,
+            mothman::world::UnitType {
+                air_range: 8.0,
+                ..Default::default()
+            },
+        );
+        let det = mothman::world::Unit {
+            tag: 10,
+            kind: 129,
+            x: 50.0,
+            y: 50.0,
+            radius: 1.0,
+            health: 200.0,
+            health_max: 200.0,
+            flying: true,
+            progress: 1.0,
+            ..Default::default()
+        };
+        world.enemies.insert(
+            20,
+            mothman::world::Unit {
+                tag: 20,
+                kind: 126,
+                x: 58.0,
+                y: 50.0,
+                radius: 0.875,
+                health: 175.0,
+                health_max: 175.0,
+                progress: 1.0,
+                ..Default::default()
+            },
+        );
+        let mut raw = vec![
+            0x4a, 46, 0x22, 44, 0x12, 42, 0x08, 1, 0x12, 4, 0x08, 16, 0x10, 16, 0x1a, 32,
+        ];
+        raw.extend([0xff; 32]);
+        let mut map = MapInfo::decode(&raw).unwrap();
+        map.playable = ((0, 0), (100, 100));
+        let peel = detector_aa_retreat_point(&world, &data, &map, &det, Some((20.0, 50.0)))
+            .expect("Queen 8t away must trigger Overseer AA peel");
+        assert!(
+            peel.0 < det.x - 5.0,
+            "Overseer must peel away from Queen toward home"
+        );
+
+        // Move Queen far outside danger margin (25t away) -> no retreat.
+        world.enemies.get_mut(&20).unwrap().x = 75.0;
+        assert!(detector_aa_retreat_point(&world, &data, &map, &det, Some((20.0, 50.0))).is_none());
     }
 }

@@ -930,7 +930,8 @@ impl MapGraph {
         {
             return Some((n.index, n.pos));
         }
-        self.nodes
+        let stale_pick = self
+            .nodes
             .iter()
             .filter(|n| {
                 matches!(n.kind, NodeKind::EnemyMainNat | NodeKind::Expansion)
@@ -947,6 +948,24 @@ impl MapGraph {
                     .then(ta.cmp(&tb))
                     .then_with(|| a.dist_enemy_main.total_cmp(&b.dist_enemy_main))
                     .then(a.index.cmp(&b.index))
+            });
+        stale_pick
+            .or_else(|| {
+                // If every non-owned expansion was scouted recently (< 336L), still cycle to the
+                // oldest non-owned node so maxed armies never stall with `None` cleanup target.
+                self.nodes
+                    .iter()
+                    .filter(|n| {
+                        matches!(n.kind, NodeKind::EnemyMainNat | NodeKind::Expansion)
+                            && nf[n.index][6] < 0.5
+                    })
+                    .min_by(|a, b| {
+                        let ta = a.last_scouted_tick.unwrap_or(0);
+                        let tb = b.last_scouted_tick.unwrap_or(0);
+                        ta.cmp(&tb)
+                            .then_with(|| a.dist_enemy_main.total_cmp(&b.dist_enemy_main))
+                            .then(a.index.cmp(&b.index))
+                    })
             })
             .map(|n| (n.index, n.pos))
     }

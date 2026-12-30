@@ -426,6 +426,7 @@ pub fn active_front_clusters_for_policy(
                 && u.health > 0.0
                 && !u.hallucination
                 && !u.lifted()
+                && !crate::perception::in_stasis(u)
                 && !world.dead_units.contains(&u.tag)
                 && (!hybrid_guards || !is_queen_busy_with_macro(u))
         })
@@ -2297,6 +2298,7 @@ struct CombatLogRecord<'a> {
     enemy_idx: [u16; K_ENEMIES],
     enemy_mask: [f32; K_ENEMIES],
     enemy_feats: &'a [[f32; ENEMY_FEAT_DIM]; K_ENEMIES],
+    enemy_feats_v3: &'a [[f32; 2]; K_ENEMIES],
     enemy_tags: [u64; K_ENEMIES],
     ally_idx: [u16; K_ALLIES],
     ally_mask: [f32; K_ALLIES],
@@ -2736,6 +2738,7 @@ impl ProPolicyState {
             .filter(|u| {
                 worker(u)
                     && !u.lifted()
+                    && !crate::perception::in_stasis(u)
                     && !world.dead_units.contains(&u.tag)
                     && claimed.is_none_or(|c| !c.contains(&u.tag))
             })
@@ -2836,15 +2839,19 @@ impl ProPolicyState {
                 }
             }
 
-            // (w2) Unfightable mineral-line threat evacuation (Cloak Banshee/Ghost/DT/Burrowed
-            // Mine in world.hidden_enemies, or visible Mutalisk/Banshee/Oracle/LiberatorAG/VoidRay/
-            // Battlecruiser/WidowMine): pull home miners away instead of dying at the mineral line.
+            // (w2) Unfightable mineral-line threat evacuation:
+            // - Always handle undetected cloaked/burrowed raiders (`world.hidden_enemies`) and
+            //   Widow Mines (`498 | 500`) across both ProHybrid and ProImitation.
+            // - Under ProHybrid (`rush_and_repair_only`), leave visible Banshee/Oracle/Mutalisk
+            //   evacuation to `MineralSupport` so the two controllers never ping-pong (`cliff29-02`).
+            // - Never include deployed LiberatorAG (`734`) body distance here: its Defender Zone
+            //   circle (`EffectId 8|9`) is already handled precisely by `(w1)` (`cliff29-06`).
             let near_home = home_halls.is_empty()
                 || home_halls.iter().any(|&(hx, hy)| {
                     distance_sq(wp, (f64::from(hx), f64::from(hy))) <= 14.0_f64.powi(2)
                 });
             if near_home {
-                let unfightable_threat: Option<&Unit> = world
+                let unfightable_threat: Option<(&Unit, f64)> = world
                     .hidden_enemies
                     .values()
                     .filter(|e| {
@@ -2853,26 +2860,42 @@ impl ProPolicyState {
                             && distance_sq(wp, xy(e)) <= 8.5_f64.powi(2)
                     })
                     .min_by(|a, b| super::by_distance(wp, a, b))
+                    .map(|e| (e, 8.5_f64))
                     .or_else(|| {
                         visible_enemies
                             .iter()
                             .copied()
-                            .filter(|e| {
+                            .filter_map(|e| {
                                 let d2 = distance_sq(wp, xy(e));
-                                (matches!(e.kind, 55 | 57 | 80 | 108 | 495 | 734)
-                                    && d2 <= 8.5_f64.powi(2))
-                                    || (matches!(e.kind, 498 | 500) && d2 <= 6.5_f64.powi(2))
+                                if matches!(e.kind, 498 | 500) && d2 <= 6.5_f64.powi(2) {
+                                    return Some((e, 6.5_f64));
+                                }
+                                if !rush_and_repair_only
+                                    && matches!(e.kind, 55 | 57 | 80 | 108 | 495)
+                                {
+                                    let reach = data
+                                        .units
+                                        .get(&e.kind)
+                                        .map_or(6.0, |k| k.ground_range.max(3.5))
+                                        as f64
+                                        + 1.5;
+                                    let r = reach.clamp(5.0, 7.5);
+                                    if d2 <= r * r {
+                                        return Some((e, r));
+                                    }
+                                }
+                                None
                             })
-                            .min_by(|a, b| super::by_distance(wp, a, b))
+                            .min_by(|a, b| super::by_distance(wp, a.0, b.0))
                     });
-                if let Some(threat) = unfightable_threat {
+                if let Some((threat, threat_reach)) = unfightable_threat {
                     let ally_aa_cover = world.allies.values().any(|a| {
                         a.tag != w.tag
                             && a.health > 0.0
                             && !a.hallucination
                             && !worker(a)
                             && !world.dead_units.contains(&a.tag)
-                            && distance_sq(xy(a), xy(threat)) <= 10.0_f64.powi(2)
+                            && distance_sq(xy(a), xy(threat)) <= 13.0_f64.powi(2)
                             && data.units.get(&a.kind).is_some_and(|k| {
                                 if threat.flying {
                                     k.air_range > 0.0
@@ -2881,45 +2904,94 @@ impl ProPolicyState {
                                 }
                             })
                     });
-                    let w_damaged = (w.health + w.shield) < (w.health_max + w.shield_max) * 0.99;
+                    let w_hp_frac = (w.health + w.shield) / (w.health_max + w.shield_max).max(1.0);
+                    let w_damaged = w_hp_frac < 0.85;
                     let is_cloaked = threat.cloak == 1
                         || world.hidden_enemies.contains_key(&threat.tag)
                         || matches!(threat.kind, 498 | 500);
                     if !ally_aa_cover || w_damaged || is_cloaked {
                         if let Some(patch) =
                             super::mineral_escape::escape_patch(world, data, w, threat)
-                            && !w.orders.first().is_some_and(|o| o.target == patch)
                         {
-                            decisions.push(UnitDecision {
-                                tag: w.tag,
-                                kind: w.kind,
-                                ability: GATHER_ABILITY,
-                                target: Target::Unit(patch),
-                                intent: Intent::Escape,
-                                move_dir: None,
-                            });
-                            continue;
-                        }
-                        let away = direction(xy(threat), wp);
-                        if let Some((rx, ry)) =
-                            resolve_move_destination(world, data, map, w, away, 7.0, hazards)
-                        {
-                            let target = Target::Point {
-                                x: rx as f32,
-                                y: ry as f32,
-                            };
-                            if !has_equivalent_active_order(w, MOVE, target) {
+                            if !w.orders.first().is_some_and(|o| o.target == patch) {
                                 decisions.push(UnitDecision {
                                     tag: w.tag,
                                     kind: w.kind,
-                                    ability: MOVE,
-                                    target,
+                                    ability: GATHER_ABILITY,
+                                    target: Target::Unit(patch),
                                     intent: Intent::Escape,
-                                    move_dir: Some((away.cos(), away.sin())),
+                                    move_dir: None,
                                 });
                             }
                             continue;
                         }
+                        // Prefer mineral-walking to another safe mineral patch at this base
+                        // before fleeing off the mineral line via MOVE (avoids 16 <-> 3666 thrash).
+                        let safe_local_patch = home_halls
+                            .iter()
+                            .copied()
+                            .min_by(|a, b| {
+                                let da = (f64::from(a.0) - wp.0).powi(2)
+                                    + (f64::from(a.1) - wp.1).powi(2);
+                                let db = (f64::from(b.0) - wp.0).powi(2)
+                                    + (f64::from(b.1) - wp.1).powi(2);
+                                da.total_cmp(&db)
+                            })
+                            .and_then(|(hx, hy)| {
+                                world
+                                    .neutral
+                                    .values()
+                                    .filter(|p| {
+                                        p.mineral_contents > 0
+                                            && !world.dead_units.contains(&p.tag)
+                                            && distance_sq(xy(p), (f64::from(hx), f64::from(hy)))
+                                                <= 11.5_f64.powi(2)
+                                            && distance_sq(xy(p), xy(threat))
+                                                > (threat_reach + 1.0).powi(2)
+                                            && !point_in_hazards(xy(p), w.radius + 0.5, hazards)
+                                    })
+                                    .min_by(|a, b| super::by_distance(wp, a, b))
+                            });
+                        if let Some(patch) = safe_local_patch {
+                            if !w.orders.first().is_some_and(|o| o.target == patch.tag) {
+                                decisions.push(UnitDecision {
+                                    tag: w.tag,
+                                    kind: w.kind,
+                                    ability: GATHER_ABILITY,
+                                    target: Target::Unit(patch.tag),
+                                    intent: Intent::Escape,
+                                    move_dir: None,
+                                });
+                            }
+                            continue;
+                        }
+                        let w_track = self.tracks.get(&w.tag);
+                        let w_cd = !w.orders.is_empty()
+                            && w_track.and_then(|t| t.last_worker_tick).is_some_and(|lt| {
+                                world.tick.saturating_sub(lt) < WORKER_ORDER_COOLDOWN_LOOPS
+                            });
+                        if !w_cd {
+                            let away = direction(xy(threat), wp);
+                            if let Some((rx, ry)) =
+                                resolve_move_destination(world, data, map, w, away, 4.5, hazards)
+                            {
+                                let target = Target::Point {
+                                    x: rx as f32,
+                                    y: ry as f32,
+                                };
+                                if !has_equivalent_active_order(w, MOVE, target) {
+                                    decisions.push(UnitDecision {
+                                        tag: w.tag,
+                                        kind: w.kind,
+                                        ability: MOVE,
+                                        target,
+                                        intent: Intent::Escape,
+                                        move_dir: Some((away.cos(), away.sin())),
+                                    });
+                                }
+                            }
+                        }
+                        continue;
                     }
                 }
             }
@@ -3662,6 +3734,7 @@ impl ProPolicyState {
             if unit.health <= 0.0
                 || unit.hallucination
                 || unit.lifted()
+                || crate::perception::in_stasis(unit)
                 || kind.structure
                 || is_morphing(unit)
             {
@@ -4943,6 +5016,7 @@ impl ProPolicyState {
                     enemy_idx,
                     enemy_mask: input.enemy_mask,
                     enemy_feats: &input.enemy_feats,
+                    enemy_feats_v3: &input.enemy_feats_v3,
                     enemy_tags,
                     ally_idx,
                     ally_mask: input.ally_mask,
@@ -8087,6 +8161,9 @@ fn spell_sanity_guard(
             // Post-siege commitment hysteresis (~80L = 3.5s) prevents immediate 2558/2560
             // cycling when harassed workers step back momentarily; still unsiege immediately
             // if standing in a hazard, critically low HP, or threatened by close flying AA.
+            // Check enemies against THIS Liberator's actual friendly Defender Zone circle
+            // (`EffectId 8|9`, `alliance 1|2`) rather than 13t from the Liberator body so
+            // surviving Liberators advance into the mineral line once defenders die (`cliff29-06`).
             let close_air_aa = local_enemies.iter().any(|e| {
                 e.flying
                     && data.units.get(&e.kind).is_some_and(|k| k.air_range > 0.0)
@@ -8095,13 +8172,28 @@ fn spell_sanity_guard(
             let dwell_elapsed = track
                 .and_then(|t| t.last_cast_tick)
                 .is_none_or(|lt| world.tick.saturating_sub(lt) >= 80);
-            in_hazard
-                || hp_frac <= 0.28
-                || close_air_aa
-                || (dwell_elapsed
-                    && !local_enemies
+            let own_zone: Option<((f64, f64), f64)> = world
+                .effects
+                .iter()
+                .filter(|ef| matches!(ef.id, 8 | 9) && matches!(ef.alliance, 1 | 2))
+                .flat_map(|ef| {
+                    let r = f64::from(ef.radius.max(5.0));
+                    ef.positions
                         .iter()
-                        .any(|e| !e.flying && distance_sq(start, xy(e)) <= 169.0))
+                        .map(move |&(x, y)| ((f64::from(x), f64::from(y)), r))
+                })
+                .filter(|&(pt, _)| distance_sq(start, pt) <= 110.25)
+                .min_by(|a, b| distance_sq(start, a.0).total_cmp(&distance_sq(start, b.0)));
+            let enemy_in_zone = if let Some((zpt, zr)) = own_zone {
+                local_enemies.iter().any(|e| {
+                    !e.flying && distance_sq(zpt, xy(e)) <= (zr + f64::from(e.radius) + 1.0).powi(2)
+                })
+            } else {
+                local_enemies
+                    .iter()
+                    .any(|e| !e.flying && distance_sq(start, xy(e)) <= 100.0)
+            };
+            in_hazard || hp_frac <= 0.28 || close_air_aa || (dwell_elapsed && !enemy_in_zone)
         }
         TRANSPORT_LOAD_ABILITY => {
             let free_space = unit.cargo_space_max - unit.cargo_space_taken;
@@ -8368,7 +8460,16 @@ fn try_trigger_calibrated_spell(
             && local_enemies
                 .iter()
                 .any(|e| !e.flying && distance_sq(xy(unit), xy(e)) <= 81.0);
-        if p < tau && !critical_transfuse && !loaded_transport_drop && !liberator_siege_trigger {
+        // LiberatorAG (734) must unsiege and advance once its Defender Zone is cleared (checked by
+        // `spell_sanity_guard` below, which enforces the 80L dwell & own-zone enemy check, cliff29-06).
+        let liberator_unsiege_trigger =
+            meta.base75689_api_id == LIBERATOR_AA_ABILITY && unit.kind == 734;
+        if p < tau
+            && !critical_transfuse
+            && !loaded_transport_drop
+            && !liberator_siege_trigger
+            && !liberator_unsiege_trigger
+        {
             continue;
         }
         if !spell_sanity_guard(
@@ -15884,6 +15985,169 @@ mod tests {
         assert_eq!(
             f_zone_air, [0.0; ACTOR_HAZARD_DIM_V4],
             "air ignores ground StasisTrap"
+        );
+    }
+
+    #[test]
+    fn liberator_unsieges_when_own_defender_zone_is_empty_even_with_probes_outside() {
+        let mut world = World {
+            tick: 520,
+            ..Default::default()
+        };
+        let mut data = UnitData::default();
+        data.units.insert(
+            734,
+            UnitType {
+                movement_speed: 0.0,
+                ..Default::default()
+            },
+        );
+        data.units.insert(
+            84,
+            UnitType {
+                ground_range: 0.1,
+                movement_speed: 3.94,
+                ..Default::default()
+            },
+        );
+        let mut lib_ag = unit(700, 734, 75.5, 168.1);
+        lib_ag.flying = true;
+        lib_ag.health = 180.0;
+        lib_ag.health_max = 180.0;
+        // Friendly Defender Zone sits south at (75.5, 163.1), radius 5.0; enemy Probe sits north
+        // at (75.5, 179.5) (11.4t from Liberator body, formerly blocked by 13t check, but 16.4t
+        // from zone center -- completely outside the circle!).
+        world.effects.push(crate::world::Effect {
+            id: 8,
+            alliance: 1,
+            radius: 5.0,
+            positions: vec![(75.5, 163.1)],
+            ..Default::default()
+        });
+        let probe = unit(800, 84, 75.5, 179.5);
+        let meta_aa = AbilityMeta {
+            index: 6,
+            name: "LiberatorAA".into(),
+            target_kind: "self".into(),
+            base75689_api_id: LIBERATOR_AA_ABILITY,
+            actor_unit_ids: vec![734],
+            cast_range: 0.0,
+            energy_cost: 0,
+            upgrade_id: 0,
+        };
+        let trk = UnitTrack {
+            last_cast_tick: Some(264),
+            ..Default::default()
+        };
+        let dummy_out = ForwardOutput {
+            action_logits: [0.0; NUM_ACTIONS],
+            move_params: [0.0; 3],
+            target_logits: [0.0; K_ENEMIES],
+            ability_logits: Vec::new(),
+            q_values: None,
+            v_value: None,
+            h2: [0.0; HEAD_HIDDEN_DIM],
+            loops_used: 1,
+            step_rels: Vec::new(),
+            move_bin_logits: None,
+            move_off: None,
+            cond_action_used: None,
+        };
+        assert!(
+            spell_sanity_guard(
+                &world,
+                &data,
+                &lib_ag,
+                &meta_aa,
+                &[&probe],
+                &[],
+                Some(&trk),
+                false,
+                11.4,
+                1.0,
+                0.0,
+                &dummy_out,
+                (0.0, 1.0),
+            ),
+            "LiberatorAG must unsiege once its friendly Defender Zone circle is empty"
+        );
+        // Move a Probe inside the friendly Defender Zone -> must stay sieged.
+        let probe_inside = unit(801, 84, 75.5, 165.0);
+        assert!(
+            !spell_sanity_guard(
+                &world,
+                &data,
+                &lib_ag,
+                &meta_aa,
+                &[&probe_inside],
+                &[],
+                Some(&trk),
+                false,
+                3.1,
+                1.0,
+                0.0,
+                &dummy_out,
+                (0.0, -1.0),
+            ),
+            "LiberatorAG must stay sieged while an enemy ground unit is inside its Defender Zone"
+        );
+        // Verify try_trigger_calibrated_spell triggers LIBERATOR_AA_ABILITY even under low spell logit.
+        let bundle = synthetic_test_bundle([0.0; NUM_ACTIONS], None);
+        let mut logits = [-10.0_f32; NUM_ACTIONS];
+        logits[1] = 2.0;
+        logits[11] = -2.0;
+        let trig = try_trigger_calibrated_spell(
+            &bundle,
+            &world,
+            &data,
+            &lib_ag,
+            &logits,
+            Some(&meta_aa),
+            None,
+            None,
+            &[&probe],
+            &[],
+            Some(&trk),
+            false,
+            11.4,
+            1.0,
+            0.0,
+            &dummy_out,
+            (0.0, 1.0),
+        );
+        assert_eq!(
+            trig,
+            Some(11),
+            "LiberatorAG with empty zone after 80L dwell must trigger LiberatorAA (slot 11)"
+        );
+    }
+
+    #[test]
+    fn stasis_frozen_units_are_excluded_from_active_fronts() {
+        let mut world = World::default();
+        let mut data = UnitData::default();
+        data.units.insert(
+            48,
+            UnitType {
+                ground_range: 5.0,
+                air_range: 5.0,
+                movement_speed: 3.15,
+                food_required: 1.0,
+                ..Default::default()
+            },
+        );
+        let mut frozen = unit(1, 48, 20.0, 20.0);
+        frozen.buffs.push(crate::perception::STASIS_WARD_BUFF);
+        world.allies.insert(1, frozen);
+        world.allies.insert(2, unit(2, 48, 21.0, 20.0));
+        world.enemies.insert(10, unit(10, 48, 25.0, 20.0));
+        let clusters =
+            active_front_clusters_for_policy(&world, &data, &[1, 2], CombatPolicy::ProHybrid);
+        assert_eq!(clusters.len(), 1);
+        assert_eq!(
+            clusters[0].tags,
+            vec![2],
+            "Stasis-frozen Marine (tag 1) must be excluded from active combat front"
         );
     }
 }

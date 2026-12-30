@@ -116,9 +116,25 @@ pub fn idle_mining_orders(world: &World, race: WorkerRace, excluded: &HashSet<u6
 
     workers.sort_unstable_by_key(|w| w.tag);
     let beams: Vec<_> = crate::perception::visible_beams(world).collect();
+    let mut ground_hazards: Vec<((f64, f64), f64)> = Vec::new();
+    for ef in &world.effects {
+        if let Some(radius) = ef.ground_hazard_radius() {
+            for &(ex, ey) in &ef.positions {
+                ground_hazards.push(((f64::from(ex), f64::from(ey)), radius));
+            }
+        }
+    }
+    for e in world.enemies.values() {
+        if matches!(e.kind, 732 | 733) && e.health > 0.0 && !dead.contains(&e.tag) {
+            ground_hazards.push(((f64::from(e.x), f64::from(e.y)), 4.5));
+        }
+    }
     let mut actions = Vec::new();
     for worker in workers {
-        if !worker.orders.is_empty() || excluded.contains(&worker.tag) {
+        if !worker.orders.is_empty()
+            || excluded.contains(&worker.tag)
+            || crate::perception::in_stasis(worker)
+        {
             continue;
         }
         // A wall builder can finish beyond the mineral line's normal radius.
@@ -134,14 +150,21 @@ pub fn idle_mining_orders(world: &World, race: WorkerRace, excluded: &HashSet<u6
         }) else {
             continue;
         };
-        // The worker may just have escaped a raid. Check both mining legs
-        // until the attacker loses its beam or leaves vision.
+        // The worker may just have escaped a raid or ground hazard (Liberator AG,
+        // Storm, Bile, Nuke, Stasis). Check both mining legs so idle workers mine
+        // safe patches instead of walking straight back into active AoE hazards.
         let safe = |patch: &Unit| {
+            let xy = |u: &Unit| (f64::from(u.x), f64::from(u.y));
+            let wp = xy(worker);
+            let pp = xy(patch);
+            let bp = xy(lines[index].base);
             beams.iter().all(|u| {
                 let r = f64::from(crate::perception::PULSAR_RANGE + u.radius + worker.radius);
-                let xy = |u: &Unit| (f64::from(u.x), f64::from(u.y));
-                crate::perception::clears(xy(worker), xy(patch), xy(u), r)
-                    && crate::perception::clears(xy(patch), xy(lines[index].base), xy(u), r)
+                crate::perception::clears(wp, pp, xy(u), r)
+                    && crate::perception::clears(pp, bp, xy(u), r)
+            }) && ground_hazards.iter().all(|&(hp, hr)| {
+                let r = hr + f64::from(worker.radius);
+                crate::perception::clears(wp, pp, hp, r) && crate::perception::clears(pp, bp, hp, r)
             })
         };
         let selected_patch = lines[index]
@@ -431,4 +454,83 @@ pub fn mineral_target(world: &World) -> u32 {
         })
         .count();
     (patches.min(bases.len() * PATCHES_PER_BASE) * 2) as u32
+}
+
+#[cfg(test)]
+mod hazard_mining_tests {
+    use super::*;
+    use crate::world::Effect;
+
+    #[test]
+    fn idle_mining_skips_patches_inside_enemy_liberator_zone() {
+        let mut world = World::default();
+        world.allies.insert(
+            1,
+            Unit {
+                tag: 1,
+                kind: 59,
+                x: 20.0,
+                y: 20.0,
+                health: 1000.0,
+                progress: 1.0,
+                ..Default::default()
+            },
+        );
+        world.allies.insert(
+            2,
+            Unit {
+                tag: 2,
+                kind: 84,
+                x: 24.0,
+                y: 20.0,
+                radius: 0.375,
+                health: 20.0,
+                progress: 1.0,
+                ..Default::default()
+            },
+        );
+        // Patch 10 is closer to Nexus (would normally be chosen first) but sits inside an enemy
+        // Liberator Defender Zone; Patch 11 is completely clear.
+        world.neutral.insert(
+            10,
+            Unit {
+                tag: 10,
+                kind: 341,
+                x: 20.0,
+                y: 26.0,
+                mineral_contents: 900,
+                ..Default::default()
+            },
+        );
+        world.neutral.insert(
+            11,
+            Unit {
+                tag: 11,
+                kind: 341,
+                x: 20.0,
+                y: 13.0,
+                mineral_contents: 900,
+                ..Default::default()
+            },
+        );
+        world.effects.push(Effect {
+            id: 8,
+            alliance: 4,
+            radius: 5.0,
+            positions: vec![(20.0, 27.0)],
+            ..Default::default()
+        });
+        let actions = idle_mining_orders(&world, WorkerRace::Protoss, &HashSet::new());
+        assert_eq!(actions.len(), 1);
+        assert_eq!(
+            actions[0],
+            Action::UnitCommand {
+                ability: HARVEST_GATHER,
+                target: Target::Unit(11),
+                tags: vec![2],
+                queue: false,
+            },
+            "idle Probe must pick safe patch 11 instead of walking back into Liberator Zone patch 10"
+        );
+    }
 }

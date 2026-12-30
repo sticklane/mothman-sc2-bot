@@ -117,6 +117,7 @@ fn alive(world: &World, u: &Unit) -> bool {
         && u.health > 0.0
         && u.progress >= 1.0
         && !u.hallucination
+        && !mothman::perception::in_stasis(u)
         && !world.dead_units.contains(&u.tag)
 }
 
@@ -236,6 +237,8 @@ impl SquadManager {
                             && !world.enemies.values().any(|e| {
                                 e.health > 0.0
                                     && !e.hallucination
+                                    && e.cloak != 1
+                                    && !matches!(e.kind, 87 | 137 | 138)
                                     && !world.dead_units.contains(&e.tag)
                                     && dist((e.x, e.y), sq.goal) <= 14.0
                             });
@@ -794,12 +797,15 @@ impl SquadManager {
             }
         }
 
-        // 5b. Victory-Cleanup Sweep (#445): when we hold a crushing army lead with no active
-        //     combat front, sweep remaining known enemy bases AND stalest unscouted MapGraph
-        //     expansion nodes instead of stalling at 200/200 while hidden bases survive!
-        if active_front_tags.is_empty()
-            && own_mobile_val >= 2200.0
-            && seen_enemy_val * 2.5 <= own_mobile_val
+        // 5b. Victory-Cleanup Sweep (#445 / W13-v3.3): when we are maxed (>= 188 supply) or
+        //     hold a crushing army lead and most of our army is not locked in a major front,
+        //     sweep remaining known enemy bases AND stalest MapGraph expansion nodes instead
+        //     of stalling at 200/200 while hidden bases survive (not blocked by a lone tumor).
+        let maxed_sweep = world.food_used >= 188 && own_mobile_val >= 1400.0;
+        let crushing_lead = own_mobile_val >= 2200.0 && seen_enemy_val * 2.5 <= own_mobile_val;
+        let front_is_small = active_front_tags.len().saturating_mul(3) <= all_combat_tags.len();
+        if (maxed_sweep || crushing_lead)
+            && front_is_small
             && !self.squads.iter().any(|s| s.role == SquadRole::Cleanup)
             && let Some(cgoal) = directives.cleanup_target
         {
@@ -824,7 +830,11 @@ impl SquadManager {
                     .total_cmp(&dist((b.x, b.y), cgoal))
                     .then(a.tag.cmp(&b.tag))
             });
-            let take_n = (sweepers.len() * 2 / 5).clamp(6, 24).min(sweepers.len());
+            let take_n = if maxed_sweep {
+                (sweepers.len() / 2).clamp(8, 36).min(sweepers.len())
+            } else {
+                (sweepers.len() * 2 / 5).clamp(6, 24).min(sweepers.len())
+            };
             if take_n >= 4 {
                 let picked: Vec<u64> = sweepers.into_iter().take(take_n).map(|u| u.tag).collect();
                 for &t in &picked {
@@ -2111,6 +2121,75 @@ mod tests {
                     .iter()
                     .any(|c| c.ability == ATTACK && c.tags == vec![81]),
             "blocked expansion pad must dispatch nearest armed ground unit to clear pad"
+        );
+    }
+
+    #[test]
+    fn maxed_army_dispatches_cleanup_sweep_even_with_small_front_and_ignores_stasis() {
+        let mut world = World {
+            tick: 24000,
+            food_used: 200,
+            food_cap: 200,
+            ..Default::default()
+        };
+        let mut data = UnitData::default();
+        data.units.insert(
+            74,
+            UnitType {
+                mineral_cost: 125,
+                vespene_cost: 50,
+                food_required: 2.0,
+                ground_range: 6.0,
+                air_range: 6.0,
+                movement_speed: 4.13,
+                ..Default::default()
+            },
+        );
+        let mut tags = Vec::new();
+        for t in 1..=20u64 {
+            let mut u = unit(t, 74, 30.0 + (t as f32) * 0.5, 30.0);
+            if t == 20 {
+                u.buffs.push(mothman::perception::STASIS_WARD_BUFF);
+            }
+            world.allies.insert(t, u);
+            tags.push(t);
+        }
+        let mut raw = vec![
+            0x4a, 46, 0x22, 44, 0x12, 42, 0x08, 1, 0x12, 4, 0x08, 16, 0x10, 16, 0x1a, 32,
+        ];
+        raw.extend([0xff; 32]);
+        let map = MapInfo::decode(&raw).unwrap();
+        // Two units touching a minor Creep Tumor front must NOT block 200/200 Cleanup sweep.
+        let active_front: BTreeSet<u64> = [1, 2].into_iter().collect();
+        let mut mgr = SquadManager::default();
+        let mut ext = Vec::new();
+        let owned = mgr.plan(
+            &world,
+            &data,
+            &map,
+            Some((10.0, 10.0)),
+            &tags,
+            &active_front,
+            &BTreeSet::new(),
+            OpsDirectives {
+                cleanup_target: Some((120.0, 120.0)),
+                ..Default::default()
+            },
+            &mut ext,
+        );
+        let cleanup = mgr
+            .squads
+            .iter()
+            .find(|s| s.role == SquadRole::Cleanup)
+            .expect("200/200 army must launch Cleanup sweep despite tiny front");
+        assert!(
+            cleanup.members.len() >= 8,
+            "maxed Cleanup sweep must commit >= 8 units, got {}",
+            cleanup.members.len()
+        );
+        assert!(
+            !owned.contains(&20) && !cleanup.members.contains(&20),
+            "Stasis-trapped unit must never be assigned to Cleanup squad"
         );
     }
 }

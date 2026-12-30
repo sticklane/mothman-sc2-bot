@@ -5,12 +5,18 @@ use std::collections::HashMap;
 
 pub const ORACLE: u32 = 495;
 pub const ORACLE_WEAPON: u32 = 99;
+pub const STASIS_WARD_BUFF: u32 = 11;
 // SC2 exposes Pulsar Beam as a buff, even on builds with no weapon
 // entry for the Oracle. The cast range matches lib/sc2-game-constants.rkt.
 pub const PULSAR_RANGE: f32 = 4.;
 
 pub fn beam_active(unit: &Unit) -> bool {
     unit.kind == ORACLE && unit.buffs.contains(&ORACLE_WEAPON)
+}
+
+/// Oracle Stasis Ward freezes units completely; SC2 rejects all unit orders with NotSupported (2).
+pub fn in_stasis(unit: &Unit) -> bool {
+    unit.buffs.contains(&STASIS_WARD_BUFF)
 }
 
 pub(crate) fn visible_beams(world: &World) -> impl Iterator<Item = &Unit> {
@@ -124,7 +130,7 @@ pub(crate) fn ground_reach(world: &World, data: &UnitData, attacker: &Unit) -> O
 }
 
 /// A straight segment may leave a threat circle but must never enter one.
-pub(crate) fn clears(start: (f64, f64), end: (f64, f64), enemy: (f64, f64), reach: f64) -> bool {
+pub fn clears(start: (f64, f64), end: (f64, f64), enemy: (f64, f64), reach: f64) -> bool {
     let distance_sq = |a: (f64, f64), b: (f64, f64)| (a.0 - b.0).powi(2) + (a.1 - b.1).powi(2);
     let range_squared = reach * reach;
     if distance_sq(end, enemy) <= range_squared {
@@ -350,6 +356,7 @@ pub fn field_army(world: &World, data: &UnitData) -> Vec<u64> {
                 && u.progress >= 1.
                 && u.health > 0.
                 && !u.hallucination
+                && !in_stasis(u)
                 && !world.dead_units.contains(&u.tag)
                 && !worker(u)
                 && u.kind != 126
@@ -379,6 +386,7 @@ pub fn combat_units(world: &World, data: &UnitData) -> Vec<u64> {
                 && u.progress >= 1.
                 && u.health > 0.
                 && !u.hallucination
+                && !in_stasis(u)
                 && !world.dead_units.contains(&u.tag)
                 && !worker(u)
                 && !matches!(
@@ -461,8 +469,16 @@ mod combat_unit_tests {
         add(&mut world, &mut data, 9, 18, 0.0, 0.0, 0.0, true); // Command Center
         add(&mut world, &mut data, 10, 893, 0.0, 1.27, 0.0, false); // Overlord Transport
         add(&mut world, &mut data, 11, 17, 0.0, 3.15, 0.1, false); // ChangelingZergling
+        add(&mut world, &mut data, 12, 48, 1.0, 3.15, 5.0, false); // Stasis-frozen Marine
+        world
+            .allies
+            .get_mut(&12)
+            .unwrap()
+            .buffs
+            .push(STASIS_WARD_BUFF);
 
         assert_eq!(field_army(&world, &data), vec![1]);
         assert_eq!(combat_units(&world, &data), vec![1, 2, 3, 4, 5, 10]);
+        assert!(in_stasis(&world.allies[&12]));
     }
 }
