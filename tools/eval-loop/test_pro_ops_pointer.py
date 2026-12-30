@@ -15,13 +15,19 @@ import torch.nn.functional as F
 from train_pro_ops_pointer import (
     DEFAULT_REINFORCE_NAMES,
     DEFAULT_TASK_NAMES,
+    DEFAULT_TASK_NAMES_V2,
     GLOBAL_FEAT_DIM,
+    GLOBAL_FEAT_DIM_V2,
     MAX_NODES,
     NODE_FEAT_DIM,
+    NODE_FEAT_DIM_V2,
     NUM_POINTER_TASKS,
+    NUM_POINTER_TASKS_V2,
     NUM_REINFORCE_MODES,
     SCHEMA_NAME,
+    SCHEMA_NAME_V2,
     SCHEMA_VERSION,
+    SCHEMA_VERSION_V2,
     STEP_LOOPS,
     LoopedOpsPointerNet,
     _export_linear,
@@ -285,6 +291,76 @@ class TestProOpsPointer(unittest.TestCase):
                     )
                 )
                 self.assertLess(diff, 1e-5)
+
+    def test_train_and_export_end_to_end_synthetic_v2(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            npz = tdir / "ops_pointer_v2.npz"
+            rng = np.random.default_rng(109)
+            n_train, n_val = 160, 80
+            total = n_train + n_val
+            nf = rng.normal(0.0, 0.4, size=(total, MAX_NODES, NODE_FEAT_DIM_V2)).astype(np.float32)
+            gf = rng.normal(0.0, 0.4, size=(total, GLOBAL_FEAT_DIM_V2)).astype(np.float32)
+            nm = np.zeros((total, MAX_NODES), dtype=np.float32)
+            y_node = np.full((total, NUM_POINTER_TASKS_V2), -1, dtype=np.int64)
+            y_nval = np.zeros((total, NUM_POINTER_TASKS_V2), dtype=np.bool_)
+            for i in range(total):
+                k = int(rng.integers(10, MAX_NODES + 1))
+                nm[i, :k] = 1.0
+                nf[i, k:, :] = 0.0
+                for t in range(NUM_POINTER_TASKS_V2):
+                    if rng.random() < 0.75:
+                        y_node[i, t] = int(rng.integers(0, k))
+                        y_nval[i, t] = True
+            y_reinf = rng.integers(0, NUM_REINFORCE_MODES, size=total, dtype=np.int64)
+            y_rval = rng.random(total) < 0.80
+            split = np.zeros(total, dtype=np.int8)
+            split[n_train:] = 1
+            np.savez_compressed(
+                npz,
+                node_feats=nf,
+                global_feats=gf,
+                node_mask=nm,
+                y_node_target=y_node,
+                y_node_valid=y_nval,
+                y_reinforce_mode=y_reinf,
+                y_reinforce_valid=y_rval,
+                split=split,
+                task_names=np.asarray(DEFAULT_TASK_NAMES_V2),
+                reinforce_names=np.asarray(DEFAULT_REINFORCE_NAMES),
+            )
+            (tdir / "ops_pointer_v2_summary.json").write_text(
+                json.dumps(
+                    {"total_rows": total, "leakage_audit": {"test_origins": 0, "reserved_origins": 0}}
+                )
+            )
+            out_dir = tdir / "exported_v2"
+            report = train_and_export(
+                npz,
+                out_dir,
+                d=16,
+                n_heads=4,
+                ff_dim=16,
+                loop_steps=3,
+                reinforce_h=12,
+                use_step_emb=True,
+                epochs=2,
+                batch_size=64,
+                device_str="cpu",
+            )
+            m_path = out_dir / "ops_pointer_v2.json"
+            self.assertTrue(m_path.is_file())
+            bundle = json.loads(m_path.read_text())
+            validate_ops_bundle(bundle)
+            self.assertEqual(bundle["schema"], SCHEMA_VERSION_V2)
+            self.assertEqual(bundle["name"], SCHEMA_NAME_V2)
+            self.assertEqual(bundle["node_feat_dim"], NODE_FEAT_DIM_V2)
+            self.assertEqual(bundle["global_feat_dim"], GLOBAL_FEAT_DIM_V2)
+            self.assertEqual(len(bundle["task_names"]), NUM_POINTER_TASKS_V2)
+            self.assertIn("step_emb", bundle["weights"])
+            self.assertLess(report["golden_parity_max_abs_diff"], 1e-4)
+            self.assertIn("stale_enemy_main_delta_p_recon_slot2", report["counterfactual_probes"])
+            self.assertIn("fresh_exp_delta_p_next_expand_slot4", report["counterfactual_probes"])
 
 
 if __name__ == "__main__":

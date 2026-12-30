@@ -1199,6 +1199,445 @@ KEY_UPGRADES_BY_RACE: dict[str, tuple[str, ...]] = {
 
 RACE_LETTER_TO_NAME: dict[str, str] = {"P": "Protoss", "T": "Terran", "Z": "Zerg"}
 
+ECO_TIME_BUCKETS: tuple[tuple[str, int, int], ...] = (
+    ("8-12m", 10752, 16128),
+    ("12-16m", 16128, 21504),
+    ("16-20m", 21504, 26880),
+    ("20m+", 26880, 10**9),
+)
+ECO_METRIC_KEYS: tuple[str, ...] = (
+    "active_mining_bases",
+    "workers",
+    "workers_at_180plus",
+    "active_gas_geysers",
+    "orbitals",
+    "planetaries",
+    "prod_sites",
+    "minerals_bank",
+    "gas_bank",
+)
+INTEL_FRESHNESS_KEYS: tuple[str, ...] = (
+    "enemy_main_freshness_post3m",
+    "enemy_exp_freshness_post5m",
+    "enemy_main_rescout_gap_med_sec",
+    "mean_vision_spread_post5m",
+)
+INTEL_TOOLS_BY_RACE: dict[str, tuple[str, ...]] = {
+    "Protoss": (
+        "hallucinated_phoenix",
+        "observers",
+        "adept_shades",
+        "oracles_or_revelation",
+        "spotter_pylons_or_depots",
+        "exp_blockers_planted",
+    ),
+    "Terran": (
+        "info_scans",
+        "sensor_towers",
+        "ravens",
+        "spotter_pylons_or_depots",
+        "exp_blockers_planted",
+    ),
+    "Zerg": (
+        "changelings",
+        "overseers",
+        "overlord_perimeter_peak",
+        "exp_blockers_planted",
+    ),
+}
+INTEL_TOOL_KEYS_ALL: tuple[str, ...] = (
+    "info_scans",
+    "changelings",
+    "hallucinated_phoenix",
+    "observers",
+    "overseers",
+    "sensor_towers",
+    "ravens",
+    "adept_shades",
+    "oracles_or_revelation",
+    "spotter_pylons_or_depots",
+    "overlord_perimeter_peak",
+    "exp_blockers_planted",
+)
+EXP_BLOCKER_UNIT_TYPES: frozenset[str] = frozenset({
+    "ZerglingBurrowed",
+    "WidowMineBurrowed",
+    "OracleStasisTrap",
+})
+
+
+def _cluster_mineral_bases(
+    mineral_patches: list[tuple[float, float, int | None]],
+) -> list[tuple[float, float, list[int | None]]]:
+    """Cluster neutral mineral patches into per-base (cx, cy, [died_ticks]) sites."""
+    clusters: list[list[Any]] = []
+    for mx, my, mdied in mineral_patches:
+        placed = False
+        for cl in clusters:
+            if math.hypot(mx - cl[0], my - cl[1]) <= 10.0:
+                cnt = cl[2] + 1
+                cl[0] = (cl[0] * cl[2] + mx) / cnt
+                cl[1] = (cl[1] * cl[2] + my) / cnt
+                cl[2] = cnt
+                cl[3].append(mdied)
+                placed = True
+                break
+        if not placed:
+            clusters.append([mx, my, 1, [mdied]])
+    return [(float(c[0]), float(c[1]), list(c[3])) for c in clusters]
+
+
+def extract_intel_and_eco_metrics(
+    parsed: dict[str, Any],
+    our_pid: int,
+    our_race: str,
+    *,
+    step_loops: int = 112,
+) -> dict[str, Any]:
+    """Compute per-game fog-of-war intel freshness, active recon cadence, and endgame eco curves."""
+    opp_pid = 3 - our_pid
+    end_tick = int(parsed.get("end_tick") or 0)
+    units = parsed.get("units") or []
+    pos_ticks = parsed.get("pos_ticks") or {}
+    pos_xy = parsed.get("pos_xy") or {}
+    econ_pts = (parsed.get("econ_by_side") or {}).get(our_pid) or []
+    econ_ts = [int(e[0]) for e in econ_pts]
+    mineral_patches = parsed.get("mineral_patches") or []
+    recon_cmds = (parsed.get("recon_cmds_by_side") or {}).get(our_pid) or []
+
+    def _pos_at(tag: int, tick: int, bx: float, by: float) -> tuple[float, float]:
+        ts = pos_ticks.get(tag)
+        if not ts:
+            return bx, by
+        idx = bisect.bisect_right(ts, tick) - 1
+        if idx < 0:
+            return bx, by
+        return pos_xy[tag][idx]
+
+    def _unit_type_at(ut0: str, morphs: list[Any], tick: int) -> str:
+        cur = ut0
+        for mt, mname in morphs:
+            if int(mt) <= tick:
+                cur = mname
+            else:
+                break
+        return cur
+
+    # Main bases and clustered mineral expansion locations
+    own_halls0 = sorted(
+        (int(born), float(ux), float(uy))
+        for _, o, born, _, ut, ux, uy, _ in units
+        if o == our_pid and ut in PME.TOWNHALL_TYPES
+    )
+    opp_halls0 = sorted(
+        (int(born), float(ux), float(uy))
+        for _, o, born, _, ut, ux, uy, _ in units
+        if o == opp_pid and ut in PME.TOWNHALL_TYPES
+    )
+    home_x, home_y = (own_halls0[0][1], own_halls0[0][2]) if own_halls0 else (30.0, 30.0)
+    opp_x, opp_y = (opp_halls0[0][1], opp_halls0[0][2]) if opp_halls0 else (150.0, 150.0)
+    min_clusters = _cluster_mineral_bases(mineral_patches)
+    all_exp_pts = [(cx, cy) for cx, cy, _ in min_clusters]
+    opp_exp_pts: list[tuple[float, float]] = sorted(
+        (
+            (cx, cy)
+            for cx, cy in all_exp_pts
+            if math.hypot(cx - opp_x, cy - opp_y) > 10.0
+            and math.hypot(cx - opp_x, cy - opp_y) <= math.hypot(cx - home_x, cy - home_y) + 12.0
+        ),
+        key=lambda pt: math.hypot(pt[0] - opp_x, pt[1] - opp_y),
+    )[:6]
+
+    # Collect recon tool counts & first-use timestamps
+    tool_events: dict[str, list[int]] = {k: [] for k in INTEL_TOOL_KEYS_ALL}
+    scan_cmds: list[tuple[int, float, float]] = []
+    for t_c, ab_name, tx, ty in recon_cmds:
+        it_c = int(t_c)
+        if ab_name == "Scanner Sweep" and tx is not None and ty is not None:
+            scan_cmds.append((it_c, float(tx), float(ty)))
+            # Classify info scan: no enemy cloak/burrow unit within 14t at cast tick
+            near_cloak = False
+            for tag_e, o_e, b_e, d_e, ut_e, ux_e, uy_e, m_e in units:
+                if o_e != opp_pid or b_e > it_c or (d_e is not None and d_e <= it_c):
+                    continue
+                cur_e = _unit_type_at(ut_e, m_e, it_c)
+                if cur_e in PME.CLOAK_BURROW_THREAT_TYPES:
+                    ex_p, ey_p = _pos_at(tag_e, it_c, ux_e, uy_e)
+                    if math.hypot(ex_p - float(tx), ey_p - float(ty)) <= 14.0:
+                        near_cloak = True
+                        break
+            if not near_cloak:
+                tool_events["info_scans"].append(it_c)
+        elif ab_name == "Revelation":
+            tool_events["oracles_or_revelation"].append(it_c)
+        elif ab_name == "Hallucinate Phoenix":
+            tool_events["hallucinated_phoenix"].append(it_c)
+        elif ab_name == "Spawn Changeling":
+            tool_events["changelings"].append(it_c)
+
+    # Own hall positions indexed by time for spotter Pylon/Depot distance checks
+    own_hall_records = [
+        (int(born), int(died) if died is not None else None, float(ux), float(uy))
+        for _, o, born, died, ut, ux, uy, _ in units
+        if o == our_pid and ut in PME.TOWNHALL_TYPES
+    ]
+    for tag_u, o_u, b_u, _d_u, ut_u, ux_u, uy_u, m_u in units:
+        if o_u != our_pid:
+            continue
+        ib = int(b_u)
+        if ut_u in PME.CHANGELING_TYPES and not tool_events["changelings"]:
+            tool_events["changelings"].append(ib)
+        elif ut_u == "HallucinatedPhoenix" and not tool_events["hallucinated_phoenix"]:
+            tool_events["hallucinated_phoenix"].append(ib)
+        elif ut_u == "Observer":
+            tool_events["observers"].append(ib)
+        elif ut_u == "Overseer":
+            tool_events["overseers"].append(ib)
+        elif ut_u == "SensorTower":
+            tool_events["sensor_towers"].append(ib)
+        elif ut_u == "Raven":
+            tool_events["ravens"].append(ib)
+        elif ut_u == "AdeptPhaseShift":
+            tool_events["adept_shades"].append(ib)
+        elif ut_u == "Oracle":
+            tool_events["oracles_or_revelation"].append(ib)
+        elif ut_u in ("Pylon", "SupplyDepot"):
+            live_h = [
+                (hx, hy)
+                for hb, hd, hx, hy in own_hall_records
+                if hb <= ib and (hd is None or hd > ib)
+            ] or [(home_x, home_y)]
+            if min(math.hypot(ux_u - hx, uy_u - hy) for hx, hy in live_h) > 18.0:
+                tool_events["spotter_pylons_or_depots"].append(ib)
+        elif ut_u in EXP_BLOCKER_UNIT_TYPES and any(
+            math.hypot(ux_u - cx, uy_u - cy) <= 7.5 for cx, cy in all_exp_pts
+        ):
+            tool_events["exp_blockers_planted"].append(ib)
+        for mt, mname in m_u:
+            imt = int(mt)
+            if mname == "Overseer":
+                tool_events["overseers"].append(imt)
+            elif mname in EXP_BLOCKER_UNIT_TYPES:
+                mx_p, my_p = _pos_at(tag_u, imt, ux_u, uy_u)
+                if any(math.hypot(mx_p - cx, my_p - cy) <= 7.5 for cx, cy in all_exp_pts):
+                    tool_events["exp_blockers_planted"].append(imt)
+
+    # Step through 5s ticks to compute fog freshness, vision spread, and endgame eco curves
+    last_seen_opp_main = -99999
+    last_seen_opp_exps = [-99999] * len(opp_exp_pts)
+    main_fresh_post3m: list[float] = []
+    exp_fresh_post5m: list[float] = []
+    vision_spread_post5m: list[float] = []
+    main_seen_ticks_post3m: list[int] = []
+    ov_perimeter_peak = 0
+    ov_perimeter_first_tick: int | None = None
+
+    bucket_samples: dict[str, dict[str, list[float]]] = {
+        bname: {k: [] for k in ECO_METRIC_KEYS} for bname, _, _ in ECO_TIME_BUCKETS
+    }
+    fog_r2 = PME.FOG_SIGHT_RADIUS * PME.FOG_SIGHT_RADIUS
+    scan_r2 = PME.SCAN_VISION_RADIUS * PME.SCAN_VISION_RADIUS
+
+    for tick in range(0, end_tick + 1, step_loops):
+        vis_cells: dict[tuple[int, int], tuple[float, float]] = {}
+        own_halls_now: list[tuple[float, float]] = []
+        workers_now = 0
+        gas_now = 0
+        oc_now = 0
+        pf_now = 0
+        prod_now = 0
+        ov_perim_now = 0
+        vision_score_now = 0
+        own_ov_pts: list[tuple[float, float]] = []
+        own_spot_pts: list[tuple[float, float]] = []
+        own_static_spot_pts: list[tuple[float, float]] = []
+
+        for tag_u, o_u, b_u, d_u, ut_u, ux_u, uy_u, m_u in units:
+            if o_u != our_pid or b_u > tick or (d_u is not None and d_u <= tick):
+                continue
+            cur = _unit_type_at(ut_u, m_u, tick)
+            px, py = _pos_at(tag_u, tick, ux_u, uy_u)
+            vis_cells[(int(px // 4), int(py // 4))] = (px, py)
+            if cur in PME.TOWNHALL_TYPES:
+                own_halls_now.append((px, py))
+                if cur == "OrbitalCommand":
+                    oc_now += 1
+                elif cur == "PlanetaryFortress":
+                    pf_now += 1
+            if cur in PME.WORKER_TYPES:
+                workers_now += 1
+            if cur in PME.GAS_STRUCT_TYPES or cur in ("AssimilatorRich", "RefineryRich", "ExtractorRich"):
+                gas_now += 1
+            if cur in PME.PROD_STRUCT_TYPES:
+                prod_now += 1
+            if cur in (
+                "Observer",
+                "ObserverSiegeMode",
+                "Overseer",
+                "OverseerSiegeMode",
+                "SensorTower",
+                "Raven",
+                "HallucinatedPhoenix",
+                "Oracle",
+                "AdeptPhaseShift",
+            ) or cur in PME.CHANGELING_TYPES:
+                vision_score_now += 1
+            elif cur == "Overlord":
+                own_ov_pts.append((px, py))
+            elif cur in ("Pylon", "SupplyDepot"):
+                own_static_spot_pts.append((px, py))
+            elif cur in PME.SPOTTER_PATROL_TYPES:
+                own_spot_pts.append((px, py))
+
+        halls_ref = own_halls_now or [(home_x, home_y)]
+        for ox, oy in own_ov_pts:
+            if min(math.hypot(ox - hx, oy - hy) for hx, hy in halls_ref) > 22.0:
+                ov_perim_now += 1
+        if tick >= 4032 and ov_perim_now > 0:
+            if ov_perimeter_first_tick is None:
+                ov_perimeter_first_tick = tick
+            ov_perimeter_peak = max(ov_perimeter_peak, ov_perim_now)
+        vision_score_now += min(4, ov_perim_now)
+        for sx, sy in own_static_spot_pts:
+            if min(math.hypot(sx - hx, sy - hy) for hx, hy in halls_ref) > 18.0:
+                vision_score_now += 1
+        spot_out = sum(
+            1
+            for sx, sy in own_spot_pts
+            if min(math.hypot(sx - hx, sy - hy) for hx, hy in halls_ref) > 22.0
+        )
+        vision_score_now += min(3, spot_out)
+
+        vis_pts = list(vis_cells.values())
+        scan_now = [(sx, sy) for t_s, sx, sy in scan_cmds if t_s <= tick <= t_s + PME.SCAN_VISION_LOOPS]
+
+        def _vis(
+            tx_v: float,
+            ty_v: float,
+            _vp: list[tuple[float, float]] = vis_pts,
+            _sp: list[tuple[float, float]] = scan_now,
+        ) -> bool:
+            if any((ax - tx_v) * (ax - tx_v) + (ay - ty_v) * (ay - ty_v) <= fog_r2 for ax, ay in _vp):
+                return True
+            return bool(_sp and any((sx - tx_v) * (sx - tx_v) + (sy - ty_v) * (sy - ty_v) <= scan_r2 for sx, sy in _sp))
+
+        if _vis(opp_x, opp_y):
+            last_seen_opp_main = tick
+            if tick >= 4032:
+                main_seen_ticks_post3m.append(tick)
+        for ei, (ecx, ecy) in enumerate(opp_exp_pts):
+            if _vis(ecx, ecy):
+                last_seen_opp_exps[ei] = tick
+
+        if tick >= 4032:
+            fresh_m = max(0.0, 1.0 - (tick - last_seen_opp_main) / 2688.0) if last_seen_opp_main >= 0 else 0.0
+            main_fresh_post3m.append(fresh_m)
+        if tick >= 6720:
+            if opp_exp_pts:
+                ef_vals = [
+                    max(0.0, 1.0 - (tick - ls) / 2688.0) if ls >= 0 else 0.0
+                    for ls in last_seen_opp_exps
+                ]
+                exp_fresh_post5m.append(sum(ef_vals) / len(ef_vals))
+            vision_spread_post5m.append(float(vision_score_now))
+
+        # Endgame eco bucket sampling
+        bname_hit: str | None = None
+        for bname, blo, bhi in ECO_TIME_BUCKETS:
+            if blo <= tick < bhi:
+                bname_hit = bname
+                break
+        if bname_hit is not None:
+            active_bases_now = 0
+            for hx, hy in own_halls_now:
+                for cx, cy, died_list in min_clusters:
+                    if math.hypot(hx - cx, hy - cy) <= 12.0:
+                        alive_patches = sum(1 for dt in died_list if dt is None or dt > tick)
+                        if alive_patches >= 2:
+                            active_bases_now += 1
+                        break
+            if not min_clusters:
+                active_bases_now = len(own_halls_now)
+            mins_now, gas_bank_now, sup_used_now = 0.0, 0.0, 0.0
+            if econ_ts:
+                ei_ec = max(0, bisect.bisect_right(econ_ts, tick) - 1)
+                mins_now = float(econ_pts[ei_ec][1])
+                gas_bank_now = float(econ_pts[ei_ec][2])
+                sup_used_now = float(econ_pts[ei_ec][5])
+            bs = bucket_samples[bname_hit]
+            bs["active_mining_bases"].append(float(active_bases_now))
+            bs["workers"].append(float(workers_now))
+            if sup_used_now >= 180.0:
+                bs["workers_at_180plus"].append(float(workers_now))
+            bs["active_gas_geysers"].append(float(gas_now))
+            bs["orbitals"].append(float(oc_now))
+            bs["planetaries"].append(float(pf_now))
+            bs["prod_sites"].append(float(prod_now))
+            bs["minerals_bank"].append(mins_now)
+            bs["gas_bank"].append(gas_bank_now)
+
+    # Compute enemy main re-scout gap (seconds) post-3m
+    rescout_gap_med: float | None = None
+    if end_tick >= 4032:
+        # Collapse contiguous vision streaks (<= 224L) into distinct scout visits
+        visits: list[int] = []
+        for vt in main_seen_ticks_post3m:
+            if not visits or vt - visits[-1] > 224:
+                visits.append(vt)
+        gaps_sec: list[float] = []
+        prev_t = 4032
+        for vt in visits:
+            if vt > prev_t:
+                gaps_sec.append((vt - prev_t) / LOOPS_PER_SEC)
+            prev_t = vt
+        if end_tick > prev_t + 224:
+            gaps_sec.append((end_tick - prev_t) / LOOPS_PER_SEC)
+        rescout_gap_med = round(quantile(gaps_sec, 0.50), 1) if gaps_sec else 0.0
+
+    tools_summary: dict[str, dict[str, Any]] = {}
+    for tname in INTEL_TOOL_KEYS_ALL:
+        if tname == "overlord_perimeter_peak":
+            tools_summary[tname] = {
+                "count": int(ov_perimeter_peak),
+                "first_sec": round(ov_perimeter_first_tick / LOOPS_PER_SEC, 1)
+                if ov_perimeter_first_tick is not None
+                else None,
+            }
+        else:
+            ev_ts = sorted(tool_events[tname])
+            tools_summary[tname] = {
+                "count": len(ev_ts),
+                "first_sec": round(ev_ts[0] / LOOPS_PER_SEC, 1) if ev_ts else None,
+            }
+
+    eco_buckets_out: dict[str, dict[str, float | None]] = {}
+    for bname, _, _ in ECO_TIME_BUCKETS:
+        bs = bucket_samples[bname]
+        if not bs["workers"]:
+            continue
+        eco_buckets_out[bname] = {
+            k: (round(sum(bs[k]) / len(bs[k]), 2) if bs[k] else None)
+            for k in ECO_METRIC_KEYS
+        }
+
+    return {
+        "our_race": our_race,
+        "intel": {
+            "enemy_main_freshness_post3m": round(sum(main_fresh_post3m) / len(main_fresh_post3m), 3)
+            if main_fresh_post3m
+            else None,
+            "enemy_exp_freshness_post5m": round(sum(exp_fresh_post5m) / len(exp_fresh_post5m), 3)
+            if exp_fresh_post5m
+            else None,
+            "enemy_main_rescout_gap_med_sec": rescout_gap_med,
+            "mean_vision_spread_post5m": round(sum(vision_spread_post5m) / len(vision_spread_post5m), 2)
+            if vision_spread_post5m
+            else None,
+            "tools": tools_summary,
+        },
+        "eco_buckets": eco_buckets_out,
+    }
+
 
 def _ensure_pylibs_on_path() -> None:
     pylibs = Path.home() / "sc2-local-arena" / "pylibs"
@@ -1422,6 +1861,13 @@ def parse_replay_upgrades_and_endgame(
                 cnt = sum(1 for b, d in own_static_life if b <= check_t and (d is None or d > check_t))
                 late_static_peak = max(late_static_peak, cnt)
 
+        parsed_full = PME._parse_tracker_replay(rpath, parse_game_events=True)
+        intel_eco = (
+            extract_intel_and_eco_metrics(parsed_full, our_pid, our_race)
+            if parsed_full is not None
+            else {"intel": None, "eco_buckets": {}}
+        )
+
         return {
             "replay": rpath.name,
             "our_race": our_race,
@@ -1444,6 +1890,8 @@ def parse_replay_upgrades_and_endgame(
             "real_upgrades": [
                 {"tick": t, "sec": sec, "name": uname} for t, sec, uname in real_upgrades
             ],
+            "intel": intel_eco["intel"],
+            "eco_buckets": intel_eco["eco_buckets"],
         }
     except (OSError, KeyError, ValueError, TypeError, RuntimeError):
         return None
@@ -1585,13 +2033,155 @@ def compute_pro_upgrade_benchmarks(
     }
 
 
+def _pro_intel_eco_worker(
+    job: tuple[str, list[tuple[int, str]]],
+) -> list[dict[str, Any]] | None:
+    rpath_str, sides_races = job
+    parsed = PME._parse_tracker_replay(Path(rpath_str), parse_game_events=True)
+    if parsed is None:
+        return None
+    out: list[dict[str, Any]] = []
+    for pid, rname in sides_races:
+        out.append(extract_intel_and_eco_metrics(parsed, pid, rname))
+    return out
+
+
+def _iqr_summary(vals: list[float], *, ndigits: int = 2) -> dict[str, Any]:
+    if not vals:
+        return {"n": 0, "p25": None, "median": None, "p75": None, "mean": None}
+    return {
+        "n": len(vals),
+        "p25": round(quantile(vals, 0.25), ndigits),
+        "median": round(quantile(vals, 0.50), ndigits),
+        "p75": round(quantile(vals, 0.75), ndigits),
+        "mean": round(sum(vals) / len(vals), ndigits),
+    }
+
+
+def compute_pro_intel_eco_benchmarks(
+    pro_manifest_path: Path,
+    splits_path: Path,
+    expansion_contacts_path: Path,
+    *,
+    workers: int = 4,
+    max_replays: int = 0,
+) -> dict[str, Any]:
+    """Compute leak-free pro intel-freshness, active recon cadence, and endgame eco IQR benchmarks."""
+    splits_map = json.loads(splits_path.read_text(encoding="utf-8"))
+    reserved: set[str] = set()
+    if expansion_contacts_path.is_file():
+        ec = json.loads(expansion_contacts_path.read_text(encoding="utf-8"))
+        for sc in ec.get("scenarios") or ():
+            if sc.get("origin_match_id"):
+                reserved.add(str(sc["origin_match_id"]))
+
+    by_sha: dict[str, dict[str, Any]] = {}
+    with pro_manifest_path.open("r", encoding="utf-8") as fh:
+        for line in fh:
+            if not line.strip():
+                continue
+            row = json.loads(line)
+            sha = str(row.get("sha") or row.get("sha256") or "")
+            sp = splits_map.get(sha)
+            coh = str(row.get("cohort") or "")
+            rpath = str(row.get("path") or row.get("replay") or "")
+            if (
+                not sha
+                or sp not in ("train", "validation")
+                or sha in reserved
+                or "HSC28" in coh
+                or "HSC28" in rpath
+                or not rpath
+                or not Path(rpath).is_file()
+            ):
+                continue
+            pid = int(row.get("side") or 0)
+            rname = str(row.get("race") or "")
+            if pid in (1, 2) and rname in ("Protoss", "Terran", "Zerg"):
+                entry = by_sha.setdefault(sha, {"path": rpath, "sides": {}})
+                entry["sides"][pid] = rname
+
+    jobs = [
+        (entry["path"], sorted(entry["sides"].items()))
+        for _, entry in sorted(by_sha.items())
+        if entry["sides"]
+    ]
+    if max_replays > 0 and len(jobs) > max_replays:
+        jobs = jobs[:max_replays]
+
+    per_race_rows: dict[str, list[dict[str, Any]]] = defaultdict(list)
+
+    def _consume(res: list[dict[str, Any]] | None) -> None:
+        if not res:
+            return
+        for row in res:
+            per_race_rows[row["our_race"]].append(row)
+
+    if workers > 1 and len(jobs) > 4:
+        with ProcessPoolExecutor(max_workers=min(workers, os.cpu_count() or 4)) as pool:
+            for res in pool.map(_pro_intel_eco_worker, jobs, chunksize=4):
+                _consume(res)
+    else:
+        for job in jobs:
+            _consume(_pro_intel_eco_worker(job))
+
+    by_race: dict[str, Any] = {}
+    for rname in ("Protoss", "Terran", "Zerg"):
+        rows = per_race_rows.get(rname) or []
+        fresh_summary: dict[str, Any] = {}
+        for fkey in INTEL_FRESHNESS_KEYS:
+            vals = [float(r["intel"][fkey]) for r in rows if r["intel"].get(fkey) is not None]
+            fresh_summary[fkey] = _iqr_summary(vals, ndigits=3 if "freshness" in fkey else 1)
+
+        tools_summary: dict[str, Any] = {}
+        for tname in INTEL_TOOLS_BY_RACE[rname]:
+            cnts = [float(r["intel"]["tools"][tname]["count"]) for r in rows]
+            used = [c for c in cnts if c > 0.0]
+            firsts = [
+                float(r["intel"]["tools"][tname]["first_sec"])
+                for r in rows
+                if r["intel"]["tools"][tname]["first_sec"] is not None
+            ]
+            tools_summary[tname] = {
+                "games_used": len(used),
+                "use_rate_pct": round(100.0 * len(used) / max(1, len(rows)), 1),
+                "count_all": _iqr_summary(cnts, ndigits=2),
+                "first_sec": _iqr_summary(firsts, ndigits=1),
+            }
+
+        eco_summary: dict[str, Any] = {}
+        for bname, _, _ in ECO_TIME_BUCKETS:
+            b_rows = [r["eco_buckets"][bname] for r in rows if bname in r["eco_buckets"]]
+            if not b_rows:
+                continue
+            b_metrics: dict[str, Any] = {"games": len(b_rows)}
+            for mkey in ECO_METRIC_KEYS:
+                vals = [float(br[mkey]) for br in b_rows if br.get(mkey) is not None]
+                b_metrics[mkey] = _iqr_summary(vals, ndigits=2)
+            eco_summary[bname] = b_metrics
+
+        by_race[rname] = {
+            "games": len(rows),
+            "intel_freshness": fresh_summary,
+            "recon_tools": tools_summary,
+            "endgame_eco": eco_summary,
+        }
+
+    return {
+        "pro_replays_parsed": len(jobs),
+        "leakage_audit": {"test_origins": 0, "reserved_origins": 0, "hsc28_origins": 0},
+        "by_race": by_race,
+    }
+
+
 def audit_ladder_replays(
     replay_paths: list[Path],
     *,
     pro_benchmarks: dict[str, Any] | None = None,
+    pro_intel_eco_benchmarks: dict[str, Any] | None = None,
     bot_prefix: str = "Mothman",
 ) -> dict[str, Any]:
-    """Audit full-game ladder replays for non-cosmetic upgrade timings vs pro IQR and endgame health."""
+    """Audit full-game ladder replays for pro upgrade timings, intel freshness, and endgame eco curves."""
     records: list[dict[str, Any]] = []
     for rp in sorted(replay_paths):
         rec = parse_replay_upgrades_and_endgame(rp, bot_prefix=bot_prefix)
@@ -1604,7 +2194,10 @@ def audit_ladder_replays(
 
     upgrade_audit: dict[str, Any] = {}
     endgame_audit: dict[str, Any] = {}
+    intel_audit: dict[str, Any] = {}
+    eco_curve_audit: dict[str, Any] = {}
     pro_by_race = (pro_benchmarks or {}).get("by_race") or {}
+    pro_ie_by_race = (pro_intel_eco_benchmarks or {}).get("by_race") or {}
 
     for rname in ("Protoss", "Terran", "Zerg"):
         recs = by_race_recs.get(rname) or []
@@ -1678,10 +2271,93 @@ def audit_ladder_replays(
             "t3_units_built": dict(t3_totals),
         }
 
+        # Intel-freshness & active recon cadence audit vs Pro IQR
+        pro_ie_r = pro_ie_by_race.get(rname) or {}
+        pro_fresh = pro_ie_r.get("intel_freshness") or {}
+        pro_tools = pro_ie_r.get("recon_tools") or {}
+        pro_eco = pro_ie_r.get("endgame_eco") or {}
+
+        intel_recs = [r["intel"] for r in recs if r.get("intel")]
+        if intel_recs:
+            fresh_cmp: dict[str, Any] = {}
+            for fkey in INTEL_FRESHNESS_KEYS:
+                vals = [float(ir[fkey]) for ir in intel_recs if ir.get(fkey) is not None]
+                nd = 3 if "freshness" in fkey else 1
+                entry_f: dict[str, Any] = {
+                    "bot_n": len(vals),
+                    "bot_median": round(quantile(vals, 0.50), nd) if vals else None,
+                    "bot_mean": round(sum(vals) / len(vals), nd) if vals else None,
+                }
+                pf = pro_fresh.get(fkey) or {}
+                if pf.get("median") is not None:
+                    entry_f["pro_p25"] = pf["p25"]
+                    entry_f["pro_median"] = pf["median"]
+                    entry_f["pro_p75"] = pf["p75"]
+                    if vals:
+                        entry_f["delta_vs_pro_med"] = round(quantile(vals, 0.50) - float(pf["median"]), nd)
+                fresh_cmp[fkey] = entry_f
+
+            tools_cmp: dict[str, Any] = {}
+            for tname in INTEL_TOOLS_BY_RACE[rname]:
+                cnts = [float(ir["tools"][tname]["count"]) for ir in intel_recs]
+                used_n = sum(1 for c in cnts if c > 0.0)
+                firsts = [
+                    float(ir["tools"][tname]["first_sec"])
+                    for ir in intel_recs
+                    if ir["tools"][tname]["first_sec"] is not None
+                ]
+                entry_t: dict[str, Any] = {
+                    "bot_games_used": used_n,
+                    "bot_use_rate_pct": round(100.0 * used_n / len(intel_recs), 1),
+                    "bot_mean_count": round(sum(cnts) / len(cnts), 2),
+                    "bot_first_med_sec": round(quantile(firsts, 0.50), 1) if firsts else None,
+                }
+                pt = pro_tools.get(tname) or {}
+                if pt:
+                    entry_t["pro_use_rate_pct"] = pt.get("use_rate_pct")
+                    entry_t["pro_mean_count"] = (pt.get("count_all") or {}).get("mean")
+                    entry_t["pro_first_med_sec"] = (pt.get("first_sec") or {}).get("median")
+                tools_cmp[tname] = entry_t
+
+            intel_audit[rname] = {
+                "games": len(intel_recs),
+                "freshness": fresh_cmp,
+                "tools": tools_cmp,
+            }
+
+        eco_race_cmp: dict[str, Any] = {}
+        for bname, _, _ in ECO_TIME_BUCKETS:
+            b_recs = [r["eco_buckets"][bname] for r in recs if bname in (r.get("eco_buckets") or {})]
+            if not b_recs:
+                continue
+            pb = pro_eco.get(bname) or {}
+            b_cmp: dict[str, Any] = {"games": len(b_recs)}
+            for mkey in ECO_METRIC_KEYS:
+                vals = [float(br[mkey]) for br in b_recs if br.get(mkey) is not None]
+                pm = pb.get(mkey) or {}
+                entry_e: dict[str, Any] = {
+                    "bot_n": len(vals),
+                    "bot_mean": round(sum(vals) / len(vals), 2) if vals else None,
+                    "bot_median": round(quantile(vals, 0.50), 2) if vals else None,
+                }
+                if pm.get("median") is not None:
+                    entry_e["pro_p25"] = pm["p25"]
+                    entry_e["pro_median"] = pm["median"]
+                    entry_e["pro_p75"] = pm["p75"]
+                    entry_e["pro_mean"] = pm["mean"]
+                    if vals:
+                        entry_e["delta_vs_pro_med"] = round(quantile(vals, 0.50) - float(pm["median"]), 2)
+                b_cmp[mkey] = entry_e
+            eco_race_cmp[bname] = b_cmp
+        if eco_race_cmp:
+            eco_curve_audit[rname] = eco_race_cmp
+
     return {
         "replays_audited": len(records),
         "upgrade_audit": upgrade_audit,
         "endgame_audit": endgame_audit,
+        "intel_audit": intel_audit,
+        "eco_curve_audit": eco_curve_audit,
         "replays": records,
     }
 
@@ -1722,6 +2398,72 @@ def render_upgrade_endgame_markdown(report: dict[str, Any]) -> str:
                 f"lateStaticPeak={ea['mean_late_static_peak']}, T3={ea['t3_units_built']}"
             )
             lines.append("")
+
+        ia = (report.get("intel_audit") or {}).get(rname)
+        if ia:
+            lines.append(f"### {rname} Intel Freshness & Active Recon Cadence vs Pro IQR")
+            lines.append("")
+            lines.append("| Signal | Bot Med (Mean) | Pro IQR [p25..p75] | Pro Med | Delta |")
+            lines.append("| :--- | ---: | :---: | ---: | ---: |")
+            for fkey in INTEL_FRESHNESS_KEYS:
+                fc = ia["freshness"].get(fkey) or {}
+                b_s = f"{fc['bot_median']} ({fc['bot_mean']})" if fc.get("bot_median") is not None else "-"
+                p_iqr = f"{fc['pro_p25']}..{fc['pro_p75']}" if "pro_p25" in fc else "-"
+                p_med = str(fc["pro_median"]) if "pro_median" in fc else "-"
+                dlt = f"{fc['delta_vs_pro_med']:+}" if "delta_vs_pro_med" in fc else "-"
+                lines.append(f"| {fkey} | {b_s} | {p_iqr} | {p_med} | {dlt} |")
+            lines.append("")
+            lines.append("| Recon Tool | Bot Use % | Bot Mean/g | Bot 1st (s) | Pro Use % | Pro Mean/g | Pro 1st (s) |")
+            lines.append("| :--- | ---: | ---: | ---: | ---: | ---: | ---: |")
+            for tname, tc in ia["tools"].items():
+                b1 = f"{tc['bot_first_med_sec']:.0f}" if tc.get("bot_first_med_sec") is not None else "-"
+                pu = f"{tc['pro_use_rate_pct']:.1f}%" if tc.get("pro_use_rate_pct") is not None else "-"
+                pm = f"{tc['pro_mean_count']:.2f}" if tc.get("pro_mean_count") is not None else "-"
+                p1 = f"{tc['pro_first_med_sec']:.0f}" if tc.get("pro_first_med_sec") is not None else "-"
+                lines.append(
+                    f"| {tname} | {tc['bot_use_rate_pct']:.1f}% | {tc['bot_mean_count']:.2f} | {b1} "
+                    f"| {pu} | {pm} | {p1} |"
+                )
+            lines.append("")
+
+        eca = (report.get("eco_curve_audit") or {}).get(rname)
+        if eca:
+            lines.append(f"### {rname} Endgame Eco Curves vs Pro IQR")
+            lines.append("")
+            lines.append("| Window | Games | ActiveBases (Bot/Pro) | Workers (Bot/Pro) | Wrk@180+ (Bot/Pro) | Gas (Bot/Pro) | OC+PF (Bot/Pro) | ProdSites (Bot/Pro) |")
+            lines.append("| :--- | ---: | :---: | :---: | :---: | :---: | :---: | :---: |")
+            for bname, _, _ in ECO_TIME_BUCKETS:
+                bc = eca.get(bname)
+                if not bc:
+                    continue
+
+                def _bp(mkey: str, _bc: dict[str, Any] = bc) -> str:
+                    m = _bc.get(mkey) or {}
+                    bv = f"{m['bot_mean']:.1f}" if m.get("bot_mean") is not None else "-"
+                    pv = f"{m['pro_mean']:.1f}" if m.get("pro_mean") is not None else "-"
+                    return f"{bv}/{pv}"
+
+                oc_m = bc.get("orbitals") or {}
+                pf_m = bc.get("planetaries") or {}
+                if rname == "Terran":
+                    b_ocpf = (
+                        f"{(oc_m.get('bot_mean') or 0.0) + (pf_m.get('bot_mean') or 0.0):.1f}"
+                        if oc_m.get("bot_mean") is not None
+                        else "-"
+                    )
+                    p_ocpf = (
+                        f"{(oc_m.get('pro_mean') or 0.0) + (pf_m.get('pro_mean') or 0.0):.1f}"
+                        if oc_m.get("pro_mean") is not None
+                        else "-"
+                    )
+                    ocpf_str = f"{b_ocpf}/{p_ocpf}"
+                else:
+                    ocpf_str = "-"
+                lines.append(
+                    f"| {bname} | {bc['games']} | {_bp('active_mining_bases')} | {_bp('workers')} "
+                    f"| {_bp('workers_at_180plus')} | {_bp('active_gas_geysers')} | {ocpf_str} | {_bp('prod_sites')} |"
+                )
+            lines.append("")
     return "\n".join(lines)
 
 
@@ -1756,15 +2498,16 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--splits", type=Path, default=None, help="Path to splits.json (required with --pro-manifest).")
     parser.add_argument("--expansion-contacts", type=Path, default=None, help="Path to expansion_contacts.json (required with --pro-manifest).")
     parser.add_argument("--pro-benchmarks-cache", type=Path, default=None, help="Optional JSON cache path for computed pro upgrade benchmarks.")
+    parser.add_argument("--pro-intel-eco-cache", type=Path, default=None, help="Optional JSON cache path for computed pro intel-freshness and endgame eco benchmarks.")
     parser.add_argument("--bot-prefix", default="Mothman", help="Bot player name prefix for ladder replay audit.")
-    parser.add_argument("--workers", type=int, default=8, help="Worker processes for pro upgrade benchmark computation.")
+    parser.add_argument("--workers", type=int, default=8, help="Worker processes for pro benchmark computation.")
     args = parser.parse_args(argv)
 
-    if args.ladder_replays_dir is not None:
+    if args.ladder_replays_dir is not None or args.pro_intel_eco_cache is not None:
         pro_bench: dict[str, Any] | None = None
         if args.pro_benchmarks_cache is not None and args.pro_benchmarks_cache.is_file():
             pro_bench = json.loads(args.pro_benchmarks_cache.read_text(encoding="utf-8"))
-        elif args.pro_manifest is not None:
+        elif args.pro_manifest is not None and args.ladder_replays_dir is not None:
             if args.splits is None or args.expansion_contacts is None:
                 parser.error("--pro-manifest requires --splits and --expansion-contacts")
             pro_bench = compute_pro_upgrade_benchmarks(
@@ -1776,8 +2519,37 @@ def main(argv: list[str] | None = None) -> int:
             if args.pro_benchmarks_cache is not None:
                 args.pro_benchmarks_cache.parent.mkdir(parents=True, exist_ok=True)
                 args.pro_benchmarks_cache.write_text(json.dumps(pro_bench, indent=2) + "\n", encoding="utf-8")
+
+        pro_ie_bench: dict[str, Any] | None = None
+        if args.pro_intel_eco_cache is not None and args.pro_intel_eco_cache.is_file():
+            pro_ie_bench = json.loads(args.pro_intel_eco_cache.read_text(encoding="utf-8"))
+        elif args.pro_manifest is not None and args.pro_intel_eco_cache is not None:
+            if args.splits is None or args.expansion_contacts is None:
+                parser.error("--pro-manifest requires --splits and --expansion-contacts")
+            pro_ie_bench = compute_pro_intel_eco_benchmarks(
+                args.pro_manifest,
+                args.splits,
+                args.expansion_contacts,
+                workers=args.workers,
+            )
+            args.pro_intel_eco_cache.parent.mkdir(parents=True, exist_ok=True)
+            args.pro_intel_eco_cache.write_text(json.dumps(pro_ie_bench, indent=2) + "\n", encoding="utf-8")
+
+        if args.ladder_replays_dir is None:
+            print(json.dumps({
+                "pro_intel_eco_cache": str(args.pro_intel_eco_cache),
+                "pro_replays_parsed": (pro_ie_bench or {}).get("pro_replays_parsed", 0),
+                "leakage_audit": (pro_ie_bench or {}).get("leakage_audit", {}),
+            }, indent=2))
+            return 0
+
         replays = sorted(args.ladder_replays_dir.rglob("*.SC2Replay"))
-        report = audit_ladder_replays(replays, pro_benchmarks=pro_bench, bot_prefix=args.bot_prefix)
+        report = audit_ladder_replays(
+            replays,
+            pro_benchmarks=pro_bench,
+            pro_intel_eco_benchmarks=pro_ie_bench,
+            bot_prefix=args.bot_prefix,
+        )
         md = render_upgrade_endgame_markdown(report)
         if args.json_out is not None:
             args.json_out.parent.mkdir(parents=True, exist_ok=True)

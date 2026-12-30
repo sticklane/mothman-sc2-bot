@@ -34,17 +34,30 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-SCHEMA_VERSION = 1
-SCHEMA_NAME = "pro-ops-pointer-v1"
+SCHEMA_VERSION_V1 = 1
+SCHEMA_NAME_V1 = "pro-ops-pointer-v1"
+NODE_FEAT_DIM_V1 = 26
+GLOBAL_FEAT_DIM_V1 = 12
+NUM_POINTER_TASKS_V1 = 6
+
+SCHEMA_VERSION_V2 = 2
+SCHEMA_NAME_V2 = "pro-ops-pointer-v2"
+NODE_FEAT_DIM_V2 = 27
+GLOBAL_FEAT_DIM_V2 = 14
+NUM_POINTER_TASKS_V2 = 8
+
+# Backward-compatible aliases imported by v1 tests
+SCHEMA_VERSION = SCHEMA_VERSION_V1
+SCHEMA_NAME = SCHEMA_NAME_V1
 STEP_LOOPS = 56
 MAX_NODES = 16
-NODE_FEAT_DIM = 26
-GLOBAL_FEAT_DIM = 12
-NUM_POINTER_TASKS = 6
+NODE_FEAT_DIM = NODE_FEAT_DIM_V1
+GLOBAL_FEAT_DIM = GLOBAL_FEAT_DIM_V1
+NUM_POINTER_TASKS = NUM_POINTER_TASKS_V1
 NUM_REINFORCE_MODES = 3
 LN_EPS = 1e-5
 
-DEFAULT_TASK_NAMES: tuple[str, ...] = (
+DEFAULT_TASK_NAMES_V1: tuple[str, ...] = (
     "main_push",
     "flank_backstab",
     "runby_target",
@@ -52,6 +65,12 @@ DEFAULT_TASK_NAMES: tuple[str, ...] = (
     "defend_anchor",
     "spot_target",
 )
+DEFAULT_TASK_NAMES_V2: tuple[str, ...] = (
+    *DEFAULT_TASK_NAMES_V1,
+    "active_recon_target",
+    "next_expand_or_anchor_target",
+)
+DEFAULT_TASK_NAMES: tuple[str, ...] = DEFAULT_TASK_NAMES_V1
 DEFAULT_REINFORCE_NAMES: tuple[str, ...] = ("stream", "batch_hold", "divert_home")
 
 
@@ -84,7 +103,7 @@ def macro_f1(y_true: np.ndarray, y_pred: np.ndarray, n_cls: int) -> tuple[float,
 
 
 class LoopedOpsPointerNet(nn.Module):
-    """Exact Contract D (`pro-ops-pointer-v1`, ~54.6 KB JSON) architecture."""
+    """Exact Contract D (`schema=1`, `16x26+12`, 6 tasks) & W11 (`schema=2`, `16x27+14`, 8 tasks)."""
 
     def __init__(
         self,
@@ -94,6 +113,9 @@ class LoopedOpsPointerNet(nn.Module):
         ff_dim: int = 24,
         loop_steps: int = 3,
         reinforce_h: int = 16,
+        node_feat_dim: int = NODE_FEAT_DIM_V1,
+        global_feat_dim: int = GLOBAL_FEAT_DIM_V1,
+        num_pointer_tasks: int = NUM_POINTER_TASKS_V1,
         use_step_emb: bool = False,
         dropout: float = 0.12,
     ) -> None:
@@ -106,9 +128,12 @@ class LoopedOpsPointerNet(nn.Module):
         self.ff_dim = ff_dim
         self.loop_steps = max(1, int(loop_steps))
         self.reinforce_h = reinforce_h
+        self.node_feat_dim = int(node_feat_dim)
+        self.global_feat_dim = int(global_feat_dim)
+        self.num_pointer_tasks = int(num_pointer_tasks)
         self.use_step_emb = bool(use_step_emb)
 
-        self.node_fc = nn.Linear(NODE_FEAT_DIM + GLOBAL_FEAT_DIM, d)
+        self.node_fc = nn.Linear(self.node_feat_dim + self.global_feat_dim, d)
         self.node_ln = nn.LayerNorm(d, eps=LN_EPS)
 
         self.attn_ln = nn.LayerNorm(d, eps=LN_EPS)
@@ -130,9 +155,9 @@ class LoopedOpsPointerNet(nn.Module):
             nn.init.normal_(self.step_emb, mean=0.0, std=0.02)
 
         self.drop = nn.Dropout(dropout)
-        self.pointer_head = nn.Linear(2 * d, NUM_POINTER_TASKS)
+        self.pointer_head = nn.Linear(2 * d, self.num_pointer_tasks)
 
-        self.reinforce_fc = nn.Linear(2 * d + GLOBAL_FEAT_DIM, reinforce_h)
+        self.reinforce_fc = nn.Linear(2 * d + self.global_feat_dim, reinforce_h)
         self.reinforce_ln = nn.LayerNorm(reinforce_h, eps=LN_EPS)
         self.reinforce_head = nn.Linear(reinforce_h, NUM_REINFORCE_MODES)
 
@@ -169,7 +194,7 @@ class LoopedOpsPointerNet(nn.Module):
         """Run exact `loop_steps` weight-tied iterations returning per-step outputs for deep supervision."""
         bsz, n_nodes, _ = xn.shape
         m3 = node_mask.unsqueeze(-1)
-        xg_exp = xg.unsqueeze(1).expand(bsz, n_nodes, GLOBAL_FEAT_DIM)
+        xg_exp = xg.unsqueeze(1).expand(bsz, n_nodes, self.global_feat_dim)
         node_in = torch.cat([xn, xg_exp], dim=-1)
         x_inj = F.relu(self.node_ln(self.node_fc(node_in))) * m3
         h = x_inj
@@ -250,19 +275,32 @@ def _np_softmax(logits: np.ndarray) -> np.ndarray:
 
 
 def validate_ops_bundle(bundle: dict[str, Any]) -> None:
-    """Validate Contract D (`ops_pointer_v1.json`) structure and tensor shapes."""
-    if bundle.get("schema") != SCHEMA_VERSION or bundle.get("name") != SCHEMA_NAME:
-        raise ValueError("unexpected pro-ops-pointer-v1 schema header")
+    """Validate Contract D (`schema=1`) or W11 (`schema=2`) ops_pointer JSON bundle."""
+    schema = bundle.get("schema")
+    name = bundle.get("name")
+    if schema == SCHEMA_VERSION_V1 and name == SCHEMA_NAME_V1:
+        exp_ndim = NODE_FEAT_DIM_V1
+        exp_gdim = GLOBAL_FEAT_DIM_V1
+        min_tasks = NUM_POINTER_TASKS_V1
+        max_tasks = NUM_POINTER_TASKS_V1
+    elif schema == SCHEMA_VERSION_V2 and name == SCHEMA_NAME_V2:
+        exp_ndim = NODE_FEAT_DIM_V2
+        exp_gdim = GLOBAL_FEAT_DIM_V2
+        min_tasks = NUM_POINTER_TASKS_V1 + 1
+        max_tasks = 10
+    else:
+        raise ValueError(f"unexpected ops_pointer schema={schema!r} name={name!r}")
     if int(bundle.get("step_loops", 0)) != STEP_LOOPS:
         raise ValueError(f"step_loops must be {STEP_LOOPS}")
     if int(bundle.get("max_nodes", 0)) != MAX_NODES:
         raise ValueError(f"max_nodes must be {MAX_NODES}")
-    if int(bundle.get("node_feat_dim", 0)) != NODE_FEAT_DIM:
-        raise ValueError(f"node_feat_dim must be {NODE_FEAT_DIM}")
-    if int(bundle.get("global_feat_dim", 0)) != GLOBAL_FEAT_DIM:
-        raise ValueError(f"global_feat_dim must be {GLOBAL_FEAT_DIM}")
-    if len(bundle.get("task_names", ())) != NUM_POINTER_TASKS:
-        raise ValueError("task_names length mismatch")
+    if int(bundle.get("node_feat_dim", 0)) != exp_ndim:
+        raise ValueError(f"node_feat_dim must be {exp_ndim}")
+    if int(bundle.get("global_feat_dim", 0)) != exp_gdim:
+        raise ValueError(f"global_feat_dim must be {exp_gdim}")
+    num_tasks = len(bundle.get("task_names", ()))
+    if not (min_tasks <= num_tasks <= max_tasks):
+        raise ValueError(f"task_names length {num_tasks} outside [{min_tasks}, {max_tasks}]")
     if len(bundle.get("reinforce_names", ())) != NUM_REINFORCE_MODES:
         raise ValueError("reinforce_names length mismatch")
 
@@ -277,22 +315,22 @@ def validate_ops_bundle(bundle: dict[str, Any]) -> None:
 
     norm = bundle["norm"]
     if (
-        np.asarray(norm["node_mean"]).shape != (NODE_FEAT_DIM,)
-        or np.asarray(norm["node_inv_std"]).shape != (NODE_FEAT_DIM,)
-        or np.asarray(norm["global_mean"]).shape != (GLOBAL_FEAT_DIM,)
-        or np.asarray(norm["global_inv_std"]).shape != (GLOBAL_FEAT_DIM,)
+        np.asarray(norm["node_mean"]).shape != (exp_ndim,)
+        or np.asarray(norm["node_inv_std"]).shape != (exp_ndim,)
+        or np.asarray(norm["global_mean"]).shape != (exp_gdim,)
+        or np.asarray(norm["global_inv_std"]).shape != (exp_gdim,)
     ):
         raise ValueError("norm shape mismatch")
 
     w = bundle["weights"]
     lin_shapes = {
-        "node_fc": (d, NODE_FEAT_DIM + GLOBAL_FEAT_DIM),
+        "node_fc": (d, exp_ndim + exp_gdim),
         "attn_qkv": (3 * d, d),
         "attn_proj": (d, d),
         "ffn_fc1": (ff_dim, d),
         "ffn_fc2": (d, ff_dim),
-        "pointer_head": (NUM_POINTER_TASKS, 2 * d),
-        "reinforce_fc": (reinforce_h, 2 * d + GLOBAL_FEAT_DIM),
+        "pointer_head": (num_tasks, 2 * d),
+        "reinforce_fc": (reinforce_h, 2 * d + exp_gdim),
         "reinforce_head": (NUM_REINFORCE_MODES, reinforce_h),
     }
     for key, (r_o, c_i) in lin_shapes.items():
@@ -308,7 +346,7 @@ def validate_ops_bundle(bundle: dict[str, Any]) -> None:
 
     cal = bundle["calibration"]
     if (
-        len(cal["pointer_temps"]) != NUM_POINTER_TASKS
+        len(cal["pointer_temps"]) != num_tasks
         or any(float(t) <= 0.0 for t in cal["pointer_temps"])
         or float(cal["reinforce_temp"]) <= 0.0
     ):
@@ -316,7 +354,7 @@ def validate_ops_bundle(bundle: dict[str, Any]) -> None:
 
 
 def load_ops_net_from_bundle(bundle: dict[str, Any]) -> LoopedOpsPointerNet:
-    """Hydrate LoopedOpsPointerNet from a validated Contract D JSON bundle."""
+    """Hydrate LoopedOpsPointerNet from a validated Contract D / W11 JSON bundle."""
     validate_ops_bundle(bundle)
     dims = bundle["dims"]
     w = bundle["weights"]
@@ -327,6 +365,9 @@ def load_ops_net_from_bundle(bundle: dict[str, Any]) -> LoopedOpsPointerNet:
         ff_dim=int(dims["ff_dim"]),
         loop_steps=int(dims["loop_steps"]),
         reinforce_h=int(dims["reinforce_h"]),
+        node_feat_dim=int(bundle["node_feat_dim"]),
+        global_feat_dim=int(bundle["global_feat_dim"]),
+        num_pointer_tasks=len(bundle["task_names"]),
         use_step_emb=has_step_emb,
         dropout=0.0,
     )
@@ -432,7 +473,8 @@ def reference_ops_forward(
                     np.maximum(_np_linear(fu, w["ffn_fc1"]), 0.0), w["ffn_fc2"]
                 )
 
-    node_logits = np.full((NUM_POINTER_TASKS, MAX_NODES), -1e9, dtype=np.float32)
+    num_tasks = len(bundle["task_names"])
+    node_logits = np.full((num_tasks, MAX_NODES), -1e9, dtype=np.float32)
     for i in range(MAX_NODES):
         if valid[i]:
             pi = _np_linear(np.concatenate([h[i], x_inj[i]], axis=-1), w["pointer_head"])
@@ -440,9 +482,9 @@ def reference_ops_forward(
 
     cal = bundle["calibration"]
     p_temps = [float(t) for t in cal["pointer_temps"]]
-    node_probs = np.zeros((NUM_POINTER_TASKS, MAX_NODES), dtype=np.float32)
+    node_probs = np.zeros((num_tasks, MAX_NODES), dtype=np.float32)
     if has_any:
-        for t in range(NUM_POINTER_TASKS):
+        for t in range(num_tasks):
             scaled = np.where(valid, node_logits[t] / p_temps[t], -1e9)
             pt = _np_softmax(scaled)
             node_probs[t] = np.where(valid, pt, 0.0)
@@ -532,6 +574,7 @@ def train_and_export(
     if cand_summary is None:
         for name in (
             dataset_path.with_suffix(".summary.json"),
+            dataset_path.parent / "ops_pointer_v2_summary.json",
             dataset_path.parent / "ops_pointer_v1_summary.json",
             dataset_path.parent / "ops_pointer_summary.json",
         ):
@@ -555,16 +598,32 @@ def train_and_export(
     y_rval = raw["y_reinforce_valid"].astype(np.bool_)
     split = raw["split"].astype(np.int8)
 
-    if nf.shape[1:] != (MAX_NODES, NODE_FEAT_DIM) or gf.shape[1] != GLOBAL_FEAT_DIM:
+    n_dim = int(nf.shape[2])
+    g_dim = int(gf.shape[1])
+    num_tasks = int(y_node.shape[1])
+    is_v2 = (
+        (n_dim == NODE_FEAT_DIM_V2)
+        or (g_dim == GLOBAL_FEAT_DIM_V2)
+        or (num_tasks > NUM_POINTER_TASKS_V1)
+    )
+    schema_ver = SCHEMA_VERSION_V2 if is_v2 else SCHEMA_VERSION_V1
+    schema_name = SCHEMA_NAME_V2 if is_v2 else SCHEMA_NAME_V1
+    exp_ndim = NODE_FEAT_DIM_V2 if is_v2 else NODE_FEAT_DIM_V1
+    exp_gdim = GLOBAL_FEAT_DIM_V2 if is_v2 else GLOBAL_FEAT_DIM_V1
+
+    if nf.shape[1:] != (MAX_NODES, exp_ndim) or g_dim != exp_gdim:
         raise ValueError(f"Unexpected shapes: node_feats={nf.shape} global_feats={gf.shape}")
     if not (np.isfinite(nf).all() and np.isfinite(gf).all() and np.isfinite(nm).all()):
         raise ValueError("Non-finite values in ops_pointer dataset")
 
+    default_tn = DEFAULT_TASK_NAMES_V2[:num_tasks] if is_v2 else DEFAULT_TASK_NAMES_V1
     task_names = (
         [str(v) for v in raw["task_names"].tolist()]
         if "task_names" in raw.files
-        else list(DEFAULT_TASK_NAMES)
+        else list(default_tn)
     )
+    if len(task_names) != num_tasks:
+        raise ValueError(f"task_names length {len(task_names)} != y_node cols {num_tasks}")
     reinforce_names = (
         [str(v) for v in raw["reinforce_names"].tolist()]
         if "reinforce_names" in raw.files
@@ -573,12 +632,12 @@ def train_and_export(
     node_feature_names = (
         [str(v) for v in raw["node_feature_names"].tolist()]
         if "node_feature_names" in raw.files
-        else [f"nf{i}" for i in range(NODE_FEAT_DIM)]
+        else [f"nf{i}" for i in range(n_dim)]
     )
     global_feature_names = (
         [str(v) for v in raw["global_feature_names"].tolist()]
         if "global_feature_names" in raw.files
-        else [f"gf{i}" for i in range(GLOBAL_FEAT_DIM)]
+        else [f"gf{i}" for i in range(g_dim)]
     )
 
     tr_m = split == 0
@@ -627,6 +686,9 @@ def train_and_export(
         ff_dim=ff_dim,
         loop_steps=loop_steps,
         reinforce_h=reinforce_h,
+        node_feat_dim=n_dim,
+        global_feat_dim=g_dim,
+        num_pointer_tasks=num_tasks,
         use_step_emb=use_step_emb,
         dropout=dropout,
     ).to(device)
@@ -636,8 +698,9 @@ def train_and_export(
     )
 
     step_w = [float(k + 1) / float(loop_steps * (loop_steps + 1) / 2) for k in range(loop_steps)]
-    # Emphasize high-leverage rare tactical tasks (runby / flank / defend) evenly with main_push
-    task_loss_w = (1.0, 1.2, 1.3, 1.0, 1.2, 0.8)
+    # Emphasize high-leverage rare tactical + info-gathering tasks evenly with main_push
+    base_tw = [1.0, 1.2, 1.3, 1.0, 1.2, 0.8]
+    task_loss_w = tuple(base_tw + [1.3] * max(0, num_tasks - len(base_tw)))
 
     best_score = -1e9
     best_ep = 0
@@ -656,7 +719,7 @@ def train_and_export(
             yrv_b = yrv_d[bi]
             for wk, (nl, rl) in zip(step_w, outs):
                 step_l = xg_d.new_zeros(())
-                for t in range(NUM_POINTER_TASKS):
+                for t in range(num_tasks):
                     tm = ynv_b[:, t] & (yn_b[:, t] >= 0) & (yn_b[:, t] < MAX_NODES)
                     if tm.any():
                         step_l = step_l + task_loss_w[t] * F.cross_entropy(
@@ -687,7 +750,7 @@ def train_and_export(
             rl_va = np.concatenate(rl_chunks, axis=0)
 
         t_accs: list[float] = []
-        for t in range(NUM_POINTER_TASKS):
+        for t in range(num_tasks):
             tm = y_nval[va_m, t] & (y_node[va_m, t] >= 0)
             if tm.any():
                 t_accs.append(float((nl_va[tm, t, :].argmax(axis=1) == y_node[va_m, t][tm]).mean()))
@@ -723,7 +786,7 @@ def train_and_export(
         rl_va = np.concatenate(rl_chunks, axis=0)
 
     pointer_temps: list[float] = []
-    for t in range(NUM_POINTER_TASKS):
+    for t in range(num_tasks):
         tm = y_nval[va_m, t] & (y_node[va_m, t] >= 0)
         pointer_temps.append(
             fit_temperature_masked_ce(nl_va[tm, t, :], y_node[va_m, t][tm], nm[va_m][tm])
@@ -758,12 +821,12 @@ def train_and_export(
         weights_doc["step_emb"] = _round_list(net.step_emb.detach().cpu().numpy(), 6)
 
     bundle: dict[str, Any] = {
-        "schema": SCHEMA_VERSION,
-        "name": SCHEMA_NAME,
+        "schema": schema_ver,
+        "name": schema_name,
         "step_loops": STEP_LOOPS,
         "max_nodes": MAX_NODES,
-        "node_feat_dim": NODE_FEAT_DIM,
-        "global_feat_dim": GLOBAL_FEAT_DIM,
+        "node_feat_dim": n_dim,
+        "global_feat_dim": g_dim,
         "node_feature_names": node_feature_names,
         "global_feature_names": global_feature_names,
         "task_names": task_names,
@@ -787,7 +850,7 @@ def train_and_export(
     validate_ops_bundle(bundle)
 
     out_dir.mkdir(parents=True, exist_ok=True)
-    model_path = out_dir / "ops_pointer_v1.json"
+    model_path = out_dir / ("ops_pointer_v2.json" if is_v2 else "ops_pointer_v1.json")
     model_bytes = (
         json.dumps(bundle, separators=(",", ":"), allow_nan=False) + "\n"
     ).encode("utf-8")
@@ -872,8 +935,8 @@ def train_and_export(
         )
 
     golden_doc = {
-        "schema": SCHEMA_VERSION,
-        "name": SCHEMA_NAME,
+        "schema": schema_ver,
+        "name": schema_name,
         "model_sha256": model_sha,
         "pytorch_numpy_max_abs_diff": max_diff,
         "cases": golden_cases,
@@ -945,9 +1008,10 @@ def train_and_export(
             gf0 = gf_sub[ok_m].copy()
             nm0 = nm_sub[ok_m].copy()
 
-            def _run_probe(nf_in: np.ndarray) -> np.ndarray:
+            def _run_probe(nf_in: np.ndarray, gf_in: np.ndarray | None = None) -> np.ndarray:
                 xn_p = (((nf_in - node_mean) * node_inv_std) * nm0[:, :, None]).astype(np.float32)
-                xg_p = ((gf0 - global_mean) * global_inv_std).astype(np.float32)
+                gf_use = gf0 if gf_in is None else gf_in
+                xg_p = ((gf_use - global_mean) * global_inv_std).astype(np.float32)
                 nl_p, _ = net(
                     torch.from_numpy(xn_p).to(device),
                     torch.from_numpy(xg_p).to(device),
@@ -998,10 +1062,46 @@ def train_and_export(
                 float((p_nyd[:, 4, 0] - p_cln[:, 4, 0]).mean()), 4
             )
 
-    param_count = int(sum(p.numel() for p in net.parameters()) + 2 * (NODE_FEAT_DIM + GLOBAL_FEAT_DIM))
+            # Probe 4 (W11 schema=2): stale enemy_main (slot 2) lifts active_recon_target -> slot 2!
+            if is_v2 and num_tasks >= 7 and bool((nm0[:, 2] > 0.5).all()):
+                nf_st = nf0.copy()
+                gf_st = gf0.copy()
+                nf_st[:, 2, 14] = 1.0
+                gf_st[:, 12] = 0.0
+                nf_fr = nf0.copy()
+                gf_fr = gf0.copy()
+                nf_fr[:, 2, 14] = 0.0
+                gf_fr[:, 12] = 1.0
+                p_st = _run_probe(nf_st, gf_st)
+                p_fr = _run_probe(nf_fr, gf_fr)
+                counterfactual_probes["stale_enemy_main_delta_p_recon_slot2"] = round(
+                    float((p_st[:, 6, 2] - p_fr[:, 6, 2]).mean()), 4
+                )
+                if num_tasks >= 8 and bool((nm0[:, 4] > 0.5).all()):
+                    # Probe 5 (W11 schema=2): fresh mineral+gas unheld outer expansion (slot 4)
+                    # lifts p(next_expand_or_anchor_target -> slot 4) vs depleted/held!
+                    nf_fe = nf0.copy()
+                    nf_fe[:, 4, 6] = 0.0
+                    nf_fe[:, 4, 7] = 0.0
+                    nf_fe[:, 4, 16] = 1.0
+                    if n_dim >= 27:
+                        nf_fe[:, 4, 26] = 1.0
+                    nf_de = nf0.copy()
+                    nf_de[:, 4, 6] = 0.0
+                    nf_de[:, 4, 7] = 0.0
+                    nf_de[:, 4, 16] = 0.0
+                    if n_dim >= 27:
+                        nf_de[:, 4, 26] = 0.0
+                    p_fe = _run_probe(nf_fe)
+                    p_de = _run_probe(nf_de)
+                    counterfactual_probes["fresh_exp_delta_p_next_expand_slot4"] = round(
+                        float((p_fe[:, 7, 4] - p_de[:, 7, 4]).mean()), 4
+                    )
+
+    param_count = int(sum(p.numel() for p in net.parameters()) + 2 * (n_dim + g_dim))
     report = {
-        "schema": SCHEMA_VERSION,
-        "name": SCHEMA_NAME,
+        "schema": schema_ver,
+        "name": schema_name,
         "elapsed_sec": round(time.monotonic() - t0, 2),
         "param_count": param_count,
         "model_size_bytes": len(model_bytes),

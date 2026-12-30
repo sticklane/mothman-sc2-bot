@@ -291,6 +291,117 @@ class TestProMacroExtract(unittest.TestCase):
         self.assertEqual(float(y_eg[idx, 2]), 1.0)
         self.assertAlmostEqual(float(sw[idx]), 2.5, places=4)
 
+    def test_v4_schema_intel_freshness_eco_targets_and_enemy_comp(self) -> None:
+        self.assertEqual(len(PME.MACRO_FEATURE_NAMES_V4), 74)
+        self.assertEqual(len(PME.COMP_COUNTER_NAMES_V4), 17)
+        self.assertEqual(len(PME.INTEL_NAMES), 8)
+        self.assertEqual(len(PME.ECO_TARGET_NAMES), 4)
+
+        # Terran vs Protoss: own main mined out at tick 5000, natural still active, 3 Refineries,
+        # 2 Orbitals + 1 PF, info Scanner Sweep onto dark enemy main at tick 5600, SensorTower built at 5700,
+        # Liberator + Raven built in 90s window, seen enemy Carrier + Stalkers, plus spotter Depot > 18t.
+        mineral_patches = [
+            *[(28.0 + 0.5 * i, 28.0, 5000) for i in range(6)],     # own main mined out at 5000
+            *[(54.0 + 0.5 * i, 35.0, None) for i in range(6)],     # own natural active
+            *[(124.0 + 0.5 * i, 144.0, None) for i in range(6)],   # opp natural
+            *[(148.0 + 0.5 * i, 148.0, None) for i in range(6)],   # opp main
+        ]
+        units = [
+            (1, 1, 0, None, "OrbitalCommand", 30.0, 30.0, []),
+            (2, 1, 1500, None, "OrbitalCommand", 55.0, 35.0, []),
+            (3, 1, 3000, None, "PlanetaryFortress", 75.0, 45.0, []),
+            (4, 1, 800, None, "Refinery", 28.0, 32.0, []),
+            (5, 1, 1600, None, "Refinery", 53.0, 37.0, []),
+            (6, 1, 3200, None, "Refinery", 73.0, 47.0, []),
+            (7, 1, 5700, None, "SensorTower", 72.0, 50.0, []),
+            (8, 1, 5750, None, "SupplyDepot", 100.0, 80.0, []),  # perimeter spotter depot > 18t from halls
+            (9, 1, 5900, None, "Liberator", 35.0, 35.0, []),
+            (10, 1, 6000, None, "Raven", 35.0, 36.0, []),
+            *[(100 + i, 1, 0, None, "SCV", 54.0, 35.0, []) for i in range(50)],
+            # Enemy main + Carriers & Stalkers visible at tick 5600 via Scanner Sweep!
+            (200, 2, 0, None, "Nexus", 150.0, 150.0, []),
+            (201, 2, 2000, None, "Nexus", 125.0, 145.0, []),
+            (202, 2, 4000, None, "Carrier", 148.0, 148.0, []),
+            (203, 2, 4000, None, "Carrier", 149.0, 148.0, []),
+            (204, 2, 4000, None, "Stalker", 147.0, 148.0, []),
+        ]
+        recon_cmds = {1: [(5600, "Scanner Sweep", 150.0, 150.0)], 2: []}
+        res = PME._extract_perspective_rows(
+            units=units,
+            pos_ticks_by_tag={},
+            pos_xy_by_tag={},
+            econ_by_side={},
+            upgrades_by_side={},
+            our_side=1,
+            matchup="TvP",
+            outcome=1.0,
+            opp_posture_idx=2,
+            is_rush_profile=False,
+            end_tick=6720,
+            mineral_born_total=len(mineral_patches),
+            mineral_died_ticks=[5000] * 6,
+            mineral_patches=mineral_patches,
+            recon_cmds_by_side=recon_cmds,
+            is_pro_source=True,
+            schema_version=4,
+        )
+        (
+            X, _, _, _, _, _,
+            _, _, y_comp, y_comp_m, _, _, _,
+            y_intel, y_intel_m, y_eco, y_eco_m,
+        ) = res
+        self.assertEqual(X.shape[1], 74)
+        self.assertEqual(y_comp.shape[1], 17)
+        self.assertEqual(y_intel.shape[1], 8)
+        self.assertEqual(y_eco.shape[1], 4)
+        self.assertTrue(np.isfinite(X).all())
+        self.assertTrue(np.isfinite(y_eco).all())
+
+        # Before scan (tick 5376 -> idx 47): enemy_main_freshness == 0.0, orbital_info_scan (0) == 1.0,
+        # sensor_tower_or_raven_vision (4) == 1.0, vision_perimeter_spread (7) == 1.0!
+        idx_pre = (5376 // PME.STEP_LOOPS) - 1
+        c_emf = PME.MACRO_FEATURE_NAMES_V4.index("enemy_main_freshness")
+        c_depl = PME.MACRO_FEATURE_NAMES_V4.index("depleted_bases_frac")
+        c_cap = PME.MACRO_FEATURE_NAMES_V4.index("seen_enemy_capital_air_frac")
+        self.assertAlmostEqual(float(X[idx_pre, c_emf]), 0.0, places=3)
+        self.assertGreater(float(X[idx_pre, c_depl]), 0.25)  # 1 of 3 bases depleted
+        self.assertEqual(float(y_intel[idx_pre, 0]), 1.0)    # orbital_info_scan
+        self.assertEqual(float(y_intel[idx_pre, 4]), 1.0)    # sensor_tower_or_raven_vision
+        self.assertEqual(float(y_intel[idx_pre, 7]), 1.0)    # spotter depot > 18t
+        self.assertEqual(float(y_comp[idx_pre, 8]), 1.0)     # liberator
+        self.assertEqual(float(y_comp[idx_pre, 10]), 1.0)    # raven
+        self.assertTrue(bool(y_comp_m[idx_pre, 8]))
+        self.assertFalse(bool(y_comp_m[idx_pre, 14]))        # Zerg lurker masked out for Terran
+        self.assertEqual(y_intel_m[idx_pre].tolist(), list(PME.INTEL_RACE_MASKS["T"]))
+        self.assertEqual(y_eco_m[idx_pre].tolist(), [True, True, True, True])
+        self.assertAlmostEqual(float(y_eco[idx_pre, 1]), 0.50, places=3)  # 50 SCVs / 100
+
+        # Right after scan (tick 5600 -> idx 49): enemy_main_freshness == 1.0 AND seen Carriers populate slot 73!
+        idx_scan = (5600 // PME.STEP_LOOPS) - 1
+        self.assertAlmostEqual(float(X[idx_scan, c_emf]), 1.0, places=3)
+        self.assertGreater(float(X[idx_scan, c_cap]), 0.70)
+
+        # Verify AI Arena source (is_pro_source=False) sets ALL y_intel_mask and y_eco_target_mask to False!
+        res_ai = PME._extract_perspective_rows(
+            units=units,
+            pos_ticks_by_tag={},
+            pos_xy_by_tag={},
+            econ_by_side={},
+            upgrades_by_side={},
+            our_side=1,
+            matchup="TvP",
+            outcome=1.0,
+            opp_posture_idx=2,
+            is_rush_profile=False,
+            end_tick=6720,
+            mineral_patches=mineral_patches,
+            recon_cmds_by_side=recon_cmds,
+            is_pro_source=False,
+            schema_version=4,
+        )
+        self.assertFalse(bool(res_ai[14].any()))  # y_intel_mask all False
+        self.assertFalse(bool(res_ai[16].any()))  # y_eco_target_mask all False
+
 
 if __name__ == "__main__":
     unittest.main()

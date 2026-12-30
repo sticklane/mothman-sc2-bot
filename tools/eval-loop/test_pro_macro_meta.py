@@ -14,19 +14,28 @@ import torch
 import torch.nn.functional as F
 from train_pro_macro_meta import (
     DEFAULT_COMP_NAMES,
+    DEFAULT_COMP_NAMES_V4,
+    DEFAULT_ECO_TARGET_NAMES,
     DEFAULT_ENDGAME_NAMES,
+    DEFAULT_INTEL_NAMES,
+    DEFAULT_NUM_ECO_TARGETS_V4,
+    DEFAULT_NUM_INTEL_V4,
     DEFAULT_RESEARCH_NAMES,
     FEATURE_DIM_V1,
     FEATURE_DIM_V3,
+    FEATURE_DIM_V4,
     NUM_COMP,
+    NUM_COMP_V4,
     NUM_ENDGAME,
     NUM_INTENTS,
     NUM_POSTURES,
     NUM_RESEARCH,
     SCHEMA_NAME_V1,
     SCHEMA_NAME_V3,
+    SCHEMA_NAME_V4,
     SCHEMA_VERSION_V1,
     SCHEMA_VERSION_V3,
+    SCHEMA_VERSION_V4,
     STEP_LOOPS,
     LoopedMacroMetaNet,
     _export_linear,
@@ -434,6 +443,170 @@ class TestProMacroMeta(unittest.TestCase):
                         )
                     )
                     self.assertLess(diff, 1e-5)
+
+    def test_train_and_export_end_to_end_synthetic_v4(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            npz_path = tdir / "macro_meta_v4.npz"
+            _write_synthetic_v4_dataset(npz_path, n_train=240, n_val=120)
+            out_dir = tdir / "exported_v4"
+            report = train_and_export(
+                npz_path,
+                out_dir,
+                d=16,
+                loop_mid_dim=12,
+                max_loops=4,
+                pol_h=8,
+                strat_h=12,
+                crit_h=8,
+                use_step_emb=True,
+                fixedpt_eps=0.25,
+                belief_epochs=2,
+                critic_epochs=2,
+                awr_epochs=1,
+                distill_epochs=2,
+                batch_size=64,
+                device_str="cpu",
+            )
+            model_path = out_dir / "macro_meta_v4.json"
+            golden_path = out_dir / "golden_vectors.json"
+            self.assertTrue(model_path.is_file())
+            self.assertTrue(golden_path.is_file())
+
+            model_text = model_path.read_text()
+            home_prefix = str(Path.home())
+            self.assertNotIn(home_prefix, model_text)
+
+            bundle = json.loads(model_text)
+            validate_macro_bundle(bundle)
+            self.assertEqual(bundle["schema"], SCHEMA_VERSION_V4)
+            self.assertEqual(bundle["name"], SCHEMA_NAME_V4)
+            self.assertEqual(bundle["feature_dim"], FEATURE_DIM_V4)
+            self.assertEqual(len(bundle["comp_names"]), NUM_COMP_V4)
+            self.assertEqual(len(bundle["intel_names"]), DEFAULT_NUM_INTEL_V4)
+            self.assertEqual(len(bundle["eco_target_names"]), DEFAULT_NUM_ECO_TARGETS_V4)
+            self.assertLess(report["golden_parity_max_abs_diff"], 1e-4)
+            self.assertIn("intel_head", report["val_pro"])
+            self.assertIn("eco_head", report["val_pro"])
+            self.assertIn("stale_delta_p_orbital_info_scan", report["counterfactual_probes"])
+            self.assertIn("depleted_bases_delta_target_bases", report["counterfactual_probes"])
+
+            golden = json.loads(golden_path.read_text())
+            for case in golden["cases"]:
+                ref_adp = reference_macro_forward(bundle, case["x"], adaptive=True)
+                for key in ("intel_probs", "eco_targets", "comp_probs"):
+                    diff = float(
+                        np.max(
+                            np.abs(
+                                np.asarray(ref_adp[key]) - np.asarray(case["expected_adaptive"][key])
+                            )
+                        )
+                    )
+                    self.assertLess(diff, 1e-5)
+
+            # Reject mismatched eco_head shape
+            bad_eco = copy.deepcopy(bundle)
+            bad_eco["weights"]["eco_head"]["w"] = bad_eco["weights"]["eco_head"]["w"][:-1]
+            with self.assertRaises(ValueError):
+                validate_macro_bundle(bad_eco)
+
+
+def _write_synthetic_v4_dataset(
+    path: Path,
+    *,
+    n_train: int = 240,
+    n_val: int = 120,
+) -> Path:
+    rng = np.random.default_rng(71)
+    total = n_train + n_val
+    fdim = FEATURE_DIM_V4
+    x = rng.normal(0.0, 0.5, size=(total, fdim)).astype(np.float32)
+    x[:, 7] = rng.uniform(0.3, 1.2, size=total).astype(np.float32)
+    x[:, 30] = rng.choice([0.0, 0.6], size=total, p=[0.6, 0.4]).astype(np.float32)
+    x[:, 31] = rng.choice([0.0, 1.0], size=total, p=[0.7, 0.3]).astype(np.float32)
+    x[:, 35] = rng.choice([-1.0, 0.0, 1.0], size=total, p=[0.25, 0.45, 0.30]).astype(np.float32)
+    x[:, 55] = rng.choice([0.0, 0.5, 1.0], size=total, p=[0.6, 0.2, 0.2]).astype(np.float32)
+    x[:, 60:68] = rng.uniform(0.0, 1.0, size=(total, 8)).astype(np.float32)
+    x[:, 68:74] = rng.uniform(0.0, 0.5, size=(total, 6)).astype(np.float32)
+
+    split = np.zeros(total, dtype=np.int8)
+    split[n_train:] = 1
+    src = np.zeros(total, dtype=np.int8)
+    src[::3] = 1
+
+    done = np.zeros(total, dtype=np.bool_)
+    for ep_end in range(19, total, 20):
+        done[ep_end] = True
+    done[n_train - 1] = True
+    done[-1] = True
+
+    r_step = rng.normal(0.0, 0.1, size=total).astype(np.float32)
+    y_posture = np.where(x[:, 35] < -0.5, 0, rng.integers(1, NUM_POSTURES, size=total)).astype(
+        np.int64
+    )
+    y_threats = np.stack(
+        [(x[:, 31] > 0.5).astype(np.float32), (x[:, 30] > 0.2).astype(np.float32)], axis=1
+    )
+    y_intent = rng.integers(0, NUM_INTENTS, size=total, dtype=np.int64)
+    comp_m = np.zeros((total, NUM_COMP_V4), dtype=np.bool_)
+    comp_m[0::3, [0, 1, 2, 8, 9, 10]] = True
+    comp_m[1::3, [3, 4, 11, 12, 13]] = True
+    comp_m[2::3, [5, 6, 7, 14, 15, 16]] = True
+
+    pro_m = src == 0
+    intel_m = np.zeros((total, DEFAULT_NUM_INTEL_V4), dtype=np.bool_)
+    intel_m[pro_m, :] = True
+    eco_m = np.zeros((total, DEFAULT_NUM_ECO_TARGETS_V4), dtype=np.bool_)
+    eco_m[pro_m, :3] = True
+    eco_m[pro_m & ((np.arange(total) % 3) == 0), 3] = True
+
+    np.savez_compressed(
+        path,
+        X=x,
+        split=split,
+        source=src,
+        done=done,
+        r_step=r_step,
+        y_posture=y_posture,
+        y_threats=y_threats,
+        y_intent=y_intent,
+        y_research=(rng.random((total, NUM_RESEARCH)) < 0.25).astype(np.float32),
+        y_research_valid=np.ones(total, dtype=np.bool_),
+        y_comp=(rng.random((total, NUM_COMP_V4)) < 0.20).astype(np.float32),
+        y_comp_mask=comp_m,
+        y_endgame=(rng.random((total, NUM_ENDGAME)) < 0.25).astype(np.float32),
+        y_endgame_mask=x[:, 55] >= 0.5,
+        y_intel=(rng.random((total, DEFAULT_NUM_INTEL_V4)) < 0.25).astype(np.float32),
+        y_intel_mask=intel_m,
+        y_eco_targets=rng.uniform(0.1, 1.1, size=(total, DEFAULT_NUM_ECO_TARGETS_V4)).astype(
+            np.float32
+        ),
+        y_eco_target_mask=eco_m,
+        sample_weight=np.where(x[:, 55] >= 0.5, 2.5, 1.0).astype(np.float32),
+        feature_names=np.asarray([f"f{i}" for i in range(fdim)]),
+        posture_names=np.asarray([f"p{i}" for i in range(NUM_POSTURES)]),
+        threat_names=np.asarray(["cloak_or_burrow_threat", "air_tech_threat"]),
+        intent_names=np.asarray([f"i{i}" for i in range(NUM_INTENTS)]),
+        research_names=np.asarray(DEFAULT_RESEARCH_NAMES),
+        comp_names=np.asarray(DEFAULT_COMP_NAMES_V4),
+        endgame_names=np.asarray(DEFAULT_ENDGAME_NAMES),
+        intel_names=np.asarray(DEFAULT_INTEL_NAMES),
+        eco_target_names=np.asarray(DEFAULT_ECO_TARGET_NAMES),
+    )
+    summary_path = path.parent / "macro_meta_v4_summary.json"
+    summary_path.write_text(
+        json.dumps(
+            {
+                "feature_dim": fdim,
+                "total_rows": total,
+                "finite_check": True,
+                "leakage_audit": {"test_origins": 0, "reserved_origins": 0},
+            },
+            indent=2,
+        )
+        + "\n"
+    )
+    return summary_path
 
 
 if __name__ == "__main__":

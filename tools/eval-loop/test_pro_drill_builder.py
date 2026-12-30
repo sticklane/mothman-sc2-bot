@@ -1684,6 +1684,55 @@ class TestFortifiedAndOutnumberedDrills(unittest.TestCase):
             bad_nk.write_text(json.dumps({"schema_version": 3, "scenarios": [bad_sc]}), encoding="utf-8")
             self.assertTrue(any("p1_pre_armed_nuke" in e for e in pdb.validate_catalog_file(bad_nk)))
 
+    def test_shortfalls_v31_suite_balanced_and_construct_valid(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            maps_dir = Path(tmp) / "maps"
+            maps_dir.mkdir()
+            (maps_dir / "AcropolisAIE.SC2Map").write_bytes(b"")
+            suite = pdb.build_shortfalls_v31_suite(maps_dir)
+            scens = suite["scenarios"]
+            self.assertEqual(len(scens), 12)
+            self.assertEqual(len(suite["buckets_covered"]), 4)
+            by_race = {"Protoss": 0, "Terran": 0, "Zerg": 0}
+            by_bucket: dict[str, int] = {}
+            all_units: set[str] = set()
+            for s in scens:
+                by_race[s["our_race"]] += 1
+                b = s["shortfall_bucket"]
+                by_bucket[b] = by_bucket.get(b, 0) + 1
+                self.assertNotIn("origin_match_id", s)
+                self.assertTrue(s["base75689_compat"]["compatible"])
+                self.assertFalse(s["base75689_compat"]["quarantine_pro_imitation"])
+                for u in s["p1_units"] + s["p2_units"]:
+                    all_units.add(str(u[0]))
+            self.assertEqual(by_race, {"Protoss": 4, "Terran": 4, "Zerg": 4})
+            self.assertEqual(
+                by_bucket,
+                {
+                    "t3_air_attrition": 3,
+                    "siege_fortified_breach": 3,
+                    "stealth_standoff_break": 3,
+                    "active_recon_and_exp_blocker": 3,
+                },
+            )
+            self.assertNotIn("raven", all_units)
+            for req_u in (
+                "orbital-command",
+                "sensor-tower",
+                "oracle-stasis-trap",
+                "widow-mine-burrowed",
+                "zergling-burrowed",
+                "overseer",
+                "overlord",
+                "sentry",
+                "observer",
+            ):
+                self.assertIn(req_u, all_units)
+            self.assertEqual(pdb.lint_suite_construct_validity(scens, arena_mod=ARENA), [])
+            cat_p = Path(tmp) / "shortfalls-v3.1.json"
+            cat_p.write_text(json.dumps(suite), encoding="utf-8")
+            self.assertEqual(pdb.validate_catalog_file(cat_p), [])
+
 
 if __name__ == "__main__":
     unittest.main()

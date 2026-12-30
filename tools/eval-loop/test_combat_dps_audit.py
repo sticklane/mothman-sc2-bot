@@ -315,6 +315,131 @@ class TestCombatDpsAudit(unittest.TestCase):
         pid, race, opp, res = CDA._infer_bot_pid_and_race(Path("001_Mothman-T_vs_QueenBot.SC2Replay"), details)
         self.assertEqual((pid, race, opp, res), (2, "Terran", "QueenBot", "win"))
 
+    def test_intel_freshness_recon_cadence_and_endgame_eco_buckets(self) -> None:
+        # Synthetic Terran game lasting 22m (29568 loops):
+        # - Home main at (30, 30) with 2 alive mineral patches; natural at (50, 30) with 2 alive patches
+        # - Enemy main at (150, 150); enemy nat cluster at (130, 150)
+        # - Info Scanner Sweep at 5m (6720) onto enemy main (150, 150) (no cloak enemies)
+        # - SensorTower at (70, 50) at 9m (12096), Spotter SupplyDepot at (95, 95) (>18t from halls)
+        # - Burrowed WidowMine exp-blocker at (131, 150) (<=7.5t from enemy nat)
+        # - 2 OrbitalCommands, 1 PlanetaryFortress, 6 Refineries, 60 SCVs, 190 supply at 20m+
+        units = [
+            (1, 1, 0, None, "OrbitalCommand", 30.0, 30.0, []),
+            (2, 1, 4000, None, "OrbitalCommand", 50.0, 30.0, []),
+            (3, 1, 14000, None, "PlanetaryFortress", 70.0, 30.0, []),
+            (4, 1, 12096, None, "SensorTower", 70.0, 50.0, []),
+            (5, 1, 10000, None, "SupplyDepot", 95.0, 95.0, []),
+            (6, 1, 11000, None, "WidowMine", 131.0, 150.0, [(11500, "WidowMineBurrowed")]),
+            (7, 1, 2000, None, "Barracks", 36.0, 34.0, []),
+            (8, 1, 5000, None, "Factory", 38.0, 34.0, []),
+            (9, 1, 6000, None, "Starport", 40.0, 34.0, []),
+            (100, 2, 0, None, "Nexus", 150.0, 150.0, []),
+        ]
+        for idx_w in range(60):
+            units.append((200 + idx_w, 1, 0, None, "SCV", 28.0, 30.0, []))
+        for idx_g in range(6):
+            units.append((300 + idx_g, 1, 3000, None, "Refinery", 30.0 + idx_g * 5.0, 26.0, []))
+
+        mineral_patches = [
+            (26.0, 30.0, None),
+            (26.5, 31.0, None),
+            (46.0, 30.0, None),
+            (46.5, 31.0, None),
+            (130.0, 150.0, None),
+            (130.5, 151.0, None),
+        ]
+        econ_by_side = {
+            1: [
+                (t, 400.0, 200.0, 1500.0, 600.0, 190.0 if t >= 26880 else 140.0, 200.0)
+                for t in range(0, 29600, 224)
+            ]
+        }
+        parsed = {
+            "end_tick": 29568,
+            "units": units,
+            "pos_ticks": {},
+            "pos_xy": {},
+            "econ_by_side": econ_by_side,
+            "mineral_patches": mineral_patches,
+            "recon_cmds_by_side": {1: [(6720, "Scanner Sweep", 150.0, 150.0)], 2: []},
+        }
+        res = CDA.extract_intel_and_eco_metrics(parsed, our_pid=1, our_race="Terran")
+        intel = res["intel"]
+        self.assertGreater(intel["enemy_main_freshness_post3m"], 0.0)
+        self.assertIsNotNone(intel["enemy_exp_freshness_post5m"])
+        self.assertGreater(intel["mean_vision_spread_post5m"], 1.0)
+        self.assertEqual(intel["tools"]["info_scans"]["count"], 1)
+        self.assertAlmostEqual(intel["tools"]["info_scans"]["first_sec"], 300.0, places=1)
+        self.assertEqual(intel["tools"]["sensor_towers"]["count"], 1)
+        self.assertEqual(intel["tools"]["spotter_pylons_or_depots"]["count"], 1)
+        self.assertEqual(intel["tools"]["exp_blockers_planted"]["count"], 1)
+
+        b20 = res["eco_buckets"]["20m+"]
+        self.assertAlmostEqual(b20["active_mining_bases"], 2.0, places=1)
+        self.assertAlmostEqual(b20["workers"], 60.0, places=1)
+        self.assertAlmostEqual(b20["workers_at_180plus"], 60.0, places=1)
+        self.assertAlmostEqual(b20["active_gas_geysers"], 6.0, places=1)
+        self.assertAlmostEqual(b20["orbitals"], 2.0, places=1)
+        self.assertAlmostEqual(b20["planetaries"], 1.0, places=1)
+        self.assertAlmostEqual(b20["prod_sites"], 3.0, places=1)
+
+        # Verify Markdown renderer renders both new sections cleanly in ASCII
+        md = CDA.render_upgrade_endgame_markdown({
+            "replays_audited": 1,
+            "upgrade_audit": {
+                "Terran": {
+                    "games": 1,
+                    "games_ge_8m": 1,
+                    "mean_real_upgrades": 3.0,
+                    "zero_upgrade_games_ge_8m": 0,
+                    "upgrades": {},
+                }
+            },
+            "endgame_audit": {},
+            "intel_audit": {
+                "Terran": {
+                    "games": 1,
+                    "freshness": {
+                        "enemy_main_freshness_post3m": {
+                            "bot_median": 0.42,
+                            "bot_mean": 0.42,
+                            "pro_p25": 0.3,
+                            "pro_median": 0.5,
+                            "pro_p75": 0.7,
+                            "delta_vs_pro_med": -0.08,
+                        }
+                    },
+                    "tools": {
+                        "info_scans": {
+                            "bot_use_rate_pct": 100.0,
+                            "bot_mean_count": 1.0,
+                            "bot_first_med_sec": 300.0,
+                            "pro_use_rate_pct": 85.0,
+                            "pro_mean_count": 3.2,
+                            "pro_first_med_sec": 290.0,
+                        }
+                    },
+                }
+            },
+            "eco_curve_audit": {
+                "Terran": {
+                    "20m+": {
+                        "games": 1,
+                        "active_mining_bases": {"bot_mean": 2.0, "pro_mean": 2.8},
+                        "workers": {"bot_mean": 60.0, "pro_mean": 57.1},
+                        "workers_at_180plus": {"bot_mean": 60.0, "pro_mean": 57.1},
+                        "active_gas_geysers": {"bot_mean": 6.0, "pro_mean": 8.0},
+                        "orbitals": {"bot_mean": 2.0, "pro_mean": 4.2},
+                        "planetaries": {"bot_mean": 1.0, "pro_mean": 1.2},
+                        "prod_sites": {"bot_mean": 3.0, "pro_mean": 11.0},
+                    }
+                }
+            },
+        })
+        self.assertIn("Intel Freshness & Active Recon Cadence vs Pro IQR", md)
+        self.assertIn("Endgame Eco Curves vs Pro IQR", md)
+        self.assertTrue(all(ord(ch) <= 127 for ch in md))
+
 
 if __name__ == "__main__":
     unittest.main()

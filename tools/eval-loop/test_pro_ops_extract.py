@@ -133,6 +133,64 @@ class TestProOpsExtract(unittest.TestCase):
         self.assertTrue(bool(yrv[0]))
         self.assertEqual(int(yr[0]), 2)
 
+    def test_v2_schema_active_recon_expand_target_and_gas_frac(self) -> None:
+        self.assertEqual(POE.NODE_FEAT_DIM_V2, 27)
+        self.assertEqual(POE.GLOBAL_FEAT_DIM_V2, 14)
+        self.assertEqual(POE.NUM_TASKS_V2, 8)
+        bases = [
+            {"x": 30.0, "y": 30.0, "kind": "base", "mineral_total": 8, "mineral_died_ticks": [], "geyser_total": 2},
+            {"x": 55.0, "y": 35.0, "kind": "base", "mineral_total": 8, "mineral_died_ticks": [], "geyser_total": 2},
+            {"x": 75.0, "y": 50.0, "kind": "base", "mineral_total": 8, "mineral_died_ticks": [], "geyser_total": 2},
+            {"x": 125.0, "y": 145.0, "kind": "base", "mineral_total": 8, "mineral_died_ticks": [], "geyser_total": 2},
+            {"x": 150.0, "y": 150.0, "kind": "base", "mineral_total": 8, "mineral_died_ticks": [], "geyser_total": 2},
+        ]
+        units = [
+            (1, 1, 0, None, "CommandCenter", 30.0, 30.0, []),
+            (2, 1, 1000, None, "CommandCenter", 55.0, 35.0, []),
+            (3, 1, 200, None, "Refinery", 29.0, 32.0, []),
+            (4, 1, 200, None, "Refinery", 31.0, 32.0, []),
+            # Next expansion at (75, 50) (slot 2) built at tick 3100 (within 60s of tick 2688!)
+            (5, 1, 3100, None, "CommandCenter", 75.0, 50.0, []),
+            # WidowMine burrowed blocking enemy natural (125, 145) (slot 3) at tick 2900 -> spot_target!
+            (6, 1, 2000, None, "WidowMine", 124.0, 145.0, [(2900, "WidowMineBurrowed")]),
+            (10, 2, 0, None, "Nexus", 150.0, 150.0, []),
+        ]
+        # Info Scanner Sweep onto enemy main (150, 150) (slot 4) at tick 2800 (within 15s of tick 2688!)
+        recon_cmds = {1: [(2800, "Scanner Sweep", 150.0, 150.0)], 2: []}
+        nf, _nm, gf, yt, yv, _, _ = POE._extract_ops_perspective(
+            units=units,
+            pos_ticks_by_tag={},
+            pos_xy_by_tag={},
+            econ_by_side={},
+            bases=bases,
+            watchtowers=[],
+            our_side=1,
+            matchup="TvP",
+            end_tick=3600,
+            recon_cmds_by_side=recon_cmds,
+            schema_version=2,
+        )
+        self.assertEqual(nf.shape[1:], (16, 27))
+        self.assertEqual(gf.shape[1], 14)
+        self.assertEqual(yt.shape[1], 8)
+        self.assertTrue(np.isfinite(nf).all())
+        self.assertTrue(np.isfinite(gf).all())
+        # Own main (slot 0) has mined gas since tick 200 -> remaining_gas_frac < 1.0; untouched 3rd (slot 2) == 1.0
+        self.assertLess(float(nf[0, 0, 26]), 0.90)
+        self.assertAlmostEqual(float(nf[0, 2, 26]), 1.0, places=3)
+        # Before scan at tick 2688: enemy_main_freshness (global 12) == 0.0; active_recon_target (task 6) -> slot 4!
+        self.assertAlmostEqual(float(gf[0, 12]), 0.0, places=3)
+        self.assertTrue(bool(yv[0, 6]))
+        self.assertEqual(int(yt[0, 6]), 4)
+        # next_expand_or_anchor_target (task 7) -> slot 2 (75, 50)!
+        self.assertTrue(bool(yv[0, 7]))
+        self.assertEqual(int(yt[0, 7]), 2)
+        # spot_target (task 5) picks up burrowed WidowMine expansion blocker at slot 3 (125, 145)!
+        self.assertTrue(bool(yv[0, 5]))
+        self.assertEqual(int(yt[0, 5]), 3)
+        # After scan at tick 2800 (idx 2 -> tick 2800): enemy_main_freshness jumps to 1.0!
+        self.assertAlmostEqual(float(gf[2, 12]), 1.0, places=3)
+
 
 if __name__ == "__main__":
     unittest.main()

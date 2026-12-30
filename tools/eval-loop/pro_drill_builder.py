@@ -261,6 +261,7 @@ APPROX_VALUE: dict[str, float] = {
     "command-center-flying": 400.0,
     "bunker": 100.0,
     "missile-turret": 100.0,
+    "sensor-tower": 275.0,
     "ghost-academy": 225.0,
     "barracks-flying": 150.0,
     "factory-flying": 300.0,
@@ -304,12 +305,14 @@ APPROX_VALUE: dict[str, float] = {
     "archon": 550.0,
     "phoenix": 300.0,
     "oracle": 375.0,
+    "oracle-stasis-trap": 50.0,
     "void-ray": 475.0,
     "carrier": 725.0,
     "tempest": 512.5,
     "observer": 137.5,
     "warp-prism": 250.0,
     "zergling": 25.0,
+    "zergling-burrowed": 25.0,
     "baneling": 87.5,
     "roach": 112.5,
     "ravager": 250.0,
@@ -323,6 +326,7 @@ APPROX_VALUE: dict[str, float] = {
     "brood-lord": 675.0,
     "lurker-mp": 375.0,
     "lurker-mp-burrowed": 375.0,
+    "overlord": 100.0,
     "overseer": 225.0,
 }
 
@@ -434,6 +438,7 @@ CLOAK_OR_BURROW_UNITS = {
     "widow-mine",
     "widow-mine-burrowed",
     "dark-templar",
+    "oracle-stasis-trap",
     "zergling-burrowed",
     "baneling-burrowed",
     "roach-burrowed",
@@ -6195,6 +6200,315 @@ def build_pro_harass_v30_suite(maps_dir: Path) -> dict[str, Any]:
     }
 
 
+def build_shortfalls_v31_suite(
+    maps_dir: Path,
+    arena_mod: Any | None = None,
+) -> dict[str, Any]:
+    """Build leak-free 12-drill (4P/4T/4Z) W11-v3.1 shortfall suite across 4 buckets.
+
+    Covers T3 Air Attrition (3), Siege/Fortified Breach (3), Stealth/Standoff
+    Draw-Breaking (3), and Active Recon, Fog Vision & Expansion-Blocker Clearing (3).
+    100% synthetic (0 pro/test/RESERVED/HSC28 origins) and Base75689-compatible (0 Ravens).
+    """
+    arena_mod = arena_mod or load_arena_module()
+    available_maps = discover_maps(maps_dir)
+
+    def _pick_map(idx: int) -> str:
+        return available_maps[idx % len(available_maps)]
+
+    def _sf_drill(
+        sid: str,
+        bucket: str,
+        our_race: str,
+        enemy_race: str,
+        p1_mob: dict[str, int],
+        p2_mob: dict[str, int],
+        *,
+        p1_structs: list[list[Any]] | None = None,
+        p2_structs: list[list[Any]] | None = None,
+        p2_loaded_transports: list[dict[str, Any]] | None = None,
+        p1_upgs: list[str] | None = None,
+        p2_upgs: list[str] | None = None,
+        p1_energy: dict[str, float] | None = None,
+        p2_energy: dict[str, float] | None = None,
+        p2_pre_cloaked: bool = False,
+        category: str = "spellcasters",
+        extra_patterns: list[str] | None = None,
+        map_idx: int = 0,
+        desc: str = "",
+    ) -> dict[str, Any]:
+        p1_e = list(p1_structs or []) + build_concave_entries(
+            p1_mob, side=1, base_x=3.95, layer_step=1.7, row_step=1.15, spacing=1.1
+        )
+        p2_e = list(p2_structs or []) + build_concave_entries(
+            p2_mob, side=2, base_x=3.95, layer_step=1.7, row_step=1.15, spacing=1.1
+        )
+        sc: dict[str, Any] = {
+            "id": sid,
+            "our_race": our_race,
+            "enemy_race": enemy_race,
+            "description": desc,
+            "source": "shortfalls-v3.1",
+            "shortfall_bucket": bucket,
+            "tier": "canonical",
+            "category": category,
+            "terrain": "open",
+            "scoring_mode": "combat",
+            "map": _pick_map(map_idx),
+            "duel_seed": _seed_for_id(sid),
+            "max_loops": 1344,
+            "stalemate_no_damage_loops": 336,
+            "disperse_spawns": True,
+            "p1_upgrades": list(p1_upgs or []),
+            "p2_upgrades": list(p2_upgs or []),
+            "p1_units": p1_e,
+            "p2_units": p2_e,
+            "patterns": ["shortfalls-v31", bucket, *(extra_patterns or [])],
+        }
+        if p2_loaded_transports:
+            sc["p2_loaded_transports"] = p2_loaded_transports
+        e1 = dict(caster_energy_map(p1_mob) or {})
+        e1.update(p1_energy or {})
+        e2 = dict(caster_energy_map(p2_mob) or {})
+        e2.update(p2_energy or {})
+        if e1:
+            sc["p1_energy"] = e1
+        if e2:
+            sc["p2_energy"] = e2
+        if p2_pre_cloaked:
+            sc["p2_pre_cloaked"] = True
+        sc["base75689_compat"] = arena_mod.classify_base75689_compat(sc)
+        return sc
+
+    scenarios: list[dict[str, Any]] = [
+        # --- Bucket 1: T3 Air / Capital-Ship Attrition (1Z, 1T, 1P) ---
+        _sf_drill(
+            "sf31-01-zvp-t3-air-corruptor-hydra-viper",
+            "t3_air_attrition",
+            "Zerg",
+            "Protoss",
+            {"corruptor": 8, "hydralisk": 8, "viper": 2, "queen": 2},
+            {"carrier": 3, "tempest": 3, "high-templar": 2, "stalker": 4},
+            p1_upgs=["GroovedSpines", "MuscularAugments"],
+            p2_upgs=["PsiStorm", "Blink"],
+            p1_energy={"viper": 150.0, "queen": 100.0},
+            p2_energy={"high-templar": 100.0},
+            category="capital-endgame",
+            extra_patterns=["t3-air-attrition"],
+            map_idx=0,
+            desc="Shortfall #1 (ZvP T3 Air): Corruptors + Hydralisks + Vipers (Abduct/Parasitic Bomb) vs Carrier/Tempest/HT.",
+        ),
+        _sf_drill(
+            "sf31-02-tvp-t3-air-viking-ghost-bio",
+            "t3_air_attrition",
+            "Terran",
+            "Protoss",
+            {"viking-fighter": 7, "ghost": 3, "marine": 4, "marauder": 4, "medivac": 2},
+            {"carrier": 3, "tempest": 2, "high-templar": 2, "stalker": 3, "zealot": 2},
+            p1_upgs=["Stim", "CombatShield", "ConcussiveShells"],
+            p2_upgs=["PsiStorm", "Blink", "Charge"],
+            p1_energy={"ghost": 125.0, "medivac": 100.0},
+            p2_energy={"high-templar": 100.0},
+            category="capital-endgame",
+            extra_patterns=["t3-air-attrition"],
+            map_idx=1,
+            desc="Shortfall #2 (TvP T3 Air): Vikings + Ghost EMP + Bio/Medivac kiting Carrier/Tempest/HT.",
+        ),
+        _sf_drill(
+            "sf31-03-pvt-t3-air-stalker-tempest-oracle",
+            "t3_air_attrition",
+            "Protoss",
+            "Terran",
+            {"tempest": 4, "stalker": 8, "oracle": 2, "high-templar": 2},
+            {"battlecruiser": 3, "viking-fighter": 6, "marine": 8, "medivac": 1},
+            p1_upgs=["Blink", "PsiStorm"],
+            p2_upgs=["Stim", "CombatShield"],
+            p1_energy={"oracle": 100.0, "high-templar": 100.0},
+            p2_energy={"medivac": 100.0},
+            category="capital-endgame",
+            extra_patterns=["t3-air-attrition"],
+            map_idx=2,
+            desc="Shortfall #3 (PvT T3 Air): Tempests + Blink Stalkers + Oracle Revelation/HT vs Battlecruiser/Viking.",
+        ),
+        # --- Bucket 2: Siege / Fortified Breach & Draw-Breaking (1Z, 1T, 1P) ---
+        _sf_drill(
+            "sf31-04-zvt-pf-tank-viper-ravager-breach",
+            "siege_fortified_breach",
+            "Zerg",
+            "Terran",
+            {"ravager": 5, "roach": 8, "viper": 2, "zergling": 10, "lurker-mp": 2, "overseer": 1},
+            {"siege-tank-sieged": 3, "marine": 10, "liberator": 1},
+            p2_structs=[
+                ["planetary-fortress", 1, 7.6, 0.0],
+                ["missile-turret", 1, 6.2, 3.2],
+                ["scv", 6, 9.6, 0.0],
+            ],
+            p1_upgs=["GlialReconstitution", "MetabolicBoost", "LurkerRange", "AdaptiveTalons"],
+            p2_upgs=["Stim", "CombatShield", "AdvancedBallistics"],
+            p1_energy={"viper": 150.0},
+            category="kiting-concave",
+            extra_patterns=["fortified-line", "siege-breach"],
+            map_idx=3,
+            desc="Shortfall #4 (ZvT PF+Tank Breach): Ravagers + Vipers + Lurkers breaking repaired Planetary Fortress + Sieged Tanks.",
+        ),
+        _sf_drill(
+            "sf31-05-tvz-scan-tank-lib-lurker-breach",
+            "siege_fortified_breach",
+            "Terran",
+            "Zerg",
+            {"siege-tank": 3, "liberator": 2, "marine": 12, "marauder": 4, "medivac": 2},
+            {"lurker-mp-burrowed": 4, "hydralisk": 6, "roach": 6, "ravager": 2, "overseer": 1},
+            p1_structs=[["orbital-command", 1, -10.0, 0.0]],
+            p2_structs=[
+                ["spine-crawler", 1, 6.6, 2.4],
+                ["creep-tumor-burrowed", 1, 5.2, 0.0],
+            ],
+            p1_upgs=["Stim", "CombatShield", "ConcussiveShells", "AdvancedBallistics"],
+            p2_upgs=["LurkerRange", "AdaptiveTalons", "GroovedSpines", "GlialReconstitution"],
+            p1_energy={"orbital-command": 150.0, "medivac": 100.0},
+            category="kiting-concave",
+            extra_patterns=["fortified-line", "siege-breach", "orbital-scan-breach"],
+            map_idx=4,
+            desc="Shortfall #5 (TvZ Scan+Tank/Lib Breach): Orbital Scan (150e) + Tanks + Liberators breaching burrowed Lurker contain.",
+        ),
+        _sf_drill(
+            "sf31-06-pvt-breach-tank-viking-siege",
+            "siege_fortified_breach",
+            "Protoss",
+            "Terran",
+            {"immortal": 3, "stalker": 8, "zealot": 8, "warp-prism": 1, "observer": 1, "colossus": 1},
+            {"siege-tank-sieged": 3, "viking-fighter": 2, "marauder": 4, "marine": 10, "medivac": 1},
+            p2_loaded_transports=[{"transport": "bunker", "dx": 5.4, "dy": -1.8, "cargo": [["marine", 4]]}],
+            p1_upgs=["Blink", "Charge", "ThermalLance"],
+            p2_upgs=["Stim", "CombatShield", "ConcussiveShells"],
+            p2_energy={"medivac": 100.0},
+            category="kiting-concave",
+            extra_patterns=["fortified-line", "siege-breach"],
+            map_idx=5,
+            desc="Shortfall #6 (PvT Tank/Bunker Siege Breach): Charge Zealots + Immortals + Blink Stalkers + Colossus/Prism breaking Tank/Bunker line.",
+        ),
+        # --- Bucket 3: Stealth / Standoff Draw-Breaking (1Z, 1T, 1P) ---
+        _sf_drill(
+            "sf31-07-zvt-overseer-ling-bane-cloaked-ghost",
+            "stealth_standoff_break",
+            "Zerg",
+            "Terran",
+            {"overseer": 2, "zergling": 16, "baneling": 6, "hydralisk": 8, "roach": 4},
+            {"ghost": 4, "marine": 10, "marauder": 4, "medivac": 2},
+            p1_upgs=["MetabolicBoost", "CentrifugalHooks", "GroovedSpines", "GlialReconstitution"],
+            p2_upgs=["PersonalCloaking", "Stim", "CombatShield", "ConcussiveShells"],
+            p2_energy={"ghost": 125.0, "medivac": 100.0},
+            p2_pre_cloaked=True,
+            category="detection-snipe",
+            extra_patterns=["stealth-standoff-break"],
+            map_idx=6,
+            desc="Shortfall #7 (ZvT Cloaked Ghost Break): 2 Overseers + Ling/Bane/Hydra breaking cloaked Ghost + Bio standoff.",
+        ),
+        _sf_drill(
+            "sf31-08-pvz-break-sentry-ravager-standoff",
+            "stealth_standoff_break",
+            "Protoss",
+            "Zerg",
+            {"sentry": 3, "immortal": 3, "stalker": 6, "zealot": 6, "high-templar": 2},
+            {"roach": 10, "ravager": 4, "hydralisk": 8, "baneling": 4},
+            p1_upgs=["Blink", "Charge", "PsiStorm"],
+            p2_upgs=["GlialReconstitution", "GroovedSpines", "CentrifugalHooks"],
+            p1_energy={"sentry": 100.0, "high-templar": 100.0},
+            category="spellcasters",
+            extra_patterns=["standoff-draw-break"],
+            map_idx=7,
+            desc="Shortfall #8 (PvZ Standoff Break): Sentries (100e) + Immortals + HT Storm breaking Roach/Ravager/Hydra standoff.",
+        ),
+        _sf_drill(
+            "sf31-09-tvp-scan-bio-dt-ht-breach",
+            "stealth_standoff_break",
+            "Terran",
+            "Protoss",
+            {"ghost": 3, "marine": 14, "marauder": 6, "medivac": 2},
+            {"dark-templar": 4, "high-templar": 2, "stalker": 6, "zealot": 4, "observer": 1},
+            p1_structs=[["orbital-command", 1, -9.6, 0.0]],
+            p1_upgs=["Stim", "CombatShield", "ConcussiveShells"],
+            p2_upgs=["Blink", "Charge", "PsiStorm"],
+            p1_energy={"orbital-command": 150.0, "ghost": 125.0, "medivac": 100.0},
+            p2_energy={"high-templar": 100.0},
+            category="detection-snipe",
+            extra_patterns=["stealth-standoff-break", "orbital-scan-breach"],
+            map_idx=8,
+            desc="Shortfall #9 (TvP Scan+Ghost vs DT/HT): Orbital Scan (150e, no Raven) + Ghost EMP + Bio breaking DT/HT standoff.",
+        ),
+        # --- Bucket 4: Active Recon, Fog Vision & Expansion-Blocker Clearing (1T, 1Z, 1P) ---
+        _sf_drill(
+            "sf31-10-tvp-orbital-scan-sensor-exp-blocker",
+            "active_recon_and_exp_blocker",
+            "Terran",
+            "Protoss",
+            {"marine": 10, "marauder": 4, "siege-tank": 2, "medivac": 1},
+            {"dark-templar": 2, "stalker": 6, "zealot": 4, "oracle": 1, "observer": 1},
+            p1_structs=[
+                ["orbital-command", 1, -9.8, 0.0],
+                ["sensor-tower", 1, -8.6, 4.4],
+            ],
+            p2_structs=[["oracle-stasis-trap", 1, 3.8, -1.5]],
+            p1_upgs=["Stim", "CombatShield", "ConcussiveShells"],
+            p2_upgs=["Blink", "Charge"],
+            p1_energy={"orbital-command": 150.0, "medivac": 100.0},
+            p2_energy={"oracle": 100.0},
+            category="detection-snipe",
+            extra_patterns=["active-recon", "exp-blocker-clear", "orbital-scan-recon"],
+            map_idx=9,
+            desc="Shortfall #10 (TvP Active Recon + StasisTrap Clear): Orbital Scan (150e) + Sensor Tower spotting & clearing Oracle Stasis Trap + DT blocker.",
+        ),
+        _sf_drill(
+            "sf31-11-zvt-overseer-changeling-exp-block-recon",
+            "active_recon_and_exp_blocker",
+            "Zerg",
+            "Terran",
+            {"overseer": 2, "zergling": 12, "roach": 8, "ravager": 3},
+            {"widow-mine-burrowed": 3, "marine": 10, "marauder": 4, "siege-tank": 2, "medivac": 1},
+            p1_structs=[["overlord", 1, -8.2, 4.8]],
+            p1_upgs=["MetabolicBoost", "GlialReconstitution"],
+            p2_upgs=["DrillingClaws", "Stim", "CombatShield"],
+            p1_energy={"overseer": 100.0},
+            p2_energy={"medivac": 100.0},
+            category="detection-snipe",
+            extra_patterns=["active-recon", "exp-blocker-clear", "changeling-recon"],
+            map_idx=10,
+            desc="Shortfall #11 (ZvT Active Recon + Mine Blocker Clear): Overseers (100e Changeling) + perimeter Overlord + Ravager/Roach clearing burrowed Widow Mines.",
+        ),
+        _sf_drill(
+            "sf31-12-pvz-sentry-hallucinate-obs-exp-block-recon",
+            "active_recon_and_exp_blocker",
+            "Protoss",
+            "Zerg",
+            {"sentry": 2, "observer": 2, "stalker": 8, "immortal": 2, "zealot": 4},
+            {"zergling-burrowed": 3, "zergling": 8, "roach": 6, "hydralisk": 6, "ravager": 3, "overseer": 1},
+            p1_upgs=["Blink", "Charge"],
+            p2_upgs=["Burrow", "MetabolicBoost", "GlialReconstitution", "GroovedSpines"],
+            p1_energy={"sentry": 125.0},
+            category="detection-snipe",
+            extra_patterns=["active-recon", "exp-blocker-clear", "hallucinate-recon"],
+            map_idx=11,
+            desc="Shortfall #12 (PvZ Active Recon + Burrowed Ling Blocker Clear): Sentries (125e Hallucinate Phoenix) + Observers clearing burrowed Zergling expansion blockers.",
+        ),
+    ]
+
+    lint_errs = lint_suite_construct_validity(scenarios, arena_mod=arena_mod)
+    if lint_errs:
+        raise ValueError(f"shortfalls-v3.1 failed construct-validity lint: {lint_errs}")
+    return {
+        "schema_version": 3,
+        "suite_name": "shortfalls-v3.1",
+        "splits_used": ["synthetic-dev"],
+        "buckets_covered": [
+            "t3_air_attrition",
+            "siege_fortified_breach",
+            "stealth_standoff_break",
+            "active_recon_and_exp_blocker",
+        ],
+        "scenarios": scenarios,
+    }
+
+
 def build_endgame_ladder_v29_config() -> dict[str, Any]:
     """Build 6-game (2P/2T/2Z) 25-minute (33,600L) macro/endgame ladder probe config."""
     matches = [
@@ -6271,6 +6585,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--ops-dev-out", type=Path, default=None, help="Optional output JSON path for leak-free v2.9 12-drill multi-front/runby/reinforce ops suite")
     parser.add_argument("--defend-cliffs-out", type=Path, default=None, help="Optional output JSON path for leak-free v2.9 12-drill live defensive win-rate cliffs suite")
     parser.add_argument("--pro-harass-out", type=Path, default=None, help="Optional output JSON path for leak-free v3.0 12-drill pro harass, drops, burrow denial, and endgame caster suite")
+    parser.add_argument("--shortfalls-out", type=Path, default=None, help="Optional output JSON path for leak-free W11-v3.1 12-drill shortfall suite (T3 air, siege breach, stealth standoff, active recon/exp-block)")
     parser.add_argument("--endgame-ladder-out", type=Path, default=None, help="Optional output JSON path for v2.9 6-game 25m endgame ladder probe config")
     parser.add_argument("--completed-catalog", type=Path, default=None, help="Path to full-live-1421/completed-catalog.json (required with --legacy-excluded-out)")
     parser.add_argument("--drill-results-csv", type=Path, default=None, help="Path to drill-results.csv (required with --legacy-excluded-out)")
@@ -6289,9 +6604,10 @@ def main(argv: list[str] | None = None) -> int:
         and args.ops_dev_out is None
         and args.defend_cliffs_out is None
         and args.pro_harass_out is None
+        and args.shortfalls_out is None
         and args.endgame_ladder_out is None
     ):
-        parser.error("Specify --out-dir, --train-out, --blind-out, --legacy-excluded-out, --worker-rush-out, --noncombat-out, --fortified-train-out, --fortified-dev-out, --detect-dev-out, --ops-dev-out, --defend-cliffs-out, --pro-harass-out, and/or --endgame-ladder-out")
+        parser.error("Specify --out-dir, --train-out, --blind-out, --legacy-excluded-out, --worker-rush-out, --noncombat-out, --fortified-train-out, --fortified-dev-out, --detect-dev-out, --ops-dev-out, --defend-cliffs-out, --pro-harass-out, --shortfalls-out, and/or --endgame-ladder-out")
     if args.blind_out is not None and args.test_replays_dir is None:
         parser.error("--blind-out requires --test-replays-dir")
     if args.legacy_excluded_out is not None and (args.completed_catalog is None or args.drill_results_csv is None):
@@ -6622,6 +6938,24 @@ def main(argv: list[str] | None = None) -> int:
             "by_scoring_mode": dict(Counter(s["scoring_mode"] for s in ph_sc)),
             "by_compat": dict(Counter(s["base75689_compat"]["tier"] for s in ph_sc)),
             "geometry": suite_gap_summary(ph_sc),
+        }
+
+    if args.shortfalls_out is not None:
+        args.shortfalls_out.parent.mkdir(parents=True, exist_ok=True)
+        sf_suite = build_shortfalls_v31_suite(args.maps_dir)
+        args.shortfalls_out.write_text(json.dumps(sf_suite, indent=2) + "\n", encoding="utf-8")
+        to_validate.append(("shortfalls-v3.1", args.shortfalls_out))
+        sf_sc = sf_suite["scenarios"]
+        summary["shortfalls_v31"] = {
+            "path": str(args.shortfalls_out),
+            "count": len(sf_sc),
+            "buckets_covered": sf_suite["buckets_covered"],
+            "by_bucket": dict(Counter(s["shortfall_bucket"] for s in sf_sc)),
+            "by_p1_race": dict(Counter(s["our_race"] for s in sf_sc)),
+            "by_matchup": dict(Counter(f"{s['our_race'][0]}v{s['enemy_race'][0]}" for s in sf_sc)),
+            "by_scoring_mode": dict(Counter(s["scoring_mode"] for s in sf_sc)),
+            "by_compat": dict(Counter(s["base75689_compat"]["tier"] for s in sf_sc)),
+            "geometry": suite_gap_summary(sf_sc),
         }
 
     if args.endgame_ladder_out is not None:

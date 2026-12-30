@@ -40,6 +40,9 @@ MIN_GAME_LOOPS: int = 2688     # >= 2.0 minutes to carry meaningful macro decisi
 ENDGAME_TICK_12M: int = 16128  # 12:00 endgame head supervision threshold
 ENDGAME_TICK_15M: int = 20160  # 15:00 endgame oversampling / late-flag threshold
 FOG_SIGHT_RADIUS: float = 11.5
+SCAN_VISION_RADIUS: float = 13.0
+SCAN_VISION_LOOPS: int = 268   # ~12.0s Scanner Sweep vision duration
+FRESHNESS_DECAY_LOOPS: float = 2688.0  # 120.0s freshness linear decay (1.0 -> 0.0)
 MOBILE_MEMORY_LOOPS: int = 672
 NAT_ABSENT_MIN_TICK: int = 3696       # 2:45 at 22.4 loops/sec
 NAT_PRESENT_MAX_TICK: int = 5376      # 4:00 (strictly below 4:30 1-base cutoff)
@@ -121,6 +124,77 @@ ENDGAME_FEATURE_NAMES: tuple[str, ...] = (
 )
 MACRO_FEATURE_NAMES_V3: tuple[str, ...] = MACRO_FEATURE_NAMES + ENDGAME_FEATURE_NAMES
 assert len(MACRO_FEATURE_NAMES_V3) == 60
+
+V4_EXTRA_FEATURE_NAMES: tuple[str, ...] = (
+    # Fog-of-war intel freshness & map vision (4: 60..63)
+    "enemy_main_freshness",
+    "enemy_nat_freshness",
+    "mean_enemy_exp_freshness",
+    "own_map_vision_norm",
+    # Endgame eco state (4: 64..67)
+    "active_mining_bases_norm",
+    "depleted_bases_frac",
+    "active_gas_geysers_norm",
+    "own_orbitals_or_pf_norm",
+    # Seen-enemy composition mix fractions (6: 68..73)
+    "seen_enemy_melee_swarm_frac",
+    "seen_enemy_ranged_bio_gate_frac",
+    "seen_enemy_mech_robo_armored_frac",
+    "seen_enemy_siege_splash_caster_frac",
+    "seen_enemy_light_harass_air_frac",
+    "seen_enemy_capital_air_frac",
+)
+MACRO_FEATURE_NAMES_V4: tuple[str, ...] = MACRO_FEATURE_NAMES_V3 + V4_EXTRA_FEATURE_NAMES
+assert len(MACRO_FEATURE_NAMES_V4) == 74
+
+INTEL_NAMES: tuple[str, ...] = (
+    "orbital_info_scan",
+    "changeling_drop",
+    "hallucinate_scout",
+    "observer_or_overseer_recon",
+    "sensor_tower_or_raven_vision",
+    "adept_shade_or_oracle_recon",
+    "spotter_unit_patrol",
+    "vision_perimeter_spread",
+)
+INTEL_RACE_MASKS: dict[str, tuple[bool, ...]] = {
+    "T": (True, False, False, False, True, False, True, True),
+    "P": (False, False, True, True, False, True, True, True),
+    "Z": (False, True, False, True, False, False, True, True),
+}
+
+ECO_TARGET_NAMES: tuple[str, ...] = (
+    "target_active_mining_bases_norm",
+    "target_workers_norm",
+    "target_active_gas_geysers_norm",
+    "target_orbitals_plus_pf_norm",
+)
+ECO_TARGET_RACE_MASKS: dict[str, tuple[bool, ...]] = {
+    "T": (True, True, True, True),
+    "P": (True, True, True, False),
+    "Z": (True, True, True, False),
+}
+
+COMP_COUNTER_NAMES_V4: tuple[str, ...] = (
+    "ghost_emp",
+    "viking_aa",
+    "widow_mine",
+    "ht_storm_archon",
+    "warp_prism",
+    "baneling",
+    "corruptor_aa",
+    "viper_ultra",
+    "liberator",
+    "battlecruiser",
+    "raven",
+    "disruptor",
+    "tempest_carrier",
+    "oracle",
+    "lurker",
+    "broodlord",
+    "infestor",
+)
+assert len(COMP_COUNTER_NAMES_V4) == 17
 
 RESEARCH_NAMES: tuple[str, ...] = (
     "core_unit_upgrade",
@@ -254,6 +328,176 @@ COMP_RACE_MASKS: dict[str, tuple[bool, ...]] = {
     "P": (False, False, False, True, True, False, False, False),
     "Z": (False, False, False, False, False, True, True, True),
 }
+
+COMP_COUNTER_UNIT_SETS_V4: tuple[frozenset[str], ...] = (
+    *COMP_COUNTER_UNIT_SETS,
+    frozenset({"Liberator", "LiberatorAG"}),
+    frozenset({"Battlecruiser"}),
+    frozenset({"Raven"}),
+    frozenset({"Disruptor"}),
+    frozenset({"Tempest", "Carrier", "Mothership"}),
+    frozenset({"Oracle"}),
+    frozenset({"LurkerMP", "LurkerMPBurrowed", "LurkerMPEgg"}),
+    frozenset({"BroodLord", "BroodLordCocoon"}),
+    frozenset({"Infestor", "InfestorBurrowed"}),
+)
+assert len(COMP_COUNTER_UNIT_SETS_V4) == 17
+
+COMP_RACE_MASKS_V4: dict[str, tuple[bool, ...]] = {
+    "T": (True, True, True, False, False, False, False, False, True, True, True, False, False, False, False, False, False),
+    "P": (False, False, False, True, True, False, False, False, False, False, False, True, True, True, False, False, False),
+    "Z": (False, False, False, False, False, True, True, True, False, False, False, False, False, False, True, True, True),
+}
+
+CHANGELING_TYPES: frozenset[str] = frozenset({
+    "Changeling",
+    "ChangelingZealot",
+    "ChangelingMarine",
+    "ChangelingMarineShield",
+    "ChangelingZergling",
+    "ChangelingZerglingWings",
+})
+RECON_ACTIVE_TYPES: frozenset[str] = CHANGELING_TYPES | frozenset({
+    "HallucinatedPhoenix",
+    "Observer",
+    "ObserverSiegeMode",
+    "Overseer",
+    "OverseerSiegeMode",
+    "Reaper",
+    "Oracle",
+    "SensorTower",
+    "Raven",
+    "AdeptPhaseShift",
+})
+OBS_OVERSEER_RECON_TYPES: frozenset[str] = frozenset({
+    "Observer",
+    "ObserverSiegeMode",
+    "Overseer",
+    "OverseerSiegeMode",
+    "Overlord",
+})
+SPOTTER_PATROL_TYPES: frozenset[str] = frozenset({
+    "Zergling",
+    "ZerglingBurrowed",
+    "Marine",
+    "Reaper",
+    "Hellion",
+    "WidowMine",
+    "WidowMineBurrowed",
+    "Zealot",
+    "Probe",
+    "Phoenix",
+    "Adept",
+})
+CREEP_TUMOR_TYPES: frozenset[str] = frozenset({
+    "CreepTumor",
+    "CreepTumorBurrowed",
+    "CreepTumorQueen",
+})
+RECON_GAME_ABILITIES: frozenset[str] = frozenset({
+    "Scanner Sweep",
+    "Spawn Changeling",
+    "Hallucinate Phoenix",
+    "Revelation",
+})
+ENEMY_COMP_BUCKETS: tuple[frozenset[str], ...] = (
+    # 0: melee_swarm
+    frozenset({"Zergling", "ZerglingBurrowed", "Baneling", "BanelingBurrowed", "Zealot", "DarkTemplar", "Hellbat", "Ultralisk", "UltraliskBurrowed"}),
+    # 1: ranged_bio_gate
+    frozenset({"Marine", "Marauder", "Reaper", "Stalker", "Adept", "Sentry", "Roach", "RoachBurrowed", "Ravager", "RavagerBurrowed", "Hydralisk", "HydraliskBurrowed", "Queen", "QueenBurrowed"}),
+    # 2: mech_robo_armored
+    frozenset({"Immortal", "Archon", "Thor", "ThorAP", "Cyclone", "Hellion", "WidowMine", "WidowMineBurrowed", "SwarmHostMP", "SwarmHostBurrowedMP", "VikingAssault"}),
+    # 3: siege_splash_caster
+    frozenset({"SiegeTank", "SiegeTankSieged", "Ghost", "Colossus", "Disruptor", "HighTemplar", "LurkerMP", "LurkerMPBurrowed", "Infestor", "InfestorBurrowed", "Viper", "Raven"}),
+    # 4: light_harass_air
+    frozenset({"Mutalisk", "Phoenix", "Oracle", "Banshee", "Liberator", "LiberatorAG", "VikingFighter", "Corruptor", "Medivac", "WarpPrism", "WarpPrismPhasing", "OverlordTransport"}),
+    # 5: capital_air
+    frozenset({"Carrier", "Tempest", "VoidRay", "Mothership", "Battlecruiser", "BroodLord"}),
+)
+
+
+def parse_recon_game_events(
+    archive: Any,
+    header: dict[str, Any],
+    proto: Any,
+    users: dict[int, int],
+) -> dict[int, list[tuple[int, str, float | None, float | None]]]:
+    """Decode recon ability commands (Scanner Sweep, Spawn Changeling, Hallucinate Phoenix, Revelation)."""
+    out: dict[int, list[tuple[int, str, float | None, float | None]]] = {1: [], 2: []}
+    if not users:
+        return out
+    try:
+        tools_dir = REPO / "tools"
+        if str(tools_dir) not in sys.path:
+            sys.path.insert(0, str(tools_dir))
+        import pro_combat_extract as PCE
+        from replay_commands import COMMAND, expand_commands
+
+        base_build = int(header["m_version"]["m_baseBuild"])
+        abil_cat = PCE.ability_catalog(base_build)
+        if not abil_cat:
+            return out
+        game_raw = archive.read_file("replay.game.events")
+        if not game_raw:
+            return out
+        recon_codes = {
+            code: spec.name
+            for code, spec in abil_cat.items()
+            if spec.name in RECON_GAME_ABILITIES
+        }
+        if not recon_codes:
+            return out
+        for ev in expand_commands(proto.decode_replay_game_events(game_raw)):
+            if ev.get("_event") != COMMAND:
+                continue
+            ab = ev.get("m_abil")
+            if not ab:
+                continue
+            code = (ab.get("m_abilLink"), ab.get("m_abilCmdIndex"))
+            ab_name = recon_codes.get(code)
+            if ab_name is None:
+                continue
+            uid = (ev.get("_userid") or {}).get("m_userId")
+            side = users.get(uid)
+            if side not in (1, 2):
+                continue
+            data = ev.get("m_data") or {}
+            t_pt = data.get("TargetPoint")
+            t_unit = data.get("TargetUnit") or {}
+            snap = t_unit.get("m_snapshotPoint")
+            if t_pt is not None:
+                px, py = float(t_pt["x"]) / 4096.0, float(t_pt["y"]) / 4096.0
+            elif snap is not None:
+                px, py = float(snap["x"]) / 4096.0, float(snap["y"]) / 4096.0
+            else:
+                px, py = None, None
+            out[side].append((int(ev["_gameloop"]), ab_name, px, py))
+    except (OSError, KeyError, ValueError, TypeError, RuntimeError, ImportError):
+        return out
+    for s in (1, 2):
+        out[s].sort(key=lambda r: r[0])
+    return out
+
+
+def _cluster_mineral_centers(
+    mineral_patches: list[tuple[float, float, int | None]],
+) -> list[tuple[float, float]]:
+    """Cluster neutral mineral patches (>=4 patches within 14t) into base site centers."""
+    clusters: list[list[tuple[float, float]]] = []
+    for mx, my, _ in mineral_patches:
+        placed = False
+        for cl in clusters:
+            if (mx - cl[0][0]) ** 2 + (my - cl[0][1]) ** 2 <= 196.0:
+                cl.append((mx, my))
+                placed = True
+                break
+        if not placed:
+            clusters.append([(mx, my)])
+    return [
+        (sum(p[0] for p in cl) / len(cl), sum(p[1] for p in cl) / len(cl))
+        for cl in clusters
+        if len(cl) >= 4
+    ]
 
 
 def is_real_upgrade(name: str) -> bool:
@@ -654,6 +898,9 @@ def _extract_perspective_rows(
     upgrade_events_by_side: dict[int, list[tuple[int, str]]] | None = None,
     mineral_born_total: int = 0,
     mineral_died_ticks: list[int] | None = None,
+    mineral_patches: list[tuple[float, float, int | None]] | None = None,
+    recon_cmds_by_side: dict[int, list[tuple[int, str, float | None, float | None]]] | None = None,
+    is_pro_source: bool = True,
     schema_version: int = 2,
 ) -> tuple[Any, ...]:
     """Extract 5-second fog-of-war transition rows for one player perspective.
@@ -661,11 +908,19 @@ def _extract_perspective_rows(
     When schema_version == 2 returns (X[T,48], y_posture[T], y_threats[T,2], y_intent[T], r_step[T], done[T]).
     When schema_version == 3 returns those 6 plus
     (y_research[T,7], y_research_valid[T], y_comp[T,8], y_comp_mask[T,8], y_endgame[T,5], y_endgame_mask[T], sample_weight[T])
-    with X shaped [T,56].
+    with X shaped [T,60].
+    When schema_version == 4 returns X shaped [T,74], y_comp shaped [T,17], plus
+    (y_intel[T,8], y_intel_mask[T,8], y_eco_targets[T,4], y_eco_target_mask[T,4]).
     """
     opp_side = 3 - our_side
-    feat_dim = 60 if schema_version >= 3 else 48
-    if len(matchup) != 3 or matchup[0] not in "PTZ" or matchup[2] not in "PTZ":
+    feat_dim = (
+        len(MACRO_FEATURE_NAMES_V4)
+        if schema_version >= 4
+        else (len(MACRO_FEATURE_NAMES_V3) if schema_version >= 3 else len(MACRO_FEATURE_NAMES))
+    )
+    n_comp = len(COMP_COUNTER_NAMES_V4) if schema_version >= 4 else len(COMP_COUNTER_NAMES)
+
+    def _empty_result() -> tuple[Any, ...]:
         empty = np.zeros((0, feat_dim), dtype=np.float32)
         base = (
             empty,
@@ -675,18 +930,36 @@ def _extract_perspective_rows(
             np.zeros((0,), dtype=np.float32),
             np.zeros((0,), dtype=np.bool_),
         )
+        if schema_version >= 4:
+            return (
+                *base,
+                np.zeros((0, len(RESEARCH_NAMES)), dtype=np.float32),
+                np.zeros((0,), dtype=np.bool_),
+                np.zeros((0, n_comp), dtype=np.float32),
+                np.zeros((0, n_comp), dtype=np.bool_),
+                np.zeros((0, len(ENDGAME_INTENT_NAMES)), dtype=np.float32),
+                np.zeros((0,), dtype=np.bool_),
+                np.zeros((0,), dtype=np.float32),
+                np.zeros((0, len(INTEL_NAMES)), dtype=np.float32),
+                np.zeros((0, len(INTEL_NAMES)), dtype=np.bool_),
+                np.zeros((0, len(ECO_TARGET_NAMES)), dtype=np.float32),
+                np.zeros((0, len(ECO_TARGET_NAMES)), dtype=np.bool_),
+            )
         if schema_version >= 3:
             return (
                 *base,
                 np.zeros((0, len(RESEARCH_NAMES)), dtype=np.float32),
                 np.zeros((0,), dtype=np.bool_),
-                np.zeros((0, len(COMP_COUNTER_NAMES)), dtype=np.float32),
-                np.zeros((0, len(COMP_COUNTER_NAMES)), dtype=np.bool_),
+                np.zeros((0, n_comp), dtype=np.float32),
+                np.zeros((0, n_comp), dtype=np.bool_),
                 np.zeros((0, len(ENDGAME_INTENT_NAMES)), dtype=np.float32),
                 np.zeros((0,), dtype=np.bool_),
                 np.zeros((0,), dtype=np.float32),
             )
         return base
+
+    if len(matchup) != 3 or matchup[0] not in "PTZ" or matchup[2] not in "PTZ":
+        return _empty_result()
 
     def _pos_at(tag: int, tick: int, bx: float, by: float) -> tuple[float, float]:
         ts = pos_ticks_by_tag.get(tag)
@@ -747,27 +1020,85 @@ def _extract_perspective_rows(
     # Precompute tick list [step_loops .. end_tick]
     ticks = list(range(step_loops, max(step_loops + 1, end_tick + 1), step_loops))
     if len(ticks) < 4:
-        empty = np.zeros((0, feat_dim), dtype=np.float32)
-        base = (
-            empty,
-            np.zeros((0,), dtype=np.int64),
-            np.zeros((0, 2), dtype=np.float32),
-            np.zeros((0,), dtype=np.int64),
-            np.zeros((0,), dtype=np.float32),
-            np.zeros((0,), dtype=np.bool_),
-        )
-        if schema_version >= 3:
-            return (
-                *base,
-                np.zeros((0, len(RESEARCH_NAMES)), dtype=np.float32),
-                np.zeros((0,), dtype=np.bool_),
-                np.zeros((0, len(COMP_COUNTER_NAMES)), dtype=np.float32),
-                np.zeros((0, len(COMP_COUNTER_NAMES)), dtype=np.bool_),
-                np.zeros((0, len(ENDGAME_INTENT_NAMES)), dtype=np.float32),
-                np.zeros((0,), dtype=np.bool_),
-                np.zeros((0,), dtype=np.float32),
-            )
-        return base
+        return _empty_result()
+
+    main_dist = max(25.0, math.hypot(home_x - opp_x, home_y - opp_y))
+    m_patches = list(mineral_patches or ())
+    base_clusters = _cluster_mineral_centers(m_patches) if m_patches else []
+
+    # Enemy natural + enemy-side non-main expansion centers for freshness tracking
+    opp_exp_pts: list[tuple[float, float]] = []
+    for cx, cy in base_clusters:
+        d_o = math.hypot(cx - opp_x, cy - opp_y)
+        d_h = math.hypot(cx - home_x, cy - home_y)
+        if d_o >= NAT_OUTSIDE_MAIN_DIST and d_o < d_h:
+            opp_exp_pts.append((cx, cy))
+    for _, hx, hy in opp_halls0[1:]:
+        d_o = math.hypot(hx - opp_x, hy - opp_y)
+        if d_o >= NAT_OUTSIDE_MAIN_DIST and not any(math.hypot(hx - cx, hy - cy) <= 10.0 for cx, cy in opp_exp_pts):
+            opp_exp_pts.append((hx, hy))
+    opp_exp_pts.sort(key=lambda p: math.hypot(p[0] - opp_x, p[1] - opp_y))
+    if opp_nat_xy is None and opp_exp_pts:
+        cand_nat = opp_exp_pts[0]
+        if math.hypot(cand_nat[0] - opp_x, cand_nat[1] - opp_y) <= 45.0:
+            opp_nat_xy = cand_nat
+    if opp_nat_xy is not None:
+        eff_opp_nat = opp_nat_xy
+    else:
+        ux_d = (home_x - opp_x) / main_dist
+        uy_d = (home_y - opp_y) / main_dist
+        eff_opp_nat = (opp_x + 25.0 * ux_d, opp_y + 25.0 * uy_d)
+    if not opp_exp_pts:
+        opp_exp_pts = [eff_opp_nat]
+
+    all_exp_pts = list(base_clusters) if base_clusters else list(opp_exp_pts)
+    last_seen_opp_main = -99999
+    last_seen_opp_nat = -99999
+    last_seen_opp_exps = [-99999] * len(opp_exp_pts)
+
+    # Pre-index recon game commands for our_side
+    own_recon_cmds = sorted((recon_cmds_by_side or {}).get(our_side) or (), key=lambda r: r[0])
+    own_scan_cmds: list[tuple[int, float, float]] = [
+        (t_c, sx, sy)
+        for t_c, ab_n, sx, sy in own_recon_cmds
+        if ab_n == "Scanner Sweep" and sx is not None and sy is not None
+    ]
+    own_info_scan_ticks: list[int] = []
+    own_changeling_cmd_ticks: list[int] = []
+    own_halluc_cmd_ticks: list[int] = []
+    own_revelation_cmd_ticks: list[int] = []
+    if schema_version >= 4:
+        for t_c, ab_n, sx, sy in own_recon_cmds:
+            if ab_n == "Spawn Changeling":
+                own_changeling_cmd_ticks.append(t_c)
+            elif ab_n == "Hallucinate Phoenix":
+                own_halluc_cmd_ticks.append(t_c)
+            elif ab_n == "Revelation":
+                own_revelation_cmd_ticks.append(t_c)
+            elif ab_n == "Scanner Sweep" and sx is not None and sy is not None:
+                # Filter out cloak/burrow/creep-clear scans and active-combat scans -> pure info scan!
+                ally_near = False
+                cloak_near = False
+                enemy_near = False
+                for tag_u, o_u, b_u, d_u, ut_u, ux_u, uy_u, ms_u in units:
+                    if b_u > t_c or (d_u is not None and d_u <= t_c):
+                        continue
+                    px_u, py_u = _pos_at(tag_u, t_c, ux_u, uy_u)
+                    d2_s = (px_u - sx) * (px_u - sx) + (py_u - sy) * (py_u - sy)
+                    if o_u == our_side:
+                        if d2_s <= 196.0:  # 14.0t
+                            ally_near = True
+                            break
+                    elif o_u == opp_side and d2_s <= 256.0:  # 16.0t
+                        enemy_near = True
+                        cur_u = _unit_type_at(ut_u, ms_u, t_c)
+                        if d2_s <= 196.0 and (cur_u in CLOAK_BURROW_THREAT_TYPES or cur_u in CREEP_TUMOR_TYPES):
+                            cloak_near = True
+                if not ally_near and not cloak_near:
+                    d_opp_s = math.hypot(sx - opp_x, sy - opp_y)
+                    near_exp = any((sx - cx) ** 2 + (sy - cy) ** 2 <= 256.0 for cx, cy in all_exp_pts)
+                    if d_opp_s < 0.78 * main_dist or near_exp or enemy_near:
+                        own_info_scan_ticks.append(t_c)
 
     # Rolling history buffers for 30s deltas and 5s step rewards
     hist_army: list[float] = []
@@ -786,34 +1117,69 @@ def _extract_perspective_rows(
     endgame_list: list[list[float]] = []
     endgame_mask_list: list[bool] = []
     weight_list: list[float] = []
+    intel_list: list[list[float]] = []
+    eco_targets_list: list[list[float]] = []
     own_workers_by_step: list[int] = []
+    own_active_bases_by_step: list[int] = []
+    own_gas_by_step: list[int] = []
+    own_oc_pf_by_step: list[int] = []
 
     own_r = matchup[0]
     opp_r = matchup[2]
     is_rush_f = 1.0 if is_rush_profile else 0.0
-    race_comp_mask = COMP_RACE_MASKS[own_r]
+    comp_sets = COMP_COUNTER_UNIT_SETS_V4 if schema_version >= 4 else COMP_COUNTER_UNIT_SETS
+    race_comp_mask = COMP_RACE_MASKS_V4[own_r] if schema_version >= 4 else COMP_RACE_MASKS[own_r]
 
-    # Pre-index own unit birth/morph timestamps for O(log N) future lookaheads
-    own_events_sorted: list[tuple[int, str]] = []
-    for _, o, born, _, ut, _, _, morphs in units:
+    # Pre-index own unit birth/morph timestamps (with position) for O(log N) future lookaheads
+    own_events_sorted: list[tuple[int, str, float, float]] = []
+    for tag_e, o, born, _, ut, ux, uy, morphs in units:
         if o != our_side:
             continue
-        own_events_sorted.append((born, ut))
+        own_events_sorted.append((born, ut, ux, uy))
         for mt, mtype in morphs:
-            own_events_sorted.append((mt, mtype))
+            mx_e, my_e = _pos_at(tag_e, mt, ux, uy)
+            own_events_sorted.append((mt, mtype, mx_e, my_e))
     own_events_sorted.sort(key=lambda r: r[0])
     own_event_ticks = [r[0] for r in own_events_sorted]
 
-    # Precompute own worker count per step for future TRIM_WORKERS lookahead
+    # Precompute per-step eco state for future TRIM_WORKERS (v3+) and y_eco_targets (v4)
     if schema_version >= 3:
         for tick in ticks:
             w_cnt = 0
-            for _, o, born, died, ut, _, _, morphs in units:
+            g_cnt = 0
+            oc_pf_cnt = 0
+            halls_here: list[tuple[float, float]] = []
+            for _, o, born, died, ut, ux, uy, morphs in units:
                 if o != our_side or born > tick or (died is not None and died <= tick):
                     continue
-                if _unit_type_at(ut, morphs, tick) in WORKER_TYPES:
+                cur_s = _unit_type_at(ut, morphs, tick)
+                if cur_s in WORKER_TYPES:
                     w_cnt += 1
+                elif schema_version >= 4:
+                    if cur_s in GAS_STRUCT_TYPES:
+                        g_cnt += 1
+                    elif cur_s in TOWNHALL_TYPES:
+                        if tick - born >= 1100 or born == 0:
+                            halls_here.append((ux, uy))
+                        if cur_s in ("OrbitalCommand", "PlanetaryFortress"):
+                            oc_pf_cnt += 1
             own_workers_by_step.append(w_cnt)
+            if schema_version >= 4:
+                if m_patches:
+                    act_b = sum(
+                        1
+                        for hx_s, hy_s in halls_here
+                        if any(
+                            (md is None or md > tick)
+                            and (mx_p - hx_s) ** 2 + (my_p - hy_s) ** 2 <= 144.0
+                            for mx_p, my_p, md in m_patches
+                        )
+                    )
+                else:
+                    act_b = len(halls_here)
+                own_active_bases_by_step.append(act_b)
+                own_gas_by_step.append(g_cnt)
+                own_oc_pf_by_step.append(oc_pf_cnt)
 
     for step_idx, tick in enumerate(ticks):
         # Gather live allied and enemy units at `tick`
@@ -888,13 +1254,41 @@ def _extract_perspective_rows(
         for _, _, ax, ay, _ in own_live:
             vis_cells[(int(ax // 4), int(ay // 4))] = (ax, ay)
         vis_pts = list(vis_cells.values())
+        scan_vis_pts: list[tuple[float, float]] = (
+            [(sx, sy) for t_s, sx, sy in own_scan_cmds if t_s <= tick <= t_s + SCAN_VISION_LOOPS]
+            if schema_version >= 4
+            else []
+        )
+        fog_r2 = FOG_SIGHT_RADIUS * FOG_SIGHT_RADIUS
+        scan_r2 = SCAN_VISION_RADIUS * SCAN_VISION_RADIUS
+
+        def _is_point_visible(
+            tx_v: float,
+            ty_v: float,
+            _vpts: list[tuple[float, float]] = vis_pts,
+            _svpts: list[tuple[float, float]] = scan_vis_pts,
+            _fr2: float = fog_r2,
+            _sr2: float = scan_r2,
+        ) -> bool:
+            if any((ax - tx_v) * (ax - tx_v) + (ay - ty_v) * (ay - ty_v) <= _fr2 for ax, ay in _vpts):
+                return True
+            return bool(
+                _svpts
+                and any((sx - tx_v) * (sx - tx_v) + (sy - ty_v) * (sy - ty_v) <= _sr2 for sx, sy in _svpts)
+            )
+
+        if schema_version >= 4:
+            if _is_point_visible(opp_x, opp_y):
+                last_seen_opp_main = tick
+            if _is_point_visible(eff_opp_nat[0], eff_opp_nat[1]):
+                last_seen_opp_nat = tick
+            for ei_x, (ecx, ecy) in enumerate(opp_exp_pts):
+                if _is_point_visible(ecx, ecy):
+                    last_seen_opp_exps[ei_x] = tick
 
         saw_any_now = False
         for tag, cur, ex, ey, _ in opp_live:
-            visible = any(
-                (ax - ex) * (ax - ex) + (ay - ey) * (ay - ey) <= FOG_SIGHT_RADIUS * FOG_SIGHT_RADIUS
-                for ax, ay in vis_pts
-            )
+            visible = _is_point_visible(ex, ey)
             if visible:
                 saw_any_now = True
                 if cur in TOWNHALL_TYPES or cur in PROD_STRUCT_TYPES or cur in TIER2_TECH_TYPES or cur in TIER3_TECH_TYPES or cur in STATIC_DEF_TYPES or cur in TRANSIT_TECH_TYPES or cur == "Pylon":
@@ -947,6 +1341,7 @@ def _extract_perspective_rows(
                 seen_e_tier = max(seen_e_tier, 2)
 
         # Seen mobile units (within last 30s memory)
+        seen_e_comp_vals = [0.0] * len(ENEMY_COMP_BUCKETS)
         for mtag, (st, cur, ex, ey) in list(seen_mobile_last.items()):
             if tick - st > MOBILE_MEMORY_LOOPS or mtag not in opp_live_map:
                 continue
@@ -955,6 +1350,11 @@ def _extract_perspective_rows(
             val = COMBAT_UNIT_VALUE.get(cur, 0.0)
             if val > 0.0:
                 seen_e_army_val += val
+                if schema_version >= 4:
+                    for bi, bset in enumerate(ENEMY_COMP_BUCKETS):
+                        if cur in bset:
+                            seen_e_comp_vals[bi] += val
+                            break
                 if cur in AIR_COMBAT_TECH_TYPES:
                     seen_e_air_val += val
                 dh = math.hypot(ex - home_x, ey - home_y)
@@ -1241,11 +1641,11 @@ def _extract_perspective_rows(
                 if tn in HIGH_TIER_SWITCH_UNITS:
                     ht_new_60[tn] += 1
 
-            # Causal 90s Pro Composition Counter multi-label targets (8)
-            comp_vec = [0.0] * len(COMP_COUNTER_NAMES)
+            # Causal 90s Pro Composition Counter multi-label targets (8 in v3, 17 in v4)
+            comp_vec = [0.0] * len(comp_sets)
             for ei in range(ev_lo, ev_hi_90):
                 tn = own_events_sorted[ei][1]
-                for ci, cset in enumerate(COMP_COUNTER_UNIT_SETS):
+                for ci, cset in enumerate(comp_sets):
                     if tn in cset:
                         comp_vec[ci] = 1.0
 
@@ -1266,6 +1666,163 @@ def _extract_perspective_rows(
                     eg_vec[3] = 1.0
                 if (tick >= 13440 and built_hall_60) or (rem_res <= 0.70 and push_deaths >= 2):
                     eg_vec[4] = 1.0
+
+            if schema_version >= 4:
+                e_main_fresh = max(0.0, 1.0 - min(1.0, max(0, tick - last_seen_opp_main) / FRESHNESS_DECAY_LOOPS))
+                e_nat_fresh = max(0.0, 1.0 - min(1.0, max(0, tick - last_seen_opp_nat) / FRESHNESS_DECAY_LOOPS))
+                e_exp_fresh_list = [
+                    max(0.0, 1.0 - min(1.0, max(0, tick - ls_t) / FRESHNESS_DECAY_LOOPS))
+                    for ls_t in last_seen_opp_exps
+                ]
+                mean_e_exp_fresh = sum(e_exp_fresh_list) / max(1, len(e_exp_fresh_list))
+
+                # Own map-vision spread score (slots 63): spread Overlords, spotter Pylons/Depots >18t,
+                # active recon units, small forward spotters, and active multiprong near enemy half.
+                own_hall_pts = [(ax, ay) for _, cur_h, ax, ay, _ in own_live if cur_h in TOWNHALL_TYPES]
+                if not own_hall_pts:
+                    own_hall_pts = [(home_x, home_y)]
+                vis_score = 0.0
+                for _, cur_v, ax, ay, _ in own_live:
+                    if cur_v in RECON_ACTIVE_TYPES:
+                        vis_score += 1.0
+                    elif cur_v == "Overlord":
+                        if min(math.hypot(ax - hx_o, ay - hy_o) for hx_o, hy_o in own_hall_pts) > 22.0:
+                            vis_score += 0.75
+                    elif cur_v in ("Pylon", "SupplyDepot", "SupplyDepotLowered"):
+                        if min(math.hypot(ax - hx_o, ay - hy_o) for hx_o, hy_o in own_hall_pts) > 18.0:
+                            vis_score += 1.0
+                    elif cur_v in SPOTTER_PATROL_TYPES and math.hypot(ax - opp_x, ay - opp_y) < 0.70 * main_dist:
+                        vis_score += 0.5
+                own_map_vis_norm = min(1.0, vis_score / 8.0)
+
+                act_bases_now = own_active_bases_by_step[step_idx]
+                depl_frac = (
+                    max(0.0, min(1.0, (own_bases_ready - act_bases_now) / float(own_bases_ready)))
+                    if own_bases_ready > 0
+                    else 0.0
+                )
+                act_gas_now = own_gas_by_step[step_idx]
+                oc_pf_now = own_oc_pf_by_step[step_idx]
+                comp_denom = max(1.0, seen_e_army_val)
+                comp_fracs = (
+                    [min(1.0, cv / comp_denom) for cv in seen_e_comp_vals]
+                    if seen_e_army_val > 1e-6
+                    else [0.0] * len(ENEMY_COMP_BUCKETS)
+                )
+
+                row.extend([
+                    e_main_fresh,
+                    e_nat_fresh,
+                    mean_e_exp_fresh,
+                    own_map_vis_norm,
+                    min(2.0, act_bases_now / 8.0),
+                    depl_frac,
+                    min(2.0, act_gas_now / 12.0),
+                    min(2.0, oc_pf_now / 8.0),
+                    *comp_fracs,
+                ])
+
+                # Causal 60s Pro Info-Gathering multi-label targets (8)
+                t_hi_60 = tick + THREAT_60S_LOOPS
+                intel_vec = [0.0] * len(INTEL_NAMES)
+                if is_pro_source:
+                    # [0] orbital_info_scan (T)
+                    i_s0 = bisect.bisect_right(own_info_scan_ticks, tick)
+                    if i_s0 < len(own_info_scan_ticks) and own_info_scan_ticks[i_s0] <= t_hi_60:
+                        intel_vec[0] = 1.0
+                    # [1] changeling_drop (Z)
+                    i_c0 = bisect.bisect_right(own_changeling_cmd_ticks, tick)
+                    if i_c0 < len(own_changeling_cmd_ticks) and own_changeling_cmd_ticks[i_c0] <= t_hi_60:
+                        intel_vec[1] = 1.0
+                    # [2] hallucinate_scout (P)
+                    i_h0 = bisect.bisect_right(own_halluc_cmd_ticks, tick)
+                    if i_h0 < len(own_halluc_cmd_ticks) and own_halluc_cmd_ticks[i_h0] <= t_hi_60:
+                        intel_vec[2] = 1.0
+                    # [5] Revelation cast (P)
+                    i_r0 = bisect.bisect_right(own_revelation_cmd_ticks, tick)
+                    if i_r0 < len(own_revelation_cmd_ticks) and own_revelation_cmd_ticks[i_r0] <= t_hi_60:
+                        intel_vec[5] = 1.0
+                    # Check births/morphs in (tick, tick + 1344]
+                    for ei in range(ev_lo, ev_hi_60):
+                        _, tn, ex_b, ey_b = own_events_sorted[ei]
+                        if tn in CHANGELING_TYPES:
+                            intel_vec[1] = 1.0
+                        elif tn == "HallucinatedPhoenix":
+                            intel_vec[2] = 1.0
+                        elif tn in ("Observer", "Overseer") and e_main_fresh < 0.50:
+                            intel_vec[3] = 1.0
+                        elif tn in ("SensorTower", "Raven"):
+                            intel_vec[4] = 1.0
+                        elif tn == "AdeptPhaseShift" or (
+                            tn == "OracleStasisTrap"
+                            and any(math.hypot(ex_b - cx, ey_b - cy) <= 7.5 for cx, cy in all_exp_pts)
+                        ):
+                            intel_vec[5] = 1.0
+                        elif tn in ("ZerglingBurrowed", "WidowMineBurrowed") and any(
+                            math.hypot(ex_b - cx, ey_b - cy) <= 7.5 for cx, cy in all_exp_pts
+                        ):
+                            intel_vec[6] = 1.0
+                        elif (
+                            tn in ("Pylon", "SupplyDepot")
+                            and min(math.hypot(ex_b - hx_o, ey_b - hy_o) for hx_o, hy_o in own_hall_pts) > 18.0
+                        ):
+                            intel_vec[7] = 1.0
+                    # Check active mobile movement into stale enemy bases / perimeter over (tick, tick + 1344]
+                    t_chk = min(end_tick, t_hi_60)
+                    stale_e_pts: list[tuple[float, float]] = []
+                    if e_main_fresh < 0.65:
+                        stale_e_pts.append((opp_x, opp_y))
+                    for ei_x, ef_v in enumerate(e_exp_fresh_list):
+                        if ef_v < 0.65:
+                            stale_e_pts.append(opp_exp_pts[ei_x])
+                    for tag_m, cur_m, ax0, ay0, _ in own_live:
+                        if cur_m not in OBS_OVERSEER_RECON_TYPES and cur_m != "Oracle" and cur_m not in SPOTTER_PATROL_TYPES:
+                            continue
+                        fx, fy = _pos_at(tag_m, t_chk, ax0, ay0)
+                        moved = math.hypot(fx - ax0, fy - ay0)
+                        if moved < 8.0:
+                            continue
+                        if cur_m in OBS_OVERSEER_RECON_TYPES:
+                            if stale_e_pts and any(
+                                math.hypot(fx - sx_p, fy - sy_p) <= 16.0 and math.hypot(ax0 - sx_p, ay0 - sy_p) > 18.0
+                                for sx_p, sy_p in stale_e_pts
+                            ):
+                                intel_vec[3] = 1.0
+                            if cur_m == "Overlord" and min(
+                                math.hypot(fx - hx_o, fy - hy_o) for hx_o, hy_o in own_hall_pts
+                            ) > 22.0:
+                                intel_vec[7] = 1.0
+                        if cur_m == "Oracle" and stale_e_pts and any(
+                            math.hypot(fx - sx_p, fy - sy_p) <= 16.0 and math.hypot(ax0 - sx_p, ay0 - sy_p) > 18.0
+                            for sx_p, sy_p in stale_e_pts
+                        ):
+                            intel_vec[5] = 1.0
+                        if (
+                            cur_m in SPOTTER_PATROL_TYPES
+                            and intel_vec[6] < 0.5
+                            and min(math.hypot(fx - hx_o, fy - hy_o) for hx_o, hy_o in own_hall_pts) > 22.0
+                        ):
+                            near_exp_f = any(math.hypot(fx - cx, fy - cy) <= 14.0 for cx, cy in all_exp_pts)
+                            if near_exp_f or math.hypot(fx - opp_x, fy - opp_y) < 0.65 * main_dist:
+                                # Small patrol detachment: <= 3 allied combat units near destination at tick
+                                ally_cnt_dest = sum(
+                                    1
+                                    for _, c_a, ax_a, ay_a, _ in own_live
+                                    if COMBAT_UNIT_VALUE.get(c_a, 0.0) > 0.0
+                                    and (ax_a - fx) ** 2 + (ay_a - fy) ** 2 <= 144.0
+                                )
+                                if ally_cnt_dest <= 3:
+                                    intel_vec[6] = 1.0
+
+                fut_step_e = min(len(ticks) - 1, step_idx + (THREAT_60S_LOOPS // step_loops))
+                eco_vec = [
+                    min(2.0, own_active_bases_by_step[fut_step_e] / 8.0),
+                    min(1.5, own_workers_by_step[fut_step_e] / 100.0),
+                    min(2.0, own_gas_by_step[fut_step_e] / 12.0),
+                    min(2.0, own_oc_pf_by_step[fut_step_e] / 8.0),
+                ]
+                intel_list.append(intel_vec)
+                eco_targets_list.append(eco_vec)
 
             research_list.append(res_vec)
             research_valid_list.append(has_upg_events)
@@ -1296,6 +1853,24 @@ def _extract_perspective_rows(
         np.asarray(rewards_list, dtype=np.float32),
         done,
     )
+    if schema_version >= 4:
+        comp_mask_arr = np.tile(np.asarray(race_comp_mask, dtype=np.bool_), (n, 1))
+        intel_mask_row = INTEL_RACE_MASKS[own_r] if is_pro_source else (False,) * len(INTEL_NAMES)
+        eco_mask_row = ECO_TARGET_RACE_MASKS[own_r] if is_pro_source else (False,) * len(ECO_TARGET_NAMES)
+        return (
+            *base_out,
+            np.asarray(research_list, dtype=np.float32),
+            np.asarray(research_valid_list, dtype=np.bool_),
+            np.asarray(comp_list, dtype=np.float32),
+            comp_mask_arr,
+            np.asarray(endgame_list, dtype=np.float32),
+            np.asarray(endgame_mask_list, dtype=np.bool_),
+            np.asarray(weight_list, dtype=np.float32),
+            np.asarray(intel_list, dtype=np.float32),
+            np.tile(np.asarray(intel_mask_row, dtype=np.bool_), (n, 1)),
+            np.asarray(eco_targets_list, dtype=np.float32),
+            np.tile(np.asarray(eco_mask_row, dtype=np.bool_), (n, 1)),
+        )
     if schema_version >= 3:
         comp_mask_arr = np.tile(np.asarray(race_comp_mask, dtype=np.bool_), (n, 1))
         return (
@@ -1421,15 +1996,23 @@ def extract_pro_orders_macro(
     return _collect_macro_parts(jobs, _extract_pro_game_worker, schema_version, workers, source_id=0)
 
 
-def _parse_tracker_replay(rpath: Path) -> dict[str, Any] | None:
-    """Parse one .SC2Replay via clips._streams into units, positions, econ, upgrades, and mineral depletion."""
+def _parse_tracker_replay(
+    rpath: Path,
+    *,
+    parse_game_events: bool = False,
+) -> dict[str, Any] | None:
+    """Parse one .SC2Replay via clips._streams into units, positions, econ, upgrades, minerals, and recon cmds."""
     if not rpath.is_file():
         return None
     pylibs = Path.home() / "sc2-local-arena" / "pylibs"
     if pylibs.is_dir() and str(pylibs) not in sys.path:
         sys.path.insert(0, str(pylibs))
+    tools_dir = REPO / "tools"
+    if tools_dir.is_dir() and str(tools_dir) not in sys.path:
+        sys.path.insert(0, str(tools_dir))
     try:
-        from clips import _streams
+        from clips import _streams, hallucinated
+        from replay_commands import record_player
 
         with _streams(rpath) as (archive, header, proto):
             end_tick = int(header["m_elapsedGameLoops"])
@@ -1441,9 +2024,10 @@ def _parse_tracker_replay(rpath: Path) -> dict[str, Any] | None:
 
             unit_map: dict[int, list[Any]] = {}
             tag_by_index: dict[int, int] = {}
-            mineral_tags: set[int] = set()
+            mineral_map: dict[int, list[Any]] = {}
             mineral_born_total = 0
             mineral_died_ticks: list[int] = []
+            users: dict[int, int] = {}
             raw_pos_by_tag: dict[int, list[tuple[int, float, float]]] = defaultdict(list)
             econ_by_side: dict[int, list[tuple[int, float, float, float, float, float, float]]] = defaultdict(list)
             upgrades_by_side: dict[int, list[int]] = defaultdict(list)
@@ -1452,22 +2036,29 @@ def _parse_tracker_replay(rpath: Path) -> dict[str, Any] | None:
             for ev in proto.decode_replay_tracker_events(tracker_raw):
                 et = ev["_event"]
                 t = int(ev["_gameloop"])
-                if et in ("NNet.Replay.Tracker.SUnitBornEvent", "NNet.Replay.Tracker.SUnitInitEvent"):
+                if et == "NNet.Replay.Tracker.SPlayerSetupEvent":
+                    record_player(users, ev)
+                elif et in ("NNet.Replay.Tracker.SUnitBornEvent", "NNet.Replay.Tracker.SUnitInitEvent"):
                     pid = int(ev.get("m_controlPlayerId") or 0)
                     idx_u = int(ev["m_unitTagIndex"])
                     tag = (idx_u << 18) | int(ev["m_unitTagRecycle"])
                     ut = ev["m_unitTypeName"].decode("utf-8", errors="replace")
+                    ux = float(ev["m_x"])
+                    uy = float(ev["m_y"])
                     if pid == 0 and "MineralField" in ut:
-                        mineral_tags.add(tag)
+                        mineral_map[tag] = [ux, uy, None]
                         mineral_born_total += 1
                         continue
                     if pid not in (1, 2):
                         continue
-                    unit_map[tag] = [tag, pid, t, None, ut, float(ev["m_x"]), float(ev["m_y"]), []]
+                    if et == "NNet.Replay.Tracker.SUnitBornEvent" and hallucinated(ev):
+                        ut = "HallucinatedPhoenix" if ut == "Phoenix" else "Hallucination"
+                    unit_map[tag] = [tag, pid, t, None, ut, ux, uy, []]
                     tag_by_index[idx_u] = tag
                 elif et == "NNet.Replay.Tracker.SUnitDiedEvent":
                     tag = (int(ev["m_unitTagIndex"]) << 18) | int(ev["m_unitTagRecycle"])
-                    if tag in mineral_tags:
+                    if tag in mineral_map:
+                        mineral_map[tag][2] = t
                         mineral_died_ticks.append(t)
                     elif tag in unit_map:
                         unit_map[tag][3] = t
@@ -1506,6 +2097,12 @@ def _parse_tracker_replay(rpath: Path) -> dict[str, Any] | None:
                             float(st.get("m_scoreValueFoodMade", 0)) / 4096.0,
                         ))
 
+            recon_cmds = (
+                parse_recon_game_events(archive, header, proto, users)
+                if parse_game_events
+                else {1: [], 2: []}
+            )
+
         pos_ticks: dict[int, list[int]] = {}
         pos_xy: dict[int, list[tuple[float, float]]] = {}
         for itag, rows in raw_pos_by_tag.items():
@@ -1523,6 +2120,8 @@ def _parse_tracker_replay(rpath: Path) -> dict[str, Any] | None:
             "upgrade_events_by_side": dict(upgrade_events_by_side),
             "mineral_born_total": mineral_born_total,
             "mineral_died_ticks": mineral_died_ticks,
+            "mineral_patches": [tuple(v) for v in mineral_map.values()],
+            "recon_cmds_by_side": recon_cmds,
         }
     except (OSError, KeyError, ValueError, TypeError, RuntimeError):
         return None
@@ -1537,6 +2136,17 @@ def _pack_perspective_result(
     if len(X) == 0:
         return None
     sp_arr = np.full((len(X),), sp_id, dtype=np.int8)
+    if schema_version >= 4:
+        (
+            X, yp, yt, yi, rv, dv,
+            y_res, y_res_v, y_comp, y_comp_m, y_eg, y_eg_m, sw,
+            y_int, y_int_m, y_eco, y_eco_m,
+        ) = extracted
+        return (
+            X, yp, yt, yi, rv, dv, sp_arr,
+            y_res, y_res_v, y_comp, y_comp_m, y_eg, y_eg_m, sw,
+            y_int, y_int_m, y_eco, y_eco_m,
+        )
     if schema_version >= 3:
         (
             X, yp, yt, yi, rv, dv,
@@ -1552,7 +2162,7 @@ def _parse_single_pro_replay(
 ) -> tuple[str, str, list[tuple[Any, ...]]] | None:
     """Worker parsing one leak-free pro .SC2Replay for both perspectives."""
     sha, sp, rpath_str, sides_info, schema_version = job
-    parsed = _parse_tracker_replay(Path(rpath_str))
+    parsed = _parse_tracker_replay(Path(rpath_str), parse_game_events=(schema_version >= 4))
     if parsed is None:
         return None
     sp_id = 0 if sp == "train" else 1
@@ -1576,6 +2186,9 @@ def _parse_single_pro_replay(
             upgrade_events_by_side=parsed["upgrade_events_by_side"],
             mineral_born_total=parsed["mineral_born_total"],
             mineral_died_ticks=parsed["mineral_died_ticks"],
+            mineral_patches=parsed["mineral_patches"],
+            recon_cmds_by_side=parsed["recon_cmds_by_side"],
+            is_pro_source=True,
             schema_version=schema_version,
         )
         packed = _pack_perspective_result(ext, sp_id, schema_version)
@@ -1674,9 +2287,14 @@ def _collect_macro_parts(
     *,
     source_id: int,
 ) -> dict[str, Any]:
-    feat_dim = len(MACRO_FEATURE_NAMES_V3) if schema_version >= 3 else len(MACRO_FEATURE_NAMES)
+    feat_dim = (
+        len(MACRO_FEATURE_NAMES_V4)
+        if schema_version >= 4
+        else (len(MACRO_FEATURE_NAMES_V3) if schema_version >= 3 else len(MACRO_FEATURE_NAMES))
+    )
     X_parts, yp_parts, yt_parts, yi_parts, r_parts, d_parts, sp_parts = [], [], [], [], [], [], []
     yr_parts, yrv_parts, yc_parts, ycm_parts, ye_parts, yem_parts, sw_parts = [], [], [], [], [], [], []
+    yint_parts, yintm_parts, yeco_parts, yecom_parts = [], [], [], []
     used_shas: dict[str, str] = {}
     games_parsed = 0
 
@@ -1701,6 +2319,11 @@ def _collect_macro_parts(
                 ye_parts.append(item[11])
                 yem_parts.append(item[12])
                 sw_parts.append(item[13])
+            if schema_version >= 4:
+                yint_parts.append(item[14])
+                yintm_parts.append(item[15])
+                yeco_parts.append(item[16])
+                yecom_parts.append(item[17])
         used_shas[sha_r] = sp_r
         games_parsed += 1
 
@@ -1736,6 +2359,13 @@ def _collect_macro_parts(
             "y_endgame_mask": np.concatenate(yem_parts, axis=0),
             "sample_weight": np.concatenate(sw_parts, axis=0),
         })
+    if schema_version >= 4:
+        out_dict.update({
+            "y_intel": np.concatenate(yint_parts, axis=0),
+            "y_intel_mask": np.concatenate(yintm_parts, axis=0),
+            "y_eco_targets": np.concatenate(yeco_parts, axis=0),
+            "y_eco_target_mask": np.concatenate(yecom_parts, axis=0),
+        })
     return out_dict
 
 
@@ -1744,7 +2374,7 @@ def _parse_single_aiarena_replay(
 ) -> tuple[Any, ...] | None:
     """Worker parsing one AI Arena .SC2Replay via clips._streams into 5s macro transitions."""
     rpath_str, our_side, matchup, outcome, opp_posture_idx, is_rush, sp_id, schema_version = job
-    parsed = _parse_tracker_replay(Path(rpath_str))
+    parsed = _parse_tracker_replay(Path(rpath_str), parse_game_events=(schema_version >= 4))
     if parsed is None:
         return None
     ext = _extract_perspective_rows(
@@ -1762,6 +2392,9 @@ def _parse_single_aiarena_replay(
         upgrade_events_by_side=parsed["upgrade_events_by_side"],
         mineral_born_total=parsed["mineral_born_total"],
         mineral_died_ticks=parsed["mineral_died_ticks"],
+        mineral_patches=parsed["mineral_patches"],
+        recon_cmds_by_side=parsed["recon_cmds_by_side"],
+        is_pro_source=False,
         schema_version=schema_version,
     )
     return _pack_perspective_result(ext, sp_id, schema_version)
@@ -1784,7 +2417,11 @@ def extract_aiarena_macro(
     schema_version: int = 2,
 ) -> dict[str, Any]:
     """Extract 5s macro transitions from labeled external AI Arena replays."""
-    feat_dim = len(MACRO_FEATURE_NAMES_V3) if schema_version >= 3 else len(MACRO_FEATURE_NAMES)
+    feat_dim = (
+        len(MACRO_FEATURE_NAMES_V4)
+        if schema_version >= 4
+        else (len(MACRO_FEATURE_NAMES_V3) if schema_version >= 3 else len(MACRO_FEATURE_NAMES))
+    )
     if not archetypes_path.is_file():
         return {"X": np.zeros((0, feat_dim), dtype=np.float32), "games_parsed": 0}
     doc = json.loads(archetypes_path.read_text(encoding="utf-8"))
@@ -1881,6 +2518,13 @@ def extract_aiarena_macro(
             "y_endgame_mask": np.concatenate([r[12] for r in results], axis=0),
             "sample_weight": np.concatenate([r[13] for r in results], axis=0),
         })
+    if schema_version >= 4:
+        out_dict.update({
+            "y_intel": np.concatenate([r[14] for r in results], axis=0),
+            "y_intel_mask": np.concatenate([r[15] for r in results], axis=0),
+            "y_eco_targets": np.concatenate([r[16] for r in results], axis=0),
+            "y_eco_target_mask": np.concatenate([r[17] for r in results], axis=0),
+        })
     return out_dict
 
 
@@ -1963,7 +2607,12 @@ def build_macro_dataset(
         if splits_map.get(sha) != sp or sp not in ("train", "validation"):
             raise ValueError(f"Split leakage detected on pro origin {sha}: {sp}")
 
-    feat_names = MACRO_FEATURE_NAMES_V3 if schema_version >= 3 else MACRO_FEATURE_NAMES
+    feat_names = (
+        MACRO_FEATURE_NAMES_V4
+        if schema_version >= 4
+        else (MACRO_FEATURE_NAMES_V3 if schema_version >= 3 else MACRO_FEATURE_NAMES)
+    )
+    comp_names = COMP_COUNTER_NAMES_V4 if schema_version >= 4 else COMP_COUNTER_NAMES
     save_kwargs: dict[str, Any] = {
         "X": X,
         "y_posture": y_posture,
@@ -1996,8 +2645,21 @@ def build_macro_dataset(
             "y_endgame_mask": y_endgame_mask,
             "sample_weight": sample_weight,
             "research_names": np.asarray(RESEARCH_NAMES),
-            "comp_names": np.asarray(COMP_COUNTER_NAMES),
+            "comp_names": np.asarray(comp_names),
             "endgame_names": np.asarray(ENDGAME_INTENT_NAMES),
+        })
+    if schema_version >= 4:
+        y_intel = np.concatenate([p["y_intel"] for p in parts], axis=0)
+        y_intel_mask = np.concatenate([p["y_intel_mask"] for p in parts], axis=0)
+        y_eco_targets = np.concatenate([p["y_eco_targets"] for p in parts], axis=0)
+        y_eco_target_mask = np.concatenate([p["y_eco_target_mask"] for p in parts], axis=0)
+        save_kwargs.update({
+            "y_intel": y_intel,
+            "y_intel_mask": y_intel_mask,
+            "y_eco_targets": y_eco_targets,
+            "y_eco_target_mask": y_eco_target_mask,
+            "intel_names": np.asarray(INTEL_NAMES),
+            "eco_target_names": np.asarray(ECO_TARGET_NAMES),
         })
 
     out_npz.parent.mkdir(parents=True, exist_ok=True)
@@ -2046,6 +2708,7 @@ def build_macro_dataset(
         "leakage_audit": {
             "test_origins": 0,
             "reserved_origins": 0,
+            "hsc28_origins": 0,
         },
     }
     if schema_version >= 3:
@@ -2063,8 +2726,8 @@ def build_macro_dataset(
                 for i in range(len(RESEARCH_NAMES))
             },
             "comp_pos_rate_in_race": {
-                COMP_COUNTER_NAMES[i]: round(float(yc[ycm[:, i], i].mean()), 4) if ycm[:, i].any() else 0.0
-                for i in range(len(COMP_COUNTER_NAMES))
+                comp_names[i]: round(float(yc[ycm[:, i], i].mean()), 4) if ycm[:, i].any() else 0.0
+                for i in range(len(comp_names))
             },
             "endgame_supervised_rows": int(yem.sum()),
             "endgame_pos_rate": {
@@ -2074,6 +2737,30 @@ def build_macro_dataset(
             "high_weight_rows": int((sw > 1.5).sum()),
             "pro_high_weight_rows": int(((sw > 1.5) & (source == 0)).sum()),
         }
+    if schema_version >= 4:
+        yint = save_kwargs["y_intel"]
+        yintm = save_kwargs["y_intel_mask"]
+        yeco = save_kwargs["y_eco_targets"]
+        yecom = save_kwargs["y_eco_target_mask"]
+        summary["v4_heads"] = {
+            "intel_supervised_rows": int(yintm.any(axis=1).sum()),
+            "intel_pos_rate_in_mask": {
+                INTEL_NAMES[i]: round(float(yint[yintm[:, i], i].mean()), 4) if yintm[:, i].any() else 0.0
+                for i in range(len(INTEL_NAMES))
+            },
+            "intel_pos_counts_in_mask": {
+                INTEL_NAMES[i]: int((yint[yintm[:, i], i] > 0.5).sum()) if yintm[:, i].any() else 0
+                for i in range(len(INTEL_NAMES))
+            },
+            "eco_supervised_rows": int(yecom.any(axis=1).sum()),
+            "eco_target_means": {
+                ECO_TARGET_NAMES[i]: round(float(yeco[yecom[:, i], i].mean()), 4) if yecom[:, i].any() else 0.0
+                for i in range(len(ECO_TARGET_NAMES))
+            },
+        }
+        summary["finite_check"] = bool(
+            summary["finite_check"] and np.isfinite(yeco).all() and np.isfinite(yint).all()
+        )
     if summary_out is not None:
         summary_out.parent.mkdir(parents=True, exist_ok=True)
         summary_out.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
@@ -2083,8 +2770,8 @@ def build_macro_dataset(
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--orders", type=Path, default=None, help="Path to verified orders.gz (fallback if no --pro-manifest)")
-    ap.add_argument("--pro-manifest", type=Path, default=None, help="Path to professional.jsonl (preferred for schema v3)")
-    ap.add_argument("--schema-version", type=int, choices=(2, 3), default=2, help="Dataset feature/head schema version")
+    ap.add_argument("--pro-manifest", type=Path, default=None, help="Path to professional.jsonl (preferred for schema v3/v4)")
+    ap.add_argument("--schema-version", type=int, choices=(2, 3, 4), default=2, help="Dataset feature/head schema version")
     ap.add_argument("--battles", type=Path, required=True, help="Path to battles.json")
     ap.add_argument("--splits", type=Path, required=True, help="Path to splits.json")
     ap.add_argument("--expansion-contacts", type=Path, required=True, help="Path to expansion_contacts.json")
