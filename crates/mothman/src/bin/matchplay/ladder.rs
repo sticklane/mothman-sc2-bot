@@ -21,6 +21,10 @@ pub struct Options {
     pub cohesion: bool,
     pub twelve_pool: bool,
     pub auto_opening: bool,
+    #[allow(dead_code)]
+    pub macro_greed: bool,
+    #[allow(dead_code)]
+    pub timing_attack: bool,
     pub guard_expansion: bool,
     pub early_pair: bool,
     pub boost_pair: bool,
@@ -137,6 +141,8 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
             | "--pylon-only"
             | "--natural-battery"
             | "--auto-opening"
+            | "--macro-greed"
+            | "--timing-attack"
             | "--intercept"
             | "--blink-assault"
             | "--intercept-banelings" => {}
@@ -171,6 +177,14 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
 
     let twelve_pool = seen.contains("--twelve-pool");
     let auto_opening = seen.contains("--auto-opening");
+    let macro_greed = seen.contains("--macro-greed");
+    let timing_attack = seen.contains("--timing-attack");
+    if macro_greed && timing_attack {
+        return Err("choose at most one of --macro-greed or --timing-attack".into());
+    }
+    if (macro_greed || timing_attack) && (twelve_pool || auto_opening) {
+        return Err("--macro-greed and --timing-attack require a standard macro opening".into());
+    }
     if auto_opening
         && (race.as_deref() != Some("Random")
             || !seen.contains("--gas")
@@ -263,6 +277,8 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
             || !seen.contains("--expand")
             || twelve_pool
             || auto_opening
+            || macro_greed
+            || timing_attack
             || seen.contains("--cohesion"))
     {
         return Err("expansion guards require a standard expanding local host".into());
@@ -281,6 +297,8 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
     }
     Ok(Options {
         auto_opening,
+        macro_greed,
+        timing_attack,
         guard_expansion,
         early_pair,
         boost_pair,
@@ -684,5 +702,129 @@ mod tests {
         }
         assert!(opts(&BASE[..6]).is_err());
         assert!(opts(&[&BASE[..4], &BASE[6..]].concat()).is_err());
+    }
+
+    #[test]
+    fn playstyle_profiles_are_opt_in_and_validate_combinations() {
+        let base_parsed = opts(BASE).unwrap();
+        assert!(!base_parsed.macro_greed && !base_parsed.timing_attack);
+
+        // Greedy Macro (Z2/T2/P2/X2): standard expanding openings with --macro-greed.
+        let greedy = opts(
+            &[
+                BASE,
+                &[
+                    "--gas",
+                    "--expand",
+                    "--support-tech",
+                    "--wait-for-support",
+                    "--macro-greed",
+                ],
+            ]
+            .concat(),
+        )
+        .unwrap();
+        assert!(greedy.macro_greed && !greedy.timing_attack);
+
+        // Pro 2-Base Timing (ZR/TR/PR/XR): standard expanding openings with --timing-attack.
+        let tr = opts(
+            &[
+                BASE,
+                &[
+                    "--gas",
+                    "--expand",
+                    "--support-tech",
+                    "--wait-for-support",
+                    "--timing-attack",
+                ],
+            ]
+            .concat(),
+        )
+        .unwrap();
+        assert!(tr.timing_attack && !tr.macro_greed);
+
+        let zr = opts(&[
+            "--GamePort",
+            "5002",
+            "--StartPort",
+            "5100",
+            "--race",
+            "Zerg",
+            "--caps",
+            "540",
+            "260",
+            "900",
+            "--gas",
+            "--expand",
+            "--wait-for-support",
+            "--timing-attack",
+        ])
+        .unwrap();
+        assert!(zr.timing_attack && !zr.twelve_pool && !zr.macro_greed);
+
+        let xr = opts(&[
+            "--GamePort",
+            "5002",
+            "--StartPort",
+            "5100",
+            "--race",
+            "Random",
+            "--caps",
+            "540",
+            "260",
+            "900",
+            "--gas",
+            "--expand",
+            "--support-tech",
+            "--wait-for-support",
+            "--timing-attack",
+        ])
+        .unwrap();
+        assert!(xr.timing_attack && !xr.auto_opening && !xr.macro_greed);
+
+        // Mutual exclusions and duplicates fail cleanly.
+        assert!(opts(&[BASE, &["--macro-greed", "--timing-attack"]].concat()).is_err());
+        assert!(opts(&[BASE, &["--macro-greed", "--macro-greed"]].concat()).is_err());
+        assert!(opts(&[BASE, &["--timing-attack", "--timing-attack"]].concat()).is_err());
+        for flag in ["--macro-greed", "--timing-attack"] {
+            assert!(
+                opts(&[
+                    "--GamePort",
+                    "5002",
+                    "--StartPort",
+                    "5100",
+                    "--race",
+                    "Zerg",
+                    "--caps",
+                    "540",
+                    "260",
+                    "900",
+                    "--gas",
+                    "--expand",
+                    "--twelve-pool",
+                    flag,
+                ])
+                .is_err()
+            );
+            assert!(
+                opts(&[
+                    "--GamePort",
+                    "5002",
+                    "--StartPort",
+                    "5100",
+                    "--race",
+                    "Random",
+                    "--caps",
+                    "540",
+                    "260",
+                    "900",
+                    "--gas",
+                    "--expand",
+                    "--auto-opening",
+                    flag,
+                ])
+                .is_err()
+            );
+        }
     }
 }

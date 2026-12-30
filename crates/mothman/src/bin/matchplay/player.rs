@@ -349,6 +349,8 @@ pub fn play(
         twelve_pool: fixed_pool,
         auto_opening,
         rush_goal,
+        macro_greed,
+        timing_attack,
         finish_site,
         guard_expansion,
         early_pair,
@@ -385,6 +387,8 @@ pub fn play(
         if !use_gas
             || !expand
             || rush_goal
+            || macro_greed
+            || timing_attack
             || fixed_pool
             || auto_opening
             || guard_expansion
@@ -1153,6 +1157,17 @@ pub fn play(
             }
         }
         let detect_alert = seen_cloak_burrow || meta_adv.need_mobile_detector;
+        apply_playstyle_tilt(
+            world.tick,
+            race,
+            threatened,
+            macro_greed,
+            timing_attack,
+            &mut meta_adv,
+            &mut ops_directives,
+        );
+        frame.macro_greed = macro_greed;
+        frame.timing_attack = timing_attack;
         if meta_adv.need_aa {
             frame.trigger_air_warning();
         }
@@ -4725,7 +4740,8 @@ pub fn play(
     game.close()?;
     let mut report = json!({
         "twelve_pool":pool.is_some(), "batch_waves":batch_waves,
-        "auto_opening":auto_opening, "opponent_requested":opponent.map(|r| format!("{r:?}")),
+        "auto_opening":auto_opening, "macro_greed":macro_greed, "timing_attack":timing_attack,
+        "opponent_requested":opponent.map(|r| format!("{r:?}")),
         "worker_cap_release":pool.as_ref().and_then(|s|s.release), "opening_exit":pool.and_then(|s|s.exit),
         "requested":requested,"race":format!("{race:?}"),
         "expand":expand,"expansion_base":expansion_base,"neural":neural,"cohesion":cohesion,
@@ -4876,6 +4892,104 @@ fn pick_upgrade_chain_step(
 
 fn terminal_clock_valid(tick: u32, expected: u32) -> bool {
     tick <= expected.saturating_add(4) && tick >= expected.saturating_sub(4)
+}
+
+/// Opt-in post-5:00 playstyle tilts for the 16-bot Rust AI Arena fleet (`--macro-greed` and
+/// `--timing-attack`). Strictly a zero-drift NO-OP when both flags are false or before 5:00
+/// (`MACRO_META_MIN_TICK`), preserving bit-exact `Standard` and `Cheese (--rush-goal)` play
+/// and all 24/24 certified openings.
+fn apply_playstyle_tilt(
+    tick: u32,
+    race: WorkerRace,
+    threatened: bool,
+    macro_greed: bool,
+    timing_attack: bool,
+    meta_adv: &mut mothman::local::macro_meta::MacroMetaAdvice,
+    ops_directives: &mut operations::squads::OpsDirectives,
+) {
+    use mothman::local::macro_meta as mm;
+    if (!macro_greed && !timing_attack) || tick < mm::MACRO_META_MIN_TICK {
+        return;
+    }
+    if macro_greed {
+        meta_adv.intent_probs[mm::INTENT_EXPAND] =
+            (meta_adv.intent_probs[mm::INTENT_EXPAND] + 0.10).min(1.0);
+        meta_adv.intent_probs[mm::INTENT_TECH_UPG] =
+            (meta_adv.intent_probs[mm::INTENT_TECH_UPG] + 0.10).min(1.0);
+        meta_adv.endgame_probs[mm::EG_REMAX_INFRA] =
+            (meta_adv.endgame_probs[mm::EG_REMAX_INFRA] + 0.10).min(1.0);
+        meta_adv.want_remax_infra |= meta_adv.endgame_probs[mm::EG_REMAX_INFRA] >= 0.40;
+        if !threatened {
+            meta_adv.tech_priority = true;
+            for idx in [
+                mm::RES_CORE_UNIT,
+                mm::RES_ATK_ARM_1,
+                mm::RES_ATK_ARM_2_3,
+                mm::RES_SPLASH_TECH,
+                mm::RES_HIVE_T3_TECH,
+            ] {
+                meta_adv.research_probs[idx] = (meta_adv.research_probs[idx] + 0.08).min(1.0);
+            }
+        }
+        if meta_adv.has_eco_targets {
+            meta_adv.eco_targets[mm::ECO_ACTIVE_BASES] =
+                (meta_adv.eco_targets[mm::ECO_ACTIVE_BASES] * 1.12).min(1.0);
+            meta_adv.eco_targets[mm::ECO_WORKERS] =
+                (meta_adv.eco_targets[mm::ECO_WORKERS] * 1.12).min(0.90);
+            meta_adv.eco_targets[mm::ECO_ACTIVE_GAS] =
+                (meta_adv.eco_targets[mm::ECO_ACTIVE_GAS] * 1.12).min(1.0);
+            ops_directives.learned_worker_target =
+                Some((meta_adv.eco_targets[mm::ECO_WORKERS] * 100.0).round() as u32);
+        }
+    } else if timing_attack {
+        // Pure pro 2-base timing attack across all 3 races (5:30-7:30 push window):
+        // Zerg 2-base Roach/Ravager/Ling-Bane, Terran 2-base Stim/Tank/Medivac/Lib,
+        // Protoss 2-base Blink/Immortal/Prism/Oracle.
+        meta_adv.intent_probs[mm::INTENT_TIMING_PUSH] =
+            (meta_adv.intent_probs[mm::INTENT_TIMING_PUSH] + 0.15).min(1.0);
+        meta_adv.prefer_army = true;
+        ops_directives.p_main_push = (ops_directives.p_main_push + 0.15).min(1.0);
+        if ops_directives.p_runby > 0.0 {
+            ops_directives.p_runby = (ops_directives.p_runby + 0.12).min(1.0);
+        }
+        if ops_directives.p_flank > 0.0 {
+            ops_directives.p_flank = (ops_directives.p_flank + 0.12).min(1.0);
+        }
+        meta_adv.research_probs[mm::RES_CORE_UNIT] =
+            (meta_adv.research_probs[mm::RES_CORE_UNIT] + 0.12).min(1.0);
+        match race {
+            WorkerRace::Zerg => {
+                meta_adv.comp_probs[mm::COMP_BANELING] =
+                    (meta_adv.comp_probs[mm::COMP_BANELING] + 0.10).min(1.0);
+            }
+            WorkerRace::Terran => {
+                meta_adv.comp_probs[mm::COMP_LIBERATOR] =
+                    (meta_adv.comp_probs[mm::COMP_LIBERATOR] + 0.10).min(1.0);
+                meta_adv.comp_probs[mm::COMP_WIDOW_MINE] =
+                    (meta_adv.comp_probs[mm::COMP_WIDOW_MINE] + 0.08).min(1.0);
+            }
+            WorkerRace::Protoss => {
+                meta_adv.comp_probs[mm::COMP_WARP_PRISM] =
+                    (meta_adv.comp_probs[mm::COMP_WARP_PRISM] + 0.12).min(1.0);
+                meta_adv.comp_probs[mm::COMP_ORACLE] =
+                    (meta_adv.comp_probs[mm::COMP_ORACLE] + 0.08).min(1.0);
+            }
+        }
+        // Tighter < 8:00 (10752L) 3rd-base eco during the sharp 2-base timing window.
+        let timing_eco_end = if race == WorkerRace::Zerg {
+            10_752
+        } else {
+            11_500
+        };
+        if tick < timing_eco_end && meta_adv.has_eco_targets {
+            meta_adv.eco_targets[mm::ECO_ACTIVE_BASES] =
+                (meta_adv.eco_targets[mm::ECO_ACTIVE_BASES] * 0.88).max(0.25);
+            meta_adv.eco_targets[mm::ECO_WORKERS] =
+                (meta_adv.eco_targets[mm::ECO_WORKERS] * 0.90).max(0.40);
+            ops_directives.learned_worker_target =
+                Some((meta_adv.eco_targets[mm::ECO_WORKERS] * 100.0).round() as u32);
+        }
+    }
 }
 
 const RECON_OVERSEER_REPLACE_COOLDOWN_LOOPS: u32 = 2016; // ~90s at Faster
@@ -5199,5 +5313,100 @@ mod rejection_tests {
         // Move Queen far outside danger margin (25t away) -> no retreat.
         world.enemies.get_mut(&20).unwrap().x = 75.0;
         assert!(detector_aa_retreat_point(&world, &data, &map, &det, Some((20.0, 50.0))).is_none());
+    }
+
+    #[test]
+    fn playstyle_tilt_is_noop_when_disabled_and_tilts_macro_greed_and_timing_attack() {
+        use mothman::local::macro_meta as mm;
+        let mut base = mm::MacroMetaAdvice {
+            active: true,
+            need_aa: true,
+            need_mobile_detector: true,
+            has_eco_targets: true,
+            ..Default::default()
+        };
+        base.intent_probs[mm::INTENT_EXPAND] = 0.30;
+        base.intent_probs[mm::INTENT_TECH_UPG] = 0.25;
+        base.intent_probs[mm::INTENT_TIMING_PUSH] = 0.40;
+        base.endgame_probs[mm::EG_REMAX_INFRA] = 0.35;
+        base.eco_targets = [0.50, 0.70, 0.50, 0.50];
+        let base_ops = operations::squads::OpsDirectives {
+            p_main_push: 0.45,
+            p_runby: 0.30,
+            p_flank: 0.25,
+            ..Default::default()
+        };
+
+        // 1. Default (both false) AND pre-5:00 (< 6720) are bit-exact no-ops.
+        let mut m0 = base;
+        let mut o0 = base_ops;
+        apply_playstyle_tilt(
+            8000,
+            WorkerRace::Protoss,
+            false,
+            false,
+            false,
+            &mut m0,
+            &mut o0,
+        );
+        assert_eq!(m0.intent_probs, base.intent_probs);
+        assert_eq!(m0.eco_targets, base.eco_targets);
+        assert_eq!(o0.p_main_push, base_ops.p_main_push);
+
+        let mut m_early = base;
+        let mut o_early = base_ops;
+        apply_playstyle_tilt(
+            6716,
+            WorkerRace::Terran,
+            false,
+            true,
+            false,
+            &mut m_early,
+            &mut o_early,
+        );
+        assert_eq!(m_early.eco_targets, base.eco_targets);
+
+        // 2. --macro-greed tilts +12% eco headroom & +0.10 EXPAND/TECH/REMAX while keeping defense.
+        let mut mg = base;
+        let mut og = base_ops;
+        apply_playstyle_tilt(8000, WorkerRace::Zerg, false, true, false, &mut mg, &mut og);
+        assert!((mg.intent_probs[mm::INTENT_EXPAND] - 0.40).abs() < 1e-5);
+        assert!((mg.intent_probs[mm::INTENT_TECH_UPG] - 0.35).abs() < 1e-5);
+        assert!((mg.endgame_probs[mm::EG_REMAX_INFRA] - 0.45).abs() < 1e-5);
+        assert!(mg.want_remax_infra && mg.tech_priority);
+        assert!(mg.need_aa && mg.need_mobile_detector);
+        assert!((mg.eco_targets[mm::ECO_ACTIVE_BASES] - 0.56).abs() < 1e-5);
+        assert!((mg.eco_targets[mm::ECO_WORKERS] - 0.784).abs() < 1e-5);
+        assert!((mg.eco_targets[mm::ECO_ACTIVE_GAS] - 0.56).abs() < 1e-5);
+
+        // 3. --timing-attack boosts +0.15 TIMING_PUSH & SquadManager push pressure across all 3 races.
+        let mut mt = base;
+        let mut ot = base_ops;
+        apply_playstyle_tilt(
+            8000,
+            WorkerRace::Terran,
+            false,
+            false,
+            true,
+            &mut mt,
+            &mut ot,
+        );
+        assert!((mt.intent_probs[mm::INTENT_TIMING_PUSH] - 0.55).abs() < 1e-5);
+        assert!(mt.prefer_army);
+        assert!((ot.p_main_push - 0.60).abs() < 1e-5);
+        assert!((ot.p_runby - 0.42).abs() < 1e-5);
+        assert!((ot.p_flank - 0.37).abs() < 1e-5);
+        assert!(mt.research_probs[mm::RES_CORE_UNIT] > 0.10);
+        assert!(mt.comp_probs[mm::COMP_LIBERATOR] > 0.08);
+        assert!(mt.eco_targets[mm::ECO_WORKERS] < base.eco_targets[mm::ECO_WORKERS]);
+
+        // Zerg 2-base timing: boosts RES_CORE_UNIT + COMP_BANELING and tightens < 8:00 eco.
+        let mut mz = base;
+        let mut oz = base_ops;
+        apply_playstyle_tilt(8000, WorkerRace::Zerg, false, false, true, &mut mz, &mut oz);
+        assert!((mz.intent_probs[mm::INTENT_TIMING_PUSH] - 0.55).abs() < 1e-5);
+        assert!(mz.research_probs[mm::RES_CORE_UNIT] > 0.10);
+        assert!(mz.comp_probs[mm::COMP_BANELING] > 0.08);
+        assert!(mz.eco_targets[mm::ECO_ACTIVE_BASES] < base.eco_targets[mm::ECO_ACTIVE_BASES]);
     }
 }

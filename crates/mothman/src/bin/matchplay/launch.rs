@@ -43,6 +43,8 @@ pub(super) struct Launch {
     pub twelve_pool: bool,
     pub auto_opening: bool,
     pub rush_goal: bool,
+    pub macro_greed: bool,
+    pub timing_attack: bool,
     pub guard_expansion: bool,
     pub early_pair: bool,
     pub boost_pair: bool,
@@ -78,6 +80,8 @@ impl Launch {
             ("research_glial", self.research_glial),
             ("mineral_support", self.mineral_support),
             ("rush_goal", self.rush_goal),
+            ("macro_greed", self.macro_greed),
+            ("timing_attack", self.timing_attack),
             ("route_recovery", self.route_recovery),
             ("wait_for_support", self.wait_for_support),
             ("shadow_models", self.shadow_models),
@@ -202,7 +206,13 @@ pub(super) fn parse(mut args: Vec<String>) -> Result<Launch, Box<dyn Error>> {
     }
     if args.first().is_some_and(|a| a.starts_with("--")) {
         let opts = ladder::parse(&args)?;
-        if rush_goal && (opts.twelve_pool || opts.auto_opening || opts.guard_expansion) {
+        if rush_goal
+            && (opts.twelve_pool
+                || opts.auto_opening
+                || opts.guard_expansion
+                || opts.macro_greed
+                || opts.timing_attack)
+        {
             return Err("--rush-goal requires sole opening control".into());
         }
         let start = opts.start_port;
@@ -232,6 +242,8 @@ pub(super) fn parse(mut args: Vec<String>) -> Result<Launch, Box<dyn Error>> {
             twelve_pool: opts.twelve_pool,
             auto_opening: opts.auto_opening,
             rush_goal,
+            macro_greed: opts.macro_greed,
+            timing_attack: opts.timing_attack,
             guard_expansion: opts.guard_expansion,
             early_pair: opts.early_pair,
             boost_pair: opts.boost_pair,
@@ -264,6 +276,33 @@ pub(super) fn parse(mut args: Vec<String>) -> Result<Launch, Box<dyn Error>> {
             },
             pro_policy,
         });
+    }
+    let auto_opening_flags = args.iter().filter(|arg| *arg == "--auto-opening").count();
+    if auto_opening_flags > 1 {
+        return Err("duplicate --auto-opening".into());
+    }
+    let auto_opening = auto_opening_flags == 1;
+    if auto_opening {
+        args.retain(|arg| arg != "--auto-opening");
+    }
+    let macro_greed_flags = args.iter().filter(|arg| *arg == "--macro-greed").count();
+    if macro_greed_flags > 1 {
+        return Err("duplicate --macro-greed".into());
+    }
+    let macro_greed = macro_greed_flags == 1;
+    if macro_greed {
+        args.retain(|arg| arg != "--macro-greed");
+    }
+    let timing_attack_flags = args.iter().filter(|arg| *arg == "--timing-attack").count();
+    if timing_attack_flags > 1 {
+        return Err("duplicate --timing-attack".into());
+    }
+    let timing_attack = timing_attack_flags == 1;
+    if timing_attack {
+        args.retain(|arg| arg != "--timing-attack");
+    }
+    if macro_greed && timing_attack {
+        return Err("choose at most one of --macro-greed or --timing-attack".into());
     }
     let flags = extract_pro_flags(&mut args)?;
     let pro_policy = ProPolicyConfig::resolve(
@@ -383,10 +422,21 @@ pub(super) fn parse(mut args: Vec<String>) -> Result<Launch, Box<dyn Error>> {
                 .into(),
         );
     };
-    if rush_goal && (twelve_pool || guard_expansion) {
+    if rush_goal && (twelve_pool || auto_opening || guard_expansion || macro_greed || timing_attack)
+    {
         return Err("--rush-goal requires sole opening control".into());
     }
-    if wait_for_support && (!use_gas || twelve_pool) {
+    if auto_opening
+        && (requested != "Random" || !use_gas || !expand || cohesion || twelve_pool || neural)
+    {
+        return Err(
+            "automatic XC opening requires Random, gas and expansion without a fixed policy".into(),
+        );
+    }
+    if (macro_greed || timing_attack) && (twelve_pool || auto_opening || guard_expansion) {
+        return Err("--macro-greed and --timing-attack require a standard macro opening".into());
+    }
+    if wait_for_support && (!use_gas || twelve_pool || auto_opening) {
         return Err("coordinated departure requires a standard gas opening".into());
     }
     if research_glial
@@ -499,8 +549,10 @@ pub(super) fn parse(mut args: Vec<String>) -> Result<Launch, Box<dyn Error>> {
         reinforce_models,
         cohesion,
         twelve_pool,
-        auto_opening: false,
+        auto_opening,
         rush_goal,
+        macro_greed,
+        timing_attack,
         finish_site,
         book_gas,
         play_book,
@@ -999,6 +1051,14 @@ mod tests {
             "--race Zerg --caps 540.0 260.0 900.0 --expand --gas --rush-goal",
             "--race Random --caps 540.0 260.0 900.0 --expand --gas --support-tech --wait-for-support",
             "--race Random --caps 540.0 260.0 900.0 --expand --gas --rush-goal",
+            "--race Terran --caps 540.0 260.0 900.0 --expand --gas --support-tech --wait-for-support --macro-greed",
+            "--race Protoss --caps 540.0 260.0 900.0 --expand --gas --support-tech --wait-for-support --macro-greed",
+            "--race Zerg --caps 540.0 260.0 900.0 --expand --gas --wait-for-support --macro-greed",
+            "--race Random --caps 540.0 260.0 900.0 --expand --gas --support-tech --wait-for-support --macro-greed",
+            "--race Terran --caps 540.0 260.0 900.0 --expand --gas --support-tech --wait-for-support --timing-attack",
+            "--race Protoss --caps 540.0 260.0 900.0 --expand --gas --support-tech --wait-for-support --timing-attack",
+            "--race Zerg --caps 540.0 260.0 900.0 --expand --gas --wait-for-support --timing-attack",
+            "--race Random --caps 540.0 260.0 900.0 --expand --gas --support-tech --wait-for-support --timing-attack",
         ];
         for profile in profiles {
             let line = format!(
@@ -1012,6 +1072,33 @@ mod tests {
             }
             let override_default = options(&format!("{line} --combat-policy default"));
             assert_eq!(override_default.pro_policy.policy, CombatPolicy::Default);
+        }
+        // Positional Computer transport supports --macro-greed and --timing-attack.
+        let comp_greed = options(
+            "5001 Map.SC2Map Protoss 789 540 260 900 Zerg 2 5600 --gas --expand --support-tech --wait-for-support --macro-greed",
+        );
+        assert!(comp_greed.macro_greed && !comp_greed.timing_attack && !comp_greed.auto_opening);
+        let comp_timing = options(
+            "5001 Map.SC2Map Zerg 789 540 260 900 Protoss 2 5600 --gas --expand --wait-for-support --timing-attack",
+        );
+        assert!(comp_timing.timing_attack && !comp_timing.twelve_pool && !comp_timing.macro_greed);
+        let mut rep = json!({});
+        comp_timing.annotate(&mut rep);
+        assert_eq!(rep["timing_attack"], true);
+        assert!(rep.get("macro_greed").is_none());
+        // Mutual exclusions on both transports.
+        for invalid in [
+            "--GamePort 10002 --StartPort 10002 --race Terran --caps 540 260 900 --expand --gas --rush-goal --macro-greed",
+            "--GamePort 10002 --StartPort 10002 --race Terran --caps 540 260 900 --expand --gas --rush-goal --timing-attack",
+            "5001 Map.SC2Map Terran 789 540 260 900 Zerg 2 5600 --gas --expand --rush-goal --macro-greed",
+            "5001 Map.SC2Map Terran 789 540 260 900 Zerg 2 5600 --gas --expand --macro-greed --timing-attack",
+            "5001 Map.SC2Map Zerg 789 540 260 900 Protoss 2 5600 --gas --expand --twelve-pool --timing-attack",
+            "5001 Map.SC2Map Random 789 540 260 900 Protoss 2 5600 --gas --expand --auto-opening --timing-attack",
+        ] {
+            assert!(
+                parse(invalid.split_whitespace().map(String::from).collect()).is_err(),
+                "must reject {invalid}"
+            );
         }
     }
 }

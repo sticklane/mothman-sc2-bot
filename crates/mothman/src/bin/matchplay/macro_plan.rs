@@ -386,6 +386,8 @@ pub struct Frame {
     pub(super) macro_tech_priority: bool,
     pub(super) trim_workers: bool,
     pub(super) remax_infra: bool,
+    pub(super) macro_greed: bool,
+    pub(super) timing_attack: bool,
     pub(super) learned_base_target: Option<u32>,
     pub(super) learned_worker_target: Option<u32>,
     pub(super) learned_gas_target: Option<u32>,
@@ -600,7 +602,8 @@ impl Frame {
             oc_pf_target,
         ] = targets;
         let bt = active_bases_target.clamp(3, 8);
-        let wt = workers_target.clamp(36, 86);
+        let worker_cap = if self.macro_greed { 90 } else { 86 };
+        let wt = workers_target.clamp(36, worker_cap);
         let gt = gas_geysers_target.clamp(2, 12);
         let oct = oc_pf_target.clamp(3, 8);
         let inc = income::observe(world, self.race);
@@ -967,6 +970,8 @@ impl Frame {
             macro_tech_priority: false,
             trim_workers: false,
             remax_infra: false,
+            macro_greed: false,
+            timing_attack: false,
             learned_base_target: None,
             learned_worker_target: None,
             learned_gas_target: None,
@@ -2972,10 +2977,23 @@ impl Frame {
                         && c.is_physically_available()
                 })
                 .collect();
+            let effective_utility = |c: &SoftMacroCandidate| -> f32 {
+                if self.macro_greed && self.early_midgame {
+                    let is_econ_or_tech = matches!(
+                        &c.action,
+                        SoftMacroAction::Upgrade(_)
+                            | SoftMacroAction::Support(_)
+                            | SoftMacroAction::Anchor(_)
+                    );
+                    if is_econ_or_tech {
+                        return (c.utility + 0.10).min(1.5);
+                    }
+                }
+                c.utility
+            };
             ranked.sort_by(|&a, &b| {
-                self.soft_candidates[b]
-                    .utility
-                    .total_cmp(&self.soft_candidates[a].utility)
+                effective_utility(&self.soft_candidates[b])
+                    .total_cmp(&effective_utility(&self.soft_candidates[a]))
                     .then_with(|| {
                         self.soft_candidates[a]
                             .label
@@ -3044,13 +3062,14 @@ impl Frame {
             let mut gas_escrowed = false;
             for idx in ranked {
                 let cand = &self.soft_candidates[idx];
+                let cand_u = effective_utility(cand);
                 let price = cand.price();
                 let is_tech_or_upg = match &cand.action {
                     SoftMacroAction::Upgrade(_) => true,
                     SoftMacroAction::Support(p) => !p.building.goal_already_complete(),
                     _ => false,
                 };
-                if cand.utility < core_open_floor * 0.85 {
+                if cand_u < core_open_floor * 0.85 {
                     break;
                 }
                 let required_floor = if is_tech_or_upg {
@@ -3069,7 +3088,7 @@ impl Frame {
                     //    permanently snipe HydraliskDen / Evo +1 / BanelingNest / RoboBay gas!
                     if !gas_escrowed
                         && is_tech_or_upg
-                        && cand.utility >= core_open_floor.max(0.25) * 0.85
+                        && cand_u >= core_open_floor.max(0.25) * 0.85
                         && price.gas > cur_bank.gas
                         && gas_income > 0.0
                         && bank.supply_halves >= price.supply_halves
@@ -3093,11 +3112,11 @@ impl Frame {
                     } else {
                         cur_bank.gas as f32 / price.gas as f32
                     };
-                    if cand.utility >= required_floor.max(0.25)
+                    if cand_u >= required_floor.max(0.25)
                         && m_r >= 0.45
                         && g_r >= 0.45
                         && bank.supply_halves >= price.supply_halves
-                        && cand.utility >= best_affordable_utility * 1.30
+                        && cand_u >= best_affordable_utility * 1.30
                     {
                         ledger.protect(Resources {
                             minerals: price.minerals.min(cur_bank.minerals),
@@ -3108,7 +3127,7 @@ impl Frame {
                     }
                     continue;
                 }
-                if cand.utility < required_floor {
+                if cand_u < required_floor {
                     continue;
                 }
                 match &cand.action {
