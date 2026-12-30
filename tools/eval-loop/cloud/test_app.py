@@ -299,6 +299,51 @@ class AccessTests(unittest.TestCase):
             3,
         )
 
+    def test_film_allowed_emails_env_merges_with_site_policy(self):
+        class FakeResp:
+            def raise_for_status(self):
+                return None
+
+            def json(self):
+                return {
+                    "template": {
+                        "containers": [
+                            {
+                                "env": [
+                                    {"name": "ALLOWED_EMAILS", "value": "owner@example.com"},
+                                    {
+                                        "name": "OAUTH_CLIENT_ID",
+                                        "value": "123-abc.apps.googleusercontent.com",
+                                    },
+                                ]
+                            }
+                        ]
+                    }
+                }
+
+        class FakeApi:
+            def get(self, url, timeout=8):
+                return FakeResp()
+
+        # Call real policy() unpatched via the module-level reference saved at import time.
+        app.cache.clear()
+        with (
+            patch.dict(
+                "os.environ",
+                {"FILM_ALLOWED_EMAILS": "Friend1@Example.com, friend2@example.com"},
+            ),
+            patch.object(app, "api", return_value=FakeApi()),
+        ):
+            client_id, allowed = _ORIG_POLICY()
+        self.assertEqual(client_id, "123-abc.apps.googleusercontent.com")
+        self.assertEqual(
+            allowed,
+            {"owner@example.com", "friend1@example.com", "friend2@example.com"},
+        )
+
+
+_ORIG_POLICY = app.policy
+
 
 if __name__ == "__main__":
     unittest.main()

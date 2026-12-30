@@ -1,6 +1,7 @@
 """Authenticated film room. No user-provided storage names or redirects."""
 
 import json
+import os
 import re
 import secrets
 import threading
@@ -72,6 +73,11 @@ def policy():
         allowed = {
             x.strip().lower() for x in env["ALLOWED_EMAILS"].split(",") if x.strip()
         }
+        allowed.update(
+            x.strip().lower()
+            for x in re.split(r"[,;\s]+", os.environ.get("FILM_ALLOWED_EMAILS", ""))
+            if x.strip()
+        )
         client = env["OAUTH_CLIENT_ID"]
         if not allowed or not re.fullmatch(
             r"[a-z0-9-]+\.apps\.googleusercontent\.com", client
