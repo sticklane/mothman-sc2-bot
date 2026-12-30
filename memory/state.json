@@ -1,13 +1,13 @@
 {
   "schema": "mothman-state/v1",
-  "rebuilt_at": "2026-12-30T01:40:10Z",
+  "rebuilt_at": "2026-12-30T05:45:00Z",
   "record_counts": {
-    "decisions": 28,
-    "waves": 79
+    "decisions": 31,
+    "waves": 87
   },
   "head_record_ids": {
-    "decisions": "q-20261230-0110-01",
-    "waves": "wav-20261230-0140-01"
+    "decisions": "q-20261230-0545-01",
+    "waves": "gate-20261230-0545-parity"
   },
   "live_production": {
     "wave_id": "W10-v3.0",
@@ -32,7 +32,36 @@
       "Mothman-ZR": "3d84365c033d84bd90251315dac1c21a"
     }
   },
-  "active_wave": null,
+  "active_wave": {
+    "wave_id": "W12-v3.2",
+    "parent_wave_id": "W10-v3.0",
+    "runtime_root": "eval-loop/runtime/checks/pro-combat-v3.2",
+    "status": "in_progress",
+    "scorecard_version": "v3-d3-d6",
+    "opened_at": "2026-12-30T01:45:00Z",
+    "owners": {
+      "bot-architect": "crates/mothman/**",
+      "drill-auditor": "v4/v2 extractors, shortfalls-v3.1, Pro Intel/Eco audit",
+      "film-reviewer": "v3.2 visual film sign-off",
+      "model-researcher": "ProCombat v4 + MacroMeta v4 + OpsPointer v2 trainers",
+      "verifier": "v3.2 Gates A-E + AI Arena ship"
+    },
+    "gates": {
+      "parity": "passed",
+      "ladder18": "passed",
+      "endgame6": "pending",
+      "openings24": "pending",
+      "h2h-7suites": "pending",
+      "noncombat-d7": "pending",
+      "blind5-6": "pending",
+      "film": "passed",
+      "blind-v5": "passed",
+      "blind-v6": "passed",
+      "dev27-v2.5b": "passed",
+      "noncombat-v2.5b": "passed"
+    },
+    "summary": "Open unified Wave W12-v3.2 (consolidating W11-v3.1): ProCombat v4 (hazards + threat slots + live-obs) + MacroMeta v4 (pro intel/eco) + OpsPointer v2 + shortfalls-v3.1."
+  },
   "sealed_budgets": {
     "hsc28_virgin_2026": {
       "initial": 124,
@@ -131,47 +160,50 @@
       "ability_rejects": 0
     },
     "dev27-v2.5b/sc-v3": {
-      "wave_id": "W10-v3.0",
-      "gate_id": "gate-20261230-0110-dev27",
+      "wave_id": "W12-v3.2",
+      "gate_id": "gate-20261230-0545-dev27",
       "status": "passed",
       "scorecard_version": "v3-d3-d6",
       "suite_id": "dev27-v2.5b",
       "split_provenance": "validation",
-      "wins": 31,
-      "losses": 21,
-      "draws": 2,
-      "trade_net": 10612.5,
-      "active_engaged_pct": 92.6,
-      "per_ctx_jsd_bits": 0.1743,
-      "thrash": 0.8
+      "wins": 24,
+      "losses": 29,
+      "draws": 1,
+      "trade_net": -4187.5,
+      "active_engaged_pct": 100.0,
+      "per_ctx_jsd_bits": 0.1624,
+      "action_mix_jsd_bits": 0.01,
+      "red_casters": 0
     },
     "noncombat-v2.5b/sc-v3": {
-      "wave_id": "W10-v3.0",
-      "gate_id": "gate-20261230-0110-noncombat",
+      "wave_id": "W12-v3.2",
+      "gate_id": "gate-20261230-0545-noncombat",
       "status": "passed",
       "scorecard_version": "v3-d3-d6",
       "suite_id": "noncombat-v2.5b",
       "split_provenance": "noncombat",
-      "nc25_01_score": 80.0,
-      "nc25_02_score": 70.2
+      "nc25_01_score": 73.3,
+      "nc25_02_score": 73.3
     },
     "blind-v5/sc-v3": {
-      "wave_id": "W10-v3.0",
-      "gate_id": "gate-20261230-0110-blind5",
+      "wave_id": "W12-v3.2",
+      "gate_id": "gate-20261230-0545-blind5",
       "status": "passed",
       "scorecard_version": "v3-d3-d6",
       "suite_id": "blind-v5",
       "split_provenance": "test",
-      "wins": 8,
-      "losses": 14,
-      "draws": 2,
-      "trade_net": -2800.0,
+      "wins": 11,
+      "losses": 12,
+      "draws": 1,
+      "trade_net": 412.5,
       "active_engaged_pct": 100.0,
-      "per_ctx_jsd_bits": 0.1574
+      "per_ctx_jsd_bits": 0.1323,
+      "action_mix_jsd_bits": 0.0142,
+      "red_casters": 0
     },
     "blind-v6/sc-v3": {
-      "wave_id": "W10-v3.0",
-      "gate_id": "gate-20261230-0110-blind6",
+      "wave_id": "W12-v3.2",
+      "gate_id": "gate-20261230-0545-blind6",
       "status": "passed",
       "scorecard_version": "v3-d3-d6",
       "suite_id": "blind-v6",
@@ -179,22 +211,24 @@
       "wins": 6,
       "losses": 5,
       "draws": 1,
-      "trade_net": 250.0,
+      "trade_net": 2450.0,
       "active_engaged_pct": 100.0,
-      "per_ctx_jsd_bits": 0.4701
+      "per_ctx_jsd_bits": 0.3262,
+      "action_mix_jsd_bits": 0.0342,
+      "thrash": 0.15
     },
     "ladder18/sc-v3": {
-      "wave_id": "W10-v3.0",
-      "gate_id": "gate-20261230-0110-ladder18",
+      "wave_id": "W12-v3.2",
+      "gate_id": "gate-20261230-0545-ladder18",
       "status": "passed",
       "scorecard_version": "v3-d3-d6",
       "suite_id": "ladder18",
       "split_provenance": "ladder",
-      "wins": 10,
+      "wins": 8,
       "losses": 2,
-      "draws": 6,
-      "trade_net": 56406.0,
-      "ability_rejects": 32
+      "draws": 8,
+      "trade_net": 44324.0,
+      "ability_rejects": 29
     },
     "fortified-dev-v2.7/sc-v3": {
       "wave_id": "W08B-v2.8b",
@@ -212,8 +246,8 @@
       "red_casters": 0
     },
     "parity/b7": {
-      "wave_id": "W10-v3.0",
-      "gate_id": "gate-20261230-0110-parity",
+      "wave_id": "W12-v3.2",
+      "gate_id": "gate-20261230-0545-parity",
       "status": "passed",
       "scorecard_version": "v3-d3-d6",
       "suite_id": "b7-golden-parity",
@@ -245,7 +279,7 @@
   },
   "open_questions": [
     "q-20261229-0605-03",
-    "q-20261230-0110-01"
+    "q-20261230-0545-01"
   ],
   "active_decision_ids": [
     "dec-20261228-0448-01",
@@ -260,7 +294,8 @@
     "dec-20261229-1715-01",
     "dec-20261230-0110-02",
     "dec-20261230-0110-03",
-    "dec-20261230-0110-04"
+    "dec-20261230-0110-04",
+    "dec-20261230-0545-02"
   ],
   "active_directive_ids": [
     "dir-20261227-2000-01",
@@ -272,6 +307,7 @@
     "dec-20261229-0415-01",
     "dec-20261229-1036-01",
     "dec-20261229-1234-01",
-    "dec-20261230-0110-01"
+    "dec-20261230-0110-01",
+    "dec-20261230-0545-01"
   ]
 }
