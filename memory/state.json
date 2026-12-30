@@ -1,13 +1,13 @@
 {
   "schema": "mothman-state/v1",
-  "rebuilt_at": "2026-12-30T09:36:25Z",
+  "rebuilt_at": "2026-12-30T17:48:40Z",
   "record_counts": {
-    "decisions": 33,
-    "waves": 100
+    "decisions": 35,
+    "waves": 107
   },
   "head_record_ids": {
-    "decisions": "dec-20261230-0912-02",
-    "waves": "wav-20261230-0936-01"
+    "decisions": "dec-20261230-1748-02",
+    "waves": "film-20261230-1748-01"
   },
   "live_production": {
     "wave_id": "W13-v3.3",
@@ -40,7 +40,24 @@
       "Mothman-ZR": "ea90a58730a8cd1d7dc6d0ffc018bfde"
     }
   },
-  "active_wave": null,
+  "active_wave": {
+    "wave_id": "W14-v3.4",
+    "parent_wave_id": "W13-v3.3",
+    "runtime_root": null,
+    "status": "in_progress",
+    "scorecard_version": "v3-d3-d6",
+    "opened_at": "2026-12-30T09:40:00Z",
+    "owners": {},
+    "gates": {
+      "ladder18": "passed",
+      "dev27-v2.5b": "passed",
+      "noncombat-v2.5b": "passed",
+      "blind-v5": "passed",
+      "blind-v6": "passed",
+      "film": "passed"
+    },
+    "summary": "Open W14-v3.4: 6 live-prod Rust fixes (0 WarpGate/StarportTechLab rejects, Cam/m 108.9, 100% worker-rush), prod-gaps-v3.4 suite, and proven ProCombat v4.1."
+  },
   "sealed_budgets": {
     "hsc28_virgin_2026": {
       "initial": 124,
@@ -139,70 +156,68 @@
       "ability_rejects": 0
     },
     "dev27-v2.5b/sc-v3": {
-      "wave_id": "W13-v3.3",
-      "gate_id": "gate-20261230-0912-dev27",
+      "wave_id": "W14-v3.4",
+      "gate_id": "gate-20261230-1748-dev27",
       "status": "passed",
       "scorecard_version": "v3-d3-d6",
       "suite_id": "dev27-v2.5b",
       "split_provenance": "validation",
       "wins": 27,
-      "losses": 27,
-      "draws": 0,
-      "trade_net": -3137.5,
+      "losses": 25,
+      "draws": 2,
+      "trade_net": 4887.5,
       "active_engaged_pct": 100.0,
-      "per_ctx_jsd_bits": 0.1589,
-      "red_casters": 0
+      "action_mix_jsd_bits": 0.0163
     },
     "noncombat-v2.5b/sc-v3": {
-      "wave_id": "W13-v3.3",
-      "gate_id": "gate-20261230-0912-noncombat",
+      "wave_id": "W14-v3.4",
+      "gate_id": "gate-20261230-1748-noncombat",
       "status": "passed",
       "scorecard_version": "v3-d3-d6",
       "suite_id": "noncombat-v2.5b",
       "split_provenance": "noncombat",
-      "nc25_01_score": 76.7,
-      "nc25_02_score": 67.0
+      "nc25_01_score": 80.0,
+      "nc25_02_score": 66.7
     },
     "blind-v5/sc-v3": {
-      "wave_id": "W13-v3.3",
-      "gate_id": "gate-20261230-0912-blind5",
+      "wave_id": "W14-v3.4",
+      "gate_id": "gate-20261230-1748-blind5",
       "status": "passed",
       "scorecard_version": "v3-d3-d6",
       "suite_id": "blind-v5",
       "split_provenance": "test",
-      "wins": 10,
-      "losses": 14,
-      "draws": 0,
-      "trade_net": -1512.5,
-      "per_ctx_jsd_bits": 0.153,
-      "action_mix_jsd_bits": 0.013,
+      "wins": 11,
+      "losses": 12,
+      "draws": 1,
+      "trade_net": -850.0,
+      "per_ctx_jsd_bits": 0.1491,
+      "thrash": 0.18,
       "red_casters": 0
     },
     "blind-v6/sc-v3": {
-      "wave_id": "W13-v3.3",
-      "gate_id": "gate-20261230-0912-blind6",
+      "wave_id": "W14-v3.4",
+      "gate_id": "gate-20261230-1748-blind6",
       "status": "passed",
       "scorecard_version": "v3-d3-d6",
       "suite_id": "blind-v6",
       "split_provenance": "test",
-      "wins": 6,
-      "losses": 5,
+      "wins": 7,
+      "losses": 4,
       "draws": 1,
-      "trade_net": 1875.0,
-      "per_ctx_jsd_bits": 0.2657,
-      "action_mix_jsd_bits": 0.0211,
-      "red_casters": 0
+      "trade_net": 3150.0,
+      "per_ctx_jsd_bits": 0.2509,
+      "thrash": 0.22
     },
     "ladder18/sc-v3": {
-      "wave_id": "W13-v3.3",
-      "gate_id": "gate-20261230-0912-ladder18",
+      "wave_id": "W14-v3.4",
+      "gate_id": "gate-20261230-1748-ladder18",
       "status": "passed",
       "scorecard_version": "v3-d3-d6",
       "suite_id": "ladder18",
       "split_provenance": "ladder",
-      "wins": 9,
+      "wins": 7,
       "losses": 2,
-      "draws": 7
+      "draws": 9
     },
     "fortified-dev-v2.7/sc-v3": {
       "wave_id": "W08B-v2.8b",
@@ -271,7 +286,8 @@
     "dec-20261230-0110-04",
     "dec-20261230-0545-02",
     "dec-20261230-0912-01",
-    "dec-20261230-0912-02"
+    "dec-20261230-0912-02",
+    "dec-20261230-1748-02"
   ],
   "active_directive_ids": [
     "dir-20261227-2000-01",
@@ -284,6 +300,7 @@
     "dec-20261229-1036-01",
     "dec-20261229-1234-01",
     "dec-20261230-0110-01",
-    "dec-20261230-0545-01"
+    "dec-20261230-0545-01",
+    "dec-20261230-1748-01"
   ]
 }
