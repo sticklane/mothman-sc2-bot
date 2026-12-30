@@ -19,6 +19,8 @@ SCHEMA_VERSION = 2
 SCHEMA_NAME = "pro-combat-v2"
 SCHEMA_VERSION_V3 = 3
 SCHEMA_NAME_V3 = "pro-combat-v3"
+SCHEMA_VERSION_V4 = 4
+SCHEMA_NAME_V4 = "pro-combat-v4"
 
 RACES = ("T", "P", "Z")
 MATCHUPS = ("TvT", "TvP", "TvZ", "PvT", "PvP", "PvZ", "ZvT", "ZvP", "ZvZ")
@@ -104,6 +106,7 @@ WORKER_V2_HIDDEN2_DIM = 64
 # actor_feats[28] is action-independent same_type_local_count:
 # min(count_of_same_unit_id_within_16t_including_self, 20) / 20.0.
 ACTOR_FEAT_DIM = 42
+ACTOR_FEAT_DIM_V4 = 50
 ENEMY_FEAT_DIM = 16
 ENEMY_FEAT_DIM_V3 = 18
 ALLY_FEAT_DIM = 9
@@ -112,7 +115,18 @@ ALLY_FEAT_DIM = 9
 # so populating real HP/shield/energy/cooldown/elevation in Rust causes zero OOD drift.
 # In schema v3, enemy cols 16 (planned_incoming_dmg_frac) and 17 (already_aoe_marked)
 # carry strictly causal Stage-1 coordination signals matched 1:1 by live Rust execution.
+# In schema v4, actor cols 42..49 carry strictly causal nearest-active-hazard features
+# active in BOTH Stage-1 pro replay extraction and live Rust execution:
+#   42: in_hazard_flag
+#   43: hazard_dx_rot / 8.0
+#   44: hazard_dy_rot / 8.0
+#   45: hazard_dist_to_edge / 8.0
+#   46: hazard_urgency_norm
+#   47: hazard_is_dot_aoe (PsiStorm, FungalGrowth, LurkerSpines, LiberatorAG, ParasiticBomb)
+#   48: hazard_is_delayed_burst (CorrosiveBile, TacNukeStrike, PurificationNova, KD8Charge, WidowMine)
+#   49: hazard_is_zone_cc (OracleStasisTrap, BlindingCloud, EMP, ForceField)
 ACTOR_LIVE_COLS = (37, 38, 39, 40, 41)
+ACTOR_HAZARD_COLS_V4 = (42, 43, 44, 45, 46, 47, 48, 49)
 ENEMY_LIVE_COLS = (13, 14, 15)
 ENEMY_COORD_COLS_V3 = (16, 17)
 ALLY_LIVE_COLS = (8,)
@@ -128,11 +142,19 @@ Q_CRITIC_HIDDEN_DIM = 64
 WORKER_HIDDEN_DIM = 48
 
 # Fusion input width:
-# unit_emb(16) + 3*prev_emb(24) + actor_feats(42) + enemy_pool(96) + ally_pool(64) = 242.
+# v2/v3: unit_emb(16) + 3*prev_emb(24) + actor_feats(42) + enemy_pool(96) + ally_pool(64) = 242.
+# v4:    unit_emb(16) + 3*prev_emb(24) + actor_feats(50) + enemy_pool(96) + ally_pool(64) = 250.
 FUSION_IN_DIM = (
     UNIT_EMB_DIM
     + PREV_HISTORY_LEN * PREV_EMB_DIM
     + ACTOR_FEAT_DIM
+    + 2 * ENEMY_HIDDEN_DIM
+    + 2 * ALLY_HIDDEN_DIM
+)
+FUSION_IN_DIM_V4 = (
+    UNIT_EMB_DIM
+    + PREV_HISTORY_LEN * PREV_EMB_DIM
+    + ACTOR_FEAT_DIM_V4
     + 2 * ENEMY_HIDDEN_DIM
     + 2 * ALLY_HIDDEN_DIM
 )
@@ -321,6 +343,240 @@ RARE_TACTICAL_UNIT_IDS: frozenset[int] = frozenset({
 V3_ABILITY_ACTOR_EXTRA_IDS: frozenset[int] = frozenset({
     23, 24, 59, 66, 86, 95, 98, 99, 100, 101, 130, 132, 139, 140, 142, 893, 1910,
 })
+
+# High-threat backline casters, siege/zone anchors, and capital air / key transports
+# guaranteed representation in v4 threat-stratified K_ENEMIES=8 slot selection (33 IDs).
+HIGH_THREAT_CASTER_SIEGE_CAPITAL_IDS: frozenset[int] = frozenset({
+    # Casters / Splash (13)
+    4,    # Colossus
+    50,   # Ghost
+    56,   # Raven
+    75,   # HighTemplar
+    77,   # Sentry
+    111,  # Infestor
+    127,  # InfestorBurrowed
+    141,  # Archon
+    495,  # Oracle
+    499,  # Viper
+    688,  # Ravager
+    694,  # Disruptor
+    733,  # DisruptorPhased
+    # Siege / Zone Anchors (11)
+    32,   # SiegeTankSieged
+    33,   # SiegeTank
+    52,   # Thor
+    109,  # Ultralisk
+    130,  # PlanetaryFortress
+    500,  # WidowMineBurrowed
+    502,  # LurkerMP
+    503,  # LurkerMPBurrowed
+    689,  # Liberator
+    691,  # ThorAP
+    734,  # LiberatorAG
+    # Capital Air / Key Transports (9)
+    10,   # Mothership
+    54,   # Medivac
+    57,   # Battlecruiser
+    79,   # Carrier
+    80,   # VoidRay
+    81,   # WarpPrism
+    114,  # BroodLord
+    136,  # WarpPrismPhasing
+    496,  # Tempest
+})
+K_NEAREST_CORE_V4 = 4
+K_HIGH_THREAT_MAX_V4 = 4
+HAZARD_SEARCH_MARGIN_V4 = 8.0
+
+
+@dataclass(frozen=True)
+class HazardAbilityRule:
+    radius: float
+    duration_loops: int
+    cat_idx: int  # 0=dot_aoe, 1=delayed_burst, 2=zone_cc
+    affects_air: bool
+    air_only: bool
+    hits_both_sides: bool
+    fixed_urgency: float | None = None
+
+
+@dataclass
+class ActiveHazard:
+    x: float
+    y: float
+    radius: float
+    start_tick: int
+    end_tick: int
+    cat_idx: int
+    affects_air: bool
+    air_only: bool
+    hits_both_sides: bool
+    owner_side: int
+    fixed_urgency: float | None = None
+    source_tag: int | None = None
+    target_tag: int | None = None
+
+
+# Canonical SC2 Base75689 ground/AoE hazard parameters keyed by AbilitySpec.index.
+# Radii match crates/mothman/src/world.rs::ground_hazard_radius() & tactics.rs 1:1.
+HAZARD_ABILITY_RULES: dict[int, HazardAbilityRule] = {
+    # cat_idx=0: DoT / continuous fire zones
+    17: HazardAbilityRule(2.0, 64, 0, True, False, True),        # PsiStorm (EffectId 1)
+    24: HazardAbilityRule(2.25, 67, 0, True, False, False),      # FungalGrowth
+    5: HazardAbilityRule(5.0, 224, 0, False, False, False),      # LiberatorAG (EffectId 8|9)
+    27: HazardAbilityRule(3.0, 157, 0, True, True, False),       # ParasiticBomb (air-only)
+    # cat_idx=1: Delayed bursts (dodge before detonation)
+    22: HazardAbilityRule(1.5, 56, 1, True, False, True),        # CorrosiveBile (EffectId 11)
+    40: HazardAbilityRule(8.0, 314, 1, True, False, True),       # TacNukeStrike (EffectId 7)
+    19: HazardAbilityRule(2.2, 47, 1, False, False, True),       # PurificationNova (uid 733)
+    11: HazardAbilityRule(2.0, 45, 1, False, False, False),      # KD8Charge (uid 830)
+    # cat_idx=2: Zone CC / shield-drain AoE
+    43: HazardAbilityRule(4.0, 300, 2, False, False, False, 0.80),  # OracleStasisTrap (uid 732)
+    26: HazardAbilityRule(2.0, 134, 2, False, False, False),        # BlindingCloud (EffectId 10)
+    8: HazardAbilityRule(1.75, 22, 2, True, False, False, 0.80),    # EMP
+    15: HazardAbilityRule(1.5, 246, 2, False, False, True),         # ForceField
+}
+HAZARD_DYNAMIC_UNIT_IDS: frozenset[int] = frozenset({500, 732, 733, 830})
+
+
+def select_enemy_slots_v4(
+    near_enemies: list[tuple[float, int, Any]],
+    *,
+    k_total: int = K_ENEMIES,
+    k_nearest: int = K_NEAREST_CORE_V4,
+    k_high_threat: int = K_HIGH_THREAT_MAX_V4,
+) -> tuple[list[tuple[float, int, Any]], bool]:
+    """Deterministic threat-stratified top-K enemy selection matching Rust pro_policy.rs 1:1.
+
+    Input `near_enemies` must be sorted by `(d2, tag)` and contain `(d2, tag, obj)` where
+    `obj` has `.unit_id` (int) or is itself an int `unit_id`.
+    Returns `(selected_sorted_by_d2_tag, promoted_any_backline_threat)`.
+    """
+    if len(near_enemies) <= k_total:
+        return list(near_enemies), False
+
+    def _uid(item: tuple[float, int, Any]) -> int:
+        obj = item[2]
+        return int(obj.unit_id) if hasattr(obj, "unit_id") else int(obj)
+
+    top_pure_tags = {item[1] for item in near_enemies[:k_total]}
+
+    # Phase A: keep the k_nearest closest threats unconditionally (slot 0 = global nearest).
+    chosen: list[tuple[float, int, Any]] = list(near_enemies[:k_nearest])
+    chosen_tags: set[int] = {item[1] for item in chosen}
+
+    # Phase B: up to k_high_threat unchosen high-threat casters/siege/capital-air within 16t.
+    # Pass B1 prioritizes distinct high-threat unit types first; Pass B2 fills remaining copies.
+    ht_cands = [
+        item
+        for item in near_enemies[k_nearest:]
+        if _uid(item) in HIGH_THREAT_CASTER_SIEGE_CAPITAL_IDS
+    ]
+    ht_cands.sort(key=lambda item: (-unit_spec(_uid(item)).value_k, item[0], item[1]))
+
+    phase_b_quota = min(k_high_threat, max(0, k_total - len(chosen)))
+    phase_b_picked = 0
+    seen_ht_uids: set[int] = set()
+    ht_deferred: list[tuple[float, int, Any]] = []
+    for item in ht_cands:
+        if phase_b_picked >= phase_b_quota:
+            break
+        uid_i = _uid(item)
+        if uid_i not in seen_ht_uids:
+            chosen.append(item)
+            chosen_tags.add(item[1])
+            seen_ht_uids.add(uid_i)
+            phase_b_picked += 1
+        else:
+            ht_deferred.append(item)
+    for item in ht_deferred:
+        if phase_b_picked >= phase_b_quota:
+            break
+        chosen.append(item)
+        chosen_tags.add(item[1])
+        phase_b_picked += 1
+
+    # Phase C: fill any remaining slots with nearest unchosen enemies.
+    if len(chosen) < k_total:
+        for item in near_enemies[k_nearest:]:
+            if item[1] not in chosen_tags:
+                chosen.append(item)
+                chosen_tags.add(item[1])
+                if len(chosen) >= k_total:
+                    break
+
+    # Final ordering: monotonic by (d2, tag) so slot 0 stays global nearest anchor.
+    chosen.sort(key=lambda item: (item[0], item[1]))
+    promoted = any(item[1] not in top_pure_tags for item in chosen)
+    return chosen, promoted
+
+
+def compute_hazard_features_v4(
+    ax: float,
+    ay: float,
+    ux: float,
+    uy: float,
+    actor_is_air: bool,
+    actor_owner: int,
+    now_tick: int,
+    active_hazards: list[ActiveHazard] | None,
+) -> np.ndarray:
+    """Compute strictly causal 8-dim nearest-active-hazard vector (actor_feats[42..49])."""
+    out = np.zeros(8, dtype=np.float32)
+    if not active_hazards:
+        return out
+
+    best_key: tuple[int, float, float, float, float] | None = None
+    best_vals: tuple[float, float, float, float, float, int] | None = None
+
+    for h in active_hazards:
+        if now_tick < h.start_tick or now_tick > h.end_tick:
+            continue
+        if not h.hits_both_sides and h.owner_side == actor_owner:
+            continue
+        if actor_is_air and not h.affects_air:
+            continue
+        if (not actor_is_air) and h.air_only:
+            continue
+        dist = math.hypot(h.x - ax, h.y - ay)
+        d_edge = dist - h.radius
+        if d_edge > HAZARD_SEARCH_MARGIN_V4:
+            continue
+        if h.fixed_urgency is not None:
+            urgency = float(h.fixed_urgency)
+        else:
+            dur = max(1, h.end_tick - h.start_tick)
+            frac = max(0.0, min(1.0, (now_tick - h.start_tick) / float(dur)))
+            if h.cat_idx == 1:
+                # Delayed burst: ramps UP 0.1 -> 1.0 as detonation nears!
+                urgency = max(0.1, min(1.0, frac))
+            else:
+                # Active DoT or zone CC: starts at 1.0, decays smoothly to 0.5 while active.
+                urgency = max(0.5, min(1.0, 1.0 - 0.5 * frac))
+        in_rank = 0 if d_edge <= 0.0 else 1
+        key = (in_rank, d_edge, -urgency, h.x, h.y)
+        if best_key is None or key < best_key:
+            best_key = key
+            h_along, h_across = project_local(h.x, h.y, ax, ay, ux, uy)
+            best_vals = (
+                1.0 if d_edge <= 0.0 else 0.0,
+                max(-1.0, min(1.0, h_along / HAZARD_SEARCH_MARGIN_V4)),
+                max(-1.0, min(1.0, h_across / HAZARD_SEARCH_MARGIN_V4)),
+                max(-1.0, min(1.0, d_edge / HAZARD_SEARCH_MARGIN_V4)),
+                urgency,
+                h.cat_idx,
+            )
+
+    if best_vals is not None:
+        in_flag, dx_r, dy_r, d_e_n, urg, cat = best_vals
+        out[0] = in_flag
+        out[1] = dx_r
+        out[2] = dy_r
+        out[3] = d_e_n
+        out[4] = urg
+        if 0 <= cat <= 2:
+            out[5 + cat] = 1.0
+    return out
 
 
 def is_armed_static_defense_spec(spec: UnitSpec) -> bool:

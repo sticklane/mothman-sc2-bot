@@ -26,6 +26,8 @@ from pro_combat_iql import (
 )
 from test_pro_combat_stage2 import _combat_row, _make_splits_and_reserved, _write_duel
 from train_pro_combat_v3 import (
+    ACTOR_FEAT_DIM_V4,
+    ACTOR_HAZARD_COLS_V4,
     ANGLE_CENTERS_RAD,
     ENEMY_FEAT_DIM_V3,
     NUM_VQ_BINS,
@@ -47,17 +49,33 @@ from train_pro_combat_v3 import (
 
 
 def _write_synthetic_v3_npz(
-    data_dir: Path, shas: dict[str, str], *, n_train: int = 96, n_val: int = 48
+    data_dir: Path,
+    shas: dict[str, str],
+    *,
+    n_train: int = 96,
+    n_val: int = 48,
+    schema_version: int = 3,
 ) -> None:
     data_dir.mkdir(parents=True, exist_ok=True)
     rng = np.random.default_rng(2026)
+    a_dim = ACTOR_FEAT_DIM_V4 if schema_version >= 4 else pcs.ACTOR_FEAT_DIM
 
     def _mk(n: int, game_shas: list[str], out_path: Path) -> None:
         race_idx = (np.arange(n) % 3).astype(np.int8)
         actor_kind = (1 + (np.arange(n) % max(1, pcs.UNIT_VOCAB_SIZE - 1))).astype(np.int16)
         prev_orders = rng.integers(0, pcs.PREV_VOCAB_SIZE, size=(n, pcs.PREV_HISTORY_LEN), dtype=np.int8)
-        actor_feats = rng.uniform(-0.5, 0.5, size=(n, pcs.ACTOR_FEAT_DIM)).astype(np.float32)
+        actor_feats = rng.uniform(-0.5, 0.5, size=(n, a_dim)).astype(np.float32)
         actor_feats[:, list(pcs.ACTOR_LIVE_COLS)] = 0.0
+        if a_dim >= ACTOR_FEAT_DIM_V4:
+            actor_feats[:, 42:50] = 0.0
+            for i in range(0, n, 4):
+                cat = (i // 4) % 3
+                actor_feats[i, 42] = 1.0 if cat != 2 else 0.0
+                actor_feats[i, 43] = 0.20
+                actor_feats[i, 44] = -0.10
+                actor_feats[i, 45] = -0.12 if cat != 2 else 0.15
+                actor_feats[i, 46] = 0.85
+                actor_feats[i, 47 + cat] = 1.0
 
         enemy_kind = rng.integers(1, pcs.UNIT_VOCAB_SIZE, size=(n, pcs.K_ENEMIES), dtype=np.int16)
         enemy_mask = np.zeros((n, pcs.K_ENEMIES), dtype=np.float32)
@@ -113,8 +131,9 @@ def _write_synthetic_v3_npz(
             game_shas=np.asarray(game_shas),
         )
 
-    _mk(n_train, [shas["train_a"], shas["train_b"]], data_dir / "train_combat_v3.npz")
-    _mk(n_val, [shas["val_a"]], data_dir / "validation_combat_v3.npz")
+    suffix = "v4" if schema_version >= 4 else "v3"
+    _mk(n_train, [shas["train_a"], shas["train_b"]], data_dir / f"train_combat_{suffix}.npz")
+    _mk(n_val, [shas["val_a"]], data_dir / f"validation_combat_{suffix}.npz")
 
 
 class TestProCombatV3(unittest.TestCase):
@@ -355,6 +374,187 @@ class TestProCombatV3(unittest.TestCase):
             self.assertLess(g["pytorch_numpy_max_abs_diff"], 1e-4)
             self.assertGreater(len(g["combat_cases"]), 0)
             self.assertIn("q_values", g["combat_cases"][0]["expected_adaptive"])
+
+    def test_v4_parity_hazard_cols_active_and_live_invariance(self) -> None:
+        torch.manual_seed(101)
+        net = ProCombatV3Net(
+            dropout=0.0,
+            actor_feat_dim=ACTOR_FEAT_DIM_V4,
+            enemy_feat_dim=ENEMY_FEAT_DIM_V3,
+            max_loops=4,
+            loop_mid_dim=128,
+            mat_d_attn=48,
+            use_step_emb=True,
+        )
+        cal = {r: {"temperature": 1.0, "noop_bias": 0.0, "cast_bias": 0.0} for r in pcs.RACES}
+        bundle = export_v3_bundle(net, cal, fixedpt_eps=0.25, min_loops=2, zero_stage1_live=True)
+        validate_v3_bundle(bundle)
+        self.assertEqual(bundle["schema"], 4)
+        self.assertEqual(bundle["name"], "pro-combat-v4")
+        self.assertEqual(bundle["actor_feat_dim"], ACTOR_FEAT_DIM_V4)
+        self.assertEqual(bundle["dims"]["fusion_in"], 250)
+        self.assertEqual(tuple(bundle["actor_hazard_cols"]), ACTOR_HAZARD_COLS_V4)
+        self.assertEqual(bundle["enemy_slot_policy"], "threat_stratified_v4")
+
+        reloaded = load_v3_net_from_bundle(bundle, dropout=0.0).eval()
+        rng = np.random.default_rng(123)
+        af = rng.uniform(-0.4, 0.4, size=ACTOR_FEAT_DIM_V4).astype(np.float32)
+        af[list(pcs.ACTOR_LIVE_COLS)] = 0.0
+        af[42:50] = [1.0, 0.25, -0.10, -0.15, 0.90, 1.0, 0.0, 0.0]
+        ek = [1, 2, 3, 4, 24, 0, 0, 0]
+        em = [1.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0]
+        ef = rng.uniform(-0.4, 0.4, size=(pcs.K_ENEMIES, ENEMY_FEAT_DIM_V3)).astype(np.float32)
+        ef[:, [13, 14, 15]] = 0.0
+        fk = [5, 6, 0, 0, 0, 0, 0, 0]
+        fm = [1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        ff = rng.uniform(-0.3, 0.3, size=(pcs.K_ALLIES, pcs.ALLY_FEAT_DIM)).astype(np.float32)
+        ff[:, list(pcs.ALLY_LIVE_COLS)] = 0.0
+        prev = [1, 4, 0]
+
+        ref = reference_v3_forward(bundle, 0, 12, prev, af, ek, em, ef, fk, fm, ff, cond_action=5, adaptive=True)
+        with torch.no_grad():
+            pt = reloaded.forward_adaptive(
+                torch.tensor([0]),
+                torch.tensor([12]),
+                torch.tensor([prev]),
+                torch.from_numpy(af).unsqueeze(0),
+                torch.tensor([ek]),
+                torch.tensor([em], dtype=torch.float32),
+                torch.from_numpy(ef).unsqueeze(0),
+                torch.tensor([fk]),
+                torch.tensor([fm], dtype=torch.float32),
+                torch.from_numpy(ff).unsqueeze(0),
+                cond_action=torch.tensor([5]),
+                adaptive=True,
+                fixedpt_eps=0.25,
+                min_loops=2,
+            )
+        self.assertEqual(ref["loops_used"], int(pt["loops_used"][0].item()))
+        self.assertLess(
+            float(np.max(np.abs(np.asarray(ref["action_logits_raw"]) - pt["action_logits"][0].numpy()))),
+            1e-5,
+        )
+
+        # Stage-1 live slots must remain invariant, while hazard cols 42..49 MUST be active!
+        af_live = af.copy()
+        af_live[list(pcs.ACTOR_LIVE_COLS)] = [1.0, 0.25, 0.85, 0.0, 0.5]
+        ref_live = reference_v3_forward(bundle, 0, 12, prev, af_live, ek, em, ef, fk, fm, ff, cond_action=5, adaptive=False)
+        ref_base = reference_v3_forward(bundle, 0, 12, prev, af, ek, em, ef, fk, fm, ff, cond_action=5, adaptive=False)
+        self.assertLess(
+            float(np.max(np.abs(np.asarray(ref_base["action_logits_raw"]) - np.asarray(ref_live["action_logits_raw"])))),
+            1e-6,
+        )
+
+        af_nohaz = af.copy()
+        af_nohaz[42:50] = 0.0
+        ref_nohaz = reference_v3_forward(bundle, 0, 12, prev, af_nohaz, ek, em, ef, fk, fm, ff, cond_action=5, adaptive=False)
+        self.assertGreater(
+            float(np.max(np.abs(np.asarray(ref_base["action_logits_raw"]) - np.asarray(ref_nohaz["action_logits_raw"])))),
+            1e-4,
+        )
+
+        # Legacy 42-dim actor + 16-dim enemy auto-padding matches zero-hazard 50-dim + 18-dim exactly!
+        ef16 = ef[:, :16].copy()
+        ef18_zero = np.concatenate([ef16, np.zeros((pcs.K_ENEMIES, 2), dtype=np.float32)], axis=-1)
+        ref_pad = reference_v3_forward(bundle, 0, 12, prev, af_nohaz[:42], ek, em, ef16, fk, fm, ff, cond_action=5, adaptive=False)
+        ref_full = reference_v3_forward(bundle, 0, 12, prev, af_nohaz, ek, em, ef18_zero, fk, fm, ff, cond_action=5, adaptive=False)
+        self.assertLess(
+            float(np.max(np.abs(np.asarray(ref_pad["action_logits_raw"]) - np.asarray(ref_full["action_logits_raw"])))),
+            1e-6,
+        )
+
+    def test_end_to_end_v4_stage1_and_stage2_live_obs_awr_and_qcritic(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            sp, rp, shas = _make_splits_and_reserved(tmp)
+            data_dir = tmp / "data_v4"
+            _write_synthetic_v3_npz(data_dir, shas, schema_version=4)
+
+            s1_dir = tmp / "stage1_v4"
+            report = train_v3(
+                data_dir,
+                s1_dir,
+                splits_path=sp,
+                reserved_path=rp,
+                epochs=2,
+                batch_size=32,
+                device_str="cpu",
+            )
+            self.assertEqual(report["schema"], 4)
+            self.assertEqual(report["name"], "pro-combat-v4")
+            self.assertLess(report["golden_parity_max_abs_diff"], 1e-4)
+            self.assertIn("dot_aoe_front_delta_p_move", report["v4_counterfactual_probes"])
+            self.assertIn("backline_ht_slot4_target_logit_lift", report["v4_counterfactual_probes"])
+            model_path = s1_dir / "pro_combat_v4.json"
+            self.assertTrue(model_path.is_file())
+            self.assertNotIn(str(Path.home()), model_path.read_text())
+
+            p1_rows = [
+                _combat_row(tick=240, unit_tag=(1 << 32) | 101, unit_kind=74, race="P", hp_frac=1.0, x=20.0, y=20.0, chosen_action=3),
+                _combat_row(tick=244, unit_tag=(1 << 32) | 101, unit_kind=74, race="P", hp_frac=0.3, x=20.0, y=20.0, chosen_action=5),
+                _combat_row(tick=248, unit_tag=(1 << 32) | 101, unit_kind=74, race="P", hp_frac=0.2, x=18.0, y=20.0, chosen_action=6),
+                _combat_row(tick=252, unit_tag=(1 << 32) | 101, unit_kind=74, race="P", hp_frac=0.2, x=15.0, y=20.0, chosen_action=0),
+            ]
+            p2_rows = [
+                _combat_row(tick=240, unit_tag=(1 << 32) | 201, unit_kind=48, race="T", hp_frac=1.0, x=23.0, y=20.0, chosen_action=1),
+                _combat_row(tick=244, unit_tag=(1 << 32) | 201, unit_kind=48, race="T", hp_frac=0.2, x=23.0, y=20.0, chosen_action=1),
+            ]
+            deaths = [{"tag": 201, "loop": 248, "owner": 2, "unit_id": 48, "x": 23.0, "y": 20.0, "value": 50.0}]
+            _write_duel(
+                tmp / "rollouts" / "d1",
+                scenario_id="d1",
+                origin_match_id=shas["train_a"],
+                p1_rows=p1_rows,
+                p2_rows=p2_rows,
+                deaths=deaths,
+            )
+
+            q_out = tmp / "v4_qrerank"
+            s2_out = tmp / "v4_stage2"
+            cfg = IQLConfig(
+                hidden_dim=32,
+                loop_steps=4,
+                loop_mid_dim=16,
+                use_step_emb=True,
+                critic_epochs=2,
+                distill_epochs=2,
+                awr_epochs=2,
+                awr_batch_size=32,
+                awr_offline_batch_size=32,
+                awr_lr=1e-3,
+                awr_live_lr_mult=4.0,
+                awr_max_val_jsd=0.05,
+                offline_critic_weight=0.0,
+            )
+            res = run_iql_pipeline(
+                [tmp / "rollouts"],
+                q_out,
+                awr_out_dir=s2_out,
+                init_weights_path=model_path,
+                offline_data_dir=data_dir,
+                splits_path=sp,
+                reserved_path=rp,
+                config=cfg,
+                device_str="cpu",
+            )
+            s2_rep = res["awr"]
+            assert s2_rep is not None
+            self.assertEqual(s2_rep["schema"], 4)
+            self.assertEqual(s2_rep["name"], "pro-combat-v4")
+            self.assertLess(s2_rep["golden_parity_max_abs_diff"], 1e-4)
+            self.assertGreater(s2_rep["live_weight_norms"]["fc0_actor_live_l2"], 0.0)
+            self.assertIn("wounded_delta_p_retreat", s2_rep["live_sensitivity_probes"])
+            self.assertIn("dot_aoe_front_delta_p_move", s2_rep["v4_counterfactual_probes"])
+            self.assertIn("stage2a_live_teacher_critic_metrics", s2_rep)
+
+            s2_model = s2_out / "pro_combat_v4.json"
+            self.assertTrue(s2_model.is_file())
+            txt = s2_model.read_text()
+            self.assertNotIn(str(Path.home()), txt)
+            self.assertEqual(sum(1 for c in txt if ord(c) > 127), 0)
+            s2_bundle = load_v3_bundle(s2_model)
+            self.assertEqual(s2_bundle["q_critic"]["loop_steps"], 4)
+            self.assertIn("step_emb", s2_bundle["q_critic"]["heads"][0])
 
 
 if __name__ == "__main__":

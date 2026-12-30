@@ -31,12 +31,15 @@ from pro_combat_schema import (
     ACTION_FAMILIES,
     ACTION_TO_IDX,
     ACTOR_FEAT_DIM,
+    ACTOR_FEAT_DIM_V4,
     ALLY_FEAT_DIM,
     AOE_ABILITY_INDICES,
     ARMED_STATIC_DEFENSE_IDS,
     ENEMY_FEAT_DIM,
     ENEMY_FEAT_DIM_V3,
     ENGAGEMENT_RADIUS,
+    HAZARD_ABILITY_RULES,
+    HAZARD_DYNAMIC_UNIT_IDS,
     K_ALLIES,
     K_ENEMIES,
     MATCHUPS,
@@ -62,12 +65,15 @@ from pro_combat_schema import (
     WORKER_V2_ACTION_TO_IDX,
     WORKER_V2_ACTIONS,
     WORKER_V2_FEAT_DIM,
+    ActiveHazard,
     approx_max_ehp,
     approx_shot_damage,
     classify_move_action,
+    compute_hazard_features_v4,
     effective_reach,
     local_frame,
     project_local,
+    select_enemy_slots_v4,
     unit_idx,
     unit_spec,
 )
@@ -215,6 +221,9 @@ def build_combat_features(
     schema_version: int = 2,
     planned_dmg_by_tag: dict[int, float] | None = None,
     recent_aoe_pts: list[tuple[float, float]] | None = None,
+    now_tick: int = 0,
+    active_hazards: list[ActiveHazard] | None = None,
+    diag_counts: Counter[str] | None = None,
 ) -> tuple[
     np.ndarray,
     np.ndarray,
@@ -326,7 +335,8 @@ def build_combat_features(
             ebase_along = el / ebd
             ebase_across = ec / ebd
 
-    actor_feats = np.zeros(ACTOR_FEAT_DIM, dtype=np.float32)
+    a_dim = ACTOR_FEAT_DIM_V4 if schema_version >= 4 else ACTOR_FEAT_DIM
+    actor_feats = np.zeros(a_dim, dtype=np.float32)
     mu_i = MATCHUPS.index(matchup) if matchup in MATCHUPS else 0
     actor_feats[mu_i] = 1.0
     actor_feats[9] = min(nearest_dist / ENGAGEMENT_RADIUS, 1.0)
@@ -363,14 +373,26 @@ def build_combat_features(
     actor_feats[35] = 1.0 if u1 in upgrades else 0.0
     actor_feats[36] = 1.0 if u2 in upgrades else 0.0
     # Indices [37..42] stay 0.0 during Stage-1 s2protocol extraction.
+    # Indices [42..50] in schema v4 carry strictly causal nearest-active-hazard features.
+    if schema_version >= 4:
+        actor_feats[42:50] = compute_hazard_features_v4(
+            ax, ay, ux, uy, a_spec.is_air, actor.owner, now_tick, active_hazards
+        )
 
-    # Enemy entities (K_ENEMIES).
+    # Enemy entities (K_ENEMIES): pure nearest in v2/v3, threat-stratified in v4.
+    if schema_version >= 4:
+        selected_enemies, promoted_backline = select_enemy_slots_v4(near_enemies)
+        if promoted_backline and diag_counts is not None:
+            diag_counts["backline_threat_promoted"] += 1
+    else:
+        selected_enemies = near_enemies[:K_ENEMIES]
+
     e_dim = ENEMY_FEAT_DIM_V3 if schema_version >= 3 else ENEMY_FEAT_DIM
     e_kind = np.zeros(K_ENEMIES, dtype=np.uint8)
     e_mask = np.zeros(K_ENEMIES, dtype=np.float32)
     e_feats = np.zeros((K_ENEMIES, e_dim), dtype=np.float32)
     enemy_slot_tags: list[int] = []
-    for slot, (d2, etag, e) in enumerate(near_enemies[:K_ENEMIES]):
+    for slot, (d2, etag, e) in enumerate(selected_enemies):
         d = math.sqrt(d2)
         al, ac = project_local(e.x, e.y, ax, ay, ux, uy)
         es = unit_spec(e.unit_id)
@@ -641,8 +663,10 @@ def _v3_sample_weight(
     enemy_kind_idx: np.ndarray,
     enemy_mask: np.ndarray,
     ability_label: int,
+    *,
+    in_hazard: bool = False,
 ) -> float:
-    """Compute bounded stratified training weight for v3 rare units, buildings, and spells."""
+    """Compute bounded stratified training weight for rare units, spells, and active hazards."""
     has_rare = actor_uid in RARE_TACTICAL_UNIT_IDS
     if not has_rare:
         for s in range(K_ENEMIES):
@@ -653,7 +677,7 @@ def _v3_sample_weight(
         boost = 3.5
     elif ability_label >= 0:
         boost = 3.0
-    elif has_rare:
+    elif has_rare or in_hazard:
         boost = 2.5
     else:
         boost = 1.0
@@ -834,6 +858,10 @@ def extract_game_events(
     # Strictly causal v3 coordination buffers: recent allied DirectTarget focus (8L) & AoE casts (44L).
     recent_focus: dict[int, list[tuple[int, int, float]]] = {1: [], 2: []}
     recent_aoe: dict[int, list[tuple[int, float, float]]] = {1: [], 2: []}
+    # Strictly causal v4 active ground/AoE hazard buffers + O(1) dynamic hazard unit tag index.
+    active_spell_hazards: list[ActiveHazard] = []
+    hazard_unit_tags: set[int] = set()
+    unit_born_tick: dict[int, int] = {}
 
     def _causal_coord_state(side: int, now_tick: int) -> tuple[dict[int, float] | None, list[tuple[float, float]] | None]:
         if schema_version < 3:
@@ -847,6 +875,49 @@ def extract_game_events(
             dmg_map[vtag] = dmg_map.get(vtag, 0.0) + dmg
         pts = [(px, py) for _, px, py in ra]
         return dmg_map, pts
+
+    def _causal_hazards(now_tick: int) -> list[ActiveHazard] | None:
+        if schema_version < 4:
+            return None
+        nonlocal active_spell_hazards
+        kept: list[ActiveHazard] = []
+        for hz in active_spell_hazards:
+            if hz.end_tick < now_tick:
+                continue
+            if hz.target_tag is not None:
+                tu = live.get(hz.target_tag)
+                if tu is None:
+                    continue
+                hz.x, hz.y = tu.x, tu.y
+            kept.append(hz)
+        active_spell_hazards = kept
+        if not hazard_unit_tags:
+            return kept
+        combined = list(kept)
+        for htag in list(hazard_unit_tags):
+            hu = live.get(htag)
+            if hu is None:
+                hazard_unit_tags.discard(htag)
+                continue
+            bt = unit_born_tick.get(htag, now_tick)
+            uid_h = hu.unit_id
+            if uid_h == 733:  # DisruptorPhased (PurificationNova orb)
+                combined.append(
+                    ActiveHazard(hu.x, hu.y, 2.2, bt, bt + 47, 1, False, False, True, hu.owner)
+                )
+            elif uid_h == 830:  # KD8Charge
+                combined.append(
+                    ActiveHazard(hu.x, hu.y, 2.0, bt, bt + 45, 1, False, False, False, hu.owner)
+                )
+            elif uid_h == 500:  # WidowMineBurrowed
+                combined.append(
+                    ActiveHazard(hu.x, hu.y, 2.2, bt, now_tick + 100, 1, True, False, False, hu.owner, 0.75)
+                )
+            elif uid_h == 732:  # OracleStasisTrap
+                combined.append(
+                    ActiveHazard(hu.x, hu.y, 4.0, bt, now_tick + 100, 2, False, False, False, hu.owner, 0.80)
+                )
+        return combined
 
     # Pre-index which tags receive an unqueued combat order in each 4-loop bucket [t, t+4)
     # ONLY for determining the NoOp label at tick t (equivalent to labeling y_t = NoOp iff no cmd in [t, t+4)).
@@ -898,6 +969,7 @@ def extract_game_events(
         pt_rec = prior_target.get((side, pick.tag))
         pt_tag = pt_rec[1] if (pt_rec and b - pt_rec[0] <= PRIOR_TARGET_WINDOW) else None
         dmg_map, aoe_pts = _causal_coord_state(side, b)
+        cur_hazards = _causal_hazards(b)
         feats = build_combat_features(
             pick,
             matchups[side],
@@ -914,6 +986,9 @@ def extract_game_events(
             schema_version=schema_version,
             planned_dmg_by_tag=dmg_map,
             recent_aoe_pts=aoe_pts,
+            now_tick=b,
+            active_hazards=cur_hazards,
+            diag_counts=stats,
         )
         if feats is None:
             return
@@ -940,7 +1015,8 @@ def extract_game_events(
             min(65535, max(0, b - pick.t_grid)),
         )
         if schema_version >= 3:
-            sw = _v3_sample_weight(1.0, pick.unit_id, ek, em, -1)
+            in_hz = schema_version >= 4 and float(af[42]) > 0.5
+            sw = _v3_sample_weight(1.0, pick.unit_id, ek, em, -1, in_hazard=in_hz)
             row_tuple = (*row_tuple, sw)
         combat_rows.append(row_tuple)
         stats["noop"] += 1
@@ -1033,6 +1109,9 @@ def extract_game_events(
                     is_hall=is_hall,
                 )
                 side_units[pid].add(tg)
+                unit_born_tick[tg] = ev_tick
+                if uid in HAZARD_DYNAMIC_UNIT_IDS:
+                    hazard_unit_tags.add(tg)
             elif ek == "SUnitTypeChangeEvent":
                 tg = _unit_tag(e)
                 if tg is not None and tg in live:
@@ -1040,12 +1119,25 @@ def extract_game_events(
                     uid = NAME_TO_UNIT_ID.get(nm.lower())
                     if uid is not None and (schema_version >= 3 or uid in V2_UNIT_ID_SET):
                         live[tg].unit_id = uid
+                        if uid in HAZARD_DYNAMIC_UNIT_IDS:
+                            hazard_unit_tags.add(tg)
+                            unit_born_tick[tg] = ev_tick
+                        else:
+                            hazard_unit_tags.discard(tg)
             elif ek in ("SUnitDiedEvent", "SUnitOwnerChangeEvent"):
                 tg = _unit_tag(e)
                 if tg is None:
                     continue
                 for s in (1, 2):
                     halls[s].pop(tg, None)
+                hazard_unit_tags.discard(tg)
+                unit_born_tick.pop(tg, None)
+                if schema_version >= 4 and active_spell_hazards:
+                    active_spell_hazards = [
+                        hz
+                        for hz in active_spell_hazards
+                        if hz.source_tag != tg and hz.target_tag != tg
+                    ]
                 if tg in live:
                     u = live.pop(tg)
                     side_units[u.owner].discard(tg)
@@ -1126,6 +1218,7 @@ def extract_game_events(
                         non_spam_actors: list[tuple[UnitState, int, tuple[float, float] | None]] = []
 
                         dmg_map, aoe_pts = _causal_coord_state(side, when)
+                        cur_hazards = _causal_hazards(when)
                         for u in sampled:
                             hist = prev_orders.get((side, u.tag), [0, 0, 0])
                             lt = last_order_tick.get((side, u.tag), -9999)
@@ -1151,6 +1244,9 @@ def extract_game_events(
                                 schema_version=schema_version,
                                 planned_dmg_by_tag=dmg_map,
                                 recent_aoe_pts=aoe_pts,
+                                now_tick=when,
+                                active_hazards=cur_hazards,
+                                diag_counts=stats,
                             )
                             if feats is None:
                                 continue
@@ -1317,7 +1413,8 @@ def extract_game_events(
                                     min(65535, max(0, when - u.t_grid)),
                                 )
                                 if schema_version >= 3:
-                                    spam_row = (*spam_row, _v3_sample_weight(weight, u.unit_id, ek, em, -1))
+                                    in_hz_s = schema_version >= 4 and float(af[42]) > 0.5
+                                    spam_row = (*spam_row, _v3_sample_weight(weight, u.unit_id, ek, em, -1, in_hazard=in_hz_s))
                                 combat_rows.append(spam_row)
                                 stats["noop"] += weight
                                 continue
@@ -1346,7 +1443,8 @@ def extract_game_events(
                                 min(65535, max(0, when - u.t_grid)),
                             )
                             if schema_version >= 3:
-                                act_row = (*act_row, _v3_sample_weight(weight, u.unit_id, ek, em, ab_lbl))
+                                in_hz_a = schema_version >= 4 and float(af[42]) > 0.5
+                                act_row = (*act_row, _v3_sample_weight(weight, u.unit_id, ek, em, ab_lbl, in_hazard=in_hz_a))
                             combat_rows.append(act_row)
                             stats[ACTION_FAMILIES[act_idx]] += weight
                             if ab_lbl >= 0:
@@ -1366,6 +1464,77 @@ def extract_game_events(
                                 and pt_xy is not None
                             ):
                                 recent_aoe[side].append((when, pt_xy[0], pt_xy[1]))
+
+                        # Update strictly causal v4 ground/AoE hazards AFTER this command's features.
+                        if schema_version >= 4 and emitted_act_idx is not None:
+                            if kind == "ability" and abil_spec is not None:
+                                if abil_spec.name == "LiberatorAA":
+                                    sel_set = set(sel)
+                                    active_spell_hazards = [
+                                        hz
+                                        for hz in active_spell_hazards
+                                        if hz.source_tag not in sel_set
+                                    ]
+                                elif abil_spec.index in HAZARD_ABILITY_RULES:
+                                    rule = HAZARD_ABILITY_RULES[abil_spec.index]
+                                    if abil_spec.index == 27 and victim in live:
+                                        vu = live[victim]
+                                        active_spell_hazards.append(
+                                            ActiveHazard(
+                                                vu.x,
+                                                vu.y,
+                                                rule.radius,
+                                                when,
+                                                when + rule.duration_loops,
+                                                rule.cat_idx,
+                                                rule.affects_air,
+                                                rule.air_only,
+                                                rule.hits_both_sides,
+                                                side,
+                                                rule.fixed_urgency,
+                                                target_tag=victim,
+                                            )
+                                        )
+                                    elif pt_xy is not None:
+                                        src_tag = (
+                                            sel_combat[0].tag
+                                            if abil_spec.index == 5 and sel_combat
+                                            else None
+                                        )
+                                        active_spell_hazards.append(
+                                            ActiveHazard(
+                                                pt_xy[0],
+                                                pt_xy[1],
+                                                rule.radius,
+                                                when,
+                                                when + rule.duration_loops,
+                                                rule.cat_idx,
+                                                rule.affects_air,
+                                                rule.air_only,
+                                                rule.hits_both_sides,
+                                                side,
+                                                rule.fixed_urgency,
+                                                source_tag=src_tag,
+                                            )
+                                        )
+                            elif kind == "target" and victim in live:
+                                lurkers = [u for u in sel_combat if u.unit_id == 503]
+                                if lurkers:
+                                    vu = live[victim]
+                                    active_spell_hazards.append(
+                                        ActiveHazard(
+                                            vu.x,
+                                            vu.y,
+                                            2.0,
+                                            when,
+                                            when + 32,
+                                            0,
+                                            False,
+                                            False,
+                                            False,
+                                            side,
+                                        )
+                                    )
 
                         # Update causal order history ONLY for non-spam transitions.
                         if emitted_act_idx is not None:
@@ -1551,13 +1720,15 @@ def save_combat_npz(
     game_shas: list[str],
     *,
     schema_version: int = 2,
+    backline_threat_promoted_rows: int = 0,
 ) -> dict[str, Any]:
     n = len(rows)
+    a_dim = ACTOR_FEAT_DIM_V4 if schema_version >= 4 else ACTOR_FEAT_DIM
     e_dim = ENEMY_FEAT_DIM_V3 if schema_version >= 3 else ENEMY_FEAT_DIM
     race_idx = np.empty(n, dtype=np.uint8)
     actor_kind_idx = np.empty(n, dtype=np.uint8)
     prev_orders = np.empty((n, PREV_HISTORY_LEN), dtype=np.uint8)
-    actor_feats = np.empty((n, ACTOR_FEAT_DIM), dtype=np.float32)
+    actor_feats = np.empty((n, a_dim), dtype=np.float32)
     enemy_kind_idx = np.empty((n, K_ENEMIES), dtype=np.uint8)
     enemy_mask = np.empty((n, K_ENEMIES), dtype=np.float32)
     enemy_feats = np.empty((n, K_ENEMIES, e_dim), dtype=np.float32)
@@ -1633,6 +1804,7 @@ def save_combat_npz(
     }
     summary: dict[str, Any] = {
         "schema_version": schema_version,
+        "actor_feat_dim": a_dim,
         "enemy_feat_dim": e_dim,
         "rows": n,
         "games": len(np.unique(game_idx)) if n else 0,
@@ -1679,6 +1851,20 @@ def save_combat_npz(
             },
             "unit_actor_counts": actor_by_name,
             "unit_enemy_counts": enemy_by_name,
+        })
+    if schema_version >= 4 and n > 0:
+        hz_any = (actor_feats[:, 47] + actor_feats[:, 48] + actor_feats[:, 49]) > 0.5
+        hz_in = actor_feats[:, 42] > 0.5
+        summary.update({
+            "hazard_any_rows": int(hz_any.sum()),
+            "hazard_any_row_frac": round(float(hz_any.mean()), 5),
+            "in_hazard_rows": int(hz_in.sum()),
+            "in_hazard_row_frac": round(float(hz_in.mean()), 5),
+            "hazard_dot_rows": int((actor_feats[:, 47] > 0.5).sum()),
+            "hazard_burst_rows": int((actor_feats[:, 48] > 0.5).sum()),
+            "hazard_cc_rows": int((actor_feats[:, 49] > 0.5).sum()),
+            "backline_threat_promoted_rows": int(backline_threat_promoted_rows),
+            "backline_threat_promoted_frac": round(float(backline_threat_promoted_rows) / max(1, n), 5),
         })
     return summary
 
@@ -1779,6 +1965,7 @@ def extract_dataset(
         worker_all: list[tuple[Any, ...]] = []
         errors: dict[str, str] = {}
         ok_games = 0
+        promoted_total = 0
 
         with ProcessPoolExecutor(max_workers=workers) as pool:
             for done, (sha, c_rows, w_rows, stats) in enumerate(
@@ -1789,6 +1976,7 @@ def extract_dataset(
                 else:
                     ok_games += 1
                     combat_all.extend(c_rows)
+                    promoted_total += int(stats.get("backline_threat_promoted", 0))
                     if schema_version < 3:
                         worker_all.extend(w_rows)
                 if done % 100 == 0 or done == len(tasks):
@@ -1800,9 +1988,18 @@ def extract_dataset(
                         flush=True,
                     )
 
-        combat_fname = f"{fold}_combat_v3.npz" if schema_version >= 3 else f"{fold}_combat.npz"
+        if schema_version >= 4:
+            combat_fname = f"{fold}_combat_v4.npz"
+        elif schema_version >= 3:
+            combat_fname = f"{fold}_combat_v3.npz"
+        else:
+            combat_fname = f"{fold}_combat.npz"
         c_summary = save_combat_npz(
-            out_dir / combat_fname, combat_all, eligible, schema_version=schema_version
+            out_dir / combat_fname,
+            combat_all,
+            eligible,
+            schema_version=schema_version,
+            backline_threat_promoted_rows=promoted_total,
         )
         fold_entry: dict[str, Any] = {
             "eligible_games": len(eligible),
@@ -1818,7 +2015,12 @@ def extract_dataset(
             )
         manifest["folds"][fold] = fold_entry
 
-    manifest_fname = "manifest_v3.json" if schema_version >= 3 else "manifest.json"
+    if schema_version >= 4:
+        manifest_fname = "manifest_v4.json"
+    elif schema_version >= 3:
+        manifest_fname = "manifest_v3.json"
+    else:
+        manifest_fname = "manifest.json"
     (out_dir / manifest_fname).write_text(json.dumps(manifest, indent=2) + "\n")
     return manifest
 
@@ -2398,7 +2600,7 @@ def main(argv: list[str] | None = None) -> None:
         "--folds", nargs="+", default=["train", "validation"], choices=["train", "validation", "test"]
     )
     parser.add_argument("--allow-test", action="store_true")
-    parser.add_argument("--schema-version", type=int, choices=(2, 3), default=2)
+    parser.add_argument("--schema-version", type=int, choices=(2, 3, 4), default=2)
     parser.add_argument("--worker-v2-only", action="store_true")
     parser.add_argument("--extra-wvw-dirs", nargs="*", type=Path, default=[])
     parser.add_argument(

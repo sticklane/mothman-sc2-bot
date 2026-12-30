@@ -52,9 +52,29 @@ from train_pro_combat_v2 import (
 
 SCHEMA_VERSION_V3 = 3
 SCHEMA_NAME_V3 = "pro-combat-v3"
+SCHEMA_VERSION_V4 = int(getattr(pcs, "SCHEMA_VERSION_V4", 4))
+SCHEMA_NAME_V4 = str(getattr(pcs, "SCHEMA_NAME_V4", "pro-combat-v4"))
 
+ACTOR_FEAT_DIM_V4 = int(getattr(pcs, "ACTOR_FEAT_DIM_V4", 50))
+ACTOR_HAZARD_COLS_V4: tuple[int, ...] = tuple(
+    getattr(pcs, "ACTOR_HAZARD_COLS_V4", (42, 43, 44, 45, 46, 47, 48, 49))
+)
 ENEMY_FEAT_DIM_V3 = int(getattr(pcs, "ENEMY_FEAT_DIM_V3", 18))
 ENEMY_LIVE_COLS_V3: tuple[int, ...] = (13, 14, 15)
+HIGH_THREAT_UNIT_IDS_V4: tuple[int, ...] = tuple(
+    sorted(
+        int(u)
+        for u in getattr(
+            pcs,
+            "HIGH_THREAT_CASTER_SIEGE_CAPITAL_IDS",
+            (
+                4, 10, 32, 33, 50, 52, 54, 56, 57, 75, 77, 79, 80, 81,
+                109, 111, 114, 127, 130, 136, 141, 495, 496, 499, 500,
+                502, 503, 688, 689, 691, 694, 733, 734,
+            ),
+        )
+    )
+)
 
 MAT_HEADS = 4
 MAT_D_ATTN = 48
@@ -272,7 +292,7 @@ class ResidualSkipMATLite(nn.Module):
 
 
 class ProCombatV3Net(nn.Module):
-    """Exact PyTorch implementation matching pro_combat_v3.json (schema=3) contract."""
+    """Exact PyTorch implementation matching pro_combat_v3.json (schema=3) and v4 (schema=4)."""
 
     def __init__(
         self,
@@ -280,6 +300,7 @@ class ProCombatV3Net(nn.Module):
         dropout: float = 0.10,
         num_abilities: int | None = None,
         unit_vocab_size: int | None = None,
+        actor_feat_dim: int = pcs.ACTOR_FEAT_DIM,
         enemy_feat_dim: int = ENEMY_FEAT_DIM_V3,
         max_loops: int = MAX_LOOPS,
         loop_mid_dim: int = LOOP_MID_DIM,
@@ -293,7 +314,15 @@ class ProCombatV3Net(nn.Module):
         self.unit_vocab_size = int(
             pcs.UNIT_VOCAB_SIZE if unit_vocab_size is None else unit_vocab_size
         )
+        self.actor_feat_dim = int(actor_feat_dim)
         self.enemy_feat_dim = int(enemy_feat_dim)
+        self.fusion_in_dim = (
+            pcs.UNIT_EMB_DIM
+            + pcs.PREV_HISTORY_LEN * pcs.PREV_EMB_DIM
+            + self.actor_feat_dim
+            + 2 * pcs.ENEMY_HIDDEN_DIM
+            + 2 * pcs.ALLY_HIDDEN_DIM
+        )
         self.max_loops = max(1, int(max_loops))
         self.loop_mid_dim = int(loop_mid_dim)
         self.mat_d_attn = int(mat_d_attn)
@@ -318,7 +347,7 @@ class ProCombatV3Net(nn.Module):
             pcs.UNIT_EMB_DIM + pcs.ALLY_FEAT_DIM, pcs.ALLY_HIDDEN_DIM
         )
 
-        self.fc0 = nn.Linear(pcs.FUSION_IN_DIM, pcs.BACKBONE_DIM)
+        self.fc0 = nn.Linear(self.fusion_in_dim, pcs.BACKBONE_DIM)
         self.ln0 = nn.LayerNorm(pcs.BACKBONE_DIM, eps=pcs.LN_EPS)
         self.core_ln = nn.LayerNorm(pcs.BACKBONE_DIM, eps=pcs.LN_EPS)
         self.core_fc1 = nn.Linear(pcs.BACKBONE_DIM, self.loop_mid_dim)
@@ -364,6 +393,17 @@ class ProCombatV3Net(nn.Module):
                     self.enemy_fc1.weight[:, pcs.UNIT_EMB_DIM + col].zero_()
             for col in pcs.ALLY_LIVE_COLS:
                 self.ally_fc1.weight[:, pcs.UNIT_EMB_DIM + col].zero_()
+
+    def _pad_actor_feats(self, actor_feats: torch.Tensor) -> torch.Tensor:
+        d_in = actor_feats.size(-1)
+        if d_in == self.actor_feat_dim:
+            return actor_feats
+        if d_in < self.actor_feat_dim:
+            pad = actor_feats.new_zeros((actor_feats.size(0), self.actor_feat_dim - d_in))
+            return torch.cat([actor_feats, pad], dim=-1)
+        raise ValueError(
+            f"actor_feats last dim {d_in} exceeds model actor_feat_dim {self.actor_feat_dim}"
+        )
 
     def _pad_enemy_feats(self, enemy_feats: torch.Tensor) -> torch.Tensor:
         d_in = enemy_feats.size(-1)
@@ -417,9 +457,10 @@ class ProCombatV3Net(nn.Module):
             * a_has
         )
 
+        af = self._pad_actor_feats(actor_feats)
         a_emb = self.unit_emb(actor_kind_idx)
-        p_emb = self.prev_emb(prev_orders).reshape(actor_feats.size(0), -1)
-        fused = torch.cat([a_emb, p_emb, actor_feats, e_max, e_mean, a_max, a_mean], dim=-1)
+        p_emb = self.prev_emb(prev_orders).reshape(af.size(0), -1)
+        fused = torch.cat([a_emb, p_emb, af, e_max, e_mean, a_max, a_mean], dim=-1)
         return fused, e_tgt
 
     def move_from_h2_action(
@@ -734,9 +775,18 @@ def reference_v3_forward(
     prev_emb = np.asarray(w["prev_emb"], dtype=np.float32)
 
     a_vec = np.asarray(actor_feats, dtype=np.float32)
+    a_dim = int(dims.get("actor_feat_dim", bundle.get("actor_feat_dim", pcs.ACTOR_FEAT_DIM)))
+    if len(a_vec) < a_dim:
+        a_vec = np.concatenate([a_vec, np.zeros(a_dim - len(a_vec), dtype=np.float32)], axis=0)
     e_idx = np.asarray(enemy_kind_idx, dtype=np.int64)
     e_msk = np.asarray(enemy_mask, dtype=np.float32)
     e_ft = np.asarray(enemy_feats, dtype=np.float32)
+    e_dim_b = int(dims.get("enemy_feat_dim", bundle.get("enemy_feat_dim", ENEMY_FEAT_DIM_V3)))
+    if e_ft.shape[-1] < e_dim_b:
+        e_ft = np.concatenate(
+            [e_ft, np.zeros((e_ft.shape[0], e_dim_b - e_ft.shape[-1]), dtype=np.float32)],
+            axis=-1,
+        )
     f_idx = np.asarray(ally_kind_idx, dtype=np.int64)
     f_msk = np.asarray(ally_mask, dtype=np.float32)
     f_ft = np.asarray(ally_feats, dtype=np.float32)
@@ -896,9 +946,11 @@ def reference_v3_forward(
 
 
 def validate_v3_bundle(bundle: dict[str, Any]) -> None:
-    """Strictly validate structure and tensor shapes of a `pro_combat_v3.json` (schema=3) bundle."""
-    if bundle.get("schema") != SCHEMA_VERSION_V3 or bundle.get("name") != SCHEMA_NAME_V3:
-        raise ValueError("unexpected pro-combat-v3 schema header")
+    """Strictly validate structure and tensor shapes of a schema=3 (v3) or schema=4 (v4) bundle."""
+    sch = bundle.get("schema")
+    nm = bundle.get("name")
+    if (sch, nm) not in ((SCHEMA_VERSION_V3, SCHEMA_NAME_V3), (SCHEMA_VERSION_V4, SCHEMA_NAME_V4)):
+        raise ValueError(f"unexpected pro-combat v3/v4 schema header: schema={sch!r}, name={nm!r}")
     if tuple(bundle.get("actions", ())) != pcs.ACTION_FAMILIES:
         raise ValueError("action family mismatch")
     n_u = len(bundle.get("unit_ids", ()))
@@ -906,6 +958,7 @@ def validate_v3_bundle(bundle: dict[str, Any]) -> None:
         raise ValueError(f"unit_ids/unit_props length mismatch: {n_u}")
 
     dims = bundle["dims"]
+    a_dim = int(dims.get("actor_feat_dim", bundle.get("actor_feat_dim", pcs.ACTOR_FEAT_DIM)))
     e_dim = int(dims["enemy_feat_dim"])
     e_hid = int(dims["enemy_hidden"])
     a_hid = int(dims["ally_hidden"])
@@ -920,6 +973,22 @@ def validate_v3_bundle(bundle: dict[str, Any]) -> None:
     n_str = int(dims["vq_stride_bins"])
     n_vq = n_ang * n_str
 
+    if a_dim != int(bundle.get("actor_feat_dim", a_dim)):
+        raise ValueError("actor_feat_dim mismatch between header and dims")
+    if sch == SCHEMA_VERSION_V4:
+        if a_dim != ACTOR_FEAT_DIM_V4:
+            raise ValueError(f"schema=4 requires actor_feat_dim={ACTOR_FEAT_DIM_V4}, got {a_dim}")
+        if tuple(bundle.get("actor_hazard_cols", ())) != ACTOR_HAZARD_COLS_V4:
+            raise ValueError("schema=4 actor_hazard_cols mismatch")
+    expected_f_in = (
+        pcs.UNIT_EMB_DIM
+        + pcs.PREV_HISTORY_LEN * pcs.PREV_EMB_DIM
+        + a_dim
+        + 2 * e_hid
+        + 2 * a_hid
+    )
+    if f_in != expected_f_in:
+        raise ValueError(f"fusion_in mismatch: {f_in} != {expected_f_in}")
     if e_dim != int(bundle.get("enemy_feat_dim", 0)):
         raise ValueError("enemy_feat_dim mismatch between header and dims")
     if max_l < 1 or l_mid < 1:
@@ -1098,6 +1167,9 @@ def load_v3_net_from_bundle(
         dropout=dropout,
         num_abilities=len(bundle["abilities"]),
         unit_vocab_size=len(bundle["unit_ids"]),
+        actor_feat_dim=int(
+            bundle.get("actor_feat_dim", dims.get("actor_feat_dim", pcs.ACTOR_FEAT_DIM))
+        ),
         enemy_feat_dim=int(dims["enemy_feat_dim"]),
         max_loops=int(dims["max_loops"]),
         loop_mid_dim=int(dims["loop_mid_dim"]),
@@ -1850,7 +1922,55 @@ def evaluate_v3_predictions(
     slot16_active = float(((e_feats[:, :, 16] > 1e-4) & (e_mask > 0.5)).any(axis=1).mean())
     slot17_active = float(((e_feats[:, :, 17] > 0.5) & (e_mask > 0.5)).any(axis=1).mean())
 
-    return {
+    a_feats = data["actor_feats"].numpy()
+    hazard_slice: dict[str, Any] = {}
+    if a_feats.shape[-1] >= ACTOR_FEAT_DIM_V4:
+        in_haz = a_feats[:, 42] > 0.5
+        near_haz = (a_feats[:, 46] > 1e-4) | in_haz
+        hazard_slice = {
+            "near_hazard_rows": int(near_haz.sum()),
+            "near_hazard_frac": round(float(near_haz.mean()), 5),
+            "in_hazard_rows": int(in_haz.sum()),
+            "in_hazard_frac": round(float(in_haz.mean()), 5),
+        }
+        if in_haz.any():
+            hw = w[in_haz]
+            hw_s = max(float(hw.sum()), 1e-9)
+            hazard_slice["in_hazard_acc_14"] = round(
+                float(((pred_14[in_haz] == y_act[in_haz]) * hw).sum() / hw_s), 4
+            )
+            hazard_slice["in_hazard_ll_14"] = round(
+                float((ll_14_all[in_haz] * hw).sum() / hw_s), 5
+            )
+            mv_cls = np.isin(y_act[in_haz], (4, 5, 6, 7, 8))
+            hazard_slice["in_hazard_emp_move_rate"] = round(
+                float((mv_cls * hw).sum() / hw_s), 4
+            )
+            hazard_slice["in_hazard_pred_move_prob"] = round(
+                float((probs_14[in_haz, 4:9].sum(axis=1) * hw).sum() / hw_s), 4
+            )
+
+    ht_idxs = {
+        pcs.UNIT_ID_TO_IDX[uid]
+        for uid in HIGH_THREAT_UNIT_IDS_V4
+        if uid in pcs.UNIT_ID_TO_IDX
+    }
+    backline_ht = np.any(np.isin(ek[:, 4:], list(ht_idxs)) & (e_mask[:, 4:] > 0.5), axis=1)
+    backline_slice: dict[str, Any] = {
+        "rows": int(backline_ht.sum()),
+        "frac": round(float(backline_ht.mean()), 5),
+    }
+    if backline_ht.any():
+        bw = w[backline_ht]
+        bw_s = max(float(bw.sum()), 1e-9)
+        backline_slice["acc_14"] = round(
+            float(((pred_14[backline_ht] == y_act[backline_ht]) * bw).sum() / bw_s), 4
+        )
+        backline_slice["ll_14"] = round(
+            float((ll_14_all[backline_ht] * bw).sum() / bw_s), 5
+        )
+
+    out_eval: dict[str, Any] = {
         "overall_14": {
             "rows": len(y_act),
             "weight": round(w_sum, 1),
@@ -1874,7 +1994,179 @@ def evaluate_v3_predictions(
         "target_rank": tgt_metrics,
         "ability_cast": ab_metrics,
         "rare_units_slice": rare_metrics,
+        "backline_high_threat_slice": backline_slice,
     }
+    if hazard_slice:
+        out_eval["hazard_active_slice"] = hazard_slice
+    return out_eval
+
+
+@torch.no_grad()
+def probe_v4_hazards_and_backline(
+    net: ProCombatV3Net,
+    val_data: dict[str, torch.Tensor],
+    device: torch.device,
+    *,
+    adaptive: bool = True,
+    fixedpt_eps: float = DEFAULT_FIXEDPT_EPS,
+    min_loops: int = DEFAULT_MIN_LOOPS,
+    max_rows: int = 4096,
+) -> dict[str, float]:
+    """Causal counterfactual probes for v4 ground-hazard dodging and backline-caster awareness."""
+    if net.actor_feat_dim < ACTOR_FEAT_DIM_V4:
+        return {}
+    net.eval()
+    af_all = val_data["actor_feats"]
+    clean_idx = torch.nonzero(
+        (af_all[:, 42] < 0.5) & (af_all[:, 46] < 1e-4), as_tuple=False
+    ).squeeze(-1)
+    if len(clean_idx) == 0:
+        clean_idx = torch.arange(len(af_all))
+    sel = clean_idx[: min(len(clean_idx), max_rows)]
+
+    race = val_data["race_idx"][sel].to(device)
+    ak = val_data["actor_kind_idx"][sel].to(device)
+    prev = val_data["prev_orders"][sel].to(device)
+    af0 = val_data["actor_feats"][sel].to(device)
+    ek = val_data["enemy_kind_idx"][sel].to(device)
+    em = val_data["enemy_mask"][sel].to(device)
+    ef = val_data["enemy_feats"][sel].to(device)
+    fk = val_data["ally_kind_idx"][sel].to(device)
+    fm = val_data["ally_mask"][sel].to(device)
+    ff = val_data["ally_feats"][sel].to(device)
+
+    ang_c = torch.tensor(ANGLE_CENTERS_RAD, dtype=torch.float32, device=device)
+    str_c = torch.tensor(STRIDE_CENTERS_LOG, dtype=torch.float32, device=device)
+
+    def _run(
+        af_in: torch.Tensor,
+        ek_in: torch.Tensor | None = None,
+        em_in: torch.Tensor | None = None,
+        ef_in: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        out = net.forward_adaptive(
+            race,
+            ak,
+            prev,
+            af_in,
+            ek if ek_in is None else ek_in,
+            em if em_in is None else em_in,
+            ef if ef_in is None else ef_in,
+            fk,
+            fm,
+            ff,
+            adaptive=adaptive,
+            fixedpt_eps=fixedpt_eps,
+            min_loops=min_loops,
+        )
+        probs = F.softmax(out["action_logits"], dim=-1)
+        cx, cy, _, _ = decode_vqbet_torch(out["move_bin_logits"], out["move_off"], ang_c, str_c)
+        return probs, cx, cy, out["target_logits"]
+
+    p_base, cx_base, _cy_base, _ = _run(af0)
+    p_move_base = p_base[:, 4:9].sum(dim=-1)
+    p_back_base = p_base[:, 5:7].sum(dim=-1)
+    p_left_base = p_base[:, 7]
+    p_right_base = p_base[:, 8]
+
+    results: dict[str, float] = {}
+    # 1. Ground-hazard probes across DoT AoE (0), Delayed Burst (1), Zone CC (2)
+    for cname, cat_col, urg in (
+        ("dot_aoe", 47, 0.85),
+        ("delayed_burst", 48, 0.90),
+        ("zone_cc", 49, 0.80),
+    ):
+        # Hazard centered slightly in front (dx=+0.15, dy=0.0): unit inside should retreat/move away
+        af_f = af0.clone()
+        af_f[:, 42:50] = 0.0
+        af_f[:, 42] = 1.0
+        af_f[:, 43] = 0.15
+        af_f[:, 44] = 0.0
+        af_f[:, 45] = -0.15
+        af_f[:, 46] = urg
+        af_f[:, cat_col] = 1.0
+        pf, cxf, _, _ = _run(af_f)
+        results[f"{cname}_front_delta_p_move"] = round(
+            float((pf[:, 4:9].sum(dim=-1) - p_move_base).mean()), 5
+        )
+        results[f"{cname}_front_delta_p_back"] = round(
+            float((pf[:, 5:7].sum(dim=-1) - p_back_base).mean()), 5
+        )
+        results[f"{cname}_front_vq_away_cos_delta"] = round(
+            float(((-cxf) - (-cx_base)).mean()), 5
+        )
+
+    # Directional lateral dodge probe (DoT AoE on left vs right -> dodge opposite lateral!)
+    af_l = af0.clone()
+    af_l[:, 42:50] = 0.0
+    af_l[:, 42] = 1.0
+    af_l[:, 43] = 0.0
+    af_l[:, 44] = 0.18
+    af_l[:, 45] = -0.15
+    af_l[:, 46] = 0.90
+    af_l[:, 47] = 1.0
+    pl, _, cyl, _ = _run(af_l)
+
+    af_r = af_l.clone()
+    af_r[:, 44] = -0.18
+    pr, _, cyr, _ = _run(af_r)
+
+    results["lateral_left_haz_delta_p_right_minus_left"] = round(
+        float(((pl[:, 8] - pl[:, 7]) - (p_right_base - p_left_base)).mean()), 5
+    )
+    results["lateral_right_haz_delta_p_left_minus_right"] = round(
+        float(((pr[:, 7] - pr[:, 8]) - (p_left_base - p_right_base)).mean()), 5
+    )
+    results["lateral_vq_dodge_sep"] = round(float((cyr - cyl).mean()), 5)
+
+    # 2. Backline high-threat awareness probe: replace slot 4 with HT (75) / Lurker (503) vs Zergling (105)
+    sling_idx = pcs.UNIT_ID_TO_IDX.get(105, 1)
+    ht_idx = pcs.UNIT_ID_TO_IDX.get(75, 1)
+    lurker_idx = pcs.UNIT_ID_TO_IDX.get(503, 1)
+    ek_ling = ek.clone()
+    em_4 = em.clone()
+    ef_4 = ef.clone()
+    em_4[:, 4] = 1.0
+    ef_4[:, 4, :] = 0.0
+    ef_4[:, 4, 0] = 0.55  # dx/16 ~ 8.8t
+    ef_4[:, 4, 1] = 0.10
+    ef_4[:, 4, 2] = 0.56  # dist/16
+    ef_4[:, 4, 3] = 0.50
+    ef_4[:, 4, 4] = 1.0
+    ek_ling[:, 4] = sling_idx
+    ef_ling = ef_4.clone()
+    ef_ling[:, 4, 6] = 0.025  # value_k Zergling
+    ef_ling[:, 4, 9] = 0.0    # not caster/splash
+
+    ek_ht = ek_ling.clone()
+    ek_ht[:, 4] = ht_idx
+    ef_ht = ef_4.clone()
+    ef_ht[:, 4, 6] = 0.20     # value_k HighTemplar
+    ef_ht[:, 4, 9] = 1.0      # caster/splash
+
+    ek_lk = ek_ling.clone()
+    ek_lk[:, 4] = lurker_idx
+    ef_lk = ef_4.clone()
+    ef_lk[:, 4, 6] = 0.30     # value_k LurkerMPBurrowed
+    ef_lk[:, 4, 9] = 1.0      # caster/splash
+
+    p_ling, _, _, t_ling = _run(af0, ek_ling, em_4, ef_ling)
+    p_ht, _, _, t_ht = _run(af0, ek_ht, em_4, ef_ht)
+    p_lk, _, _, t_lk = _run(af0, ek_lk, em_4, ef_lk)
+
+    results["backline_ht_slot4_target_logit_lift"] = round(
+        float((t_ht[:, 4] - t_ling[:, 4]).mean()), 5
+    )
+    results["backline_lurker_slot4_target_logit_lift"] = round(
+        float((t_lk[:, 4] - t_ling[:, 4]).mean()), 5
+    )
+    results["backline_ht_action_tv"] = round(
+        float(0.5 * (p_ht - p_ling).abs().sum(dim=-1).mean()), 5
+    )
+    results["backline_lurker_action_tv"] = round(
+        float(0.5 * (p_lk - p_ling).abs().sum(dim=-1).mean()), 5
+    )
+    return results
 
 
 def export_v3_bundle(
@@ -1897,9 +2189,12 @@ def export_v3_bundle(
     meta = pcs.schema_metadata()
     n_u = net.unit_vocab_size
     n_ab = net.num_abilities
+    is_v4 = net.actor_feat_dim >= ACTOR_FEAT_DIM_V4
+    sch_ver = SCHEMA_VERSION_V4 if is_v4 else SCHEMA_VERSION_V3
+    sch_name = SCHEMA_NAME_V4 if is_v4 else SCHEMA_NAME_V3
     bundle: dict[str, Any] = {
-        "schema": SCHEMA_VERSION_V3,
-        "name": SCHEMA_NAME_V3,
+        "schema": sch_ver,
+        "name": sch_name,
         "races": list(pcs.RACES),
         "matchups": list(pcs.MATCHUPS),
         "engagement_radius": pcs.ENGAGEMENT_RADIUS,
@@ -1909,7 +2204,7 @@ def export_v3_bundle(
         "actions": list(pcs.ACTION_FAMILIES),
         "prev_vocab_size": pcs.PREV_VOCAB_SIZE,
         "prev_history_len": pcs.PREV_HISTORY_LEN,
-        "actor_feat_dim": pcs.ACTOR_FEAT_DIM,
+        "actor_feat_dim": net.actor_feat_dim,
         "enemy_feat_dim": net.enemy_feat_dim,
         "ally_feat_dim": pcs.ALLY_FEAT_DIM,
         "actor_live_cols": list(pcs.ACTOR_LIVE_COLS),
@@ -1927,12 +2222,13 @@ def export_v3_bundle(
         "dims": {
             "unit_emb": pcs.UNIT_EMB_DIM,
             "prev_emb": pcs.PREV_EMB_DIM,
+            "actor_feat_dim": net.actor_feat_dim,
             "enemy_feat_dim": net.enemy_feat_dim,
             "enemy_hidden": pcs.ENEMY_HIDDEN_DIM,
             "mat_heads": net.mat_heads if net.mat is not None else 0,
             "mat_d_attn": net.mat_d_attn if net.mat is not None else 0,
             "ally_hidden": pcs.ALLY_HIDDEN_DIM,
-            "fusion_in": pcs.FUSION_IN_DIM,
+            "fusion_in": net.fusion_in_dim,
             "backbone": pcs.BACKBONE_DIM,
             "loop_mid_dim": net.loop_mid_dim,
             "max_loops": net.max_loops,
@@ -1965,6 +2261,10 @@ def export_v3_bundle(
             else dict(pcs.DEFAULT_SPELL_THRESHOLDS)
         ),
     }
+    if is_v4:
+        bundle["actor_hazard_cols"] = list(ACTOR_HAZARD_COLS_V4)
+        bundle["enemy_slot_policy"] = "threat_stratified_v4"
+        bundle["high_threat_unit_ids"] = list(HIGH_THREAT_UNIT_IDS_V4)
 
     weights: dict[str, Any] = {
         "unit_emb": _round_list(net.unit_emb.weight.detach().cpu().numpy()),
@@ -2051,6 +2351,14 @@ def build_v3_golden_vectors(
     ef_np = val_data["enemy_feats"].numpy()
     em_np = val_data["enemy_mask"].numpy()
 
+    af_np = val_data["actor_feats"].numpy()
+    ek_np = val_data["enemy_kind_idx"].numpy()
+    ht_idxs = {
+        pcs.UNIT_ID_TO_IDX[uid]
+        for uid in HIGH_THREAT_UNIT_IDS_V4
+        if uid in pcs.UNIT_ID_TO_IDX
+    }
+
     selectors = [
         ("T_attack_near", (race_np == 0) & (act_np == pcs.ACTION_TO_IDX["AttackPointNear"])),
         ("T_move_back_short", (race_np == 0) & (act_np == pcs.ACTION_TO_IDX["MoveBackShort"])),
@@ -2076,6 +2384,18 @@ def build_v3_golden_vectors(
         ),
         ("v3_new_ability", ab_np >= 31),
     ]
+    if af_np.shape[-1] >= ACTOR_FEAT_DIM_V4:
+        selectors.extend(
+            [
+                ("v4_hazard_dot", (af_np[:, 42] > 0.5) & (af_np[:, 47] > 0.5)),
+                ("v4_hazard_burst", (af_np[:, 42] > 0.5) & (af_np[:, 48] > 0.5)),
+                ("v4_hazard_zone", (af_np[:, 46] > 0.1) & (af_np[:, 49] > 0.5)),
+                (
+                    "v4_backline_high_threat",
+                    np.any(np.isin(ek_np[:, 4:], list(ht_idxs)) & (em_np[:, 4:] > 0.5), axis=1),
+                ),
+            ]
+        )
 
     chosen: list[tuple[str, int]] = []
     used: set[int] = set()
@@ -2263,12 +2583,15 @@ def build_v3_golden_vectors(
             )
         )
 
-    # Synthetic edge case 1: 0 allies, 1 enemy with active slots 16 & 17
+    # Synthetic edge case 1: 0 allies, 1 enemy with active slots 16 & 17 (+ hazard cols on v4)
+    a_dim = int(bundle.get("actor_feat_dim", bundle["dims"].get("actor_feat_dim", pcs.ACTOR_FEAT_DIM)))
     e_dim = int(bundle["dims"]["enemy_feat_dim"])
-    syn_af = np.zeros(pcs.ACTOR_FEAT_DIM, dtype=np.float32)
+    syn_af = np.zeros(a_dim, dtype=np.float32)
     syn_af[1] = 1.0
     syn_af[9] = 0.25
     syn_af[37:42] = [1.0, 0.8, 0.0, 1.0, -0.5]
+    if a_dim >= ACTOR_FEAT_DIM_V4:
+        syn_af[42:50] = [1.0, 0.25, -0.15, -0.12, 0.85, 1.0, 0.0, 0.0]
     syn_ek = [12, 0, 0, 0, 0, 0, 0, 0]
     syn_em = [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
     syn_ef = np.zeros((pcs.K_ENEMIES, e_dim), dtype=np.float32)
@@ -2344,8 +2667,8 @@ def build_v3_golden_vectors(
     max_cnt = sum(1 for c in cases if c["expected_adaptive"]["loops_used"] == max_l)
 
     return {
-        "schema": SCHEMA_VERSION_V3,
-        "name": SCHEMA_NAME_V3,
+        "schema": int(bundle["schema"]),
+        "name": str(bundle["name"]),
         "pytorch_numpy_max_abs_diff": max_diff,
         "adaptive_early_exit_cases": early_cnt,
         "adaptive_max_loop_cases": max_cnt,
@@ -2385,10 +2708,12 @@ def train_v3(
         if device_str == "auto"
         else torch.device(device_str)
     )
-    print(f"pro-combat-v3 Stage-1 using device: {device}", flush=True)
-
-    tr_path = data_dir / "train_combat_v3.npz"
-    va_path = data_dir / "validation_combat_v3.npz"
+    tr_path = data_dir / "train_combat_v4.npz"
+    va_path = data_dir / "validation_combat_v4.npz"
+    if not tr_path.is_file():
+        tr_path = data_dir / "train_combat_v3.npz"
+    if not va_path.is_file():
+        va_path = data_dir / "validation_combat_v3.npz"
     if not tr_path.is_file():
         tr_path = data_dir / "train_combat.npz"
     if not va_path.is_file():
@@ -2398,6 +2723,14 @@ def train_v3(
         tr_path, sample_weight_power=sample_weight_power
     )
     val_data, val_shas = load_combat_v3_tensors(va_path, sample_weight_power=1.0)
+    actor_feat_dim = int(train_data["actor_feats"].shape[-1])
+    is_v4 = actor_feat_dim >= ACTOR_FEAT_DIM_V4
+    sch_ver = SCHEMA_VERSION_V4 if is_v4 else SCHEMA_VERSION_V3
+    sch_name = SCHEMA_NAME_V4 if is_v4 else SCHEMA_NAME_V3
+    print(
+        f"{sch_name} Stage-1 using device: {device} (actor_feat_dim={actor_feat_dim})",
+        flush=True,
+    )
     split_audit = verify_zero_leakage(
         set(train_shas), set(val_shas), splits_path, reserved_path
     )
@@ -2409,6 +2742,7 @@ def train_v3(
         dropout=0.10,
         num_abilities=pcs.NUM_ABILITIES,
         unit_vocab_size=pcs.UNIT_VOCAB_SIZE,
+        actor_feat_dim=actor_feat_dim,
         enemy_feat_dim=ENEMY_FEAT_DIM_V3,
         max_loops=max_loops,
         loop_mid_dim=loop_mid_dim,
@@ -2576,11 +2910,21 @@ def train_v3(
         worker_v2_net=worker_v2_net,
         zero_stage1_live=True,
     )
-    model_path = out_dir / "pro_combat_v3.json"
+    model_filename = "pro_combat_v4.json" if is_v4 else "pro_combat_v3.json"
+    model_path = out_dir / model_filename
     model_bytes = (
         json.dumps(bundle, separators=(",", ":"), allow_nan=False) + "\n"
     ).encode("utf-8")
     model_path.write_bytes(model_bytes)
+
+    v4_probes = probe_v4_hazards_and_backline(
+        net,
+        val_data,
+        device,
+        adaptive=True,
+        fixedpt_eps=fixedpt_eps,
+        min_loops=min_loops,
+    )
 
     golden = build_v3_golden_vectors(
         bundle,
@@ -2615,14 +2959,15 @@ def train_v3(
         }
 
     report = {
-        "schema": SCHEMA_VERSION_V3,
-        "name": SCHEMA_NAME_V3,
+        "schema": sch_ver,
+        "name": sch_name,
         "device": str(device),
         "elapsed_sec": round(time.monotonic() - t0, 2),
         "best_epoch": best_epoch,
         "param_count": sum(p.numel() for p in net.parameters()),
         "model_size_bytes": len(model_bytes),
         "model_sha256": hashlib.sha256(model_bytes).hexdigest(),
+        "actor_feat_dim": net.actor_feat_dim,
         "unit_vocab_size": net.unit_vocab_size,
         "num_abilities": net.num_abilities,
         "mat_tgt_ctx_gate_sigmoid": gate_stats,
@@ -2631,6 +2976,7 @@ def train_v3(
         "training_curve": history,
         "validation_adaptive": val_eval_adp,
         "validation_fixed_max": val_eval_fix,
+        "v4_counterfactual_probes": v4_probes,
         "worker_policy_metrics": worker_report,
         "worker_policy_v2_metrics": worker_v2_report,
         "golden_parity_max_abs_diff": golden["pytorch_numpy_max_abs_diff"],
