@@ -198,7 +198,7 @@ def access():
         request.cookies.get(COOKIE)
     )
     if not g.user:
-        if request.path != "/":
+        if request.method != "GET" or request.path not in ("/", "/atlas"):
             abort(401)
         client, _ = policy()
         challenge = secrets.token_urlsafe(24)

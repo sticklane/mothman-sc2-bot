@@ -116,11 +116,14 @@ class AccessTests(unittest.TestCase):
         landing = self.client.get("/")
         self.assertIn(b"accounts.google.com/gsi/client", landing.data)
         self.assertNotIn(b"Save for review", landing.data)
+        atlas_landing = self.client.get("/atlas")
+        self.assertEqual(atlas_landing.status_code, 200)
+        self.assertIn(b"accounts.google.com/gsi/client", atlas_landing.data)
+        self.assertNotIn(b"Wave &amp; Decision Memory", atlas_landing.data)
         for path in [
             "/index",
             "/state",
             "/comments.json",
-            "/atlas",
             "/elo.json",
             "/state.json",
             "/media/demo.jpg",
@@ -135,19 +138,26 @@ class AccessTests(unittest.TestCase):
         self.assertIn(b'href="/atlas"', home.data)
         self.claims["email"] = "outsider@example.com"
         self.assertEqual(self.client.get("/index").status_code, 401)
-        self.assertEqual(self.client.get("/atlas").status_code, 401)
+        outsider_atlas = self.client.get("/atlas")
+        self.assertIn(b"accounts.google.com/gsi/client", outsider_atlas.data)
+        self.assertNotIn(b"Wave &amp; Decision Memory", outsider_atlas.data)
         self.assertEqual(self.client.get("/elo.json").status_code, 401)
         self.assertEqual(self.client.get("/state.json").status_code, 401)
         self.claims.update(email="a@example.com", email_verified=False)
         self.assertEqual(self.client.get("/state").status_code, 401)
-        self.assertEqual(self.client.get("/atlas").status_code, 401)
+        unverified_atlas = self.client.get("/atlas")
+        self.assertIn(b"accounts.google.com/gsi/client", unverified_atlas.data)
+        self.assertNotIn(b"Wave &amp; Decision Memory", unverified_atlas.data)
         self.assertEqual(self.client.get("/elo.json").status_code, 401)
         self.assertEqual(self.client.get("/state.json").status_code, 401)
 
     def test_atlas_and_elo_auth_strict_csp_and_zero_external_cdns(self):
         import re
 
-        self.assertEqual(self.client.get("/atlas").status_code, 401)
+        unauth_atlas = self.client.get("/atlas")
+        self.assertEqual(unauth_atlas.status_code, 200)
+        self.assertIn(b"accounts.google.com/gsi/client", unauth_atlas.data)
+        self.assertNotIn(b"Wave &amp; Decision Memory", unauth_atlas.data)
         self.assertEqual(self.client.get("/elo.json").status_code, 401)
         self.assertEqual(self.client.get("/state.json").status_code, 401)
         self.sign()
@@ -187,7 +197,9 @@ class AccessTests(unittest.TestCase):
             self.assertEqual(empty_st.json, {})
 
         with patch.object(app, "policy", return_value=("web-id", {"other@example.com"})):
-            self.assertEqual(self.client.get("/atlas").status_code, 401)
+            denied_atlas = self.client.get("/atlas")
+            self.assertIn(b"accounts.google.com/gsi/client", denied_atlas.data)
+            self.assertNotIn(b"Wave &amp; Decision Memory", denied_atlas.data)
             self.assertEqual(self.client.get("/elo.json").status_code, 401)
             self.assertEqual(self.client.get("/state.json").status_code, 401)
 
