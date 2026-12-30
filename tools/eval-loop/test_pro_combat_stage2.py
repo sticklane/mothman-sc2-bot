@@ -32,6 +32,7 @@ from pro_combat_schema import (
     PREV_HISTORY_LEN,
     RACES,
     UNIT_EMB_DIM,
+    UNIT_VOCAB_SIZE,
     WORKER_FEAT_DIM,
     WORKER_V2_FEAT_DIM,
     WORKER_V2_LIVE_COLS,
@@ -1166,9 +1167,9 @@ class TestProCombatStage2(unittest.TestCase):
             self.assertGreater(live_norm, 0.0)
             self.assertEqual(w2_rep["live_summary"]["rows_total"], 20)
 
-            # Verify --expand-abilities upgrades 28-ability bundle -> 31 abilities cleanly
+            # Verify --expand-abilities upgrades 28-ability bundle -> NUM_ABILITIES cleanly
             net31, _, _ = load_bundle_into_net(bundle, dropout=0.0, target_num_abilities=NUM_ABILITIES)
-            self.assertEqual(net31.ability_head.out_features, 31)
+            self.assertEqual(net31.ability_head.out_features, NUM_ABILITIES)
             # Check reference_worker_v2_forward parity on Stage-2 unlocked weights
             bundle["worker_policy_v2"] = {
                 "fc1": _export_linear(w2_net.fc1),
@@ -1664,7 +1665,7 @@ class TestProCombatStage2(unittest.TestCase):
             )
             b87_out = load_bundle(out_dir / "pro_combat_v2.json")
             validate_bundle(b87_out)
-            self.assertEqual(len(b87_out["unit_ids"]), 87)
+            self.assertEqual(len(b87_out["unit_ids"]), UNIT_VOCAB_SIZE)
             self.assertEqual(b87_out["unit_ids"][86], 130)
             # Legacy unit_emb[0..85] MUST be bit-for-bit identical (zero AdamW drift!)
             self.assertEqual(b87_out["weights"]["unit_emb"][:86], b86["weights"]["unit_emb"])

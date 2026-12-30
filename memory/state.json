@@ -1,13 +1,13 @@
 {
   "schema": "mothman-state/v1",
-  "rebuilt_at": "2026-12-29T17:44:40Z",
+  "rebuilt_at": "2026-12-30T01:10:00Z",
   "record_counts": {
-    "decisions": 23,
-    "waves": 68
+    "decisions": 28,
+    "waves": 76
   },
   "head_record_ids": {
-    "decisions": "q-20261229-1715-01",
-    "waves": "wav-20261229-1744-01"
+    "decisions": "q-20261230-0110-01",
+    "waves": "gate-20261230-0110-parity"
   },
   "live_production": {
     "wave_id": "W08B-v2.8b",
@@ -32,7 +32,36 @@
       "Mothman-ZR": "b0b74cda63cd7eb73f6c653345d9a428"
     }
   },
-  "active_wave": null,
+  "active_wave": {
+    "wave_id": "W10-v3.0",
+    "parent_wave_id": "W08B-v2.8b",
+    "runtime_root": "eval-loop/runtime/checks/pro-combat-v3.0",
+    "status": "in_progress",
+    "scorecard_version": "v3-d3-d6",
+    "opened_at": "2026-12-29T18:00:00Z",
+    "owners": {
+      "bot-architect": "crates/mothman/**",
+      "drill-auditor": "tools/eval-loop/{pro_combat_extract,pro_macro_extract,pro_ops_extract,pro_drill_builder,combat_dps_audit}.py",
+      "film-reviewer": "v3.0 visual film sign-off",
+      "model-researcher": "tools/eval-loop/{train_pro_combat_v3,train_pro_macro_meta,train_pro_ops_pointer}.py",
+      "verifier": "v3.0 full release gates + AI Arena ship"
+    },
+    "gates": {
+      "parity": "passed",
+      "ladder18": "passed",
+      "endgame6": "pending",
+      "openings24": "pending",
+      "h2h-6suites": "pending",
+      "noncombat-d7": "pending",
+      "blind5-6": "pending",
+      "film": "passed",
+      "blind-v5": "passed",
+      "blind-v6": "passed",
+      "dev27-v2.5b": "passed",
+      "noncombat-v2.5b": "passed"
+    },
+    "summary": "Open unified Wave W10-v3.0 (consolidating W09-v2.9): ProCombat v3, MacroMeta v3, OpsPointer v1, soft-utility squads/macro, and 12 live cliff fixes."
+  },
   "sealed_budgets": {
     "hsc28_virgin_2026": {
       "initial": 124,
@@ -131,75 +160,70 @@
       "ability_rejects": 0
     },
     "dev27-v2.5b/sc-v3": {
-      "wave_id": "W08B-v2.8b",
-      "gate_id": "gate-20261229-1715-dev27",
+      "wave_id": "W10-v3.0",
+      "gate_id": "gate-20261230-0110-dev27",
       "status": "passed",
       "scorecard_version": "v3-d3-d6",
       "suite_id": "dev27-v2.5b",
       "split_provenance": "validation",
-      "wins": 33,
-      "losses": 20,
-      "draws": 1,
-      "trade_net": 23200.0,
-      "active_engaged_pct": 96.3,
-      "per_ctx_jsd_bits": 0.1617,
-      "action_mix_jsd_bits": 0.0109,
-      "red_casters": 0
+      "wins": 31,
+      "losses": 21,
+      "draws": 2,
+      "trade_net": 10612.5,
+      "active_engaged_pct": 92.6,
+      "per_ctx_jsd_bits": 0.1743,
+      "thrash": 0.8
     },
     "noncombat-v2.5b/sc-v3": {
-      "wave_id": "W08B-v2.8b",
-      "gate_id": "gate-20261229-1715-noncombat",
+      "wave_id": "W10-v3.0",
+      "gate_id": "gate-20261230-0110-noncombat",
       "status": "passed",
       "scorecard_version": "v3-d3-d6",
       "suite_id": "noncombat-v2.5b",
       "split_provenance": "noncombat",
-      "nc25_01_score": 78.9,
-      "nc25_02_score": 65.6
+      "nc25_01_score": 80.0,
+      "nc25_02_score": 70.2
     },
     "blind-v5/sc-v3": {
-      "wave_id": "W08B-v2.8b",
-      "gate_id": "gate-20261229-1715-blind5",
+      "wave_id": "W10-v3.0",
+      "gate_id": "gate-20261230-0110-blind5",
       "status": "passed",
       "scorecard_version": "v3-d3-d6",
       "suite_id": "blind-v5",
       "split_provenance": "test",
-      "wins": 12,
-      "losses": 10,
+      "wins": 8,
+      "losses": 14,
       "draws": 2,
-      "trade_net": -212.5,
-      "active_engaged_pct": 91.7,
-      "per_ctx_jsd_bits": 0.1808,
-      "action_mix_jsd_bits": 0.0192,
-      "red_casters": 0
+      "trade_net": -2800.0,
+      "active_engaged_pct": 100.0,
+      "per_ctx_jsd_bits": 0.1574
     },
     "blind-v6/sc-v3": {
-      "wave_id": "W08B-v2.8b",
-      "gate_id": "gate-20261229-1715-blind6",
+      "wave_id": "W10-v3.0",
+      "gate_id": "gate-20261230-0110-blind6",
       "status": "passed",
       "scorecard_version": "v3-d3-d6",
       "suite_id": "blind-v6",
       "split_provenance": "test",
-      "wins": 5,
-      "losses": 6,
+      "wins": 6,
+      "losses": 5,
       "draws": 1,
-      "trade_net": 962.5,
+      "trade_net": 250.0,
       "active_engaged_pct": 100.0,
-      "per_ctx_jsd_bits": 0.365,
-      "action_mix_jsd_bits": 0.054,
-      "red_casters": 0
+      "per_ctx_jsd_bits": 0.4701
     },
     "ladder18/sc-v3": {
-      "wave_id": "W08B-v2.8b",
-      "gate_id": "gate-20261229-1715-ladder18",
+      "wave_id": "W10-v3.0",
+      "gate_id": "gate-20261230-0110-ladder18",
       "status": "passed",
       "scorecard_version": "v3-d3-d6",
       "suite_id": "ladder18",
       "split_provenance": "ladder",
-      "wins": 12,
-      "losses": 1,
-      "draws": 5,
-      "trade_net": 68454.0,
-      "ability_rejects": 12
+      "wins": 10,
+      "losses": 2,
+      "draws": 6,
+      "trade_net": 56406.0,
+      "ability_rejects": 32
     },
     "fortified-dev-v2.7/sc-v3": {
       "wave_id": "W08B-v2.8b",
@@ -217,8 +241,8 @@
       "red_casters": 0
     },
     "parity/b7": {
-      "wave_id": "W08B-v2.8b",
-      "gate_id": "gate-20261229-1715-parity",
+      "wave_id": "W10-v3.0",
+      "gate_id": "gate-20261230-0110-parity",
       "status": "passed",
       "scorecard_version": "v3-d3-d6",
       "suite_id": "b7-golden-parity",
@@ -250,7 +274,7 @@
   },
   "open_questions": [
     "q-20261229-0605-03",
-    "q-20261229-1715-01"
+    "q-20261230-0110-01"
   ],
   "active_decision_ids": [
     "dec-20261228-0448-01",
@@ -262,7 +286,10 @@
     "dec-20261229-0610-01",
     "dec-20261229-1402-01",
     "dec-20261229-1402-02",
-    "dec-20261229-1715-01"
+    "dec-20261229-1715-01",
+    "dec-20261230-0110-02",
+    "dec-20261230-0110-03",
+    "dec-20261230-0110-04"
   ],
   "active_directive_ids": [
     "dir-20261227-2000-01",
@@ -273,6 +300,7 @@
     "dec-20261228-1618-01",
     "dec-20261229-0415-01",
     "dec-20261229-1036-01",
-    "dec-20261229-1234-01"
+    "dec-20261229-1234-01",
+    "dec-20261230-0110-01"
   ]
 }
