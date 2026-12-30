@@ -211,8 +211,12 @@ class AccessTests(unittest.TestCase):
         home = self.client.get("/", headers=iap_headers)
         self.assertEqual(home.status_code, 200)
         self.assertIn(b"Save for review", home.data)
+        bad_iap_atlas = self.client.get("/atlas", headers={app.IAP_HEADER: "bad-iap"})
+        self.assertEqual(bad_iap_atlas.status_code, 200)
+        self.assertIn(b"accounts.google.com/gsi/client", bad_iap_atlas.data)
+        self.assertNotIn(b"Wave &amp; Decision Memory", bad_iap_atlas.data)
         self.assertEqual(
-            self.client.get("/atlas", headers={app.IAP_HEADER: "bad-iap"}).status_code,
+            self.client.get("/elo.json", headers={app.IAP_HEADER: "bad-iap"}).status_code,
             401,
         )
         alt_origin = "https://mothman-film-uc2et4bdta-uc.a.run.app"
@@ -225,13 +229,25 @@ class AccessTests(unittest.TestCase):
         self.assertEqual(len(res.json), 1)
         self.assertTrue(res.json[0]["mine"])
         self.iap_claims["email"] = "outsider@example.com"
-        self.assertEqual(self.client.get("/atlas", headers=iap_headers).status_code, 401)
+        self.assertNotIn(
+            b"Wave &amp; Decision Memory",
+            self.client.get("/atlas", headers=iap_headers).data,
+        )
+        self.assertEqual(self.client.get("/elo.json", headers=iap_headers).status_code, 401)
         self.iap_claims["email"] = "a@example.com"
         self.iap_claims["iss"] = "https://evil.example"
-        self.assertEqual(self.client.get("/atlas", headers=iap_headers).status_code, 401)
+        self.assertNotIn(
+            b"Wave &amp; Decision Memory",
+            self.client.get("/atlas", headers=iap_headers).data,
+        )
+        self.assertEqual(self.client.get("/elo.json", headers=iap_headers).status_code, 401)
         self.iap_claims["iss"] = app.IAP_ISSUER
         self.iap_claims["exp"] = time.time() - 5
-        self.assertEqual(self.client.get("/atlas", headers=iap_headers).status_code, 401)
+        self.assertNotIn(
+            b"Wave &amp; Decision Memory",
+            self.client.get("/atlas", headers=iap_headers).data,
+        )
+        self.assertEqual(self.client.get("/elo.json", headers=iap_headers).status_code, 401)
 
     def test_revocation_and_expiration_apply_to_every_request(self):
         self.sign()
