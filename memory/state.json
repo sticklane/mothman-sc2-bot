@@ -1,67 +1,38 @@
 {
   "schema": "mothman-state/v1",
-  "rebuilt_at": "2026-12-30T05:45:00Z",
+  "rebuilt_at": "2026-12-30T06:05:25Z",
   "record_counts": {
     "decisions": 31,
-    "waves": 87
+    "waves": 90
   },
   "head_record_ids": {
     "decisions": "q-20261230-0545-01",
-    "waves": "gate-20261230-0545-parity"
+    "waves": "wav-20261230-0605-01"
   },
   "live_production": {
-    "wave_id": "W10-v3.0",
-    "deploy_id": "dep-20261230-0140-01",
-    "source_sha": "2c438909f9e493f483a330b5a67353b6a263f9e6",
-    "package_sha": "bc6b86b9b998bcfdb71e756b29d384d7624a5c28",
-    "model_sha": "3f0aa79f4f529fb123f4559ee791f08636928848ffa95575b52a8e6e7e2770a5",
-    "binary_sha": "a2bcbb0d78b2f1dc7e95db5e0ab96122a817a66ced980c1c1fa7f614b1818944",
+    "wave_id": "W12-v3.2",
+    "deploy_id": "dep-20261230-0605-01",
+    "source_sha": "19f6ff9815b2bd0d05ec982134d33df9de24387e",
+    "package_sha": "a964fafa20023ec6e45865cbfcca35509e8fb08c",
+    "model_sha": "367f5a45623d703cf974d541810ad0015034f60ab2cbf4571b2261e6cf1e7341",
+    "binary_sha": "bad9713334ca2efde2543663384ff72675d2e8b5d62730ce956f984b1fc6b51b",
     "competition_id": 38,
-    "deploy_run_id": 52655831288,
-    "readback_run_id": 52656148162,
+    "deploy_run_id": 52690063025,
+    "readback_run_id": 52690432625,
     "controls_untouched": true,
-    "deployed_at": "2026-12-30T01:37:31Z",
+    "deployed_at": "2026-12-30T05:53:55Z",
     "rust_accounts_md5": {
-      "Mothman-P": "8c77df9080fb3b98f98dccbe7fbe41af",
-      "Mothman-PR": "c5dd6698689c28227e6bfddc926ef0cb",
-      "Mothman-T": "40f1ef3687b63aae2b9c9ab1726920c7",
-      "Mothman-TR": "4ae1b77eaed6d98ce2225c1bcf157b48",
-      "Mothman-X": "54ca566c9e6481672afe7c4a6378c501",
-      "Mothman-XR": "3e84e898aa43f4bb1783f2b784f79948",
-      "Mothman-Z": "c7698935690822543dbd4fea9eeebe91",
-      "Mothman-ZR": "3d84365c033d84bd90251315dac1c21a"
+      "Mothman-P": "9a00be4b85d1ffcb01aefcacc30c8a6e",
+      "Mothman-PR": "318598f26282812607a0d1e350da37c4",
+      "Mothman-T": "b5f5ecabcb87449489042dabac4a00b5",
+      "Mothman-TR": "a81c00c4f05fa1fbfa51feaf9c65f060",
+      "Mothman-X": "ce1b8f25878a8afef7bacdb1e0efb941",
+      "Mothman-XR": "2eda2e46d99a2f789e2ab3f3fd071e08",
+      "Mothman-Z": "e0e805f6f1c75554226a8713d677592d",
+      "Mothman-ZR": "0f061634ef36861235a16f94b8740528"
     }
   },
-  "active_wave": {
-    "wave_id": "W12-v3.2",
-    "parent_wave_id": "W10-v3.0",
-    "runtime_root": "eval-loop/runtime/checks/pro-combat-v3.2",
-    "status": "in_progress",
-    "scorecard_version": "v3-d3-d6",
-    "opened_at": "2026-12-30T01:45:00Z",
-    "owners": {
-      "bot-architect": "crates/mothman/**",
-      "drill-auditor": "v4/v2 extractors, shortfalls-v3.1, Pro Intel/Eco audit",
-      "film-reviewer": "v3.2 visual film sign-off",
-      "model-researcher": "ProCombat v4 + MacroMeta v4 + OpsPointer v2 trainers",
-      "verifier": "v3.2 Gates A-E + AI Arena ship"
-    },
-    "gates": {
-      "parity": "passed",
-      "ladder18": "passed",
-      "endgame6": "pending",
-      "openings24": "pending",
-      "h2h-7suites": "pending",
-      "noncombat-d7": "pending",
-      "blind5-6": "pending",
-      "film": "passed",
-      "blind-v5": "passed",
-      "blind-v6": "passed",
-      "dev27-v2.5b": "passed",
-      "noncombat-v2.5b": "passed"
-    },
-    "summary": "Open unified Wave W12-v3.2 (consolidating W11-v3.1): ProCombat v4 (hazards + threat slots + live-obs) + MacroMeta v4 (pro intel/eco) + OpsPointer v2 + shortfalls-v3.1."
-  },
+  "active_wave": null,
   "sealed_budgets": {
     "hsc28_virgin_2026": {
       "initial": 124,
@@ -269,8 +240,8 @@
       "red_casters": 0
     },
     "openings24": {
-      "wave_id": "W10-v3.0",
-      "gate_id": "gate-20261230-0140-openings24",
+      "wave_id": "W12-v3.2",
+      "gate_id": "gate-20261230-0605-openings24",
       "status": "passed",
       "scorecard_version": "v3-d3-d6",
       "suite_id": "openings24",
