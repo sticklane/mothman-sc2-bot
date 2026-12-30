@@ -1,0 +1,310 @@
+//! Direct Rust CBMC symbolic model-checking proofs verified by Kani (`cargo kani`).
+//! Compiled only under `#[cfg(kani)]` so standard offline Cargo builds stay dependency-free.
+
+use crate::{
+    actions::{Action, Target},
+    arbitration::{Decision, Intent, can_append, can_recall, decide},
+    defense::pro_policy::{BatchOrder, deterministic_sample},
+    economy::{Escrow, Resources},
+    ids::{AbilityId, FiniteCamera, FinitePoint, UnitTag, ValidatedAction, ValidatedTarget},
+    world::{Order, OrderTarget},
+};
+
+fn any_intent() -> Intent {
+    match kani::any::<u8>() % 6 {
+        0 => Intent::Routine,
+        1 => Intent::Reinforce,
+        2 => Intent::Production,
+        3 => Intent::Escape,
+        4 => Intent::ReadyShot,
+        _ => Intent::Queue,
+    }
+}
+
+fn any_resources() -> Resources {
+    Resources {
+        minerals: kani::any(),
+        gas: kani::any(),
+        supply_halves: kani::any(),
+    }
+}
+
+#[kani::proof]
+fn verify_arbitration_decide_and_recovery_protection() {
+    let intent = any_intent();
+    let funded: bool = kani::any();
+    let claimed: bool = kani::any();
+    let recovering: bool = kani::any();
+
+    let decision = decide(intent, funded, claimed, recovering);
+    if !funded {
+        assert_eq!(decision, Decision::NoBudget);
+        assert!(!decision.emits());
+    }
+    if recovering && intent.protects_recovery() {
+        assert!(!decision.emits());
+    }
+    if claimed && funded && intent != Intent::Queue {
+        assert_eq!(decision, Decision::Claimed);
+        assert!(!decision.emits());
+    }
+    let p: bool = kani::any();
+    let c: bool = kani::any();
+    let b: bool = kani::any();
+    assert_eq!(can_append(p, c, b), p && c && !b);
+
+    let i: bool = kani::any();
+    let o: bool = kani::any();
+    let e: bool = kani::any();
+    let cap: bool = kani::any();
+    assert_eq!(can_recall(i, o, e, cap), (i || o) && cap && !e);
+}
+
+#[kani::proof]
+fn verify_economy_resources_no_underflow_and_conservation() {
+    // Unbounded Nat conservation is already proved in Lean 4 (MothmanProofs/Economy.lean).
+    // Here Kani symbolically checks the exact Rust u32 checked_div/mul/sub code paths
+    // across realistic SC2 bank/price/batch ranges without SAT blowup on 64-bit multipliers.
+    let bank = Resources {
+        minerals: u32::from(kani::any::<u16>()),
+        gas: u32::from(kani::any::<u16>()),
+        supply_halves: u32::from(kani::any::<u16>()),
+    };
+    let price = Resources {
+        minerals: u32::from(kani::any::<u16>()),
+        gas: u32::from(kani::any::<u16>()),
+        supply_halves: u32::from(kani::any::<u16>()),
+    };
+    kani::assume(bank.minerals <= 4095 && bank.gas <= 4095 && bank.supply_halves <= 400);
+    kani::assume(price.minerals <= 1023 && price.gas <= 1023 && price.supply_halves <= 32);
+    let limit = u32::from(kani::any::<u8>());
+
+    let max_k = bank.affordable_count(price, limit);
+    assert!(max_k <= limit);
+
+    let k = u32::from(kani::any::<u8>());
+    kani::assume(k <= max_k);
+
+    let mut remaining = bank;
+    remaining.spend(price, k);
+
+    assert_eq!(remaining.minerals + price.minerals * k, bank.minerals);
+    assert_eq!(remaining.gas + price.gas * k, bank.gas);
+    assert_eq!(
+        remaining.supply_halves + price.supply_halves * k,
+        bank.supply_halves
+    );
+}
+
+#[kani::proof]
+fn verify_economy_escrow_monotonic_and_surplus_protection() {
+    let c1 = any_resources();
+    let c2 = any_resources();
+    // Bound supply halves to realistic SC2 range so Escrow::then saturating supply sum never clips.
+    kani::assume(c1.supply_halves <= 400 && c2.supply_halves <= 400);
+    let inc1_m: u32 = kani::any();
+    let inc1_g: u32 = kani::any();
+    let inc2_m: u32 = kani::any();
+    let inc2_g: u32 = kani::any();
+
+    let e1 = Escrow::default().then(c1, inc1_m, inc1_g);
+    let e2 = e1.then(c2, inc2_m, inc2_g);
+
+    assert!(e2.required().minerals >= e1.required().minerals);
+    assert!(e2.required().gas >= e1.required().gas);
+    assert!(e2.required().supply_halves >= e1.required().supply_halves);
+
+    let bank = any_resources();
+    let surplus = e2.surplus(bank);
+    let spend_m: u32 = kani::any();
+    let spend_g: u32 = kani::any();
+    let spend_s: u32 = kani::any();
+    kani::assume(spend_m <= surplus.minerals);
+    kani::assume(spend_g <= surplus.gas);
+    kani::assume(spend_s <= surplus.supply_halves);
+
+    if bank.minerals >= e2.required().minerals {
+        assert!(bank.minerals - spend_m >= e2.required().minerals);
+    }
+    if bank.gas >= e2.required().gas {
+        assert!(bank.gas - spend_g >= e2.required().gas);
+    }
+    if bank.supply_halves >= e2.required().supply_halves {
+        assert!(bank.supply_halves - spend_s >= e2.required().supply_halves);
+    }
+}
+
+#[kani::proof]
+fn verify_ids_validated_types_and_wire_safety() {
+    let raw_tag: u64 = kani::any();
+    match UnitTag::new(raw_tag) {
+        Some(tag) => {
+            assert_ne!(raw_tag, 0);
+            assert_eq!(tag.raw(), raw_tag);
+        }
+        None => assert_eq!(raw_tag, 0),
+    }
+
+    let raw_ab: u32 = kani::any();
+    match AbilityId::new(raw_ab) {
+        Some(ab) => {
+            assert!(raw_ab > 0 && raw_ab <= i32::MAX as u32);
+            assert!(ab.as_i32() > 0);
+            assert_eq!(ab.raw(), raw_ab);
+            assert_eq!(ab.is_batchable_point_order(), raw_ab == 16 || raw_ab == 23);
+        }
+        None => assert!(raw_ab == 0 || raw_ab > i32::MAX as u32),
+    }
+
+    let x: f32 = kani::any();
+    let y: f32 = kani::any();
+    let z: f32 = kani::any();
+    match FinitePoint::new(x, y) {
+        Some(p) => {
+            assert!(p.x().is_finite() && p.y().is_finite());
+            assert_eq!(p.x().to_bits(), x.to_bits());
+            assert_eq!(p.y().to_bits(), y.to_bits());
+        }
+        None => assert!(!x.is_finite() || !y.is_finite()),
+    }
+    match FiniteCamera::new(x, y, z) {
+        Some(cam) => {
+            assert!(cam.x().is_finite() && cam.y().is_finite() && cam.z().is_finite());
+        }
+        None => assert!(!x.is_finite() || !y.is_finite() || !z.is_finite()),
+    }
+}
+
+#[kani::proof]
+fn verify_order_target_exclusivity_and_wire_roundtrip() {
+    let ability: u32 = kani::any();
+    let mode: u8 = kani::any();
+    let order = match mode % 3 {
+        0 => Order::none(ability),
+        1 => Order::unit(ability, kani::any()),
+        _ => Order::point(ability, kani::any(), kani::any()),
+    };
+
+    let wire = order.to_target();
+    match wire {
+        Target::None => assert_eq!(order.target, OrderTarget::None),
+        Target::Unit(tag) => {
+            assert_ne!(tag, 0);
+            assert!(order.target.point().is_none());
+            assert_eq!(order.target.unit_raw(), Some(tag));
+        }
+        Target::Point { x, y } => {
+            assert!(x.is_finite() && y.is_finite());
+            assert_eq!(order.target.unit_raw(), None);
+            let pt = order.target.point().expect("point target");
+            assert_eq!(pt.x().to_bits(), x.to_bits());
+            assert_eq!(pt.y().to_bits(), y.to_bits());
+        }
+    }
+
+    let roundtrip = ValidatedTarget::try_from(wire).expect("Order::to_target is always valid");
+    assert_eq!(roundtrip, order.target);
+}
+
+#[kani::proof]
+#[kani::unwind(4)]
+fn verify_validated_action_roundtrip() {
+    let x: f32 = kani::any();
+    let y: f32 = kani::any();
+    let z: f32 = kani::any();
+    let cam = Action::CameraMove { x, y, z };
+    match ValidatedAction::try_from(&cam) {
+        Ok(va) => {
+            assert!(x.is_finite() && y.is_finite() && z.is_finite());
+            match Action::from(&va) {
+                Action::CameraMove {
+                    x: bx,
+                    y: by,
+                    z: bz,
+                } => {
+                    assert_eq!(bx.to_bits(), x.to_bits());
+                    assert_eq!(by.to_bits(), y.to_bits());
+                    assert_eq!(bz.to_bits(), z.to_bits());
+                }
+                _ => panic!("CameraMove roundtrip changed variant"),
+            }
+        }
+        Err(_) => assert!(!x.is_finite() || !y.is_finite() || !z.is_finite()),
+    }
+
+    let ability: u32 = kani::any();
+    let t1: u64 = kani::any();
+    let t2: u64 = kani::any();
+    let queue: bool = kani::any();
+    let cmd = Action::UnitCommand {
+        ability,
+        target: Target::Unit(t2),
+        tags: vec![t1],
+        queue,
+    };
+    match ValidatedAction::try_from(&cmd) {
+        Ok(va) => {
+            assert!(ability > 0 && ability <= i32::MAX as u32);
+            assert_ne!(t1, 0);
+            assert_ne!(t2, 0);
+            match Action::from(&va) {
+                Action::UnitCommand {
+                    ability: ba,
+                    target: Target::Unit(bt),
+                    tags: btags,
+                    queue: bq,
+                } => {
+                    assert_eq!(ba, ability);
+                    assert_eq!(bt, t2);
+                    assert_eq!(btags.len(), 1);
+                    assert_eq!(btags[0], t1);
+                    assert_eq!(bq, queue);
+                }
+                _ => panic!("UnitCommand roundtrip changed variant or target"),
+            }
+        }
+        Err(_) => {
+            assert!(ability == 0 || ability > i32::MAX as u32 || t1 == 0 || t2 == 0);
+        }
+    }
+}
+
+#[kani::proof]
+fn verify_pro_policy_b1_batch_order_classification() {
+    let ability: u32 = kani::any();
+    let x: f32 = kani::any();
+    let y: f32 = kani::any();
+    kani::assume(x.is_finite() && y.is_finite());
+
+    let classified = BatchOrder::classify(ability, Target::Point { x, y }, None);
+    if ability != 16 && ability != 23 {
+        match classified {
+            BatchOrder::ExactPointSpell {
+                ability: ab,
+                x: gx,
+                y: gy,
+            } => {
+                assert_eq!(ab, ability);
+                assert_eq!(gx.to_bits(), x.to_bits());
+                assert_eq!(gy.to_bits(), y.to_bits());
+            }
+            _ => panic!("B1 violation: point spell classified as batchable"),
+        }
+    } else {
+        assert!(matches!(classified, BatchOrder::BatchablePoint { .. }));
+    }
+}
+
+#[kani::proof]
+fn verify_pro_policy_deterministic_sample_always_in_bounds() {
+    let logits: [f32; 4] = kani::any();
+    let temperature: f32 = kani::any();
+    // Keep greedy path (`temperature <= 1e-4` or non-finite) fast for exact CBMC bit-vector solving.
+    kani::assume(!temperature.is_finite() || temperature <= 1e-4);
+    let seed: u64 = kani::any();
+    let tick: u32 = kani::any();
+    let tag: u64 = kani::any();
+
+    let idx = deterministic_sample(&logits, temperature, seed, tick, tag);
+    assert!(idx < logits.len());
+}

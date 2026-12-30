@@ -12677,7 +12677,7 @@
             "guard_sexp": null,
             "kind": "supply",
             "milestone_sym": null,
-            "threshold": 40
+            "threshold": 32
           }
         },
         {
@@ -12691,6 +12691,109 @@
             "swap_addon": null
           },
           "index": 18,
+          "kind": "build",
+          "prereqs": [
+            "barracks"
+          ],
+          "producer_slot": "worker",
+          "target_count": 2,
+          "target_sym": "factory",
+          "tech": {
+            "build_frames": 960,
+            "gas_cost": 100,
+            "mineral_cost": 150,
+            "spawn_count": 1,
+            "supply_cost": 0,
+            "supply_provided": 0,
+            "unique": false
+          },
+          "trigger": {
+            "guard_sexp": null,
+            "kind": "supply",
+            "milestone_sym": null,
+            "threshold": 38
+          }
+        },
+        {
+          "count_basis": "live-or-in-progress",
+          "directives": {
+            "chrono": false,
+            "parallel": false,
+            "placement": "auto",
+            "pull_off_gas": 0,
+            "resaturate_gas": false,
+            "swap_addon": null
+          },
+          "index": 19,
+          "kind": "addon",
+          "prereqs": [
+            "factory"
+          ],
+          "producer_slot": "factory",
+          "target_count": 1,
+          "target_sym": "factory-techlab",
+          "tech": {
+            "build_frames": 400,
+            "gas_cost": 25,
+            "mineral_cost": 50,
+            "spawn_count": 1,
+            "supply_cost": 0,
+            "supply_provided": 0,
+            "unique": false
+          },
+          "trigger": {
+            "guard_sexp": null,
+            "kind": "supply",
+            "milestone_sym": null,
+            "threshold": 39
+          }
+        },
+        {
+          "count_basis": "produced-or-retire",
+          "directives": {
+            "chrono": false,
+            "parallel": false,
+            "placement": "auto",
+            "pull_off_gas": 0,
+            "resaturate_gas": false,
+            "swap_addon": null
+          },
+          "index": 20,
+          "kind": "train",
+          "prereqs": [
+            "factory",
+            "factory-techlab"
+          ],
+          "producer_slot": "factory",
+          "target_count": 1,
+          "target_sym": "siege-tank",
+          "tech": {
+            "build_frames": 720,
+            "gas_cost": 125,
+            "mineral_cost": 150,
+            "spawn_count": 1,
+            "supply_cost": 3,
+            "supply_provided": 0,
+            "unique": false
+          },
+          "trigger": {
+            "guard_sexp": null,
+            "kind": "milestone-ready",
+            "milestone_sym": "factory-techlab",
+            "threshold": 0.0
+          }
+        },
+        {
+          "count_basis": "live-or-in-progress",
+          "directives": {
+            "chrono": false,
+            "parallel": false,
+            "placement": "auto",
+            "pull_off_gas": 0,
+            "resaturate_gas": false,
+            "swap_addon": null
+          },
+          "index": 21,
           "kind": "build",
           "prereqs": [
             "command-center"
@@ -12742,7 +12845,15 @@
           "predicate_sexp": [
             "enemy-1base-allin?",
             "#:by",
-            "2:55"
+            "2:15"
+          ],
+          "target_build_id": "TvX-ANTI-PROXY-BUNKER-TANK"
+        },
+        {
+          "action_kind": "switch-playbook",
+          "posture": null,
+          "predicate_sexp": [
+            "enemy-1base-double-gas?"
           ],
           "target_build_id": "TvX-ANTI-PROXY-BUNKER-TANK"
         }
@@ -13036,6 +13147,40 @@
           }
         },
         {
+          "count_basis": "produced-or-retire",
+          "directives": {
+            "chrono": false,
+            "parallel": true,
+            "placement": "auto",
+            "pull_off_gas": 0,
+            "resaturate_gas": false,
+            "swap_addon": null
+          },
+          "index": 7,
+          "kind": "train",
+          "prereqs": [
+            "barracks"
+          ],
+          "producer_slot": "barracks",
+          "target_count": 2,
+          "target_sym": "marine",
+          "tech": {
+            "build_frames": 400,
+            "gas_cost": 0,
+            "mineral_cost": 50,
+            "spawn_count": 1,
+            "supply_cost": 1,
+            "supply_provided": 0,
+            "unique": false
+          },
+          "trigger": {
+            "guard_sexp": null,
+            "kind": "milestone-ready",
+            "milestone_sym": "barracks",
+            "threshold": 0.0
+          }
+        },
+        {
           "count_basis": "live-or-in-progress",
           "directives": {
             "chrono": false,
@@ -13045,7 +13190,7 @@
             "resaturate_gas": false,
             "swap_addon": null
           },
-          "index": 7,
+          "index": 8,
           "kind": "build",
           "prereqs": [
             "barracks"
@@ -13079,7 +13224,7 @@
             "resaturate_gas": false,
             "swap_addon": null
           },
-          "index": 8,
+          "index": 9,
           "kind": "build",
           "prereqs": [],
           "producer_slot": "worker",
@@ -13111,7 +13256,7 @@
             "resaturate_gas": false,
             "swap_addon": null
           },
-          "index": 9,
+          "index": 10,
           "kind": "morph",
           "prereqs": [
             "barracks"
@@ -13145,7 +13290,7 @@
             "resaturate_gas": false,
             "swap_addon": null
           },
-          "index": 10,
+          "index": 11,
           "kind": "train",
           "prereqs": [
             "factory"
@@ -13179,7 +13324,7 @@
             "resaturate_gas": false,
             "swap_addon": null
           },
-          "index": 11,
+          "index": 12,
           "kind": "build",
           "prereqs": [
             "factory"
@@ -13213,7 +13358,7 @@
             "resaturate_gas": false,
             "swap_addon": null
           },
-          "index": 12,
+          "index": 13,
           "kind": "addon",
           "prereqs": [
             "factory"
@@ -13247,7 +13392,7 @@
             "resaturate_gas": false,
             "swap_addon": null
           },
-          "index": 13,
+          "index": 14,
           "kind": "train",
           "prereqs": [
             "factory",
@@ -13273,7 +13418,7 @@
           }
         },
         {
-          "index": 14,
+          "index": 15,
           "kind": "train",
           "target_sym": "cyclone",
           "target_count": 1,
@@ -13317,7 +13462,7 @@
             "resaturate_gas": false,
             "swap_addon": null
           },
-          "index": 15,
+          "index": 16,
           "kind": "train",
           "prereqs": [
             "starport"
@@ -13351,7 +13496,7 @@
             "resaturate_gas": false,
             "swap_addon": null
           },
-          "index": 16,
+          "index": 17,
           "kind": "addon",
           "prereqs": [
             "barracks"
@@ -13385,7 +13530,7 @@
             "resaturate_gas": false,
             "swap_addon": null
           },
-          "index": 17,
+          "index": 18,
           "kind": "research",
           "prereqs": [
             "barracks-techlab"
@@ -13419,7 +13564,7 @@
             "resaturate_gas": false,
             "swap_addon": null
           },
-          "index": 18,
+          "index": 19,
           "kind": "addon",
           "prereqs": [
             "starport"
@@ -13453,7 +13598,7 @@
             "resaturate_gas": false,
             "swap_addon": null
           },
-          "index": 19,
+          "index": 20,
           "kind": "train",
           "prereqs": [
             "starport",
@@ -13488,7 +13633,7 @@
             "resaturate_gas": false,
             "swap_addon": null
           },
-          "index": 20,
+          "index": 21,
           "kind": "build",
           "prereqs": [
             "supply-depot"
@@ -13522,7 +13667,7 @@
             "resaturate_gas": false,
             "swap_addon": null
           },
-          "index": 21,
+          "index": 22,
           "kind": "build",
           "prereqs": [
             "command-center"
@@ -13556,7 +13701,7 @@
             "resaturate_gas": false,
             "swap_addon": null
           },
-          "index": 22,
+          "index": 23,
           "kind": "expand",
           "prereqs": [],
           "producer_slot": "worker",
@@ -14942,7 +15087,7 @@
             "guard_sexp": null,
             "kind": "supply",
             "milestone_sym": null,
-            "threshold": 31
+            "threshold": 26
           }
         },
         {
@@ -15116,40 +15261,6 @@
           }
         },
         {
-          "count_basis": "produced-or-retire",
-          "directives": {
-            "chrono": true,
-            "parallel": false,
-            "placement": "auto",
-            "pull_off_gas": 0,
-            "resaturate_gas": false,
-            "swap_addon": null
-          },
-          "index": 18,
-          "kind": "train",
-          "prereqs": [
-            "stargate"
-          ],
-          "producer_slot": "stargate",
-          "target_count": 2,
-          "target_sym": "oracle",
-          "tech": {
-            "build_frames": 830,
-            "gas_cost": 150,
-            "mineral_cost": 150,
-            "spawn_count": 1,
-            "supply_cost": 3,
-            "supply_provided": 0,
-            "unique": false
-          },
-          "trigger": {
-            "guard_sexp": null,
-            "kind": "supply",
-            "milestone_sym": null,
-            "threshold": 40
-          }
-        },
-        {
           "count_basis": "live-or-in-progress",
           "directives": {
             "chrono": false,
@@ -15159,7 +15270,7 @@
             "resaturate_gas": false,
             "swap_addon": null
           },
-          "index": 19,
+          "index": 18,
           "kind": "build",
           "prereqs": [
             "pylon"
@@ -15180,7 +15291,7 @@
             "guard_sexp": null,
             "kind": "supply",
             "milestone_sym": null,
-            "threshold": 41
+            "threshold": 33
           }
         }
       ],

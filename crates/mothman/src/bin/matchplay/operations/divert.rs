@@ -46,7 +46,7 @@ fn leaving(unit: &Unit, route: Route, tick: u32) -> bool {
         && !unit.lifted()
         && distance(xy(unit), route.wall) <= ASSEMBLY_RADIUS
         && matches!(unit.orders.as_slice(), [o] if matches!(o.ability, 16 | 3794)
-            && o.target == 0 && o.point.is_some_and(|p| distance(p, route.post) <= ARRIVAL_RADIUS))
+            && o.point_xy().is_some_and(|p| distance(p, route.post) <= ARRIVAL_RADIUS))
 }
 
 // An acquired attack can retain either an attack-move or a move behind it.
@@ -56,9 +56,9 @@ fn building_attack(unit: &Unit, buildings: &[u64], orders: &retreat::Retreat) ->
         return false;
     };
     matches!(order.ability, ATTACK | 3674)
-        && buildings.contains(&order.target)
+        && order.target_tag().is_some_and(|t| buildings.contains(&t))
         && (tail.is_empty()
-            || matches!(tail, [route] if route.point.is_some()
+            || matches!(tail, [route] if route.point_xy().is_some()
             && matches!(route.ability, ATTACK | 3674 | 16 | 3794)
             && orders.may_redirect(unit)))
 }
@@ -71,7 +71,12 @@ fn losing_breach(world: &World, pack: &[&Unit]) -> bool {
     let mut capacity = 0.;
     let mut remaining = 1_f32;
     for u in pack {
-        let Some(site) = u.orders.first().and_then(|o| world.enemies.get(&o.target)) else {
+        let Some(site) = u
+            .orders
+            .first()
+            .and_then(|o| o.target_tag())
+            .and_then(|t| world.enemies.get(&t))
+        else {
             return false;
         };
         if site.progress < 1. || site.health_max <= 0. || u.health_max <= 0. {
@@ -117,7 +122,7 @@ fn stalled(
                     && orders.owns_route(u)
                     && distance(xy(u), site) <= HOME_RADIUS
                     && u.orders[0]
-                        .point
+                        .point_xy()
                         .is_some_and(|p| distance(p, site) <= ASSEMBLY_RADIUS))
         })
         .collect();
@@ -412,11 +417,7 @@ mod tests {
             },
         );
         let mut attacker = unit(1, 105, 50.);
-        attacker.orders.push(Order {
-            ability: ATTACK,
-            target: 3,
-            ..Default::default()
-        });
+        attacker.orders.push(Order::unit(ATTACK, 3));
         w.allies.insert(1, attacker);
         w.enemies.insert(3, unit(3, 19, 51.));
         w.enemies.insert(4, unit(4, 19, 53.));
@@ -457,7 +458,8 @@ mod tests {
         w.enemies.get_mut(&3).unwrap().progress = 0.6;
         assert!(review(&w).is_empty());
         w.enemies.get_mut(&3).unwrap().progress = 1.;
-        w.allies.get_mut(&2).unwrap().orders[0].target = 4;
+        w.allies.get_mut(&2).unwrap().orders[0].target =
+            mothman::world::OrderTarget::from_unit_raw(4);
         w.enemies.get_mut(&4).unwrap().health = 25.;
         assert!(review(&w).is_empty());
     }
@@ -471,23 +473,16 @@ mod tests {
         history.record(2, true);
         let review = |w: &World| stalled(w, &before, &data, &[1, 2], WALL, &history, false);
         let mut ally = unit(2, 105, 52.);
-        ally.orders.push(Order {
-            ability: ATTACK,
-            target: 5,
-            ..Default::default()
-        });
+        ally.orders.push(Order::unit(ATTACK, 5));
         w.allies.insert(2, ally);
         w.enemies.insert(5, unit(5, 48, 56.));
         assert!(review(&w).is_empty());
         let ally = w.allies.get_mut(&2).unwrap();
         ally.x = WALL.0 + ASSEMBLY_RADIUS + 1.;
-        ally.orders[0] = Order {
-            ability: ATTACK,
-            point: Some(WALL),
-            ..Default::default()
-        };
+        ally.orders[0] = Order::at_point(ATTACK, WALL);
         assert!(review(&w).is_empty());
-        w.allies.get_mut(&2).unwrap().orders[0].point = Some(POST);
+        w.allies.get_mut(&2).unwrap().orders[0].target =
+            mothman::world::OrderTarget::from_point_raw(POST.0, POST.1);
         assert_eq!(review(&w), [1]);
     }
 
@@ -523,11 +518,7 @@ mod tests {
         assert!(stalled(&w, &before, &data, &[1], WALL, &history, true).is_empty());
         before.enemies.get_mut(&6).unwrap().x = 11.;
         let orders = &mut w.allies.get_mut(&1).unwrap().orders;
-        orders.push(Order {
-            ability: ATTACK,
-            point: Some(WALL),
-            ..Default::default()
-        });
+        orders.push(Order::at_point(ATTACK, WALL));
         assert_eq!(stalled(&w, &before, &data, &[1], WALL, &history, true), [1]);
         w.allies.get_mut(&1).unwrap().orders[1].ability = 16;
         assert_eq!(stalled(&w, &before, &data, &[1], WALL, &history, true), [1]);
@@ -584,11 +575,7 @@ mod tests {
     fn sc2_return_move_and_player_append_have_different_authority() {
         let (mut w, _) = fight();
         let actor = w.allies.get_mut(&1).unwrap();
-        actor.orders.push(Order {
-            ability: 16,
-            point: Some(WALL),
-            ..Default::default()
-        });
+        actor.orders.push(Order::at_point(16, WALL));
         let mut ops = Operations::default();
         let command = |ability, queue| Action::UnitCommand {
             ability,
@@ -621,16 +608,12 @@ mod tests {
             alternate: Some((24., 4.)),
             started: 200,
         };
-        u.orders.push(Order {
-            ability: 16,
-            point: Some((32.74, 3.04)),
-            ..Default::default()
-        });
+        u.orders.push(Order::point(16, 32.74, 3.04));
         assert!(leaving(&u, route, 204));
         assert!(!leaving(&u, route, 428));
-        u.orders[0].point = Some((20., 4.));
+        u.orders[0].target = mothman::world::OrderTarget::from_point_raw(20., 4.);
         assert!(!leaving(&u, route, 208));
-        u.orders[0].point = Some(POST);
+        u.orders[0].target = mothman::world::OrderTarget::from_point_raw(POST.0, POST.1);
         u.orders.push(Order::default());
         assert!(!leaving(&u, route, 212));
     }
@@ -676,11 +659,7 @@ mod tests {
         let mut plan = Diversion::default();
         let waiting = unit(1, 105, POST.0);
         let mut fighting = unit(2, 105, POST.0);
-        fighting.orders.push(Order {
-            ability: ATTACK,
-            target: 90,
-            ..Default::default()
-        });
+        fighting.orders.push(Order::unit(ATTACK, 90));
         let reinforcements = unit(3, 105, POST.0);
         for tag in [1, 2] {
             plan.patrolling.insert(

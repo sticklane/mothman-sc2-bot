@@ -404,7 +404,7 @@ fn mineral_target(world: &World, orbital: &Unit, cloak_threat: bool) -> Option<u
                 && !world
                     .allies
                     .values()
-                    .any(|u| u.kind == MULE && u.orders.iter().any(|o| o.target == p.tag))
+                    .any(|u| u.kind == MULE && u.orders.iter().any(|o| o.targets_unit(p.tag)))
         })
         .max_by_key(|p| (p.mineral_contents, std::cmp::Reverse(p.tag)))
         .map(|p| p.tag)
@@ -494,10 +494,7 @@ mod tests {
         world.allies.insert(
             10,
             Unit {
-                orders: vec![Order {
-                    target: 4,
-                    ..Default::default()
-                }],
+                orders: vec![Order::unit(0, 4)],
                 ..unit(10, MULE, 2.)
             },
         );

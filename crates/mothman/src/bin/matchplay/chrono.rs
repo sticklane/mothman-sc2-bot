@@ -104,7 +104,7 @@ impl Chrono {
                             n.kind == NEXUS
                                 && n.orders
                                     .iter()
-                                    .any(|o| o.ability == BOOST && o.target == *tag)
+                                    .any(|o| o.ability == BOOST && o.targets_unit(*tag))
                         }),
                     )
             })
@@ -336,11 +336,11 @@ mod tests {
         assert!(out.is_empty());
         c.request(3, 917);
         c.request(4, 917);
-        w.allies.get_mut(&1).unwrap().orders.push(Order {
-            ability: BOOST,
-            target: 3,
-            ..Default::default()
-        });
+        w.allies
+            .get_mut(&1)
+            .unwrap()
+            .orders
+            .push(Order::unit(BOOST, 3));
         w.allies.get_mut(&4).unwrap().powered = false;
         c.propose(&w, false, &mut out);
         assert!(out.is_empty());

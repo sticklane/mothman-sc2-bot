@@ -19,7 +19,7 @@ pub(super) fn available(unit: &Unit, protected: bool) -> bool {
     let [_, tail] = unit.orders.as_slice() else {
         return unit.orders.len() < 2;
     };
-    let Some((x, y)) = tail.point else {
+    let Some((x, y)) = tail.point_xy() else {
         return false;
     };
     let nearby = distance_sq(xy(unit), (x.into(), y.into())) <= f64::from(2. * unit.radius).powi(2);
@@ -51,7 +51,7 @@ pub(super) fn kite(
     let busy = |target: &Unit| {
         unit.orders
             .first()
-            .is_some_and(|o| !matches!(o.ability, ATTACK | 3674) || o.target != target.tag)
+            .is_some_and(|o| !matches!(o.ability, ATTACK | 3674) || !o.targets_unit(target.tag))
     };
     let target = enemies
         .iter()

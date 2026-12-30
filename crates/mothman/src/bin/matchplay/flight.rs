@@ -158,7 +158,9 @@ impl Rescue {
         blocked: &mut Vec<(u64, Point)>,
     ) -> Result<Option<Candidate>, E> {
         for hall in halls {
-            let pad = self.pads.get_mut(&hall.tag).expect("tracked landing hall");
+            let Some(pad) = self.pads.get_mut(&hall.tag) else {
+                continue;
+            };
             let specific = if hall.kind == 36 { 419 } else { 1524 };
             if let Some(ability) = available(ready, hall.tag, specific, LAND) {
                 if placement(specific, hall.tag, pad.position)? {
@@ -229,10 +231,9 @@ impl Rescue {
                 out,
             )?;
             if out.len() > before_clear {
-                self.pads
-                    .get_mut(&tag)
-                    .expect("tracked landing hall")
-                    .retry_after = 0;
+                if let Some(pad) = self.pads.get_mut(&tag) {
+                    pad.retry_after = 0;
+                }
                 break;
             }
         }

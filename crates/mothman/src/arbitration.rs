@@ -1,6 +1,6 @@
 //! Per-unit order ownership. The scheduler submits funded intents in priority
 //! order. A new observation supplies current protection and resets claims.
-use std::collections::HashSet;
+use std::collections::HashMap;
 
 /// Army regrouping may interrupt only our own route, never a local fight.
 pub fn can_recall(idle: bool, outbound: bool, engaged: bool, capable: bool) -> bool {
@@ -74,20 +74,72 @@ pub fn decide(intent: Intent, funded: bool, claimed: bool, recovering: bool) -> 
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OwnedDecision {
+    NoBudget,
+    Claimed { owner: u32 },
+    ContinueRecovery,
+    Append,
+    Issue,
+}
+
+impl OwnedDecision {
+    pub fn emits(self) -> bool {
+        matches!(self, Self::Issue | Self::Append)
+    }
+
+    pub fn into_decision(self) -> Decision {
+        match self {
+            Self::NoBudget => Decision::NoBudget,
+            Self::Claimed { .. } => Decision::Claimed,
+            Self::ContinueRecovery => Decision::ContinueRecovery,
+            Self::Append => Decision::Append,
+            Self::Issue => Decision::Issue,
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct Frame {
-    claimed: HashSet<u64>,
+    claimed: HashMap<u64, u32>,
 }
 
 impl Frame {
     /// Call once per distinct member of a proposed selection. Queue entries
     /// consume their own event budget but never claim the primary order.
     pub fn admit(&mut self, tag: u64, intent: Intent, funded: bool, recovering: bool) -> Decision {
-        let decision = decide(intent, funded, self.claimed.contains(&tag), recovering);
-        if decision == Decision::Issue {
-            self.claimed.insert(tag);
+        self.admit_with_owner(tag, 0, intent, funded, recovering)
+            .into_decision()
+    }
+
+    /// Admit a tag for `source`, returning the owning controller when already claimed.
+    /// Makes "claimed without an owner" unrepresentable at compile time.
+    pub fn admit_with_owner(
+        &mut self,
+        tag: u64,
+        source: u32,
+        intent: Intent,
+        funded: bool,
+        recovering: bool,
+    ) -> OwnedDecision {
+        if !funded {
+            return OwnedDecision::NoBudget;
         }
-        decision
+        if intent == Intent::Queue {
+            return OwnedDecision::Append;
+        }
+        if let Some(&owner) = self.claimed.get(&tag) {
+            return OwnedDecision::Claimed { owner };
+        }
+        if recovering && intent.protects_recovery() {
+            return OwnedDecision::ContinueRecovery;
+        }
+        self.claimed.insert(tag, source);
+        OwnedDecision::Issue
+    }
+
+    pub fn owner_of(&self, tag: u64) -> Option<u32> {
+        self.claimed.get(&tag).copied()
     }
 }
 

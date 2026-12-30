@@ -274,7 +274,7 @@ fn catch_up_point(
                 && data.units[&u.kind].ground_range <= MELEE_RANGE
                 && data.units[&u.kind].movement_speed < gun.movement_speed
                 && retreat.owns_route(u)
-                && u.orders[0].point == front.orders[0].point
+                && u.orders[0].point_xy() == front.orders[0].point_xy()
         })
         .min_by(|a, b| distance(xy(a), goal).total_cmp(&distance(xy(b), goal)))?;
     let lead = distance(xy(ally), goal) - distance(xy(front), goal);
@@ -427,7 +427,7 @@ pub(super) fn screen(
         distance(xy(u), contact) <= 2. * HOME_RADIUS
             && can_recall(
                 u.orders.is_empty(),
-                retreat.owns_route(u) && u.orders[0].point == Some(goal),
+                retreat.owns_route(u) && u.orders[0].point_xy() == Some(goal),
                 in_local_combat(u, data, visible) || near_enemy(xy(u), u.radius),
                 ground_fighter(u, data),
             )
@@ -625,11 +625,12 @@ mod tests {
         for tag in 2..=4 {
             world.allies.insert(tag, fighter(tag, 4.));
         }
-        world.allies.get_mut(&4).unwrap().orders.push(Order {
-            ability: 16,
-            target: 0,
-            point: Some(HOME),
-        });
+        world
+            .allies
+            .get_mut(&4)
+            .unwrap()
+            .orders
+            .push(Order::at_point(16, HOME));
         let mut air = fighter(5, 12.);
         air.flying = true;
         world.enemies.insert(5, air);
@@ -749,11 +750,7 @@ mod tests {
         let idle = fighter(3, 4.);
         let remote = fighter(4, 56.);
         let busy = Unit {
-            orders: vec![Order {
-                ability: ATTACK,
-                target: 7,
-                ..Default::default()
-            }],
+            orders: vec![Order::unit(ATTACK, 7)],
             ..fighter(5, 5.)
         };
         let opponents: Vec<_> = (6..11)
@@ -805,11 +802,7 @@ mod tests {
         ally.kind = 73;
         let mut routes = retreat::Retreat::default();
         for unit in [&mut lead, &mut ally] {
-            unit.orders.push(Order {
-                ability: ATTACK,
-                point: Some(GOAL),
-                ..Default::default()
-            });
+            unit.orders.push(Order::at_point(ATTACK, GOAL));
             routes.record(unit.tag, true);
         }
         let plan = |lead: &Unit, ally: &Unit, visible: &[&Unit], routes: &retreat::Retreat| {
@@ -835,9 +828,9 @@ mod tests {
         assert!(matches!(move_back.target,Target::Point{x,..} if x > ally.x && x < lead.x));
         // An active fight, a different objective or a queued order takes priority.
         assert!(plan(&lead, &ally, &[&fighter(3, 46.)], &routes).is_none());
-        ally.orders[0].point = Some(HOME);
+        ally.orders[0].target = mothman::world::OrderTarget::from_point_raw(HOME.0, HOME.1);
         assert!(plan(&lead, &ally, &[], &routes).is_none());
-        ally.orders[0].point = Some(GOAL);
+        ally.orders[0].target = mothman::world::OrderTarget::from_point_raw(GOAL.0, GOAL.1);
         ally.x = 37.; // One weapon range plus both radii.
         assert!(plan(&lead, &ally, &[], &routes).is_none());
         ally.x = 34.;
@@ -853,11 +846,7 @@ mod tests {
         let (map, data) = setup();
         let front = fighter(1, 39.);
         let mut owned = fighter(2, 28.);
-        owned.orders.push(Order {
-            ability: ATTACK,
-            point: Some(GOAL),
-            ..Order::default()
-        });
+        owned.orders.push(Order::at_point(ATTACK, GOAL));
         let unowned = Unit {
             tag: 3,
             ..owned.clone()
@@ -916,11 +905,7 @@ mod tests {
         let front = fighter(1, 36.);
         let ally = fighter(2, 20.);
         let mut other_route = fighter(3, 22.);
-        other_route.orders.push(Order {
-            ability: ATTACK,
-            point: Some(GOAL),
-            ..Order::default()
-        });
+        other_route.orders.push(Order::at_point(ATTACK, GOAL));
         let mut force = vec![&front, &ally, &other_route];
         let defenders = [fighter(11, 48.), fighter(12, 48.5), fighter(13, 49.)];
         let order = screen(

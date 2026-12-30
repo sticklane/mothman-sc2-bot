@@ -12,11 +12,7 @@ const ATTACK: u32 = 23;
 const GATHER: u32 = 3666;
 
 fn order(ability: u32, target: u64) -> Order {
-    Order {
-        ability,
-        target,
-        point: None,
-    }
+    Order::unit(ability, target)
 }
 
 fn fixture() -> (World, UnitData) {
@@ -160,7 +156,7 @@ fn only_the_exposed_miner_moves_early_on_a_covered_approach() {
     assert_eq!(early.len(), 1);
     assert_eq!(early[0].tags, [1]);
     assert_eq!(early[0].intent, Intent::Escape);
-    assert!(early[0].order.point.unwrap().0 > 10.8);
+    assert!(early[0].order.point_xy().unwrap().0 > 10.8);
     for (tick, x, y) in [(4, 4., 10.), (4, 5., 10.), (4, 3., 11.), (0, 3., 10.)] {
         assert!(plan(&world, tick, x, y).is_empty());
     }
@@ -468,7 +464,7 @@ fn brief_contact_releases_after_first_hit_lost_cover_or_target_movement() {
         let p = Pressure::default();
         let shot = trial.plan(&w, &data, &[4], &p);
         trial.accepted(&w, ATTACK, 1, RAIDER);
-        w.allies.get_mut(&1).unwrap().orders = vec![shot[0].order.clone()];
+        w.allies.get_mut(&1).unwrap().orders = vec![shot[0].order];
         assert!(trial.plan(&w, &data, &[4], &p).is_empty());
         match reason {
             0 => w.allies.get_mut(&1).unwrap().cooldown = 8.,
@@ -638,7 +634,7 @@ fn a_hit_during_reload_allows_only_our_active_defender_to_mineral_walk() {
         plans
             .iter()
             .find(|p| p.tags.contains(&1))
-            .map(|p| (p.intent, p.order.clone()))
+            .map(|p| (p.intent, p.order))
     };
     // No interruption before firing, or without evidence of damage.
     assert_eq!(
@@ -990,7 +986,7 @@ fn recall_needs_an_overrun_line_and_a_safe_receiver_with_work() {
     );
     let rescue = plan(&world).unwrap();
     assert_eq!(rescue.order.ability, 3757);
-    assert!(rescue.order.point.is_some());
+    assert!(rescue.order.point_xy().is_some());
     assert_eq!(rescue.tags, [7]);
     assert_eq!(recall_miners(&world, &data, || vec![(6, 0), (7, 3)]), None);
     world.allies.get_mut(&7).unwrap().energy = 49.;

@@ -32,7 +32,7 @@ impl Retreat<'_> {
         let Some(order) = actor.orders.first() else {
             return false;
         };
-        let Some(target) = threats.iter().find(|e| e.tag == order.target) else {
+        let Some(target) = threats.iter().find(|e| order.targets_unit(e.tag)) else {
             return false;
         };
         let kind = &self.data.units[&target.kind];
@@ -43,7 +43,7 @@ impl Retreat<'_> {
                     .is_some_and(|o| matches!(o.ability, ATTACK | 3674) && o.target == order.target)
         });
         may_break_chase(
-            matches!(order.ability, ATTACK | 3674) && order.target != 0,
+            matches!(order.ability, ATTACK | 3674) && order.unit_target().is_some(),
             !kind.structure && kind.movement_speed > 0.,
             shared,
             actor.orders.len() > 1,

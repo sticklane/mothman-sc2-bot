@@ -43,7 +43,7 @@ impl Contact<'_> {
                     || ally.hallucination
                     || ally.lifted()
                     || !ally.orders.first().is_some_and(|o| {
-                        matches!(o.ability, ATTACK | 3674) && o.target == worker.tag
+                        matches!(o.ability, ATTACK | 3674) && o.targets_unit(worker.tag)
                     })
                 {
                     return false;
@@ -82,10 +82,12 @@ impl Contact<'_> {
             let Some(order) = unit.orders.first() else {
                 return true;
             };
-            if !matches!(order.ability, ATTACK | 3674) || order.target == 0 {
+            let Some(prior) = order
+                .target_tag()
+                .filter(|_| matches!(order.ability, ATTACK | 3674))
+            else {
                 return true;
-            }
-            let prior = order.target;
+            };
             let target = self
                 .enemies
                 .iter()
@@ -154,11 +156,7 @@ impl Contact<'_> {
         for (target, tags) in close {
             proposals.push(Proposal {
                 tags,
-                order: Order {
-                    ability: ATTACK,
-                    target,
-                    point: None,
-                },
+                order: Order::unit(ATTACK, target),
                 intent: Intent::Routine,
             });
         }

@@ -331,11 +331,13 @@ impl ProductionBuilding {
                 builder_assigned |= ordered
                     || unit.orders.first().is_some_and(|o| {
                         o.ability == 1
-                            && world.allies.get(&o.target).is_some_and(|site| {
-                                building.matches_structure(site.kind)
-                                    && site.progress < COMPLETE_PROGRESS
-                                    && alive(world, site.tag, site)
-                            })
+                            && o.target_tag()
+                                .and_then(|tag| world.allies.get(&tag))
+                                .is_some_and(|site| {
+                                    building.matches_structure(site.kind)
+                                        && site.progress < COMPLETE_PROGRESS
+                                        && alive(world, site.tag, site)
+                                })
                     });
                 if (finished || available_builder(world, unit)) && !retreating(world, data, unit) {
                     producers.push(ProductionSlot {
@@ -400,12 +402,10 @@ impl ProductionBuilding {
             .filter(|o| o.ability == plan.ability)
             .all(|o| {
                 foundations.iter().any(|f| {
-                    o.target == f.tag
-                        || (o.target == 0
-                            && o.point.is_some_and(|(x, y)| {
-                                (f.x - x).abs() <= SITE_TOLERANCE
-                                    && (f.y - y).abs() <= SITE_TOLERANCE
-                            }))
+                    o.targets_unit(f.tag)
+                        || o.point_xy().is_some_and(|(x, y)| {
+                            (f.x - x).abs() <= SITE_TOLERANCE && (f.y - y).abs() <= SITE_TOLERANCE
+                        })
                 })
             });
         Some(plan)
@@ -499,7 +499,7 @@ impl ProductionBuilding {
                 && unit.kind == self.building.builder_kind()
                 && unit.orders.iter().any(|order| {
                     order.ability == self.ability
-                        && order.point.is_some_and(|(x, y)| matches_site(x, y))
+                        && order.point_xy().is_some_and(|(x, y)| matches_site(x, y))
                 })
         }) {
             BuildingProgress::Ordered
@@ -573,11 +573,7 @@ impl BuildingReservation<'_> {
 
     pub fn commit(self, admitted: bool) {
         if admitted {
-            let slot = self.slot();
-            let ledger = self
-                .reservation
-                .settle(&[slot])
-                .expect("the receipt uses the reserved builder");
+            let ledger = self.reservation.settle_all();
             ledger.opening_buildings_committed.insert(self.kind);
         }
     }
@@ -614,7 +610,7 @@ pub(super) fn finished_build(world: &World, data: &UnitData, worker: &Unit) -> b
     };
     if worker.kind != WorkerRace::Terran.worker_type()
         || order.ability == 0
-        || order.point.is_none() && order.target == 0
+        || order.target.is_none()
     {
         return false;
     }
@@ -630,16 +626,16 @@ pub(super) fn finished_build(world: &World, data: &UnitData, worker: &Unit) -> b
                 .get(&kind)
                 .is_some_and(|k| k.structure && k.ability == order.ability)
     };
-    if order.target != 0 {
+    if let Some(target_tag) = order.target_tag() {
         return world
             .allies
-            .get(&order.target)
-            .is_some_and(|site| complete(order.target, site));
+            .get(&target_tag)
+            .is_some_and(|site| complete(target_tag, site));
     }
     world
         .allies
         .iter()
-        .any(|(&tag, site)| order.point == Some((site.x, site.y)) && complete(tag, site))
+        .any(|(&tag, site)| order.point_xy() == Some((site.x, site.y)) && complete(tag, site))
 }
 
 fn available_builder(world: &World, worker: &Unit) -> bool {
@@ -647,13 +643,13 @@ fn available_builder(world: &World, worker: &Unit) -> bool {
         // Generic and race-specific mining orders, including return trips.
         295 | 296 | 298 | 299 | 1183 | 1184 | 3666 | 3667 => true,
         1 => {
-            world
-                .neutral
-                .get(&order.target)
+            order
+                .target_tag()
+                .and_then(|tag| world.neutral.get(&tag))
                 .is_some_and(|u| u.mineral_contents > 0)
-                || world
-                    .allies
-                    .get(&order.target)
+                || order
+                    .target_tag()
+                    .and_then(|tag| world.allies.get(&tag))
                     .is_some_and(|u| matches!(u.kind, 18 | 59 | 86 | 100 | 101 | 130 | 132))
         }
         _ => false,
@@ -720,11 +716,7 @@ mod tests {
             health: 20.,
             health_max: 20.,
             shield_max: 20.,
-            orders: vec![Order {
-                ability: 3666,
-                target: 5,
-                ..Default::default()
-            }],
+            orders: vec![Order::unit(3666, 5)],
             ..Default::default()
         };
         d.units.insert(

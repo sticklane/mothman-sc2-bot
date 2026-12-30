@@ -72,9 +72,9 @@ fn main() -> Result<(), Box<dyn Error>> {
                 }
             }
             if !units.is_empty() {
-                let (x, y) = p.order.point.unwrap_or_default();
+                let (x, y) = p.order.point_xy().unwrap_or_default();
                 commands.push(
-                    json!({"units":units,"ability":p.order.ability,"target":p.order.target,
+                    json!({"units":units,"ability":p.order.ability,"target":p.order.target_tag().unwrap_or(0),
                     "x":x,"y":y,"queued":p.intent==Intent::Queue}),
                 );
             }

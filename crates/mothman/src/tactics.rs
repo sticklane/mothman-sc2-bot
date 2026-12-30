@@ -30,7 +30,7 @@ pub fn recovering(world: &World, data: &UnitData, map: &MapInfo, unit: &Unit) ->
         .orders
         .first()
         .filter(|order| order.ability == MOVE)
-        .and_then(|order| order.point)
+        .and_then(|order| order.point_xy())
     else {
         return false;
     };
@@ -83,7 +83,9 @@ pub fn already_attacking(world: &World, tags: &[u64], target: u64) -> bool {
                 .allies
                 .get(tag)
                 .and_then(|unit| unit.orders.first())
-                .is_some_and(|order| matches!(order.ability, 23 | 3674) && order.target == target)
+                .is_some_and(|order| {
+                    matches!(order.ability, 23 | 3674) && order.targets_unit(target)
+                })
         })
 }
 

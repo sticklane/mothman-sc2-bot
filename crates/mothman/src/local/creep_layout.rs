@@ -182,7 +182,7 @@ pub(super) fn rank(
         .values()
         .filter(|u| u.kind == 126 && alive(world, u) && distance(home, point(u)) <= EGRESS_LENGTH)
     {
-        if let Some(target) = queen.orders.first().and_then(|order| order.point)
+        if let Some(target) = queen.orders.first().and_then(|order| order.point_xy())
             && distance(home, target) <= LAYOUT_RADIUS
         {
             lanes.push(Lane {
@@ -308,10 +308,7 @@ mod tests {
         let (mut world, hall) = base();
         world.allies.insert(3, unit(3, 151, 27., -4.));
         let mut queen = unit(4, 126, 21., 4.);
-        queen.orders.push(Order {
-            point: Some((26., 6.)),
-            ..Default::default()
-        });
+        queen.orders.push(Order::point(0, 26., 6.));
         world.allies.insert(4, queen);
         let candidates = [(28., -5.), (24., 5.), (20., -5.), (30., 5.)];
         assert_eq!(

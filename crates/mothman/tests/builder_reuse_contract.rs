@@ -85,16 +85,19 @@ impl SiteEvidence {
 #[test]
 fn only_exact_single_completed_construction_jobs_release_both_builder_slots() {
     let data = catalog();
-    // Each case records exact point, explicit-tag precedence or lack of evidence.
+    // Each case tests one legal OrderTarget variant (dual target+point is unrepresentable).
     let destinations = [
-        (0, None, false),
-        (0, Some(CENTER), true),
-        (0, Some(OFFSET), false),
-        (SITE, None, true),
-        (SITE, Some(CENTER), true),
-        (SITE, Some(OFFSET), true),
-        (OTHER, None, false),
-        (OTHER, Some(CENTER), false),
+        (mothman::world::OrderTarget::None, false),
+        (
+            mothman::world::OrderTarget::from_point_raw(CENTER.0, CENTER.1),
+            true,
+        ),
+        (
+            mothman::world::OrderTarget::from_point_raw(OFFSET.0, OFFSET.1),
+            false,
+        ),
+        (mothman::world::OrderTarget::from_unit_raw(SITE), true),
+        (mothman::world::OrderTarget::from_unit_raw(OTHER), false),
     ];
     let site_states = [
         SiteEvidence::Completed,
@@ -119,20 +122,12 @@ fn only_exact_single_completed_construction_jobs_release_both_builder_slots() {
     let mut checked = 0;
     for (kind, matching_ability) in sites {
         for evidence in site_states {
-            for (target, point, exact) in destinations {
+            for (target, exact) in destinations {
                 for ability in [0, 16, DEPOT, BARRACKS] {
                     for order_count in 1..=3 {
-                        let mut orders = vec![Order {
-                            ability,
-                            target,
-                            point,
-                        }];
+                        let mut orders = vec![Order { ability, target }];
                         for _ in 1..order_count {
-                            orders.push(Order {
-                                ability: 298,
-                                target: OTHER,
-                                point: None,
-                            });
+                            orders.push(Order::unit(298, OTHER));
                         }
                         let mut world = World::default();
                         evidence.install(&mut world, kind);
@@ -169,7 +164,7 @@ fn only_exact_single_completed_construction_jobs_release_both_builder_slots() {
                         assert_eq!(
                             observed,
                             (expected, expected),
-                            "site {kind} {evidence:?}, ability {ability}, target {target}, point {point:?}, count {order_count}",
+                            "site {kind} {evidence:?}, ability {ability}, target {target:?}, count {order_count}",
                         );
                         checked += 1;
                     }
@@ -177,7 +172,7 @@ fn only_exact_single_completed_construction_jobs_release_both_builder_slots() {
             }
         }
     }
-    assert_eq!(checked, 4800);
+    assert_eq!(checked, 3000);
 }
 
 #[test]
@@ -197,6 +192,9 @@ fn targeted_construction_ignores_a_completed_decoy_at_the_order_point() {
             ..Unit::default()
         },
     );
+    let build_order = Order::unit(DEPOT, OTHER);
+    // OrderTarget eliminates dual unit+point states by construction.
+    assert!(build_order.point_xy().is_none());
     world.allies.insert(
         BUILDER,
         Unit {
@@ -204,11 +202,7 @@ fn targeted_construction_ignores_a_completed_decoy_at_the_order_point() {
             kind: 45,
             progress: 1.,
             health: 45.,
-            orders: vec![Order {
-                ability: DEPOT,
-                target: OTHER,
-                point: Some(CENTER),
-            }],
+            orders: vec![build_order],
             ..Unit::default()
         },
     );
@@ -234,11 +228,7 @@ fn finished_depot_releases_the_job_but_a_wounded_builder_can_still_retreat() {
             progress: 1.,
             health: 20.,
             health_max: 45.,
-            orders: vec![Order {
-                ability: DEPOT,
-                target: 0,
-                point: Some(CENTER),
-            }],
+            orders: vec![Order::at_point(DEPOT, CENTER)],
             ..Default::default()
         },
     );
@@ -294,11 +284,7 @@ fn batch_excludes_a_finished_order_but_keeps_unmatched_walks_reserved() {
             kind: 45,
             progress: 1.,
             health: 45.,
-            orders: vec![Order {
-                ability: BARRACKS,
-                target: SITE,
-                point: None,
-            }],
+            orders: vec![Order::unit(BARRACKS, SITE)],
             ..Default::default()
         },
     );
@@ -306,6 +292,7 @@ fn batch_excludes_a_finished_order_but_keeps_unmatched_walks_reserved() {
         let batch =
             ProductionBuilding::observe_batch(&world, &data, OpeningBuilding::Barracks, 3).unwrap();
         assert_eq!(batch.needs_site(), allowed);
-        world.allies.get_mut(&BUILDER).unwrap().orders[0].target = 99;
+        world.allies.get_mut(&BUILDER).unwrap().orders[0].target =
+            mothman::world::OrderTarget::from_unit_raw(99);
     }
 }

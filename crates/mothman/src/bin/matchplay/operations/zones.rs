@@ -139,11 +139,7 @@ mod tests {
                 Unit {
                     tag,
                     kind: 33,
-                    orders: vec![Order {
-                        ability: ATTACK,
-                        point: Some((0., 90.)),
-                        target: 0,
-                    }],
+                    orders: vec![Order::point(ATTACK, 0., 90.)],
                     ..Default::default()
                 }
             })

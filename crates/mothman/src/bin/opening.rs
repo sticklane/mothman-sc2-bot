@@ -715,7 +715,7 @@ fn run(
                         intent: order.intent,
                         ability: order.order.ability,
                         tags: order.tags,
-                        target: mothman::actions::Target::Unit(order.order.target),
+                        target: order.order.to_target(),
                         value: 1,
                         events: NonZeroU32::MIN,
                     });

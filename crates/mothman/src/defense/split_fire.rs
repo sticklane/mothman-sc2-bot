@@ -19,10 +19,9 @@ pub(super) fn limit_volley(
     // For otherwise equal orders, leave a flexible shooter available
     // for a second target. A unit at the edge may have only this shot.
     shooters.sort_by_cached_key(|unit| {
-        let attacking = unit
-            .orders
-            .first()
-            .is_some_and(|order| matches!(order.ability, 23 | 3674) && order.target == target.tag);
+        let attacking = unit.orders.first().is_some_and(|order| {
+            matches!(order.ability, 23 | 3674) && order.targets_unit(target.tag)
+        });
         // Against imminent splash, use a ready weapon before one still
         // reloading. Prefer a threatened shooter while it can still fire.
         let reloading = !exposure.is_empty() && unit.cooldown > 0.;
@@ -182,20 +181,29 @@ mod tests {
         let result = plan(&world, &data, &map, &[1, 2, 3]);
         let shots: Vec<_> = result
             .iter()
-            .map(|p| (p.order.target, p.tags.len()))
+            .map(|p| (p.order.target_tag().unwrap(), p.tags.len()))
             .collect();
         assert_eq!(shots, [(5, 1), (6, 2)]);
         // An aircraft and a hallucination cannot share a ground impact.
         world.allies.get_mut(&2).unwrap().flying = true;
         world.allies.get_mut(&3).unwrap().hallucination = true;
-        assert_eq!(plan(&world, &data, &map, &[1])[0].order.target, 4);
+        assert_eq!(
+            plan(&world, &data, &map, &[1])[0].order.target_tag(),
+            Some(4)
+        );
         // Protect an unassigned neighbor, but only during a plausible approach.
         world.allies.get_mut(&2).unwrap().flying = false;
-        assert_eq!(plan(&world, &data, &map, &[1])[0].order.target, 5);
+        assert_eq!(
+            plan(&world, &data, &map, &[1])[0].order.target_tag(),
+            Some(5)
+        );
         for tag in [5, 6] {
             world.enemies.get_mut(&tag).unwrap().x = 9.;
         }
-        assert_eq!(plan(&world, &data, &map, &[1])[0].order.target, 4);
+        assert_eq!(
+            plan(&world, &data, &map, &[1])[0].order.target_tag(),
+            Some(4)
+        );
     }
 
     #[test]
@@ -230,7 +238,7 @@ mod tests {
         let shots = |world: &World| {
             plan(world, &data, &map, &[1, 2, 3])
                 .into_iter()
-                .map(|p| (p.order.target, p.tags))
+                .map(|p| (p.order.target_tag().unwrap(), p.tags))
                 .collect::<Vec<_>>()
         };
         // Two rifles at maximum range. The Stalker still targets the Ling.
@@ -275,7 +283,7 @@ mod tests {
                 &[3, 2, 1],
                 policy,
             );
-            assert_eq!(orders[0].order.target, 5);
+            assert_eq!(orders[0].order.target_tag(), Some(5));
             orders[0].tags.clone()
         };
         assert_eq!(first(Directive::Hold), [1]);
@@ -313,7 +321,7 @@ mod tests {
         );
         let assignments: Vec<_> = result
             .iter()
-            .map(|p| (p.order.target, p.tags.as_slice()))
+            .map(|p| (p.order.target_tag().unwrap(), p.tags.as_slice()))
             .collect();
         assert_eq!(assignments, [(4, [1].as_slice()), (5, [2].as_slice())]);
     }
@@ -347,11 +355,12 @@ mod tests {
         world.allies.get_mut(&2).unwrap().x = 1.;
         world.enemies.get_mut(&5).unwrap().x = 9.;
         for tag in [1, 2] {
-            world.allies.get_mut(&tag).unwrap().orders.push(Order {
-                ability: 23,
-                target: 4,
-                point: None,
-            });
+            world
+                .allies
+                .get_mut(&tag)
+                .unwrap()
+                .orders
+                .push(Order::unit(23, 4));
         }
         // Both units are already attacking 4. Only unit 1 can reach 5.
         let result = plan_frame(
@@ -363,7 +372,7 @@ mod tests {
         );
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].tags, [1]);
-        assert_eq!(result[0].order.target, 5);
+        assert_eq!(result[0].order.target_tag(), Some(5));
     }
 
     #[test]
@@ -371,16 +380,8 @@ mod tests {
         let (mut world, data, map) = fixture();
         for (tag, target) in [(1, 4), (2, 5)] {
             let u = world.allies.get_mut(&tag).unwrap();
-            u.orders.push(Order {
-                ability: 23,
-                target,
-                point: None,
-            });
-            u.orders.push(Order {
-                ability: 16,
-                target: 0,
-                point: Some((6., 7.)),
-            });
+            u.orders.push(Order::unit(23, target));
+            u.orders.push(Order::point(16, 6., 7.));
         }
         let proposals = plan_frame(
             &FramePerception::new(&world),
@@ -390,7 +391,7 @@ mod tests {
             Directive::SkipDuplicates,
         );
         assert_eq!(proposals.len(), 1);
-        assert_eq!(proposals[0].order.target, 4);
+        assert_eq!(proposals[0].order.target_tag(), Some(4));
         assert_eq!(proposals[0].tags, [2, 3]);
     }
 
@@ -400,11 +401,12 @@ mod tests {
         for target in world.enemies.values_mut() {
             target.health = 100.;
         }
-        world.allies.get_mut(&3).unwrap().orders.push(Order {
-            ability: 23,
-            target: 4,
-            point: None,
-        });
+        world
+            .allies
+            .get_mut(&3)
+            .unwrap()
+            .orders
+            .push(Order::unit(23, 4));
         let tags = &[3, 1, 2];
         assert_eq!(
             plan_frame(
@@ -421,22 +423,23 @@ mod tests {
     #[test]
     fn keeps_existing_attacks_and_falls_back_when_damage_is_unknown() {
         let (mut world, mut data, map) = fixture();
-        world.allies.get_mut(&3).unwrap().orders.push(Order {
-            ability: 23,
-            target: 4,
-            point: None,
-        });
+        world
+            .allies
+            .get_mut(&3)
+            .unwrap()
+            .orders
+            .push(Order::unit(23, 4));
         let tags = &[1, 2, 3];
         let frame = FramePerception::new(&world);
         let result = plan_frame(&frame, &data, &map, tags, Directive::SplitFire);
         assert_eq!(result.len(), 1);
-        assert_eq!(result[0].order.target, 5);
+        assert_eq!(result[0].order.target_tag(), Some(5));
         assert_eq!(result[0].tags, [1]);
 
         data.units.get_mut(&74).unwrap().weapons.clear();
         let result = plan_frame(&frame, &data, &map, tags, Directive::SplitFire);
         assert_eq!(result.len(), 1);
-        assert_eq!(result[0].order.target, 4);
+        assert_eq!(result[0].order.target_tag(), Some(4));
         assert_eq!(result, plan(&world, &data, &map, tags));
     }
 

@@ -151,7 +151,7 @@ pub fn lower_depot(imminent: bool, clear: bool, transit: bool, requested: bool) 
 fn requests_passage(unit: &Unit, point: Point) -> bool {
     unit.orders
         .first()
-        .and_then(|order| order.point)
+        .and_then(|order| order.point_xy())
         .is_some_and(|goal| route_near_gap(unit, goal, point))
 }
 
@@ -654,7 +654,7 @@ fn clear_firing_lane(
         let Some(first) = u.orders.first() else {
             continue;
         };
-        let Some(target) = world.enemies.get(&first.target) else {
+        let Some(target) = first.target_tag().and_then(|t| world.enemies.get(&t)) else {
             continue;
         };
         let Some(kind) = data.units.get(&u.kind) else {
@@ -676,7 +676,7 @@ fn clear_firing_lane(
                 .is_some_and(|k| k.structure && k.ground_range == 0.)
             || u.orders.iter().any(|o| {
                 !matches!(o.ability, ATTACK | 3674)
-                    || (o.target != target.tag && o.point != Some(xy(target)))
+                    || (!o.targets_unit(target.tag) && o.point_xy() != Some(xy(target)))
             })
             || orders
                 .iter()
@@ -698,7 +698,7 @@ fn clear_firing_lane(
                     && other
                         .orders
                         .iter()
-                        .any(|o| o.target == target.tag || o.point == Some(xy(target)))
+                        .any(|o| o.targets_unit(target.tag) || o.point_xy() == Some(xy(target)))
             })
         {
             continue;
@@ -724,7 +724,7 @@ fn direction_to(from: Point, to: Point) -> Option<Point> {
 fn guard_move_matches(order: &Order, point: Point) -> bool {
     matches!(order.ability, MOVE | MOVE_MOVE)
         && order
-            .point
+            .point_xy()
             .is_some_and(|p| distance(p, point) <= HOLD_DISTANCE)
 }
 
@@ -738,7 +738,7 @@ fn queued_guard_move(world: &World, data: &UnitData, guard: &Unit, gap: Point) -
     if !matches!(attack.ability, ATTACK | ATTACK_ATTACK) || !guard_move_matches(step, gap) {
         return false;
     }
-    let Some(enemy) = world.enemies.get(&attack.target) else {
+    let Some(enemy) = attack.target_tag().and_then(|t| world.enemies.get(&t)) else {
         return false;
     };
     let Some(weapon) = data
@@ -761,7 +761,7 @@ fn has_guard_order(unit: &Unit, ability: u32, target: Target) -> bool {
         let leaving = unit.orders.first().is_some_and(|order| {
             matches!(order.ability, MOVE | MOVE_MOVE)
                 && order
-                    .point
+                    .point_xy()
                     .is_some_and(|p| distance(xy(unit), p) > HOLD_DISTANCE)
         });
         return !leaving
@@ -1171,17 +1171,9 @@ mod tests {
         );
         let mut w = World::default();
         let mut leader = ground_unit(1, 74, 12., 10.);
-        leader.orders.push(Order {
-            ability: ATTACK,
-            target: 3,
-            point: None,
-        });
+        leader.orders.push(Order::unit(ATTACK, 3));
         let mut follower = ground_unit(2, 74, 11., 10.);
-        follower.orders.push(Order {
-            ability: ATTACK,
-            target: 0,
-            point: Some((18., 10.)),
-        });
+        follower.orders.push(Order::point(ATTACK, 18., 10.));
         w.enemies.insert(3, ground_unit(3, 90, 18., 10.));
         w.allies.insert(1, leader);
         w.allies.insert(2, follower);
@@ -1237,11 +1229,7 @@ mod tests {
             .get_mut(&2)
             .unwrap()
             .orders
-            .push(mothman::world::Order {
-                ability: ATTACK,
-                point: Some((9., 0.)),
-                ..Default::default()
-            });
+            .push(mothman::world::Order::point(ATTACK, 9., 0.));
         assert!(opens(&w));
         w.enemies.get_mut(&3).unwrap().x = IMMINENT_BREACH;
         assert!(!opens(&w));
@@ -1253,11 +1241,9 @@ mod tests {
         let routes = Routes::default();
         world.allies.insert(1, ground_unit(1, LOWERED, 0., 0.));
         let mut passing = ground_unit(2, ZEALOT, -2., 0.);
-        passing.orders.push(mothman::world::Order {
-            ability: MOVE,
-            point: Some((3., 0.)),
-            ..Default::default()
-        });
+        passing
+            .orders
+            .push(mothman::world::Order::point(MOVE, 3., 0.));
         world.allies.insert(2, passing);
         world.enemies.insert(3, ground_unit(3, 105, 9., 0.));
         let mut orders = Vec::new();
@@ -1301,7 +1287,8 @@ mod tests {
         orders.clear();
         world.enemies.clear();
         world.allies.get_mut(&1).unwrap().kind = DEPOT;
-        world.allies.get_mut(&2).unwrap().orders[0].point = Some((-3., 0.));
+        world.allies.get_mut(&2).unwrap().orders[0].target =
+            mothman::world::OrderTarget::from_point_raw(-3., 0.);
         routes.exits(
             &world,
             &UnitData::default(),
@@ -1491,11 +1478,8 @@ mod tests {
         assert_eq!(orders[0].intent, Intent::Escape);
 
         world.enemies.clear();
-        world.allies.get_mut(&1).unwrap().orders[0] = mothman::world::Order {
-            ability: MOVE_MOVE,
-            point: Some((12.5, 8.55)),
-            ..Default::default()
-        };
+        world.allies.get_mut(&1).unwrap().orders[0] =
+            mothman::world::Order::point(MOVE_MOVE, 12.5, 8.55);
         orders.clear();
         routes.guard_at(
             &world,
@@ -1527,18 +1511,7 @@ mod tests {
         let gap = (12.5, 10.5);
         let home = (12.5, 5.);
         let mut guard = ground_unit(1, ZEALOT, 12.5, 10.);
-        guard.orders = vec![
-            Order {
-                ability: ATTACK,
-                target: 2,
-                ..Default::default()
-            },
-            Order {
-                ability: MOVE_MOVE,
-                point: Some((12.5, 10.45)),
-                ..Default::default()
-            },
-        ];
+        guard.orders = vec![Order::unit(ATTACK, 2), Order::point(MOVE_MOVE, 12.5, 10.45)];
         world.allies.insert(1, guard);
         world.enemies.insert(2, ground_unit(2, 105, 12.5, 11.));
         let mut data = UnitData::default();
@@ -1588,34 +1561,19 @@ mod tests {
             },
         );
         let mut guard = ground_unit(1, ZEALOT, 12.5, 10.);
-        let attack = Order {
-            ability: ATTACK_ATTACK,
-            target: 2,
-            ..Default::default()
-        };
-        let step = Order {
-            ability: MOVE,
-            point: Some(gap),
-            ..Default::default()
-        };
-        let away = Order {
-            point: Some((12.5, 8.5)),
-            ..step.clone()
-        };
-        let march = Order {
-            ability: ATTACK,
-            point: Some(gap),
-            ..Default::default()
-        };
+        let attack = Order::unit(ATTACK_ATTACK, 2);
+        let step = Order::at_point(MOVE, gap);
+        let away = Order::point(MOVE, 12.5, 8.5);
+        let march = Order::at_point(ATTACK, gap);
 
-        guard.orders = vec![attack.clone(), step.clone()];
+        guard.orders = vec![attack, step];
         assert!(queued_guard_move(&world, &data, &guard, gap));
         for orders in [
-            vec![march, step.clone()],
-            vec![away.clone(), step.clone()],
-            vec![attack.clone(), away.clone()],
-            vec![attack.clone(), away.clone(), step.clone()],
-            vec![attack.clone(), step.clone(), away],
+            vec![march, step],
+            vec![away, step],
+            vec![attack, away],
+            vec![attack, away, step],
+            vec![attack, step, away],
         ] {
             guard.orders = orders;
             assert!(!queued_guard_move(&world, &data, &guard, gap));
@@ -1634,11 +1592,7 @@ mod tests {
         let home = (12.5, 5.);
         let mut zealot = ground_unit(1, ZEALOT, 12.5, 10.5);
         zealot.orders = vec![
-            mothman::world::Order {
-                ability: ATTACK,
-                target: 2,
-                ..Default::default()
-            },
+            mothman::world::Order::unit(ATTACK, 2),
             mothman::world::Order {
                 ability: HOLD,
                 ..Default::default()
@@ -1667,11 +1621,7 @@ mod tests {
         // A new nearby enemy overrides the release order, even if the
         // previous Hold still appears later in SC2's order list.
         let zealot = world.allies.get_mut(&1).unwrap();
-        zealot.orders[0] = mothman::world::Order {
-            ability: MOVE,
-            point: Some((12.5, 8.5)),
-            ..Default::default()
-        };
+        zealot.orders[0] = mothman::world::Order::point(MOVE, 12.5, 8.5);
         world.enemies.insert(4, ground_unit(4, 105, 12.5, 14.));
         orders.clear();
         routes.guard_at(&world, &data, gap, home, |_| true, &mut orders);

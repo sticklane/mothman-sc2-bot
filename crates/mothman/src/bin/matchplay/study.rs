@@ -109,10 +109,7 @@ impl Study {
                     unit.y,
                     unit.health + unit.shield,
                     unit.cooldown,
-                    unit.orders
-                        .first()
-                        .map(|o| o.target)
-                        .filter(|&tag| tag != 0),
+                    unit.orders.first().and_then(|o| o.target_tag()),
                 )
             };
             let mut units: Vec<_> = world
@@ -287,7 +284,7 @@ impl Study {
                     row.gas_cargo.push((
                         u.tag,
                         order.map_or(0, |o| o.ability),
-                        order.map_or(0, |o| o.target),
+                        order.and_then(|o| o.target_tag()).unwrap_or(0),
                     ));
                 }
                 _ => {}

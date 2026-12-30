@@ -195,11 +195,7 @@ fn worker_orders_cannot_take_another_sources_guard_and_recovery_filters_mixed_gr
     let (mut world, data, groups) = fights(3);
     let guard = world.allies.get_mut(&1).unwrap();
     guard.cooldown = 20.0;
-    guard.orders = vec![Order {
-        ability: 16,
-        target: 0,
-        point: Some((10.0, guard.y)),
-    }];
+    guard.orders = vec![Order::point(16, 10.0, guard.y)];
     world.allies.insert(
         20,
         Unit {
@@ -495,11 +491,7 @@ fn losing_skirmishes() -> (World, UnitData, Vec<Group>) {
 #[test]
 fn break_chase_requires_a_visible_unshared_target_and_no_queued_order() {
     let (mut world, data, mut groups) = losing_skirmishes();
-    let attack = Order {
-        ability: 23,
-        target: 101,
-        point: None,
-    };
+    let attack = Order::unit(23, 101);
     let moved = |world: &World, groups: &[Group]| {
         let mut rt = runtime(10);
         let map = map();
@@ -538,18 +530,20 @@ fn break_chase_requires_a_visible_unshared_target_and_no_queued_order() {
     let actor = world.allies.get_mut(&1).unwrap();
     actor.cooldown = 8.;
     assert!(!moved(&world, &groups));
-    world.allies.get_mut(&1).unwrap().orders = vec![attack.clone()];
+    world.allies.get_mut(&1).unwrap().orders = vec![attack];
     assert!(moved(&world, &groups));
-    world.allies.get_mut(&1).unwrap().orders.push(Order {
-        ability: 16,
-        point: Some((3., 5.)),
-        target: 0,
-    });
+    world
+        .allies
+        .get_mut(&1)
+        .unwrap()
+        .orders
+        .push(Order::point(16, 3., 5.));
     assert!(!moved(&world, &groups));
-    world.allies.get_mut(&1).unwrap().orders[0].target = 999;
+    world.allies.get_mut(&1).unwrap().orders[0].target =
+        mothman::world::OrderTarget::from_unit_raw(999);
     world.allies.get_mut(&1).unwrap().orders.pop();
     assert!(!moved(&world, &groups));
-    world.allies.get_mut(&1).unwrap().orders[0] = attack.clone();
+    world.allies.get_mut(&1).unwrap().orders[0] = attack;
     groups.truncate(1);
     groups[0].tags.push(2);
     world.allies.get_mut(&2).unwrap().orders.push(attack);
@@ -683,13 +677,9 @@ fn skirmish_only_moves_the_permitted_reloader_and_returns_control() {
     assert_eq!(tags, &[1]);
     assert!(*x > 8.);
     rt.acknowledge(&reply(1, &[1])).unwrap();
-    let moving = Order {
-        ability: 16,
-        point: Some((*x, *y)),
-        target: 0,
-    };
+    let moving = Order::point(16, *x, *y);
     for order in [
-        moving.clone(),
+        moving,
         Order {
             ability: 1000,
             ..Default::default()
@@ -759,10 +749,11 @@ fn support_only_moves_idle_allies_outside_the_exchange() {
             .any(|a| matches!(a,Action::UnitCommand{ability:23,tags,..} if tags==&[1]))
     );
     assert!(batch.actions().iter().any(|a|matches!(a,Action::UnitCommand{ability:16,tags,target:Target::Point{x,..},..} if tags==&[2] && *x>8. && *x<13.)));
-    world.allies.get_mut(&2).unwrap().orders.push(Order {
-        ability: 16,
-        point: Some((12., 2.)),
-        ..Default::default()
-    });
+    world
+        .allies
+        .get_mut(&2)
+        .unwrap()
+        .orders
+        .push(Order::point(16, 12., 2.));
     assert_eq!(run(&world).actions().len(), 1);
 }

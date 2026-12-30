@@ -100,7 +100,7 @@ impl Operations {
                 }
                 if self.retreat.owns_route(u)
                     && u.orders[0]
-                        .point
+                        .point_xy()
                         .is_some_and(|p| distance(p, center) <= ARRIVAL_RADIUS)
                 {
                     need -= k.food_required;
@@ -269,7 +269,9 @@ impl Operations {
                     let kind = &data.units[&u.kind];
                     let assigned = existing
                         && self.retreat.owns_route(u)
-                        && u.orders[0].point.is_some_and(|p| distance(goal, p) < 0.5);
+                        && u.orders[0]
+                            .point_xy()
+                            .is_some_and(|p| distance(goal, p) < 0.5);
                     let capable = kind.ground_range > 0.
                         && kind.food_required > 0.
                         && kind.movement_speed > 0.

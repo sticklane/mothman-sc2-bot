@@ -186,6 +186,9 @@ impl Job {
 pub(in super::super) struct Opening {
     through: f64,
     original: Option<String>,
+    defensive: bool,
+    defensive_since: Option<u32>,
+    last_step: Option<(u32, u32)>,
     goals: super::continuation::Goals,
     research: Option<mothman::world::Upgrade>,
     pub release: Option<(u32, &'static str)>,
@@ -202,6 +205,9 @@ impl Opening {
         Self {
             through,
             original: book.map(|b| b.id.clone()),
+            defensive: book.is_some_and(|b| b.id.contains("-ANTI-")),
+            defensive_since: None,
+            last_step: None,
             goals: super::continuation::Goals::new(book),
             research: None,
             release: None,
@@ -209,6 +215,12 @@ impl Opening {
     }
 
     pub fn check_branch(&mut self, active: &str) {
+        let now_defensive = active.contains("-ANTI-");
+        if now_defensive != self.defensive {
+            self.defensive = now_defensive;
+            self.defensive_since = None;
+            self.last_step = None;
+        }
         if self.original.as_deref() != Some(active) {
             self.goals.stop();
         }
@@ -224,6 +236,9 @@ impl Opening {
             .map(|s| s.trigger.threshold)
             .fold(50., f64::max);
         self.original = Some(book.id.clone());
+        self.defensive = book.id.contains("-ANTI-");
+        self.defensive_since = None;
+        self.last_step = None;
         self.goals = super::continuation::Goals::new(Some(book));
         self.research = None;
     }
@@ -237,9 +252,36 @@ impl Opening {
         if danger {
             self.goals.stop();
         }
+        if self.defensive {
+            self.defensive_since.get_or_insert(world.tick);
+            if let Some(j) = job {
+                let idx = j.step.index;
+                match self.last_step {
+                    Some((prev_idx, _)) if prev_idx == idx => {}
+                    _ => self.last_step = Some((idx, world.tick)),
+                }
+            }
+        }
         if self.release.is_none() {
-            if danger {
+            if danger && !self.defensive {
                 self.release = Some((world.tick, "pressure"));
+            } else if self.defensive {
+                let elapsed_anti = self
+                    .defensive_since
+                    .is_some_and(|s| world.tick.saturating_sub(s) >= 2240);
+                let step_stalled = self
+                    .last_step
+                    .is_some_and(|(_, since)| world.tick.saturating_sub(since) >= 448)
+                    && world.minerals >= 250;
+                let banked_under_fire =
+                    danger && job.is_some_and(|j| !j.triggered) && world.minerals >= 300;
+                if world.tick >= 4480 || elapsed_anti || step_stalled || banked_under_fire {
+                    self.release = Some((world.tick, "anti_handoff"));
+                } else if f64::from(world.food_used) > self.through {
+                    self.release = Some((world.tick, "past_opening"));
+                } else if job.is_none() {
+                    self.release = Some((world.tick, "handoff"));
+                }
             } else if f64::from(world.food_used) > self.through {
                 self.release = Some((world.tick, "past_opening"));
             } else if job.is_none() {
@@ -985,5 +1027,46 @@ mod tests {
         assert!(job.allows_addon(factory, symbols::command("factory-reactor").unwrap()));
         let starport = symbols::kind("starport").unwrap();
         assert!(job.allows_addon(starport, symbols::command("starport-techlab").unwrap()));
+    }
+
+    #[test]
+    fn anti_cheese_playbook_is_not_released_by_pressure_flag() {
+        let macro_book = mothman::books::catalog()
+            .lookup("PvT-19-NEXUS-BLINK-COLOSSUS")
+            .unwrap();
+        let anti_book = mothman::books::catalog()
+            .lookup("PvT-ANTI-1BASE-PROXY")
+            .unwrap();
+        let mut opening = Opening::new(Some(macro_book));
+        opening.check_branch(&anti_book.id);
+        let job = Job {
+            step: &anti_book.steps[0],
+            following: &anti_book.steps[1..],
+            triggered: true,
+            ready: true,
+        };
+        let world = World {
+            tick: 2192,
+            food_used: 20,
+            ..World::default()
+        };
+        let kept = opening.observe(&world, Some(job), true);
+        assert!(
+            kept.is_some() && opening.release.is_none(),
+            "defensive *-ANTI-* playbook must not abort on pressure: release={:?}",
+            opening.release
+        );
+
+        // Once the anti-cheese playbook stalls >= 448L with >= 250m banked (or exceeds 3:20),
+        // it hands off cleanly with "anti_handoff" so macro defense can spend minerals on army.
+        let stalled_world = World {
+            tick: 2192 + 452,
+            food_used: 20,
+            minerals: 320,
+            ..World::default()
+        };
+        let released = opening.observe(&stalled_world, Some(job), true);
+        assert!(released.is_none());
+        assert_eq!(opening.release, Some((2192 + 452, "anti_handoff")));
     }
 }

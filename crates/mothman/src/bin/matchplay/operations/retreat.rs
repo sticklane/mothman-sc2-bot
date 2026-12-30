@@ -31,7 +31,7 @@ impl Retreat {
     pub(super) fn owns_route(&self, unit: &Unit) -> bool {
         self.attacking.contains(&unit.tag)
             && matches!(unit.orders.as_slice(),
-            [order] if matches!(order.ability, ATTACK | 3674) && order.point.is_some())
+            [order] if matches!(order.ability, ATTACK | 3674) && order.point_xy().is_some())
     }
 
     pub(super) fn observe_deaths(&mut self, world: &World) -> Vec<Point> {
@@ -235,11 +235,7 @@ mod tests {
             },
         );
         let actor = Unit {
-            orders: vec![Order {
-                ability: 23,
-                target: 11,
-                point: None,
-            }],
+            orders: vec![Order::unit(23, 11)],
             ..unit(2, 40.)
         };
         let cover = unit(3, 50.);
@@ -300,11 +296,7 @@ mod tests {
                 .is_none()
         );
         let mut automatic = actor.clone();
-        automatic.orders.push(Order {
-            ability: 16,
-            point: Some((41., 4.)),
-            target: 0,
-        });
+        automatic.orders.push(Order::point(16, 41., 4.));
         assert!(
             ops.retreat
                 .plan(&world, &data, &map, &[&automatic], &[&a, &b], (40., 4.))

@@ -138,7 +138,7 @@ impl FirstBuilding {
         };
         if building.ability() != route.ability
             || order.ability != route.ability
-            || order.point != Some((x, y))
+            || order.point_xy() != Some((x, y))
             || building.progress(world, route.placement) != BuildingProgress::Ordered
             || (worker.x, worker.y) == route.origin
         {
@@ -345,14 +345,13 @@ impl FirstBuilding {
                 })
                 .flat_map(|u| u.orders.iter())
                 .filter(|o| {
-                    o.target == 0
-                        && o.point.is_some()
+                    o.point_xy().is_some()
                         && data
                             .units
                             .values()
                             .any(|ty| ty.structure && ty.ability == o.ability)
                 })
-                .filter_map(|o| o.point)
+                .filter_map(|o| o.point_xy())
                 .collect();
             if !pending_targets.is_empty() {
                 site_groups[0].retain(|&(sx, sy)| {
@@ -809,7 +808,7 @@ pub(super) fn factory_pads(world: &World) -> impl Iterator<Item = (f32, f32)> + 
                 .orders
                 .iter()
                 .filter(|o| u.kind == 45 && o.ability == 328)
-                .filter_map(|o| o.point);
+                .filter_map(|o| o.point_xy());
             factory.into_iter().chain(planned).map(addon_pad)
         })
 }
@@ -1019,9 +1018,8 @@ pub(super) fn nearby_builder(
         let d = distance(point, u);
         let gas = u.buffs.iter().any(|b| matches!(b, 273..=275))
             || u.orders.iter().any(|o| {
-                world
-                    .allies
-                    .get(&o.target)
+                o.target_tag()
+                    .and_then(|tag| world.allies.get(&tag))
                     .is_some_and(|target| target.vespene_contents > 0)
             });
         let preferred = f64::from(d) <= crate::perception::LOCAL_WORKER_RADIUS && !gas;
@@ -1044,9 +1042,9 @@ fn can_leave_line(world: &World, worker: &Unit) -> bool {
     }
     match worker.orders.as_slice() {
         [] => true,
-        [order] => world
-            .neutral
-            .get(&order.target)
+        [order] => order
+            .target_tag()
+            .and_then(|tag| world.neutral.get(&tag))
             .is_some_and(|u| u.mineral_contents > 0),
         _ => false,
     }
@@ -1561,14 +1559,10 @@ mod tests {
         };
         let mut expansion = FirstBuilding::default();
         expansion.record_expansion_route(&world, &data, &plan, &command);
-        let order = crate::world::Order {
-            ability,
-            point: Some((20., 0.)),
-            ..Default::default()
-        };
+        let order = crate::world::Order::point(ability, 20., 0.);
         let worker = world.allies.get_mut(&1).unwrap();
         worker.x = 3.;
-        worker.orders.push(order.clone());
+        worker.orders.push(order);
         assert_eq!(expansion.expansion_retreat(&world, &data, &plan), None);
 
         world.enemies.insert(
@@ -1588,7 +1582,8 @@ mod tests {
         intentional.record_expansion_route(&world, &data, &plan, &command);
         assert_eq!(intentional.expansion_retreat(&world, &data, &plan), None);
 
-        world.allies.get_mut(&1).unwrap().orders[0].point = Some((21., 0.));
+        world.allies.get_mut(&1).unwrap().orders[0].target =
+            crate::world::OrderTarget::from_point_raw(21., 0.);
         assert_eq!(expansion.expansion_retreat(&world, &data, &plan), None);
         world.allies.get_mut(&1).unwrap().orders[0] = order;
         world.allies.insert(
@@ -1738,11 +1733,7 @@ mod tests {
                 tag: 1,
                 kind: 45,
                 health: 45.,
-                orders: vec![crate::world::Order {
-                    ability: 328,
-                    point: Some((33.5, 131.5)),
-                    ..Default::default()
-                }],
+                orders: vec![crate::world::Order::point(328, 33.5, 131.5)],
                 ..Default::default()
             },
         );
@@ -1814,11 +1805,7 @@ mod tests {
             .get_mut(&1)
             .unwrap()
             .orders
-            .push(crate::world::Order {
-                target: 3,
-                ability: 3666,
-                ..Default::default()
-            });
+            .push(crate::world::Order::unit(3666, 3));
         assert_eq!(pick(&w), 2);
         w.allies.get_mut(&2).unwrap().x = 100.;
         assert_eq!(pick(&w), 1);
@@ -2008,16 +1995,12 @@ mod tests {
         );
         let mut worker = Unit::default();
         assert!(can_leave_line(&world, &worker));
-        let gather = Order {
-            ability: 295,
-            target: 41,
-            point: None,
-        };
-        worker.orders.push(gather.clone());
+        let gather = Order::unit(295, 41);
+        worker.orders.push(gather);
         assert!(can_leave_line(&world, &worker));
-        worker.orders[0].target = 42;
+        worker.orders[0].target = crate::world::OrderTarget::from_unit_raw(42);
         assert!(!can_leave_line(&world, &worker));
-        worker.orders[0].target = 41;
+        worker.orders[0].target = crate::world::OrderTarget::from_unit_raw(41);
         worker.orders.push(gather);
         assert!(!can_leave_line(&world, &worker));
         worker.orders.clear();

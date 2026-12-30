@@ -169,13 +169,17 @@ impl Warning {
     fn route_at_risk(world: &World, unit: &Unit, zones: &[Hazard]) -> bool {
         let mut from = xy(unit);
         for order in &unit.orders {
-            let end = match (order.point, order.target) {
-                (Some((x, y)), _) => Some((x.into(), y.into())),
-                (None, 0) if matches!(order.ability, 296 | 299 | 1184 | 3667) => {
+            let end = match order.target {
+                crate::world::OrderTarget::Point(p) => Some((p.x().into(), p.y().into())),
+                crate::world::OrderTarget::None
+                    if matches!(order.ability, 296 | 299 | 1184 | 3667) =>
+                {
                     Self::deposit(world, unit, from)
                 }
-                (None, 0) => None,
-                (None, tag) => Self::destination_of(world, unit, from, Target::Unit(tag)),
+                crate::world::OrderTarget::None => None,
+                crate::world::OrderTarget::Unit(tag) => {
+                    Self::destination_of(world, unit, from, Target::Unit(tag.raw()))
+                }
             };
             let Some(end) = end else { continue };
             if end != from && !opens_hazards(from, end, unit, zones) {
@@ -366,11 +370,7 @@ mod tests {
         let (x, y) = order.point;
         assert!((x - 5.).hypot(y - 8.) > 8.375);
         for tag in [1, 2] {
-            world.allies.get_mut(&tag).unwrap().orders = vec![Order {
-                ability: 16,
-                point: Some(order.point),
-                ..Order::default()
-            }];
+            world.allies.get_mut(&tag).unwrap().orders = vec![Order::at_point(16, order.point)];
         }
         assert!(
             warning
@@ -390,11 +390,7 @@ mod tests {
         assert!(!warning.needs_escape(&world, &worker));
         assert!(warning.unsafe_target(&world, &worker, patch));
         assert!(!warning.unsafe_target(&world, &worker, Target::Unit(99)));
-        worker.orders.push(Order {
-            ability: 3666,
-            target: 2,
-            point: None,
-        });
+        worker.orders.push(Order::unit(3666, 2));
         assert!(warning.needs_escape(&world, &worker));
         world.effects[0].id = 6;
         let mut warning = Warning::default();
@@ -491,11 +487,7 @@ mod tests {
         );
         let mut warning = Warning::default();
         let mut unit = worker_at(1, 15., 8.);
-        unit.orders.push(Order {
-            ability: 16,
-            point: Some((4., 8.)),
-            ..Default::default()
-        });
+        unit.orders.push(Order::point(16, 4., 8.));
         world.effects.push(Effect {
             id: 1,
             positions: vec![(15., 14.)],

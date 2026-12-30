@@ -99,9 +99,9 @@ fn free(world: &World, worker: &Unit) -> bool {
         [] => true,
         [order] => {
             expansion::is_gather(order.ability)
-                && world
-                    .neutral
-                    .get(&order.target)
+                && order
+                    .target_tag()
+                    .and_then(|tag| world.neutral.get(&tag))
                     .is_some_and(|m| m.mineral_contents > 0)
         }
         _ => false,
@@ -139,7 +139,7 @@ impl Mining {
                     && !world.dead_units.contains(&u.tag)
                     && u.orders
                         .iter()
-                        .any(|o| o.target == site.tag && !matches!(o.ability, 296 | 3667))
+                        .any(|o| o.targets_unit(site.tag) && !matches!(o.ability, 296 | 3667))
             }) {
                 continue;
             }
@@ -319,11 +319,7 @@ mod tests {
         for tag in 4..=8 {
             world.allies.insert(tag, unit(tag, 45, 3.));
         }
-        let order = Order {
-            ability: 295,
-            target: 9,
-            ..Default::default()
-        };
+        let order = Order::unit(295, 9);
         world.neutral.insert(
             9,
             Unit {
@@ -331,7 +327,7 @@ mod tests {
                 ..unit(9, 341, 2.)
             },
         );
-        world.allies.get_mut(&4).unwrap().orders = vec![order.clone(), order.clone()];
+        world.allies.get_mut(&4).unwrap().orders = vec![order, order];
         world.allies.get_mut(&5).unwrap().buffs.push(271);
         world.allies.get_mut(&6).unwrap().orders.push(order);
         let slots = [ProductionSlot {
@@ -380,11 +376,7 @@ mod tests {
         w.allies.insert(
             3,
             Unit {
-                orders: vec![Order {
-                    ability: SMART,
-                    target: 1,
-                    point: None,
-                }],
+                orders: vec![Order::unit(SMART, 1)],
                 ..unit(3, 45, 5.)
             },
         );

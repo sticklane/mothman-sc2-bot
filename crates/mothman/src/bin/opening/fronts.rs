@@ -222,7 +222,10 @@ impl Front {
 
     pub fn observe(&mut self, world: &World) {
         let snapshot = |u: &mothman::world::Unit| {
-            let order = u.orders.first().map(|o| (o.ability, o.target, o.point));
+            let order = u
+                .orders
+                .first()
+                .map(|o| (o.ability, o.target_tag().unwrap_or(0), o.point_xy()));
             (u.tag, u.x, u.y, u.health + u.shield, u.cooldown, order)
         };
         let guards: Vec<_> = self

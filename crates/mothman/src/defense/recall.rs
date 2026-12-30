@@ -111,11 +111,7 @@ pub fn recall_miners(
         .0;
     Some(Proposal {
         tags: vec![receiver],
-        order: Order {
-            ability: NEXUS_RECALL,
-            point: Some(point),
-            ..Order::default()
-        },
+        order: Order::at_point(NEXUS_RECALL, point),
         intent: Intent::Escape,
     })
 }

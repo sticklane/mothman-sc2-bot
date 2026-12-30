@@ -324,7 +324,7 @@ impl WorkerScout {
                     let already_returning = scout
                         .orders
                         .first()
-                        .is_some_and(|o| o.ability == SMART_GATHER && o.target == patch);
+                        .is_some_and(|o| o.ability == SMART_GATHER && o.targets_unit(patch));
                     if !already_returning {
                         external.push(Candidate {
                             source: SOURCE,
@@ -341,7 +341,7 @@ impl WorkerScout {
                     return;
                 }
                 let already_moving_home = scout.orders.first().is_some_and(|o| {
-                    o.ability == MOVE && o.point.is_some_and(|p| dist(p, home) <= 4.0)
+                    o.ability == MOVE && o.point_xy().is_some_and(|p| dist(p, home) <= 4.0)
                 });
                 if !already_moving_home {
                     external.push(Candidate {
@@ -372,7 +372,7 @@ impl WorkerScout {
                 });
             if let Some(goal) = next_goal {
                 let already_headed = scout.orders.first().is_some_and(|o| {
-                    o.ability == MOVE && o.point.is_some_and(|p| dist(p, goal) <= 3.5)
+                    o.ability == MOVE && o.point_xy().is_some_and(|p| dist(p, goal) <= 3.5)
                 });
                 if !already_headed {
                     external.push(Candidate {
@@ -507,7 +507,7 @@ impl WorkerScout {
                 self.overlord_peel_until
                     .insert(ov.tag, world.tick.saturating_add(112));
                 let already_peeling = ov.orders.first().is_some_and(|o| {
-                    o.ability == MOVE && o.point.is_some_and(|p| dist(p, peel_pt) <= 3.0)
+                    o.ability == MOVE && o.point_xy().is_some_and(|p| dist(p, peel_pt) <= 3.0)
                 });
                 if !already_peeling {
                     external.push(Candidate {
@@ -586,7 +586,7 @@ impl WorkerScout {
                 continue;
             }
             let already_headed = ov.orders.first().is_some_and(|o| {
-                o.ability == MOVE && o.point.is_some_and(|p| dist(p, perch) <= 3.5)
+                o.ability == MOVE && o.point_xy().is_some_and(|p| dist(p, perch) <= 3.5)
             });
             if !already_headed {
                 external.push(Candidate {
@@ -823,11 +823,7 @@ mod tests {
         let ov20 = world.allies.get_mut(&20).unwrap();
         ov20.x = 110.0;
         ov20.y = 110.0;
-        ov20.orders = vec![Order {
-            ability: MOVE,
-            point: Some((112.0, 112.0)),
-            ..Default::default()
-        }];
+        ov20.orders = vec![Order::point(MOVE, 112.0, 112.0)];
         world.enemies.insert(
             99,
             Unit {

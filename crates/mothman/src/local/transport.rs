@@ -302,7 +302,7 @@ impl TransportController {
                                 && !crate::defense::pro_policy::is_immobile_unit(cu, data)
                             {
                                 owned.insert(ctag);
-                                if cu.orders.first().is_none_or(|o| o.target != ship_tag) {
+                                if cu.orders.first().is_none_or(|o| !o.targets_unit(ship_tag)) {
                                     external.push(Candidate {
                                         source: TRANSPORT_SOURCE,
                                         intent: Intent::Routine,
@@ -393,7 +393,7 @@ impl TransportController {
                             });
                         }
                         if ship.orders.first().is_none_or(|o| {
-                            o.ability != MOVE || o.point.is_none_or(|p| dist(p, goal) > 2.5)
+                            o.ability != MOVE || o.point_xy().is_none_or(|p| dist(p, goal) > 2.5)
                         }) {
                             external.push(Candidate {
                                 source: TRANSPORT_SOURCE,
@@ -803,7 +803,7 @@ impl TransportController {
                         events: NonZeroU32::MIN,
                     });
                 } else if prism.orders.first().is_none_or(|o| {
-                    o.ability != MOVE || o.point.is_none_or(|p| dist(p, goal) > 2.5)
+                    o.ability != MOVE || o.point_xy().is_none_or(|p| dist(p, goal) > 2.5)
                 }) {
                     external.push(Candidate {
                         source: TRANSPORT_SOURCE,

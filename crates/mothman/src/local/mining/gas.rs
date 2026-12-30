@@ -68,7 +68,7 @@ impl GasMining {
                         || u.kind != worker(race)
                         || u.orders
                             .iter()
-                            .any(|o| gather(o.ability) && o.target == *target)
+                            .any(|o| gather(o.ability) && o.targets_unit(*target))
                 })
         });
         self.jobs.retain(|tag, target| {
@@ -83,12 +83,11 @@ impl GasMining {
             if !ready(unit, tag) || unit.kind != worker(race) || dead.contains(&tag) {
                 continue;
             }
-            if let Some(order) = unit
-                .orders
-                .iter()
-                .find(|o| gather(o.ability) && fields.contains_key(&o.target))
-            {
-                self.jobs.insert(tag, order.target);
+            if let Some(target_tag) = unit.orders.iter().find_map(|o| {
+                o.target_tag()
+                    .filter(|tag| gather(o.ability) && fields.contains_key(tag))
+            }) {
+                self.jobs.insert(tag, target_tag);
             }
         }
         // A Probe can already be inside on the completion frame. An SCV
@@ -105,7 +104,7 @@ impl GasMining {
                         && u.kind == worker(race)
                         && u.orders
                             .first()
-                            .is_some_and(|o| o.target == geyser || o.target == field.tag)
+                            .is_some_and(|o| o.targets_unit(geyser) || o.targets_unit(field.tag))
                 }) {
                     self.jobs.insert(tag, field.tag);
                 } else {
@@ -182,7 +181,9 @@ impl GasMining {
         }
         let mut loads: HashMap<_, _> = fields.keys().map(|&tag| (tag, 0)).collect();
         for field in self.assignments(&fields).values() {
-            *loads.get_mut(field).expect("assigned extractor exists") += 1;
+            if let Some(load) = loads.get_mut(field) {
+                *load += 1;
+            }
         }
         let mut options = Vec::new();
         for (&tag, unit) in &world.allies {
@@ -198,9 +199,9 @@ impl GasMining {
                 [] => false,
                 [order]
                     if gather(order.ability)
-                        && world
-                            .neutral
-                            .get(&order.target)
+                        && order
+                            .target_tag()
+                            .and_then(|tag| world.neutral.get(&tag))
                             .is_some_and(|m| m.mineral_contents > 0) =>
                 {
                     true
@@ -227,8 +228,10 @@ impl GasMining {
             if transfer && self.transfer_tick == Some(world.tick) {
                 break;
             }
-            let load = loads.get_mut(&field).expect("candidate extractor exists");
-            if *load < GAS_WORKERS && excluded.insert(tag) {
+            if let Some(load) = loads.get_mut(&field)
+                && *load < GAS_WORKERS
+                && excluded.insert(tag)
+            {
                 orders.push((tag, field));
                 *load += 1;
                 if transfer {

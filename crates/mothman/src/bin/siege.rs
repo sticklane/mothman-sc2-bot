@@ -119,10 +119,10 @@ fn select_loss(
             .filter(eligible)
             .filter(|u| {
                 u.orders.first().is_some_and(|order| {
-                    (order.target == site.tag && matches!(order.ability, 1 | 316 | 3685))
+                    (order.targets_unit(site.tag) && matches!(order.ability, 1 | 316 | 3685))
                         || (order.ability == ability
-                            && (order.target == site.tag
-                                || order.point.is_some_and(|(x, y)| {
+                            && (order.targets_unit(site.tag)
+                                || order.point_xy().is_some_and(|(x, y)| {
                                     (x - site.x).abs() <= 0.5 && (y - site.y).abs() <= 0.5
                                 })))
                 })
@@ -484,11 +484,12 @@ mod tests {
             ..loss
         };
         assert!(select_loss(builder_loss, &world, &data, &HashSet::new()).is_err());
-        world.allies.get_mut(&4).unwrap().orders.push(Order {
-            ability: 321,
-            target: 0,
-            point: Some((0., 0.)),
-        });
+        world
+            .allies
+            .get_mut(&4)
+            .unwrap()
+            .orders
+            .push(Order::point(321, 0., 0.));
         let builder = select_loss(builder_loss, &world, &data, &HashSet::new()).unwrap();
         assert_eq!(builder.targets[0].tag, 4);
         assert_eq!(builder.foundation.unwrap().tag, 2);

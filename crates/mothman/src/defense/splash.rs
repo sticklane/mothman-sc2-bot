@@ -325,11 +325,7 @@ impl Exposure {
         for (target, tags) in redirects {
             proposals.push(Proposal {
                 tags,
-                order: Order {
-                    ability: ATTACK,
-                    target,
-                    point: None,
-                },
+                order: Order::unit(ATTACK, target),
                 intent: Intent::ReadyShot,
             });
         }
@@ -413,13 +409,13 @@ mod tests {
         let (remaining, redirected) = shots(&w);
         assert_eq!(remaining, [2]);
         assert_eq!(redirected.len(), 1);
-        assert_eq!(redirected[0].order.target, 5);
+        assert_eq!(redirected[0].order.target_tag(), Some(5));
         assert_eq!(redirected[0].tags, [1]);
         w.allies
             .get_mut(&1)
             .unwrap()
             .orders
-            .push(redirected[0].order.clone());
+            .push(redirected[0].order);
         assert_eq!(shots(&w), (vec![2], vec![]));
         w.enemies.remove(&5);
         assert_eq!(shots(&w), (vec![1, 2], vec![]));

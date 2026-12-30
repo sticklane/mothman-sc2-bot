@@ -358,16 +358,14 @@ impl Raid {
             raider_cooldowns.insert(unit.tag, unit.cooldown);
             if let Some(order) = unit.orders.first()
                 && matches!(order.ability, 23 | 3674)
-                && world.allies.get(&order.target).is_some_and(|target| {
+                && let Some(target_tag) = order.target_tag()
+                && world.allies.get(&target_tag).is_some_and(|target| {
                     target.health > 0.0
                         && (target.kind == self.worker_kind || guards.contains(&target.tag))
                 })
             {
-                self.first_observed_raider_threat.get_or_insert((
-                    world.tick,
-                    unit.tag,
-                    order.target,
-                ));
+                self.first_observed_raider_threat
+                    .get_or_insert((world.tick, unit.tag, target_tag));
             }
         }
         self.raider_cooldowns = raider_cooldowns;
@@ -427,10 +425,13 @@ fn unit_samples<'a>(units: impl IntoIterator<Item = &'a Unit>) -> Vec<ObservedUn
     let mut samples: Vec<_> = units
         .into_iter()
         .map(|unit| {
-            let order = unit
-                .orders
-                .first()
-                .map(|order| (order.ability, order.target, order.point));
+            let order = unit.orders.first().map(|order| {
+                (
+                    order.ability,
+                    order.target_tag().unwrap_or(0),
+                    order.point_xy(),
+                )
+            });
             (
                 unit.tag,
                 unit.x,
@@ -466,7 +467,7 @@ fn mineral_line(world: &World, workers: &[&Unit]) -> Option<(f32, f32)> {
             let patch = worker
                 .orders
                 .first()
-                .and_then(|order| world.neutral.get(&order.target))
+                .and_then(|order| order.target_tag().and_then(|t| world.neutral.get(&t)))
                 .filter(|patch| patch.mineral_contents > 0)
                 .or_else(|| {
                     patches
@@ -513,7 +514,7 @@ pub fn snapshot(world: &World) -> Value {
                 let orders = u
                     .orders
                     .iter()
-                    .map(|o| (o.ability, o.target, o.point))
+                    .map(|o| (o.ability, o.target_tag().unwrap_or(0), o.point_xy()))
                     .collect::<Vec<_>>();
                 (
                     *tag,
@@ -566,10 +567,7 @@ mod tests {
             };
             world.neutral.insert(tag, patch);
             let mut worker = unit(tag - 9, 45, x - 1.0);
-            worker.orders.push(Order {
-                target: tag,
-                ..Order::default()
-            });
+            worker.orders.push(Order::unit(0, tag));
             world.allies.insert(worker.tag, worker);
         }
         world.allies.insert(4, unit(4, 48, 20.0));
@@ -772,11 +770,7 @@ mod tests {
             Unit {
                 shield: 5.0,
                 cooldown: 10.0,
-                orders: vec![Order {
-                    ability: 23,
-                    target: 1,
-                    point: None,
-                }],
+                orders: vec![Order::unit(23, 1)],
                 ..unit(20, 49, 12.0)
             },
         );

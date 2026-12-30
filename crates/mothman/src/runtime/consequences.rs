@@ -79,9 +79,12 @@ pub(super) fn apply<const TRACE: bool>(
                 row
             } else {
                 let mut row = CommandTrace::new(Some(index), command);
-                row.proposed_tags = original.unwrap();
+                if let Some(tags) = original {
+                    row.proposed_tags = tags;
+                }
+                let pos = prefiltered.len();
                 prefiltered.push(row);
-                prefiltered.last_mut().unwrap()
+                &mut prefiltered[pos]
             };
             row.omissions
                 .extend(removed.into_iter().map(|tag| TagOmission {

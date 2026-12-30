@@ -247,9 +247,9 @@ fn sites(world: &World, data: &UnitData, base: &Unit, defense: OpeningBuilding) 
         .values()
         .filter(|u| worker(u) && active(u) && near(u))
         .filter(|u| {
-            u.orders
-                .first()
-                .is_some_and(|o| o.target == base.tag || minerals.iter().any(|m| m.tag == o.target))
+            u.orders.first().is_some_and(|o| {
+                o.targets_unit(base.tag) || minerals.iter().any(|m| o.targets_unit(m.tag))
+            })
         })
         .map(point)
         .collect();
@@ -436,11 +436,7 @@ mod tests {
                 x: 36.,
                 y: 30.,
                 health: 40.,
-                orders: vec![Order {
-                    ability: 0,
-                    target: 3,
-                    point: None,
-                }],
+                orders: vec![Order::unit(0, 3)],
                 ..Unit::default()
             },
         );

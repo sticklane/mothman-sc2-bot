@@ -56,7 +56,7 @@ pub fn propose(world: &World, queens: &[u64], external: &mut Vec<Candidate>) {
         .values()
         .flat_map(|unit| &unit.orders)
         .filter(|order| order.ability == INJECT)
-        .map(|order| order.target)
+        .filter_map(|order| order.target_tag())
         .collect();
     pending.extend(external.iter().filter_map(|c| match (c.ability, c.target) {
         (INJECT, Target::Unit(tag)) => Some(tag),
@@ -229,18 +229,8 @@ mod tests {
     fn skips_pending_and_buffed_halls_and_never_interrupts_orders() {
         let mut world = World::default();
         let mut busy = unit(2, 126, 3.0);
-        busy.orders.extend([
-            Order {
-                ability: 16,
-                point: Some((3.0, 3.0)),
-                ..Order::default()
-            },
-            Order {
-                ability: INJECT,
-                target: 4,
-                ..Order::default()
-            },
-        ]);
+        busy.orders
+            .extend([Order::point(16, 3.0, 3.0), Order::unit(INJECT, 4)]);
         let mut buffed = unit(3, 86, 3.0);
         buffed.buffs.push(TIMER);
         for entry in [

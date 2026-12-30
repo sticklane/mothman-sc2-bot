@@ -133,10 +133,10 @@ fn within(unit: &Unit, point: (f32, f32), radius: f32) -> bool {
 }
 
 fn build_site(order: &Order, world: &World) -> Option<(f32, f32)> {
-    order.point.or_else(|| {
-        world
-            .neutral
-            .get(&order.target)
+    order.point_xy().or_else(|| {
+        order
+            .target_tag()
+            .and_then(|tag| world.neutral.get(&tag))
             .map(|geyser| (geyser.x, geyser.y))
     })
 }
@@ -247,8 +247,7 @@ impl Observation {
                 }
                 match morph_target(unit, symbol) {
                     Some("archon") => {
-                        let partner = unit.orders[0].target;
-                        if partner != 0 {
+                        if let Some(partner) = unit.orders[0].target_tag() {
                             archon_pairs.insert((unit.tag.min(partner), unit.tag.max(partner)));
                         } else {
                             unpaired_archons += 1;
@@ -277,7 +276,7 @@ impl Observation {
                     {
                         // Warp-in may already have an incomplete unit at the
                         // target. Ordinary producer queues have no placement.
-                        let placed = order.point.is_some_and(|point| {
+                        let placed = order.point_xy().is_some_and(|point| {
                             allied.iter().any(|(u, sym, building)| {
                                 !*building
                                     && *sym == target
@@ -300,21 +299,22 @@ impl Observation {
                         let target = structure_symbol(target);
                         let site = build_site(order, world);
                         let radius = if is_town_hall(target) { 2.5 } else { 1.0 };
+                        let order_tag = order.target_tag().unwrap_or(0);
                         let placed = allied.iter().any(|(b, sym, building)| {
                             *building
                                 && *sym == target
-                                && (b.tag == order.target
+                                && (order.targets_unit(b.tag)
                                     || site.is_some_and(|point| within(b, point, radius)))
                         });
                         if !placed
-                            && (site.is_some() || order.target != 0)
+                            && (site.is_some() || order_tag != 0)
                             && !walking_sites.iter().any(|&(sym, tag, xy)| {
                                 sym == target
                                     && (site.is_some() && site == xy
-                                        || tag != 0 && tag == order.target)
+                                        || tag != 0 && tag == order_tag)
                             })
                         {
-                            walking_sites.push((target, order.target, site));
+                            walking_sites.push((target, order_tag, site));
                             add(&mut book.total_buildings, target, 1);
                             book.total_bases += u32::from(is_town_hall(target));
                         }
@@ -483,8 +483,8 @@ mod tests {
         world.allies.get_mut(&2).unwrap().assigned_harvesters = 3;
         put(&mut world, 3, 45, 1.0, &[321, 321]);
         let worker = world.allies.get_mut(&3).unwrap();
-        worker.orders[0].point = Some((20.0, 30.0));
-        worker.orders[1].point = Some((24.0, 30.0));
+        worker.orders[0].target = crate::world::OrderTarget::from_point_raw(20.0, 30.0);
+        worker.orders[1].target = crate::world::OrderTarget::from_point_raw(24.0, 30.0);
         put(&mut world, 4, 21, 0.4, &[]);
         let foundation = world.allies.get_mut(&4).unwrap();
         foundation.x = 20.0;
@@ -515,7 +515,8 @@ mod tests {
         let mut world = World::default();
         for (tag, x) in [(1, 2.0), (2, 2.5)] {
             put(&mut world, tag, 133, 1.0, &[1414]);
-            world.allies.get_mut(&tag).unwrap().orders[0].point = Some((x, 4.0));
+            world.allies.get_mut(&tag).unwrap().orders[0].target =
+                crate::world::OrderTarget::from_point_raw(x, 4.0);
         }
         put(&mut world, 3, 74, 0.4, &[]);
         let first = world.allies.get_mut(&3).unwrap();
@@ -561,7 +562,8 @@ mod tests {
         let mut state = Observation::default();
         let data = structures(&[72, 133]);
         put(&mut world, 1, 133, 1.0, &[1414]);
-        world.allies.get_mut(&1).unwrap().orders[0].point = Some((2.0, 4.0));
+        world.allies.get_mut(&1).unwrap().orders[0].target =
+            crate::world::OrderTarget::from_point_raw(2.0, 4.0);
         put(&mut world, 2, 74, 0.4, &[]);
         let stalker = world.allies.get_mut(&2).unwrap();
         stalker.x = 2.0;

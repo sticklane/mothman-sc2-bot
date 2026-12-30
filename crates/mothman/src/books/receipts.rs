@@ -171,13 +171,13 @@ impl Receipt {
             || symbols::order_kind(order.ability) == Some(kind)
                 && symbols::ability(order.ability) == Some(self.step.target_sym.as_str()))
             && match self.target {
-                Target::None => order.target == 0 && order.point.is_none(),
-                Target::Point { x, y } => order.point.is_some_and(|point| near((x, y), point)),
+                Target::None => order.target.is_none(),
+                Target::Point { x, y } => order.point_xy().is_some_and(|point| near((x, y), point)),
                 Target::Unit(tag) => {
-                    order.target == tag
+                    order.targets_unit(tag)
                         || self
                             .site
-                            .zip(order.point)
+                            .zip(order.point_xy())
                             .is_some_and(|(site, point)| near(site, point))
                 }
             }
@@ -241,11 +241,12 @@ mod tests {
             1
         );
         world.tick = 1;
-        world.allies.get_mut(&1).unwrap().orders.push(Order {
-            ability: 881,
-            point: Some((4., 6.)),
-            ..Order::default()
-        });
+        world
+            .allies
+            .get_mut(&1)
+            .unwrap()
+            .orders
+            .push(Order::point(881, 4., 6.));
         receipts.reconcile(&world);
         assert!(receipts.is_empty());
 

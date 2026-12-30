@@ -128,11 +128,7 @@ fn oracle_needs_toggle(unit: &Unit, enemies: &[&Unit], proposals: &mut Vec<Propo
     };
     proposals.push(Proposal {
         tags: vec![unit.tag],
-        order: Order {
-            ability,
-            target: 0,
-            point: None,
-        },
+        order: Order::none(ability),
         intent: Intent::Routine,
     });
     true
@@ -378,10 +374,11 @@ pub(crate) fn plan_orders(
             && (unit.flying || !overlapping(unit, &hazards))
             && let Some(order) = unit.orders.first()
             && matches!(order.ability, ATTACK | 3674)
-            && let Some(target) = world.enemies.get(&order.target)
+            && let Some(target_tag) = order.target_tag()
+            && let Some(target) = world.enemies.get(&target_tag)
             && in_reach(unit, kind, target)
         {
-            *support.entry(order.target).or_default() += 1;
+            *support.entry(target_tag).or_default() += 1;
         }
         // A hazard interrupts a reload. Do not issue a shot while a ground
         // defender is in an observed impact zone, even if its route is sealed.
@@ -408,7 +405,7 @@ pub(crate) fn plan_orders(
             && unit.cooldown > 0.
             && unit.cooldown <= READY_COOLDOWN
             && matches!(unit.orders.as_slice(), [o] if o.ability == MOVE
-                && o.point.is_some_and(|(x,y)| distance_sq(xy(unit), (x.into(), y.into())) <= (2. * STRIDE).powi(2)))
+                && o.point_xy().is_some_and(|(x,y)| distance_sq(xy(unit), (x.into(), y.into())) <= (2. * STRIDE).powi(2)))
         {
             // Do not cut a retreat short to pre-aim a weapon that cannot fire yet.
             continue;
@@ -476,11 +473,7 @@ pub(crate) fn plan_orders(
     for (target, tags) in intercepts {
         proposals.push(Proposal {
             tags,
-            order: Order {
-                ability: ATTACK,
-                target,
-                point: None,
-            },
+            order: Order::unit(ATTACK, target),
             intent: Intent::Routine,
         });
     }
@@ -512,11 +505,7 @@ pub(crate) fn plan_orders(
         for (target, tags) in close {
             proposals.push(Proposal {
                 tags,
-                order: Order {
-                    ability: ATTACK,
-                    target,
-                    point: None,
-                },
+                order: Order::unit(ATTACK, target),
                 intent: Intent::Routine,
             });
         }
@@ -644,7 +633,7 @@ pub(crate) fn plan_orders(
                     return false;
                 }
                 // The current shooter is counted in its old target's support.
-                let prior = unit.orders[0].target;
+                let prior = unit.orders[0].target_tag().unwrap_or(0);
                 let others = support.get(&prior).copied().unwrap_or(0).saturating_sub(1);
                 let peers = support.get(&enemy.tag).copied().unwrap_or(0);
                 !better_supported(others, peers)
@@ -673,7 +662,7 @@ pub(crate) fn plan_orders(
                     || actor
                         .orders
                         .first()
-                        .is_some_and(|o| !matches!(o.ability, ATTACK | 3674) || o.target != 0)
+                        .is_some_and(|o| !matches!(o.ability, ATTACK | 3674) || o.unit_target().is_some())
                     // Automatic acquisition can only help when the shooter
                     // actually has a choice among reachable targets.
                     || !enemies.iter().any(|other| {
@@ -693,11 +682,7 @@ pub(crate) fn plan_orders(
             if !automatic.is_empty() {
                 proposals.push(Proposal {
                     tags: automatic,
-                    order: Order {
-                        ability: ATTACK,
-                        target: 0,
-                        point: Some((enemy.x, enemy.y)),
-                    },
+                    order: Order::point(ATTACK, enemy.x, enemy.y),
                     intent: Intent::ReadyShot,
                 });
             }
@@ -715,22 +700,14 @@ pub(crate) fn plan_orders(
             if !tags.is_empty() {
                 proposals.push(Proposal {
                     tags,
-                    order: Order {
-                        ability: ATTACK,
-                        target: 0,
-                        point: Some((enemy.x, enemy.y)),
-                    },
+                    order: Order::point(ATTACK, enemy.x, enemy.y),
                     intent: Intent::ReadyShot,
                 });
             }
         } else if !tags.is_empty() && !already_attacking(world, &tags, enemy.tag) {
             proposals.push(Proposal {
                 tags,
-                order: Order {
-                    ability: ATTACK,
-                    target: enemy.tag,
-                    point: None,
-                },
+                order: Order::unit(ATTACK, enemy.tag),
                 intent: Intent::ReadyShot,
             });
         }
@@ -834,11 +811,14 @@ fn detach(
         let Some(order) = ally.orders.first() else {
             continue;
         };
-        if !matches!(order.ability, ATTACK | 3674) || !candidates.contains_key(&order.target) {
+        let Some(order_tag) = order
+            .target_tag()
+            .filter(|t| matches!(order.ability, ATTACK | 3674) && candidates.contains_key(t))
+        else {
             continue;
-        }
+        };
         let (Some(kind), Some(target)) =
-            (data.units.get(&ally.kind), world.enemies.get(&order.target))
+            (data.units.get(&ally.kind), world.enemies.get(&order_tag))
         else {
             continue;
         };
@@ -871,18 +851,16 @@ fn detach(
         {
             continue;
         }
-        let responder = available
+        let Some(responder) = available
             .into_iter()
             .min_by(|a, b| by_distance(xy(target), a, b))
-            .expect("a detachment candidate has an attacker");
+        else {
+            continue;
+        };
         committed.insert(responder.tag);
         proposals.push(Proposal {
             tags: vec![responder.tag],
-            order: Order {
-                ability: ATTACK,
-                target: tag,
-                point: None,
-            },
+            order: Order::unit(ATTACK, tag),
             intent: Intent::Routine,
         });
     }
@@ -1083,11 +1061,7 @@ fn opening_volley(
         })
         .map(|(target, tags, _)| Proposal {
             tags,
-            order: Order {
-                ability: ATTACK,
-                target,
-                point: None,
-            },
+            order: Order::unit(ATTACK, target),
             intent: Intent::Routine,
         })
 }
@@ -1111,7 +1085,7 @@ fn worker_threats<'a>(
                 if in_reach(enemy, kind, worker) {
                     exposed = true;
                     targeted |= enemy.orders.first().is_some_and(|order| {
-                        matches!(order.ability, 23 | 3674) && order.target == worker.tag
+                        matches!(order.ability, 23 | 3674) && order.targets_unit(worker.tag)
                     });
                 }
             }
@@ -1138,7 +1112,7 @@ fn pursue_worker_threat(
     // shot or emergency escape is decided earlier and can still intervene.
     if unit.orders.len() > 1
         || unit.orders.first().is_some_and(|o| {
-            o.ability != MOVE && (!matches!(o.ability, ATTACK | 3674) || o.target == 0)
+            o.ability != MOVE && (!matches!(o.ability, ATTACK | 3674) || o.unit_target().is_none())
         })
     {
         return None;
@@ -1148,7 +1122,7 @@ fn pursue_worker_threat(
     // A pursuit Move would cancel it even when the current target is visible.
     if let Some(order) = unit.orders.first()
         && matches!(order.ability, ATTACK | 3674)
-        && let Some(current) = world.enemies.get(&order.target)
+        && let Some(current) = order.target_tag().and_then(|t| world.enemies.get(&t))
         && targetable(current)
         && current.cloak != 1
         && !current.hallucination
@@ -1183,7 +1157,7 @@ fn pursue_worker_threat(
     };
     // Keep advancing on a safe local move already headed into this fight.
     if let Some(order) = unit.orders.first().filter(|order| order.ability == MOVE)
-        && let Some((x, y)) = order.point
+        && let Some((x, y)) = order.point_xy()
     {
         let point = (f64::from(x), f64::from(y));
         if distance_sq(start, point) <= STRIDE.powi(2)
@@ -1202,11 +1176,7 @@ fn pursue_worker_threat(
         return None;
     }
     if safe(point) {
-        return Some(Order {
-            ability: MOVE,
-            target: 0,
-            point: Some((point.0 as f32, point.1 as f32)),
-        });
+        return Some(Order::point(MOVE, point.0 as f32, point.1 as f32));
     }
     // A home structure can obstruct a straight step from the production
     // site. Let SC2 route an idle guard to the observed fight location.
@@ -1215,11 +1185,7 @@ fn pursue_worker_threat(
         && hazards.is_empty()
         && !enemy.flying
         && map.pathable(enemy.x.floor(), enemy.y.floor()))
-    .then_some(Order {
-        ability: ATTACK,
-        target: 0,
-        point: Some((enemy.x, enemy.y)),
-    })
+    .then_some(Order::point(ATTACK, enemy.x, enemy.y))
 }
 
 /// Break ties in favor of the new shared target. Counts exclude the deciding unit.
@@ -1237,10 +1203,10 @@ fn keep_aim(world: &World, data: &UnitData, unit: &Unit, next: &Unit) -> bool {
     let Some(order) = unit.orders.first() else {
         return false;
     };
-    if order.target == next.tag || !matches!(order.ability, ATTACK | 3674) {
+    if order.targets_unit(next.tag) || !matches!(order.ability, ATTACK | 3674) {
         return false;
     }
-    let Some(target) = world.enemies.get(&order.target) else {
+    let Some(target) = order.target_tag().and_then(|t| world.enemies.get(&t)) else {
         return false;
     };
     let active = target.tag != 0
@@ -1378,7 +1344,7 @@ fn focus<'a>(
                 .iter()
                 .filter(|unit| {
                     unit.orders.first().is_some_and(|order| {
-                        matches!(order.ability, 23 | 3674) && order.target == enemy.tag
+                        matches!(order.ability, 23 | 3674) && order.targets_unit(enemy.tag)
                     })
                 })
                 .count();
@@ -1507,7 +1473,7 @@ fn visible_volley(world: &World, data: &UnitData, unit: &Unit) -> Option<f64> {
         if attacker
             .orders
             .first()
-            .is_some_and(|order| order.target == unit.tag)
+            .is_some_and(|order| order.targets_unit(unit.tag))
         {
             return None;
         }
@@ -1537,10 +1503,10 @@ fn crossing_to_cover(world: &World, data: &UnitData, unit: &Unit) -> bool {
     let [order] = unit.orders.as_slice() else {
         return false;
     };
-    let Some((x, y)) = order.point else {
+    let Some((x, y)) = order.point_xy() else {
         return false;
     };
-    if !matches!(order.ability, MOVE | 3794) || unit.flying || order.target != 0 {
+    if !matches!(order.ability, MOVE | 3794) || unit.flying {
         return false;
     }
     let endpoint = (f64::from(x), f64::from(y));
@@ -1738,7 +1704,7 @@ fn escape_with_strides(
     let initial = clearance(start);
     if keep_move
         && let Some(order) = unit.orders.first().filter(|order| order.ability == MOVE)
-        && let Some((x, y)) = order.point
+        && let Some((x, y)) = order.point_xy()
     {
         let point = (f64::from(x), f64::from(y));
         if clearance(point) >= f64::from(unit.radius)
@@ -1795,11 +1761,7 @@ fn clear_footprint(world: &World, data: &UnitData, point: Point) -> bool {
 fn move_proposal(tags: Vec<u64>, point: Point) -> Proposal {
     Proposal {
         tags,
-        order: Order {
-            ability: MOVE,
-            target: 0,
-            point: Some((point.0 as f32, point.1 as f32)),
-        },
+        order: Order::point(MOVE, point.0 as f32, point.1 as f32),
         intent: Intent::Escape,
     }
 }
@@ -1840,11 +1802,7 @@ mod tests {
             x: 3.,
             y: 4.,
             health: 20.,
-            orders: vec![Order {
-                ability: 16,
-                point: Some((10., 4.)),
-                ..Default::default()
-            }],
+            orders: vec![Order::point(16, 10., 4.)],
             ..Default::default()
         };
         data.units.insert(
@@ -1902,9 +1860,9 @@ mod tests {
         world.allies.get_mut(&2).unwrap().energy = 0.;
         assert!(!crossing_to_cover(&world, &data, &guard));
         world.allies.get_mut(&2).unwrap().energy = 20.;
-        guard.orders[0].point = Some((3., 14.));
+        guard.orders[0].target = crate::world::OrderTarget::from_point_raw(3., 14.);
         assert!(!crossing_to_cover(&world, &data, &guard));
-        guard.orders[0].point = Some((10., 4.));
+        guard.orders[0].target = crate::world::OrderTarget::from_point_raw(10., 4.);
         world.allies.insert(1, guard);
         let mut raw = vec![
             0x4a, 46, 0x22, 44, 0x12, 42, 0x08, 1, 0x12, 4, 0x08, 16, 0x10, 16, 0x1a, 32,
@@ -2027,7 +1985,7 @@ mod assault_tests {
         let target = |w: &World| {
             plan(w, &d, &terrain(true), &[3])
                 .first()
-                .map(|p| p.order.target)
+                .and_then(|p| p.order.target_tag())
         };
         assert_eq!(target(&w), Some(5));
         w.allies.remove(&2);
@@ -2076,7 +2034,7 @@ mod assault_tests {
         let target = |w: &World, open| {
             plan(w, &d, &terrain(open), &[3])
                 .first()
-                .map(|p| p.order.target)
+                .and_then(|p| p.order.target_tag())
         };
         assert_eq!(target(&w, true), Some(4));
         w.allies.insert(6, unit(6, 48, 3.5, 5.));
@@ -2219,11 +2177,7 @@ mod assault_tests {
             world.allies.insert(
                 tag,
                 Unit {
-                    orders: vec![Order {
-                        ability: 3666,
-                        target: 3,
-                        ..Default::default()
-                    }],
+                    orders: vec![Order::unit(3666, 3)],
                     ..unit(tag, 45, x, y)
                 },
             );
@@ -2247,7 +2201,7 @@ mod assault_tests {
                 .iter()
                 .all(|p| p.intent == Intent::Escape && p.order.ability == MOVE)
         );
-        assert_ne!(proposals[0].order.point, proposals[1].order.point);
+        assert_ne!(proposals[0].order.point_xy(), proposals[1].order.point_xy());
         assert!(moves(&world, false).is_empty());
         let kept = MineralSupport::available_orders(proposals, |tag| tag == 5);
         assert_eq!(kept.len(), 1);
@@ -2363,11 +2317,7 @@ mod assault_tests {
                     y: 4.,
                     health: 45.,
                     cooldown: if tag == 1 { 3.5 } else { 0. },
-                    orders: vec![Order {
-                        ability: 3674,
-                        target: 3,
-                        point: None,
-                    }],
+                    orders: vec![Order::unit(3674, 3)],
                     ..Default::default()
                 },
             );
@@ -2393,7 +2343,7 @@ mod assault_tests {
         let shots = plan(&world, &data, &terrain(true), &[1, 2]);
         assert_eq!(shots.len(), 1);
         assert_eq!(shots[0].tags, [2]);
-        assert_eq!(shots[0].order.target, 4);
+        assert_eq!(shots[0].order.target_tag(), Some(4));
     }
 
     #[test]
@@ -2427,19 +2377,19 @@ mod assault_tests {
             assert_eq!(moves.len(), 1);
             assert_eq!(moves[0].order.ability, MOVE);
             assert_eq!(moves[0].intent, Intent::Routine);
-            assert_eq!(moves[0].order.point, Some((2.5, 4.)));
+            assert_eq!(moves[0].order.point_xy(), Some((2.5, 4.)));
             assert!(super::plan(&world, &data, &terrain(false), &[1]).is_empty());
 
             let unit = world.allies.get_mut(&1).unwrap();
             unit.cooldown = 3.;
             unit.x = 3.;
-            unit.orders = vec![moves[0].order.clone()];
+            unit.orders = vec![moves[0].order];
             assert!(super::plan(&world, &data, &terrain(true), &[1]).is_empty());
             let unit = world.allies.get_mut(&1).unwrap();
             unit.cooldown = 0.;
             unit.x = 2.5;
             let fire = super::plan(&world, &data, &terrain(true), &[1]);
-            assert_eq!(fire[0].order.target, 3);
+            assert_eq!(fire[0].order.target_tag(), Some(3));
             assert_eq!(fire[0].intent, Intent::ReadyShot);
         }
     }
@@ -2479,7 +2429,7 @@ mod assault_tests {
             assert_eq!(orders.len(), 1);
             let step = &orders[0];
             assert_eq!((step.order.ability, step.intent), (MOVE, Intent::Routine));
-            let (x, y) = step.order.point.unwrap();
+            let (x, y) = step.order.point_xy().unwrap();
             let gap = (x - 8.).hypot(y - 4.);
             assert!(gap > 5.125 && gap <= 6.125);
             assert!(plan(&w, &d, &terrain(false), &[1]).is_empty());
@@ -2507,7 +2457,8 @@ mod assault_tests {
         assert!(moves(&w).is_empty());
         w.enemies.get_mut(&3).unwrap().x = 8.;
         assert_eq!(moves(&w).len(), 1);
-        w.allies.get_mut(&1).unwrap().orders[0].target = 8;
+        w.allies.get_mut(&1).unwrap().orders[0].target =
+            crate::world::OrderTarget::from_unit_raw(8);
         assert!(moves(&w).is_empty());
     }
 
@@ -2542,7 +2493,7 @@ mod assault_tests {
         );
         let run = |world: &World| plan(world, &d, &terrain(true), &[1]);
         let step = run(&w);
-        let (x, y) = step[0].order.point.unwrap();
+        let (x, y) = step[0].order.point_xy().unwrap();
         let travel = (x - 4.).hypot(y - 4.);
         assert!(travel <= 2.25 * 12. / 16.);
         assert!((x - 8.).hypot(y - 4.) > 5.125);
@@ -2565,7 +2516,7 @@ mod assault_tests {
         blocker.x = 3.;
         blocker.y = 4.;
         let step = plan(&w, &d, &terrain(true), &[1]);
-        let (x, y) = step[0].order.point.unwrap();
+        let (x, y) = step[0].order.point_xy().unwrap();
         assert_ne!(y, 4.);
         assert!((x - 3.).hypot(y - 4.) > 0.75);
         assert!((x - 8.).hypot(y - 4.) > 5.125);
@@ -2612,11 +2563,7 @@ mod assault_tests {
         let u = w.allies.get_mut(&1).unwrap();
         u.cooldown = 12.;
         u.radius = 0.375;
-        u.orders.push(Order {
-            ability: MOVE,
-            point: Some((4.56, 4.)),
-            target: 0,
-        });
+        u.orders.push(Order::point(MOVE, 4.56, 4.));
         let steps = |w: &World, queued| {
             let tags = if queued {
                 [1].into_iter().collect()
@@ -2636,7 +2583,8 @@ mod assault_tests {
         assert!(plan(&w, &d, &terrain(true), &[1]).is_empty());
         assert_eq!(steps(&w, false)[0].order.ability, MOVE);
         assert!(steps(&w, true).is_empty());
-        w.allies.get_mut(&1).unwrap().orders[1].point = Some((9., 4.));
+        w.allies.get_mut(&1).unwrap().orders[1].target =
+            crate::world::OrderTarget::from_point_raw(9., 4.);
         assert!(steps(&w, false).is_empty());
         w.allies.get_mut(&1).unwrap().orders[1].ability = ATTACK;
         assert_eq!(steps(&w, false)[0].order.ability, MOVE);
@@ -2649,9 +2597,9 @@ mod assault_tests {
         let actor = w.allies.get_mut(&1).unwrap();
         actor.cooldown = 0.;
         actor.orders.pop();
-        actor.orders[0].target = 4;
+        actor.orders[0].target = crate::world::OrderTarget::from_unit_raw(4);
         assert!(steps(&w, true).is_empty());
-        assert_eq!(steps(&w, false)[0].order.target, 3);
+        assert_eq!(steps(&w, false)[0].order.target_tag(), Some(3));
     }
 
     #[test]
@@ -2672,13 +2620,15 @@ mod assault_tests {
         w.enemies.get_mut(&3).unwrap().x = 9.;
         assert!(orders(&w, &d).is_empty());
         w.enemies.get_mut(&3).unwrap().x = 6.;
-        w.allies.get_mut(&1).unwrap().orders[0].target = 4;
+        w.allies.get_mut(&1).unwrap().orders[0].target =
+            crate::world::OrderTarget::from_unit_raw(4);
         assert!(orders(&w, &d).is_empty());
-        w.allies.get_mut(&1).unwrap().orders[0].target = 3;
+        w.allies.get_mut(&1).unwrap().orders[0].target =
+            crate::world::OrderTarget::from_unit_raw(3);
         d.units.get_mut(&74).unwrap().movement_speed = 3.;
         assert!(orders(&w, &d).is_empty());
         d.units.get_mut(&74).unwrap().movement_speed = 2.;
-        let first = w.allies[&1].orders[0].clone();
+        let first = w.allies[&1].orders[0];
         w.allies.get_mut(&1).unwrap().orders.push(first);
         assert!(orders(&w, &d).is_empty());
         w.allies.get_mut(&1).unwrap().orders.clear();
@@ -2701,7 +2651,7 @@ mod assault_tests {
                 tags,
                 Directive::CoordinatedFire,
             );
-            assert_eq!(commands[0].order.target, 4);
+            assert_eq!(commands[0].order.target_tag(), Some(4));
             commands[0].tags.clone()
         };
         // Unit 2 has the same order but is still walking into range.
@@ -2713,7 +2663,7 @@ mod assault_tests {
         assert_eq!(retarget(&world, &[1, 2]), [1, 2]);
         assert_eq!(retarget(&world, &[1, 2, 5]), [2]);
         peer.tag = 6;
-        peer.orders[0].target = 4;
+        peer.orders[0].target = crate::world::OrderTarget::from_unit_raw(4);
         world.allies.insert(6, peer);
         assert_eq!(retarget(&world, &[1, 2, 5, 5, 6]), [1, 2]);
         world.allies.get_mut(&5).unwrap().buffs.push(5);
@@ -2757,11 +2707,7 @@ mod assault_tests {
         );
         let mut miner = unit(3, 84, 6.);
         miner.buffs.push(271);
-        miner.orders.push(Order {
-            ability: 299,
-            target: 1,
-            ..Default::default()
-        });
+        miner.orders.push(Order::unit(299, 1));
         world.allies.insert(3, miner);
         let mut oracle = unit(4, ORACLE, 4.);
         oracle.flying = true;
@@ -2786,7 +2732,7 @@ mod assault_tests {
         assert_eq!(commands.len(), 1);
         assert_eq!(commands[0].order.ability, MOVE);
         assert_eq!(commands[0].tags, [3]);
-        assert!(commands[0].order.point.unwrap().0 > 8.);
+        assert!(commands[0].order.point_xy().unwrap().0 > 8.);
         assert!(plan(&world, false).is_empty());
         world
             .allies
@@ -2829,7 +2775,7 @@ mod assault_tests {
         let enable = orders(&w);
         assert_eq!(enable.len(), 1);
         assert_eq!(enable[0].order.ability, BEAM_ON);
-        assert_eq!(enable[0].order.target, 0);
+        assert!(enable[0].order.target.is_none());
         let actor = w.allies.get_mut(&1).unwrap();
         actor.orders.push(Order {
             ability: 2146,
@@ -2857,7 +2803,7 @@ mod assault_tests {
         };
         assert_eq!(plan(&world, &data, Directive::Hold)[0].tags, [1, 2]);
         let kept = plan(&world, &data, Directive::SteadyFire);
-        assert_eq!(kept[0].order.target, 4);
+        assert_eq!(kept[0].order.target_tag(), Some(4));
         assert_eq!(kept[0].tags, [2]);
         world.enemies.get_mut(&3).unwrap().shield = 5.;
         assert_eq!(plan(&world, &data, Directive::SteadyFire)[0].tags, [1, 2]);
@@ -2932,18 +2878,8 @@ mod assault_tests {
         let (mut world, mut data) = building_duel();
         data.units.insert(84, data.units[&1].clone());
         world.enemies.get_mut(&4).unwrap().kind = 84;
-        world.allies.get_mut(&1).unwrap().orders = vec![
-            Order {
-                ability: ATTACK,
-                target: 4,
-                point: None,
-            },
-            Order {
-                ability: MOVE,
-                target: 0,
-                point: Some((8., 7.)),
-            },
-        ];
+        world.allies.get_mut(&1).unwrap().orders =
+            vec![Order::unit(ATTACK, 4), Order::point(MOVE, 8., 7.)];
         let retargets = |w: &World, path, directive| {
             plan_frame(
                 &FramePerception::new(w),
@@ -2953,13 +2889,13 @@ mod assault_tests {
                 directive,
             )
             .iter()
-            .any(|p| p.tags.contains(&1) && p.order.target == 3)
+            .any(|p| p.tags.contains(&1) && p.order.targets_unit(3))
         };
         let keep = Directive::PursueWorker;
         assert!(retargets(&world, true, Directive::Hold));
         assert!(retargets(&world, true, Directive::Intercept));
         assert!(retargets(&world, true, keep));
-        let support = world.allies[&1].orders[0].clone();
+        let support = world.allies[&1].orders[0];
         world.allies.get_mut(&2).unwrap().orders.push(support);
         assert!(!retargets(&world, true, keep));
         world.allies.get_mut(&2).unwrap().x = 30.;
@@ -2972,7 +2908,8 @@ mod assault_tests {
         world.enemies.get_mut(&3).unwrap().health = 1.;
         assert!(retargets(&world, true, keep));
         world.enemies.get_mut(&3).unwrap().health = 35.;
-        world.allies.get_mut(&1).unwrap().orders[0].target = 7;
+        world.allies.get_mut(&1).unwrap().orders[0].target =
+            crate::world::OrderTarget::from_unit_raw(7);
         assert!(retargets(&world, true, keep));
     }
 
@@ -2989,7 +2926,7 @@ mod assault_tests {
             )
             .into_iter()
             .find(|p| p.tags.contains(&1))
-            .map(|p| (p.order.target, p.intent))
+            .map(|p| (p.order.target_tag().unwrap(), p.intent))
         };
         let on = |w: &World| target(w, Directive::Intercept, true, &[1, 2]);
         let finish = Some((3, Intent::ReadyShot));
@@ -3005,18 +2942,15 @@ mod assault_tests {
         assert_eq!(target(&world, Directive::Intercept, true, &[1]), finish);
         assert_eq!(target(&world, Directive::Intercept, false, &[1, 2]), finish);
         assert_eq!(on(&world), finish);
-        world.allies.get_mut(&1).unwrap().orders.push(Order {
-            ability: ATTACK,
-            target: 3,
-            point: None,
-        });
+        world
+            .allies
+            .get_mut(&1)
+            .unwrap()
+            .orders
+            .push(Order::unit(ATTACK, 3));
         assert_eq!(on(&world), Some((4, Intent::Routine)));
-        let order = Order {
-            ability: ATTACK,
-            target: 4,
-            point: None,
-        };
-        world.allies.get_mut(&1).unwrap().orders.push(order.clone());
+        let order = Order::unit(ATTACK, 4);
+        world.allies.get_mut(&1).unwrap().orders.push(order);
         assert_eq!(on(&world), None);
         world.allies.get_mut(&1).unwrap().orders = vec![order];
         assert_eq!(on(&world), None);
@@ -3043,11 +2977,7 @@ mod assault_tests {
             y: 4.,
             health: 90.,
             radius: 0.5,
-            orders: vec![Order {
-                ability: ATTACK,
-                target: 2,
-                point: None,
-            }],
+            orders: vec![Order::unit(ATTACK, 2)],
             ..Unit::default()
         };
         let building = Unit {
@@ -3094,7 +3024,7 @@ mod assault_tests {
         };
         assert_eq!(choose(&attacker, &enemy, &data, &map), Some(3));
         assert_eq!(choose(&attacker, &enemy, &data, &terrain(false)), None);
-        attacker.orders.push(attacker.orders[0].clone());
+        attacker.orders.push(attacker.orders[0]);
         assert_eq!(choose(&attacker, &enemy, &data, &map), None);
         attacker.orders.pop();
         enemy.x = 4.9;
@@ -3113,11 +3043,7 @@ mod assault_tests {
             y: 4.,
             health: 90.,
             radius: 0.5,
-            orders: vec![Order {
-                ability: ATTACK,
-                target,
-                point: None,
-            }],
+            orders: vec![Order::unit(ATTACK, target)],
             ..Unit::default()
         };
         let building = Unit {
@@ -3185,14 +3111,15 @@ mod assault_tests {
                 directive,
             )
             .into_iter()
-            .filter(|p| p.order.target == 11)
+            .filter(|p| p.order.targets_unit(11))
             .flat_map(|p| p.tags)
             .collect::<Vec<_>>()
         };
         assert_eq!(responders(&world, Directive::Assault), [1, 2, 3]);
         assert_eq!(responders(&world, Directive::Detachment), [2]);
 
-        world.allies.get_mut(&2).unwrap().orders[0].target = 11;
+        world.allies.get_mut(&2).unwrap().orders[0].target =
+            crate::world::OrderTarget::from_unit_raw(11);
         assert!(responders(&world, Directive::Detachment).is_empty());
         assert!(
             !plan_frame(
@@ -3207,7 +3134,8 @@ mod assault_tests {
         );
 
         // A confirmed-dead or faraway external attacker cannot cover the local threat.
-        world.allies.get_mut(&2).unwrap().orders[0].target = 10;
+        world.allies.get_mut(&2).unwrap().orders[0].target =
+            crate::world::OrderTarget::from_unit_raw(10);
         world.allies.insert(4, attacker(4, 4.5, 11));
         assert!(responders(&world, Directive::Detachment).is_empty());
         world.dead_units.push(4);
@@ -3312,17 +3240,13 @@ mod raid_tests {
         let mut raider = unit(1, 105);
         raider.x = 5.;
         raider.radius = 0.5;
-        raider.orders.push(Order {
-            ability: ATTACK,
-            point: Some((14., 0.)),
-            ..Default::default()
-        });
+        raider.orders.push(Order::point(ATTACK, 14., 0.));
         world.allies.insert(1, raider);
         let map = super::assault_tests::terrain(true);
         let aims_at_hall = |world: &World| {
             plan(world, &data, &map, &[1])
                 .iter()
-                .any(|p| p.order.target == 10)
+                .any(|p| p.order.targets_unit(10))
         };
         assert!(aims_at_hall(&world));
         let mut guard = unit(2, 105);

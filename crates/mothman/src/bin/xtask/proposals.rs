@@ -405,7 +405,12 @@ pub(super) fn compare(plan_path: &str, reference_path: &str) -> Result<()> {
             let rust: Vec<_> = defense::plan(&world, &data, &map, &guards)
                 .into_iter()
                 .map(|p| {
-                    Action::with_target(p.order.ability, p.tags, p.order.target, p.order.point)
+                    Action::with_target(
+                        p.order.ability,
+                        p.tags,
+                        p.order.target_tag().unwrap_or(0),
+                        p.order.point_xy(),
+                    )
                 })
                 .collect();
 
@@ -482,11 +487,7 @@ mod tests {
             Unit {
                 kind: 74,
                 cooldown: 7.0,
-                orders: vec![Order {
-                    ability: 3674,
-                    target: 10,
-                    point: None,
-                }],
+                orders: vec![Order::unit(3674, 10)],
                 ..Unit::default()
             },
         );

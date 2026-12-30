@@ -195,8 +195,7 @@ impl Operations {
                 && u.health > 0.
                 && !u.lifted()
                 && matches!(order.ability, 16 | 3794)
-                && order.target == 0
-                && order.point.is_some_and(|p| distance(p, *point) < 0.01)
+                && order.point_xy().is_some_and(|p| distance(p, *point) < 0.01)
         });
         if self.crossing.is_empty() {
             return false;
@@ -297,7 +296,7 @@ impl Operations {
             // Count an accepted march only while SC2 still shows that order.
             let inbound = self.retreat.owns_route(unit)
                 && unit.orders[0]
-                    .point
+                    .point_xy()
                     .is_some_and(|p| distance(p, goal) <= ARRIVAL_RADIUS);
             if inbound || (gap <= ARRIVAL_RADIUS && needed > 0.) {
                 needed -= k.food_required;
@@ -338,7 +337,7 @@ impl Operations {
             .filter(|u| mothman::perception::worker(u) && !world.dead_units.contains(&u.tag))
             .filter_map(|u| {
                 let order = u.orders.first()?;
-                (order.ability == ability && order.target == 0).then_some((u.tag, order.point?))
+                (order.ability == ability).then_some((u.tag, order.point_xy()?))
             })
             .filter(|(_, p)| {
                 !world.allies.values().any(|b| {

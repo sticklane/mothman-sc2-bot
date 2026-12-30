@@ -102,9 +102,12 @@ fn ready_shot_uses_live_target_in_weapon_reach_and_only_supplied_tags() {
     assert_eq!(proposals.len(), 1);
     assert_eq!(proposals[0].tags, [1]);
     assert_eq!(proposals[0].intent, Intent::ReadyShot);
-    assert_eq!(proposals[0].order.target, 4);
+    assert_eq!(proposals[0].order.target_tag(), Some(4));
     world.enemies.get_mut(&4).unwrap().x = 1.0;
-    assert_ne!(plan(&world, &data, &map, &[1])[0].order.target, 4);
+    assert_ne!(
+        plan(&world, &data, &map, &[1])[0].order.target_tag(),
+        Some(4)
+    );
     world
         .enemies
         .values_mut()
@@ -116,14 +119,18 @@ fn ready_shot_uses_live_target_in_weapon_reach_and_only_supplied_tags() {
 fn keeps_matching_active_attack_and_retargets_when_it_leaves_range() {
     let (mut world, data) = defense();
     let map = map();
-    world.allies.get_mut(&1).unwrap().orders.push(Order {
-        ability: ATTACK,
-        target: 3,
-        point: None,
-    });
+    world
+        .allies
+        .get_mut(&1)
+        .unwrap()
+        .orders
+        .push(Order::unit(ATTACK, 3));
     assert!(plan(&world, &data, &map, &[1]).is_empty());
     world.enemies.get_mut(&3).unwrap().x = 1.0;
-    assert_eq!(plan(&world, &data, &map, &[1])[0].order.target, 4);
+    assert_eq!(
+        plan(&world, &data, &map, &[1])[0].order.target_tag(),
+        Some(4)
+    );
 }
 
 #[test]
@@ -135,11 +142,11 @@ fn starts_battery_step_on_reload_and_keeps_it_when_already_safe() {
     assert_eq!(proposals.len(), 1);
     assert_eq!(proposals[0].intent, Intent::Escape);
     assert_eq!(proposals[0].tags, [1]);
-    let (x, y) = proposals[0].order.point.unwrap();
+    let (x, y) = proposals[0].order.point_xy().unwrap();
     assert!(x > 8.0 && (y - 7.0).abs() < 0.01);
     let guard = world.allies.get_mut(&1).unwrap();
     guard.x = 6.5; // The observed remainder is now strictly below one stride.
-    guard.orders = vec![proposals[0].order.clone()];
+    guard.orders = vec![proposals[0].order];
     assert!(plan(&world, &data, &map, &[1]).is_empty());
 }
 
@@ -165,8 +172,8 @@ fn overlapping_hazard_gives_a_fresh_escape_priority_over_a_shot() {
     let proposals = plan(&world, &data, &map, &[1]);
     assert_eq!(proposals.len(), 1);
     assert_eq!(proposals[0].intent, Intent::Escape);
-    assert!(proposals[0].order.point.unwrap().0 > 7.5);
-    world.allies.get_mut(&1).unwrap().orders = vec![proposals[0].order.clone()];
+    assert!(proposals[0].order.point_xy().unwrap().0 > 7.5);
+    world.allies.get_mut(&1).unwrap().orders = vec![proposals[0].order];
     assert!(plan(&world, &data, &map, &[1]).is_empty());
 }
 
@@ -191,11 +198,11 @@ fn closes_a_short_gap_only_when_a_visible_raider_can_hit_a_worker() {
     assert_eq!(proposals.len(), 1);
     assert_eq!(proposals[0].intent, Intent::Routine);
     assert_eq!(proposals[0].tags, [1]);
-    let (x, y) = proposals[0].order.point.unwrap();
+    let (x, y) = proposals[0].order.point_xy().unwrap();
     assert!((x - 6.8).abs() < 0.01 && (y - 7.0).abs() < 0.01);
     let guard = world.allies.get_mut(&1).unwrap();
     guard.x = 8.5;
-    guard.orders = vec![proposals[0].order.clone()];
+    guard.orders = vec![proposals[0].order];
     assert!(plan(&world, &data, &map, &[1]).is_empty());
     let guard = world.allies.get_mut(&1).unwrap();
     guard.orders.clear();
@@ -220,15 +227,11 @@ fn does_not_replace_an_in_reach_shot_with_pursuit_of_a_worker_attacker() {
     let enemy = world.enemies.get_mut(&5).unwrap();
     enemy.x = 12.0;
     enemy.y = 7.0;
-    enemy.orders = vec![Order {
-        ability: ATTACK,
-        target: 6,
-        point: None,
-    }];
+    enemy.orders = vec![Order::unit(ATTACK, 6)];
     let proposals = plan(&world, &data, &map(), &[1]);
     assert_eq!(proposals.len(), 1);
     assert_eq!(proposals[0].intent, Intent::ReadyShot);
-    assert_ne!(proposals[0].order.target, 5);
+    assert_ne!(proposals[0].order.target_tag(), Some(5));
 }
 
 #[test]
@@ -270,9 +273,14 @@ fn recorded_defense_generates_shots_and_movement_from_observation() {
                 );
                 match proposal.intent {
                     Intent::Routine if proposal.order.ability == ATTACK => {
-                        assert!(proposal.order.point.is_none());
+                        assert!(proposal.order.point_xy().is_none());
                         assert!(proposal.tags.len() >= 2);
-                        assert!(world.enemies.contains_key(&proposal.order.target));
+                        assert!(
+                            proposal
+                                .order
+                                .target_tag()
+                                .is_some_and(|t| world.enemies.contains_key(&t))
+                        );
                         for tag in proposal.tags {
                             let u = &world.allies[&tag];
                             assert!(u.orders.is_empty());
@@ -280,11 +288,16 @@ fn recorded_defense_generates_shots_and_movement_from_observation() {
                         }
                     }
                     Intent::ReadyShot => {
-                        assert!(world.enemies.contains_key(&proposal.order.target));
+                        assert!(
+                            proposal
+                                .order
+                                .target_tag()
+                                .is_some_and(|t| world.enemies.contains_key(&t))
+                        );
                         shots += 1;
                     }
                     Intent::Escape | Intent::Routine => {
-                        let (x, y) = proposal.order.point.unwrap();
+                        let (x, y) = proposal.order.point_xy().unwrap();
                         assert!(map.pathable(x, y));
                         moves += 1;
                         pursuits += usize::from(proposal.intent == Intent::Routine);
@@ -318,11 +331,7 @@ fn near_ready_attack_survives_a_competing_worker_intercept_until_target_disappea
     let guard = world.allies.get_mut(&1).unwrap();
     guard.x = 9.;
     guard.cooldown = 2.89;
-    guard.orders = vec![Order {
-        ability: ATTACK,
-        target: 4,
-        point: None,
-    }];
+    guard.orders = vec![Order::unit(ATTACK, 4)];
     let enemy = world.enemies.get_mut(&4).unwrap();
     enemy.x = 14.03;
     enemy.y = 7.;
@@ -347,15 +356,11 @@ fn idle_guards_agree_on_first_contact_without_stealing_an_active_move() {
     );
     let proposals = plan(&world, &data, &map(), &[10, 1]);
     assert_eq!(proposals.len(), 1);
-    assert_eq!(proposals[0].order.target, 3);
+    assert_eq!(proposals[0].order.target_tag(), Some(3));
     assert_eq!(proposals[0].intent, Intent::Routine);
     assert_eq!(proposals[0].tags, [1, 10]);
     let guard = world.allies.get_mut(&1).unwrap();
-    guard.orders.push(Order {
-        ability: 16,
-        point: Some((9., 7.)),
-        target: 0,
-    });
+    guard.orders.push(Order::point(16, 9., 7.));
     assert!(plan(&world, &data, &map(), &[1, 10]).is_empty());
 }
 
@@ -391,24 +396,10 @@ fn idle_guards_can_route_around_a_structure_to_an_exposed_worker() {
         let orders = plan(&world, &data, &map, &[1]);
         assert_eq!(orders.len(), 1);
         assert_eq!(orders[0].intent, Intent::Routine);
-        assert_eq!(
-            orders[0].order,
-            Order {
-                ability: ATTACK,
-                target: 0,
-                point: Some((2., 7.))
-            }
-        );
-        world.allies.get_mut(&1).unwrap().orders = vec![orders[0].order.clone()];
+        assert_eq!(orders[0].order, Order::point(ATTACK, 2., 7.));
+        world.allies.get_mut(&1).unwrap().orders = vec![orders[0].order];
         assert!(plan(&world, &data, &map, &[1]).is_empty());
-        world.allies.get_mut(&1).unwrap().orders = vec![
-            Order {
-                ability: 16,
-                point: Some((11., 7.)),
-                ..Default::default()
-            };
-            2
-        ];
+        world.allies.get_mut(&1).unwrap().orders = vec![Order::point(16, 11., 7.); 2];
         assert!(plan(&world, &data, &map, &[1]).is_empty());
     }
     let guard = world.allies.get_mut(&1).unwrap();

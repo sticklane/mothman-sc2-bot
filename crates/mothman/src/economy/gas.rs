@@ -300,11 +300,7 @@ impl GasReservation<'_> {
 
     pub fn commit(self, admitted: bool) {
         if admitted {
-            let slot = self.slot();
-            let ledger = self
-                .reservation
-                .settle(&[slot])
-                .expect("the receipt uses the reserved builder");
+            let ledger = self.reservation.settle_all();
             ledger.opening_buildings_committed.insert(self.kind);
         }
     }
@@ -329,9 +325,9 @@ fn available(world: &World, worker: &Unit) -> bool {
         [] => true,
         [order] => match order.ability {
             295 | 296 | 298 | 299 | 1183 | 1184 | 3666 | 3667 => true,
-            1 => world
-                .neutral
-                .get(&order.target)
+            1 => order
+                .target_tag()
+                .and_then(|tag| world.neutral.get(&tag))
                 .is_some_and(|u| u.mineral_contents > 0),
             _ => false,
         },
@@ -630,11 +626,12 @@ mod tests {
             |world: &World| GasProduction::observe(world, &data, WorkerRace::Protoss).unwrap();
         assert_eq!(observe(&world).open_slots().count(), 0);
         world.enemies.clear();
-        world.allies.get_mut(&2).unwrap().orders.push(Order {
-            ability: 882,
-            target: 10,
-            point: None,
-        });
+        world
+            .allies
+            .get_mut(&2)
+            .unwrap()
+            .orders
+            .push(Order::unit(882, 10));
         assert!(observe(&world).observed_pending());
         world.allies.get_mut(&2).unwrap().orders.clear();
         let mut building = unit(20, 61, 16., 10.);

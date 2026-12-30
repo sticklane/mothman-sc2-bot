@@ -85,10 +85,10 @@ impl FirstSupply {
             return;
         }
         match next {
+            SupplyPhase::Planned => {}
             SupplyPhase::Accepted => self.accepted = Some(tick),
             SupplyPhase::Started => self.observed = Some(tick),
             SupplyPhase::Finished => self.completed = Some(tick),
-            SupplyPhase::Planned => unreachable!(),
         }
     }
 
@@ -267,9 +267,14 @@ impl FirstSupply {
             return Ok(None);
         };
         let mut candidates = Vec::new();
+        let near_expansion_center = |px: f32, py: f32| {
+            spotter_points
+                .iter()
+                .any(|&(ex, ey)| (px - ex).hypot(py - ey) < 6.5)
+        };
         for &(px, py) in spotter_points {
             let home_d = (px - hall.x).hypot(py - hall.y);
-            if !(19.0..=42.0).contains(&home_d) || min_hall_dist(px, py) <= 19.0 {
+            if !(19.0..=62.0).contains(&home_d) || min_hall_dist(px, py) <= 19.0 {
                 continue;
             }
             if existing_spotters
@@ -289,24 +294,65 @@ impl FirstSupply {
             }
             let cx = px.round();
             let cy = py.round();
+            // Offset >= 7t from expansion centers so spotter Depots never block future CCs.
             for (dx, dy) in [
-                (0., 0.),
-                (2., 0.),
-                (-2., 0.),
-                (0., 2.),
-                (0., -2.),
-                (2., 2.),
-                (-2., -2.),
-                (2., -2.),
-                (-2., 2.),
+                (7., 0.),
+                (-7., 0.),
+                (0., 7.),
+                (0., -7.),
+                (5., 5.),
+                (-5., -5.),
+                (5., -5.),
+                (-5., 5.),
             ] {
                 let pt = (cx + dx, cy + dy);
-                if min_hall_dist(pt.0, pt.1) > 19.0 {
+                if min_hall_dist(pt.0, pt.1) > 19.0 && !near_expansion_center(pt.0, pt.1) {
                     candidates.push(pt);
                 }
             }
-            if candidates.len() >= 27 {
+            if candidates.len() >= 24 {
                 break;
+            }
+        }
+        // On maps where expansion/watchtower nodes skip the 19..42t band (e.g. Incorporeal,
+        // LeyLines), synthesize an explored outer-perimeter ring around the main base so
+        // Terran always places perimeter spotter Depots without blocking expansions.
+        if candidates.len() < 8 {
+            const RING_DIRS: [(f32, f32); 8] = [
+                (1.0, 0.0),
+                (-1.0, 0.0),
+                (0.0, 1.0),
+                (0.0, -1.0),
+                (0.707, 0.707),
+                (-0.707, 0.707),
+                (0.707, -0.707),
+                (-0.707, -0.707),
+            ];
+            for radius in [22.0_f32, 28.0_f32] {
+                for (dx, dy) in RING_DIRS {
+                    let pt = (
+                        (hall.x + dx * radius).round(),
+                        (hall.y + dy * radius).round(),
+                    );
+                    if min_hall_dist(pt.0, pt.1) <= 19.0 || near_expansion_center(pt.0, pt.1) {
+                        continue;
+                    }
+                    if existing_spotters
+                        .iter()
+                        .any(|&(sx, sy)| (sx - pt.0).hypot(sy - pt.1) < 12.0)
+                    {
+                        continue;
+                    }
+                    let enemy_near = world.enemies.values().any(|e| {
+                        e.health > 0.
+                            && !e.hallucination
+                            && !world.dead_units.contains(&e.tag)
+                            && (e.x - pt.0).hypot(e.y - pt.1) <= 16.0
+                    });
+                    if !enemy_near {
+                        candidates.push(pt);
+                    }
+                }
             }
         }
         world

@@ -156,7 +156,7 @@ impl Line<'_> {
                 .enemies
                 .iter()
                 .copied()
-                .find(|e| e.tag == order.target && !e.flying && targetable(e))
+                .find(|e| order.targets_unit(e.tag) && !e.flying && targetable(e))
             else {
                 orders.extend(current);
                 continue;
@@ -182,7 +182,7 @@ impl Line<'_> {
             // predicts losing contact or conflict with another shooter.
             let known = current
                 .as_ref()
-                .and_then(|p| p.order.point)
+                .and_then(|p| p.order.point_xy())
                 .map(|(x, y)| (x.into(), y.into()));
             let preferred = if gap > 0.
                 && gap <= stride

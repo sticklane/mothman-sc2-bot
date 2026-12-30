@@ -12,12 +12,14 @@ fn available_worker(world: &World, u: &Unit) -> bool {
         return false;
     };
     match order.ability {
-        1 | 295 | 298 | 1183 | 3666 => world
-            .neutral
-            .get(&order.target)
+        1 | 295 | 298 | 1183 | 3666 => order
+            .target_tag()
+            .and_then(|t| world.neutral.get(&t))
             .is_some_and(|p| p.mineral_contents > 0),
         _ if mothman::perception::returning_minerals(u) => true,
-        ATTACK | 3674 => world.enemies.contains_key(&order.target),
+        ATTACK | 3674 => order
+            .target_tag()
+            .is_some_and(|t| world.enemies.contains_key(&t)),
         _ => false,
     }
 }
@@ -106,7 +108,7 @@ impl Operations {
                         || in_local_combat(unit, data, &raid)
                         || self.retreat.owns_route(unit)
                             && unit.orders[0]
-                                .point
+                                .point_xy()
                                 .is_some_and(|p| distance(p, center) <= HOME_RADIUS)
                     {
                         here.push(unit);
@@ -147,7 +149,7 @@ impl Operations {
                 if local(u)
                     || (self.retreat.owns_route(u)
                         && u.orders[0]
-                            .point
+                            .point_xy()
                             .is_some_and(|p| distance(p, center) <= HOME_RADIUS))
                 {
                     assigned.push(u);
@@ -265,11 +267,7 @@ mod tests {
                 tag + 1,
                 Unit {
                     kind: 104,
-                    orders: vec![Order {
-                        ability: ATTACK,
-                        target: tag + 2,
-                        ..Default::default()
-                    }],
+                    orders: vec![Order::unit(ATTACK, tag + 2)],
                     ..unit(tag + 1, x)
                 },
             );
@@ -280,14 +278,7 @@ mod tests {
             }
             for n in 4..8 {
                 let mut u = unit(tag + n, x - ((n - 3) as f32));
-                u.orders = vec![
-                    Order {
-                        ability: ATTACK,
-                        point: Some((180., 10.)),
-                        ..Default::default()
-                    };
-                    if n == 4 { 2 } else { 1 }
-                ];
+                u.orders = vec![Order::point(ATTACK, 180., 10.); if n == 4 { 2 } else { 1 }];
                 ops.outbound.insert(u.tag, (180., 10.));
                 ops.retreat.record(u.tag, true);
                 army.push(u);
@@ -328,11 +319,7 @@ mod tests {
             8,
             Unit {
                 kind: 104,
-                orders: vec![Order {
-                    ability: 3666,
-                    target: 7,
-                    ..Default::default()
-                }],
+                orders: vec![Order::unit(3666, 7)],
                 ..unit(8, 4.)
             },
         );
@@ -364,11 +351,7 @@ mod tests {
         let mut near = unit(3, 48.);
         let far = unit(4, 90.);
         let mut busy = unit(5, 42.);
-        busy.orders.push(Order {
-            ability: ATTACK,
-            target: 27,
-            ..Default::default()
-        });
+        busy.orders.push(Order::unit(ATTACK, 27));
         let mut force = vec![&far, &busy, &near];
         let mut orders = vec![];
         let covered = ops.cover_raids(&world, &data, &[&enemy], &mut force, &mut orders);
@@ -377,11 +360,7 @@ mod tests {
         assert_eq!(orders[0].tags, [3]);
         assert_eq!(force.iter().map(|u| u.tag).collect::<Vec<_>>(), [4, 5]);
         ops.retreat.record(3, true);
-        near.orders.push(Order {
-            ability: ATTACK,
-            point: Some(xy(&enemy)),
-            ..Default::default()
-        });
+        near.orders.push(Order::at_point(ATTACK, xy(&enemy)));
         let mut force = vec![&near, &far];
         orders.clear();
         let covered = ops.cover_raids(&world, &data, &[&enemy], &mut force, &mut orders);

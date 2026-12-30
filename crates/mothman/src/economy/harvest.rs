@@ -102,8 +102,8 @@ pub fn idle_mining_orders(world: &World, race: WorkerRace, excluded: &HashSet<u6
         // Count one job even if the same target appears in several orders.
         let job = worker.orders.iter().find_map(|order| match order.ability {
             // SMART and the race-specific and generic Gather abilities.
-            1 | 295 | 298 | 1183 | HARVEST_GATHER if loads.contains_key(&order.target) => {
-                Some(order.target)
+            1 | 295 | 298 | 1183 | HARVEST_GATHER => {
+                order.target_tag().filter(|tag| loads.contains_key(tag))
             }
             _ => None,
         });
@@ -399,9 +399,9 @@ impl MiningDisruption {
                 None => exposure.idle += 1,
                 Some(order)
                     if matches!(order.ability, 1 | 295 | 298 | 1183 | HARVEST_GATHER)
-                        && world
-                            .neutral
-                            .get(&order.target)
+                        && order
+                            .target_tag()
+                            .and_then(|tag| world.neutral.get(&tag))
                             .is_some_and(|patch| patch.mineral_contents > 0) =>
                 {
                     exposure.gathering += 1

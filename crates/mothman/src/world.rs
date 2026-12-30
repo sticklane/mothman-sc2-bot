@@ -12,6 +12,7 @@ pub(crate) mod recall {
 }
 
 use crate::actions::{ActionError, ActionResult, Target};
+pub use crate::ids::ValidatedTarget as OrderTarget;
 use prost::Message;
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
@@ -55,11 +56,83 @@ impl From<prost::DecodeError> for DecodeError {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct Order {
     pub ability: u32,
-    pub target: u64,
-    pub point: Option<(f32, f32)>,
+    pub target: OrderTarget,
+}
+
+impl Order {
+    pub const fn none(ability: u32) -> Self {
+        Self {
+            ability,
+            target: OrderTarget::None,
+        }
+    }
+
+    pub const fn unit(ability: u32, tag: u64) -> Self {
+        Self {
+            ability,
+            target: OrderTarget::from_unit_raw(tag),
+        }
+    }
+
+    pub const fn unit_tag(ability: u32, tag: crate::ids::UnitTag) -> Self {
+        Self {
+            ability,
+            target: OrderTarget::Unit(tag),
+        }
+    }
+
+    pub fn point(ability: u32, x: f32, y: f32) -> Self {
+        Self {
+            ability,
+            target: OrderTarget::from_point_raw(x, y),
+        }
+    }
+
+    pub fn at_point(ability: u32, pt: (f32, f32)) -> Self {
+        Self::point(ability, pt.0, pt.1)
+    }
+
+    pub fn from_target(ability: u32, target: Target) -> Self {
+        Self {
+            ability,
+            target: OrderTarget::try_from(target).unwrap_or(OrderTarget::None),
+        }
+    }
+
+    pub const fn ability_id(self) -> Option<crate::ids::AbilityId> {
+        crate::ids::AbilityId::new(self.ability)
+    }
+
+    pub const fn to_target(self) -> Target {
+        match self.target {
+            OrderTarget::None => Target::None,
+            OrderTarget::Point(p) => Target::Point { x: p.x(), y: p.y() },
+            OrderTarget::Unit(tag) => Target::Unit(tag.raw()),
+        }
+    }
+
+    pub const fn unit_target(self) -> Option<crate::ids::UnitTag> {
+        self.target.unit_tag()
+    }
+
+    pub const fn target_tag(self) -> Option<u64> {
+        self.target.unit_raw()
+    }
+
+    pub const fn point_target(self) -> Option<crate::ids::FinitePoint> {
+        self.target.point()
+    }
+
+    pub const fn point_xy(self) -> Option<(f32, f32)> {
+        self.target.point_xy()
+    }
+
+    pub const fn targets_unit(self, tag: u64) -> bool {
+        self.target.targets_unit(tag)
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -779,15 +852,14 @@ impl Unit {
                 .orders
                 .into_iter()
                 .map(|order| {
-                    let (target, point) = match order.target {
-                        Some(wire::Target::Point(pos)) => (0, Some(pos.xy())),
-                        Some(wire::Target::Unit(tag)) => (tag, None),
-                        None => (0, None),
+                    let target = match order.target {
+                        Some(wire::Target::Point(pos)) => OrderTarget::from_point_raw(pos.x, pos.y),
+                        Some(wire::Target::Unit(tag)) => OrderTarget::from_unit_raw(tag),
+                        None => OrderTarget::None,
                     };
                     Order {
                         ability: order.ability,
                         target,
-                        point,
                     }
                 })
                 .collect(),

@@ -810,9 +810,10 @@ pub fn play(
             macro_tracker = Some(tracker);
             map_graph = Some(mg);
             rush = rush_goal.then(|| rush::State::new(own));
-            is_tactical_drill = world.tick <= 224
+            is_tactical_drill = world.tick <= 700
                 && shadow_book.is_none()
-                && (world.food_used > 20
+                && ((world.tick > 0 && world.food_used == 0)
+                    || world.food_used > 20
                     || world.minerals > 400
                     || world.vespene > 100
                     || !world.enemies.is_empty());
@@ -865,9 +866,10 @@ pub fn play(
         world.wall.clone_from(&stats.wall);
         let race = race.ok_or("missing initial race")?;
         if !is_tactical_drill
-            && world.tick <= 224
+            && world.tick <= 700
             && shadow_book.is_none()
-            && (world.food_used > 20
+            && ((world.tick > 0 && world.food_used == 0)
+                || world.food_used > 20
                 || world.minerals > 400
                 || world.vespene > 100
                 || !world.enemies.is_empty())
@@ -1326,9 +1328,9 @@ pub fn play(
         if meta_adv.tech_priority {
             frame.macro_tech_priority = true;
         }
-        let past_opening =
-            (auto_pro_book && script.release.is_some() && resolved_opponent.is_some())
-                || world.tick >= mothman::local::macro_meta::MACRO_META_MIN_TICK;
+        let clean_book_release = matches!(script.release, Some((_, "past_opening" | "handoff")));
+        let past_opening = (auto_pro_book && clean_book_release && resolved_opponent.is_some())
+            || world.tick >= mothman::local::macro_meta::MACRO_META_MIN_TICK;
         frame.set_early_midgame(past_opening);
         if race == WorkerRace::Terran
             && let Some(mg) = map_graph.as_ref()
@@ -3880,12 +3882,7 @@ pub fn play(
                     intent: proposal.intent,
                     ability: proposal.order.ability,
                     tags: proposal.tags,
-                    target: proposal
-                        .order
-                        .point
-                        .map_or(Target::Unit(proposal.order.target), |(x, y)| {
-                            Target::Point { x, y }
-                        }),
+                    target: proposal.order.to_target(),
                     value: support_value,
                     events: std::num::NonZeroU32::MIN,
                 });
@@ -3930,12 +3927,11 @@ pub fn play(
                         // Skip workers already moving to a destination clear of all ground hazards.
                         let already_exiting = u.orders.first().is_some_and(|o| {
                             (matches!(o.ability, 16 | 3794)
-                                && o.point
+                                && o.point_xy()
                                     .is_some_and(|(px, py)| !pt_in_hz(px, py, u.radius + 0.5)))
                                 || (matches!(o.ability, 1 | 295 | 298 | 1183 | 3666)
-                                    && world
-                                        .neutral
-                                        .get(&o.target)
+                                    && o.target_tag()
+                                        .and_then(|t| world.neutral.get(&t))
                                         .is_some_and(|p| !pt_in_hz(p.x, p.y, u.radius + 0.5)))
                         });
                         if already_exiting {
@@ -4418,7 +4414,7 @@ pub fn play(
                     {
                         let already_peeling = det.orders.first().is_some_and(|o| {
                             o.ability == 16
-                                && o.point
+                                && o.point_xy()
                                     .is_some_and(|(px, py)| (px - rx).hypot(py - ry) <= 3.5)
                         });
                         if !already_peeling {
@@ -4482,7 +4478,7 @@ pub fn play(
                         let far = (det.x - gx).hypot(det.y - gy) > 5.0;
                         let already_heading = det.orders.first().is_some_and(|o| {
                             o.ability == 16
-                                && o.point
+                                && o.point_xy()
                                     .is_some_and(|(px, py)| (px - gx).hypot(py - gy) <= 3.5)
                         });
                         if far && !already_heading {

@@ -58,7 +58,7 @@ fn flow(
         0.55 * tech + 0.45 * primary_infra,
         0.30 * tech + 0.70 * log_odds(acts.upgrades),
     ];
-    let logit_max = logits.into_iter().reduce(f64::max).unwrap();
+    let logit_max = logits.into_iter().fold(f64::NEG_INFINITY, f64::max);
     let [workers, expand, army, primary_infra, tech_infra, upgrades] =
         logits.map(|logit| (logit - logit_max).clamp(-40.0, 0.0).exp());
 

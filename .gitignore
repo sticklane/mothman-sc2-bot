@@ -47,3 +47,6 @@ crates/mothman/target/
 
 # Rebuildable local SQLite FTS5 cache for memory/*.jsonl
 .cache/memory.sqlite*
+
+# Local Lean 4 formal verification build artifacts
+formal/.lake/

@@ -173,7 +173,7 @@ impl Operations {
                     return true;
                 }
                 if self.retreat.owns_route(u)
-                    && u.orders[0].point.is_some_and(|p| {
+                    && u.orders[0].point_xy().is_some_and(|p| {
                         !local(p) && hovering.iter().any(|h| distance(xy(h), p) <= HOME_RADIUS)
                     })
                     && !in_local_combat(u, data, raiders)
@@ -361,12 +361,12 @@ impl Operations {
                     };
                     let returning = self.retreat.owns_route(u)
                         && u.orders[0]
-                            .point
+                            .point_xy()
                             .is_some_and(|p| distance(p, goal) <= tolerance);
                     let pursuing = local_response
                         && u.orders.first().is_some_and(|o| {
                             matches!(o.ability, ATTACK | 3674)
-                                && raid.iter().any(|e| e.tag == o.target)
+                                && raid.iter().any(|e| o.targets_unit(e.tag))
                         });
                     let busy = in_local_combat(u, data, &raid) || returning || pursuing;
                     if busy

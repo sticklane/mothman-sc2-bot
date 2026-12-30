@@ -636,7 +636,7 @@ impl MapGraph {
             for u in &own_combat_units {
                 if u.orders
                     .first()
-                    .and_then(|o| o.point)
+                    .and_then(|o| o.point_xy())
                     .is_some_and(|pt| dist(pt, p) <= NODE_RADIUS)
                 {
                     own_heading_cnt += 1;

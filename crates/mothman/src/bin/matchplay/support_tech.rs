@@ -79,8 +79,7 @@ impl Plan {
                 && u.health > 0.
                 && !world.dead_units.contains(&u.tag)
                 && u.orders.iter().any(|o| {
-                    o.target == 0
-                        && o.point.is_some()
+                    o.point_xy().is_some()
                         && data
                             .units
                             .values()
@@ -95,10 +94,43 @@ impl Plan {
                     && !u.hallucination
                     && !world.dead_units.contains(&u.tag)
             });
+        // If Terran's sole Factory already carries a Reactor (e.g., Reactor Hellions in TvZ)
+        // and no FactoryTechLab exists or is in progress, expand to 2 Factories so Siege Tanks
+        // are never permanently locked out by Factory #1's Reactor.
+        let factory_blocked_by_reactor = race == WorkerRace::Terran && {
+            let mut factories = 0usize;
+            let mut factories_with_other_addon = 0usize;
+            let mut has_or_building_factory_techlab = false;
+            for u in world.allies.values() {
+                if u.health <= 0. || u.hallucination || world.dead_units.contains(&u.tag) {
+                    continue;
+                }
+                if u.kind == 39 {
+                    has_or_building_factory_techlab = true;
+                } else if u.kind == 27 {
+                    factories += 1;
+                    if u.orders.iter().any(|o| o.ability == 454) {
+                        has_or_building_factory_techlab = true;
+                    } else if (u.add_on_tag != 0
+                        && world
+                            .allies
+                            .get(&u.add_on_tag)
+                            .is_some_and(|a| a.kind != 39))
+                        || u.orders.iter().any(|o| o.ability == 455)
+                    {
+                        factories_with_other_addon += 1;
+                    }
+                }
+            }
+            factories >= 1
+                && factories == factories_with_other_addon
+                && !has_or_building_factory_techlab
+        };
         let goal = if matches!(race, WorkerRace::Terran | WorkerRace::Protoss)
             && !worker_placing
             && ((unit.completed_units() >= 2 && world.minerals >= 1000 && world.vespene >= 350)
-                || (has_robo_bay && world.minerals >= 600 && world.vespene >= 250))
+                || (has_robo_bay && world.minerals >= 600 && world.vespene >= 250)
+                || (factory_blocked_by_reactor && world.minerals >= 150 && world.vespene >= 100))
         {
             2
         } else {
@@ -527,5 +559,45 @@ mod tests {
             .find(|p| p.open_slots().next().is_some())
             .unwrap();
         assert_eq!(first.kind(), RAVEN);
+    }
+
+    #[test]
+    fn terran_factory_with_reactor_expands_to_second_factory_for_techlab() {
+        let mut data = terran_starport_data();
+        for (kind, ab, m, g, food, structure) in [
+            (21, 318, 150, 0, 0.0, true),    // Barracks (prereq for Factory)
+            (27, 328, 150, 100, 0.0, true),  // Factory
+            (39, 454, 50, 25, 0.0, true),    // FactoryTechLab
+            (40, 455, 50, 50, 0.0, true),    // FactoryReactor
+            (33, 591, 150, 125, 3.0, false), // SiegeTank
+        ] {
+            data.units.insert(
+                kind,
+                UnitType {
+                    ability: ab,
+                    mineral_cost: m,
+                    vespene_cost: g,
+                    food_required: food,
+                    structure,
+                    ..Default::default()
+                },
+            );
+        }
+        let mut w = World {
+            minerals: 250,
+            vespene: 150,
+            ..World::default()
+        };
+        w.allies.insert(1, unit(1, 21));
+        let mut fac = unit(2, 27);
+        fac.add_on_tag = 3;
+        w.allies.insert(2, fac);
+        w.allies.insert(3, unit(3, 40)); // FactoryReactor blocks Factory #1
+
+        let plan = Plan::observe(&w, &data, WorkerRace::Terran).unwrap();
+        assert!(
+            !plan.building.goal_already_complete(),
+            "Factory #1 with a Reactor must expand Factory goal to 2 so TechLab/Tanks are never deadlocked"
+        );
     }
 }

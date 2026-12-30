@@ -65,7 +65,7 @@ impl Operations {
                     && self.retreat.owns_route(u)
                     && gap(u) > 0.
                     && u.orders[0]
-                        .point
+                        .point_xy()
                         .is_some_and(|end| flank::clearance(xy(u), end, xy(gun)) < range)
                     && !in_local_combat(u, data, visible)
             };
@@ -87,16 +87,21 @@ impl Operations {
                 .collect();
             // Only split units following the same march. If one wing
             // already took the detour, let both routes finish.
-            let goal = front.orders[0].point.unwrap();
+            let Some(goal) = front.orders.first().and_then(|o| o.point_xy()) else {
+                continue;
+            };
             // Keep passing traffic on its own route. The original attack
             // must already bring the lead unit within firing range.
             if flank::clearance(xy(front), goal, xy(gun))
                 > data.units[&front.kind].ground_range + front.radius + gun.radius
                 || pack.len() < 2
                 || distance(dest, goal) <= ARRIVAL_RADIUS
-                || pack
-                    .iter()
-                    .any(|u| distance(u.orders[0].point.unwrap(), goal) > ARRIVAL_RADIUS)
+                || pack.iter().any(|u| {
+                    u.orders
+                        .first()
+                        .and_then(|o| o.point_xy())
+                        .is_none_or(|pt| distance(pt, goal) > ARRIVAL_RADIUS)
+                })
                 || exposed_approach(&pack, gun, data) != Some(true)
             {
                 continue;
@@ -183,11 +188,7 @@ mod tests {
                     radius: 0.5,
                     health: 50.,
                     progress: 1.,
-                    orders: vec![Order {
-                        ability: ATTACK,
-                        point: Some((27., 8.)),
-                        ..Order::default()
-                    }],
+                    orders: vec![Order::point(ATTACK, 27., 8.)],
                     ..Unit::default()
                 }
             })
@@ -236,7 +237,8 @@ mod tests {
             panic!("expected waypoint")
         };
         for tag in &orders[0].tags {
-            squad[*tag as usize - 1].orders[0].point = Some((x, y));
+            squad[*tag as usize - 1].orders[0].target =
+                mothman::world::OrderTarget::from_point_raw(x, y);
         }
         assert!(plan(&squad, &world, true).is_empty());
     }

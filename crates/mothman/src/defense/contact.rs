@@ -63,7 +63,7 @@ impl Motion {
         }
         let from = xy(unit);
         let speed = data.units.get(&splash::BANELING)?.movement_speed;
-        let current = unit.orders.first().map(|o| o.target);
+        let current = unit.orders.first().and_then(|o| o.target_tag());
         enemies
             .iter()
             .copied()
@@ -195,11 +195,7 @@ mod tests {
         let (mut world, data, map) = encounter();
         let guard = world.allies.get_mut(&1).unwrap();
         guard.cooldown = 10.;
-        guard.orders.push(Order {
-            ability: ATTACK,
-            target: 5,
-            ..Default::default()
-        });
+        guard.orders.push(Order::unit(ATTACK, 5));
         let actions = |w: &World| {
             Memory::default().plan(&FramePerception::new(w), &data, &map, &[1], Directive::Hold)
         };
@@ -222,16 +218,20 @@ mod tests {
         };
         let ready = actions(&world);
         assert_eq!(ready.len(), 1);
-        assert_eq!((ready[0].order.ability, ready[0].order.target), (ATTACK, 3));
+        assert_eq!(
+            (ready[0].order.ability, ready[0].order.target_tag()),
+            (ATTACK, Some(3))
+        );
         let guard = world.allies.get_mut(&1).unwrap();
-        guard.orders.push(ready[0].order.clone());
+        guard.orders.push(ready[0].order);
         guard.cooldown = 10.;
         let step = actions(&world);
         assert_eq!(step.len(), 1);
         assert_eq!(step[0].order.ability, MOVE);
-        assert!(step[0].order.point.unwrap().0 < 3.);
+        assert!(step[0].order.point_xy().unwrap().0 < 3.);
         assert_eq!(step[0].intent, Intent::Routine);
-        world.allies.get_mut(&1).unwrap().orders[0].target = 77;
+        world.allies.get_mut(&1).unwrap().orders[0].target =
+            crate::world::OrderTarget::from_unit_raw(77);
         assert!(actions(&world).is_empty());
         world.allies.get_mut(&1).unwrap().orders.clear();
         world.dead_units.push(3);
@@ -245,7 +245,7 @@ mod tests {
         let initial = orders(&mut memory, &world, &data, &map);
         assert_eq!(initial.len(), 2);
         for p in initial {
-            assert_eq!(p.tags, vec![p.order.target - 2]);
+            assert_eq!(p.tags, vec![p.order.target_tag().unwrap() - 2]);
             world
                 .allies
                 .get_mut(&p.tags[0])
@@ -279,7 +279,7 @@ mod tests {
         let retreat = first(orders(&mut memory, &world, &data, &map));
         assert_eq!(retreat.intent, Intent::Routine);
         assert_eq!(retreat.order.ability, MOVE);
-        assert_eq!(retreat.order.point, Some((1.5, 6.)));
+        assert_eq!(retreat.order.point_xy(), Some((1.5, 6.)));
 
         world.effects.push(Effect {
             id: 11,
@@ -288,15 +288,19 @@ mod tests {
         });
         world.tick += 4;
         assert_eq!(
-            first(orders(&mut memory, &world, &data, &map)).order.target,
-            3
+            first(orders(&mut memory, &world, &data, &map))
+                .order
+                .target_tag(),
+            Some(3)
         );
         world.effects.clear();
         world.tick += 4;
         world.allies.get_mut(&1).unwrap().cooldown = READY_COOLDOWN;
         assert_eq!(
-            first(orders(&mut memory, &world, &data, &map)).order.target,
-            3
+            first(orders(&mut memory, &world, &data, &map))
+                .order
+                .target_tag(),
+            Some(3)
         );
     }
 
@@ -310,7 +314,7 @@ mod tests {
             world.enemies.get_mut(&3).unwrap().x = x;
             let plan = orders(&mut memory, &world, &data, &map);
             let shot = plan.iter().find(|p| p.tags.contains(&1)).unwrap();
-            assert_eq!(shot.order.target, if i == 4 { 5 } else { 3 });
+            assert_eq!(shot.order.target_tag(), Some(if i == 4 { 5 } else { 3 }));
         }
         // Even when retreating, a visible explosive inside reach is a shot.
         world.tick += 4;
@@ -318,7 +322,7 @@ mod tests {
         assert!(
             orders(&mut memory, &world, &data, &map)
                 .iter()
-                .any(|p| p.order.target == 3)
+                .any(|p| p.order.targets_unit(3))
         );
     }
 
@@ -347,18 +351,7 @@ mod tests {
         let mut memory = Memory::default();
         world.enemies.remove(&4);
         let u = world.allies.get_mut(&2).unwrap();
-        u.orders = vec![
-            Order {
-                ability: ATTACK,
-                target: 5,
-                ..Default::default()
-            },
-            Order {
-                ability: MOVE,
-                point: Some((1., 1.)),
-                ..Default::default()
-            },
-        ];
+        u.orders = vec![Order::unit(ATTACK, 5), Order::point(MOVE, 1., 1.)];
         world.effects.push(Effect {
             id: 11,
             positions: vec![(5.5, 6.)],
@@ -377,7 +370,7 @@ mod tests {
         assert!(
             !plan
                 .iter()
-                .any(|p| p.order.target == 3 || p.tags.contains(&2))
+                .any(|p| p.order.targets_unit(3) || p.tags.contains(&2))
         );
     }
 }

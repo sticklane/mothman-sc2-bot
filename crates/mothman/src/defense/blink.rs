@@ -156,7 +156,7 @@ impl Casts {
             };
             let start = xy(actor);
             if let Some(order) = actor.orders.first().filter(|o| o.ability == MOVE)
-                && let Some((x, y)) = order.point
+                && let Some((x, y)) = order.point_xy()
                 && distance_sq(start, (x.into(), y.into())) <= STRIDE.powi(2)
                 && map.walkable(start, (x.into(), y.into()))
                 && !overlapping(actor, hazards)
@@ -173,11 +173,7 @@ impl Casts {
             };
             return Some(Proposal {
                 tags: vec![actor.tag],
-                order: Order {
-                    ability: BLINK,
-                    point: Some(point),
-                    target: 0,
-                },
+                order: Order::at_point(BLINK, point),
                 intent: Intent::Escape,
             });
         }
@@ -240,11 +236,7 @@ impl Casts {
                 count = projected.len();
                 best = Some(Proposal {
                     tags: ready.iter().map(|u| u.tag).collect(),
-                    order: Order {
-                        ability: BLINK,
-                        point: Some((gun.x, gun.y)),
-                        target: 0,
-                    },
+                    order: Order::point(BLINK, gun.x, gun.y),
                     intent: Intent::Routine,
                 });
             }
@@ -423,7 +415,7 @@ mod tests {
         assert_eq!(fallback.intent, proposal.intent);
         assert_eq!(fallback.tags, proposal.tags);
         assert_eq!(fallback.order, proposal.order);
-        let (x, y) = proposal.order.point.unwrap();
+        let (x, y) = proposal.order.point_xy().unwrap();
         let landing = Unit {
             x,
             y,

@@ -613,11 +613,7 @@ fn the_first_marine_reserve_follows_the_live_builder() {
         .get_mut(&FIRST_WORKER)
         .unwrap()
         .orders
-        .push(Order {
-            ability: 1,
-            target: FOUNDATION,
-            ..Default::default()
-        });
+        .push(Order::unit(1, FOUNDATION));
     assert_eq!(available(&world), 5);
     world.dead_units.push(FIRST_WORKER);
     assert_eq!(available(&world), 55);

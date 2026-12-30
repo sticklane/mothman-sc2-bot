@@ -49,7 +49,7 @@ fn engaged(world: &World, data: &UnitData, guards: &[u64], enemy: &Unit) -> bool
     guards.iter().filter_map(|t| world.allies.get(t)).any(|u| {
         u.health > 0. && u.progress >= 1. && !u.hallucination
             && !world.dead_units.contains(&u.tag)
-            && matches!(u.orders.first(), Some(o) if matches!(o.ability, ATTACK | 3674) && o.target == enemy.tag)
+            && matches!(u.orders.first(), Some(o) if matches!(o.ability, ATTACK | 3674) && o.targets_unit(enemy.tag))
             && data.units.get(&u.kind).is_some_and(|k| in_reach(u, k, enemy))
     })
 }
@@ -155,22 +155,19 @@ fn harvesting(world: &World, worker: &Unit) -> Option<u64> {
     let [order] = worker.orders.as_slice() else {
         return None;
     };
+    let patch = order.target_tag()?;
     (crate::perception::gather(order.ability)
         && world
             .neutral
-            .get(&order.target)
+            .get(&patch)
             .is_some_and(|u| u.mineral_contents > 0))
-    .then_some(order.target)
+    .then_some(patch)
 }
 
 fn harvest(tag: u64, patch: u64, intent: Intent) -> Proposal {
     Proposal {
         tags: vec![tag],
-        order: Order {
-            ability: GATHER,
-            target: patch,
-            point: None,
-        },
+        order: Order::unit(GATHER, patch),
         intent,
     }
 }
@@ -215,7 +212,7 @@ impl MineralSupport {
         for mut proposal in proposals {
             // Point defense tolerates a smaller group. Never cancel construction
             // or discard all the other responders because one slot was taken.
-            if proposal.order.ability == ATTACK && proposal.order.point.is_some() {
+            if proposal.order.ability == ATTACK && proposal.order.point_xy().is_some() {
                 proposal.tags.retain(|tag| !reserved(*tag));
                 if proposal.tags.is_empty() {
                     continue;
@@ -321,7 +318,7 @@ impl MineralSupport {
         {
             out = splash::scatter_miners(world, data, map, |u| {
                 let a = self.assignments.get(&u.tag)?;
-                (u.orders.first()?.target == a.target).then_some(a.patch)
+                u.orders.first()?.targets_unit(a.target).then_some(a.patch)
             });
             claimed.extend(out.iter().flat_map(|p| p.tags.iter().copied()));
         }
@@ -478,7 +475,7 @@ impl MineralSupport {
             let Some(u) = world.allies.get(&tag) else { return false };
             if !world.neutral.get(&patch).is_some_and(|p| p.mineral_contents > 0)
                 || world.dead_units.contains(&tag)
-                || (!u.orders.is_empty() && !matches!(u.orders.as_slice(), [o] if matches!(o.ability,ATTACK|3674) && o.target==target))
+                || (!u.orders.is_empty() && !matches!(u.orders.as_slice(), [o] if matches!(o.ability,ATTACK|3674) && o.targets_unit(target)))
             {
                 return false;
             }
@@ -539,11 +536,7 @@ impl MineralSupport {
         for (target, tags) in switches {
             out.push(Proposal {
                 tags,
-                order: Order {
-                    ability: ATTACK,
-                    target,
-                    point: None,
-                },
+                order: Order::unit(ATTACK, target),
                 intent: Intent::Routine,
             });
         }
@@ -663,11 +656,7 @@ impl MineralSupport {
                     claimed.extend(&tags);
                     out.push(Proposal {
                         tags,
-                        order: Order {
-                            ability: ATTACK,
-                            target: enemy.tag,
-                            point: None,
-                        },
+                        order: Order::unit(ATTACK, enemy.tag),
                         intent: if in_reach(worker, &data.units[&worker.kind], enemy) {
                             Intent::ReadyShot
                         } else {
@@ -697,11 +686,7 @@ impl MineralSupport {
                         .extend(tags.iter().map(|&tag| (tag, enemy.tag)));
                     out.push(Proposal {
                         tags,
-                        order: Order {
-                            ability: ATTACK,
-                            target: enemy.tag,
-                            point: None,
-                        },
+                        order: Order::unit(ATTACK, enemy.tag),
                         intent: Intent::ReadyShot,
                     });
                 }
@@ -722,11 +707,7 @@ mod tests {
         let resume = harvest(5, 100, Intent::Routine);
         let attack = Proposal {
             tags: vec![2, 6],
-            order: Order {
-                ability: ATTACK,
-                target: 77,
-                ..Default::default()
-            },
+            order: Order::unit(ATTACK, 77),
             intent: Intent::Routine,
         };
         let orders = MineralSupport::available_orders(

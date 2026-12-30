@@ -394,8 +394,9 @@ impl Operations {
                 return false;
             };
             matches!(order.ability, ATTACK | 3674)
-                && order.target == 0
-                && order.point.is_some_and(|p| distance(p, *point) <= 0.01)
+                && order
+                    .point_xy()
+                    .is_some_and(|p| distance(p, *point) <= 0.01)
         });
         self.proposed = None;
         self.escort_goals.clear();
@@ -1163,11 +1164,12 @@ mod tests {
         assert_eq!(orders[0].tags, [2]);
         assert_eq!(orders[0].target, Target::Point { x: 9., y: 14. });
         assert!(orders[0].intent.metered());
-        world.allies.get_mut(&2).unwrap().orders.push(Order {
-            ability: ATTACK,
-            target: 0,
-            point: Some((9., 14.)),
-        });
+        world
+            .allies
+            .get_mut(&2)
+            .unwrap()
+            .orders
+            .push(Order::point(ATTACK, 9., 14.));
         orders.clear();
         ops.plan(&world, &data, &map, &[2, 3], &mut orders);
         assert!(orders.is_empty());
@@ -1180,7 +1182,8 @@ mod tests {
         assert_eq!(orders[0].target, Target::Unit(10));
         assert_eq!(orders[0].tags, [2]);
         orders.clear();
-        world.allies.get_mut(&2).unwrap().orders[0].point = Some((4., 8.));
+        world.allies.get_mut(&2).unwrap().orders[0].target =
+            mothman::world::OrderTarget::from_point_raw(4., 8.);
         ops.plan(&world, &data, &map, &[2], &mut orders);
         assert!(orders.is_empty());
         world.dead_units.push(10);
@@ -1253,11 +1256,12 @@ mod tests {
         for tag in 2..=5 {
             world.allies.insert(tag, unit(tag, 126, 14., 12.));
         }
-        world.allies.get_mut(&3).unwrap().orders.push(Order {
-            ability: 251,
-            target: 1,
-            ..Default::default()
-        });
+        world
+            .allies
+            .get_mut(&3)
+            .unwrap()
+            .orders
+            .push(Order::unit(251, 1));
         world.allies.get_mut(&4).unwrap().x = 60.;
         world.allies.insert(5, unit(5, 126, 4., 4.));
         let mut air = unit(10, 48, 5., 5.);
@@ -1320,11 +1324,7 @@ mod tests {
             },
         );
         let mut lead = unit(2, 48, 7., 4.);
-        lead.orders.push(Order {
-            ability: ATTACK,
-            point: Some(goal),
-            target: 0,
-        });
+        lead.orders.push(Order::at_point(ATTACK, goal));
         let mut queued = lead.clone();
         queued.tag = 3;
         world.allies.insert(2, lead.clone());
@@ -1422,14 +1422,7 @@ mod tests {
         world.allies.insert(6, expansion);
         let idle = unit(7, 48, 1., 2.);
         let mut busy = unit(8, 48, 15., 2.);
-        busy.orders = vec![
-            Order {
-                ability: ATTACK,
-                point: Some((55., 2.)),
-                ..Default::default()
-            };
-            2
-        ];
+        busy.orders = vec![Order::point(ATTACK, 55., 2.); 2];
         let distant = unit(9, 48, 70., 2.);
         let engaged = unit(10, 48, 26., 2.);
         let attack = unit(11, 48, 27., 2.);
@@ -1475,14 +1468,7 @@ mod tests {
             },
         );
         let mut queue = unit(20, 48, 2., 3.);
-        queue.orders = vec![
-            Order {
-                ability: ATTACK,
-                point: Some((10., 10.)),
-                ..Default::default()
-            };
-            2
-        ];
+        queue.orders = vec![Order::point(ATTACK, 10., 10.); 2];
         let guard = unit(21, 48, 2., 2.);
         let fresh = unit(22, 48, 2., 2.);
         let far: Vec<_> = (30..34).map(|t| unit(t, 48, 36., 2.)).collect();
@@ -1635,12 +1621,8 @@ mod tests {
         let mut hall = unit(9, 18, 8., 7.);
         hall.progress = 0.5;
         w.allies.insert(9, hall);
-        let queued = Order {
-            ability: ATTACK,
-            target: 101,
-            point: None,
-        };
-        w.allies.get_mut(&2).unwrap().orders = vec![queued.clone(), queued];
+        let queued = Order::unit(ATTACK, 101);
+        w.allies.get_mut(&2).unwrap().orders = vec![queued, queued];
         ops.plan(&w, &d, &map, &[2, 3, 4, 5], &mut external);
         assert_eq!(ops.guards, BTreeSet::from([3, 4, 5]));
         assert!(route_for(&external, 2).is_none());
@@ -1699,11 +1681,7 @@ mod tests {
         // A new arrival in a firefight has no idle frame in which to
         // acquire the old guard's slot. Its position still gives cover.
         let mut arrival = unit(6, 48, 10., 11.);
-        arrival.orders.push(Order {
-            ability: ATTACK,
-            target: 101,
-            point: None,
-        });
+        arrival.orders.push(Order::unit(ATTACK, 101));
         w.allies.insert(6, arrival);
         let mut relief = Operations {
             escort_battery: true,
@@ -1720,11 +1698,11 @@ mod tests {
             panic!()
         };
         assert!(map.pathable(x, y) && distance((x, y), (10., 10.)) <= 6.);
-        w.allies.get_mut(&4).unwrap().orders.push(Order {
-            ability: 16,
-            point: Some((x, y)),
-            ..Default::default()
-        });
+        w.allies
+            .get_mut(&4)
+            .unwrap()
+            .orders
+            .push(Order::point(16, x, y));
         assert!(plan(&mut ops, &w).iter().all(|o| !o.tags.contains(&4)));
         w.allies.get_mut(&4).unwrap().orders.clear();
         w.enemies.insert(100, unit(100, 48, 3., 5.));
@@ -1746,13 +1724,9 @@ mod tests {
             escort_goals: [(2, (point, 40))].into(),
             ..Default::default()
         };
-        let order = Order {
-            ability: 3794,
-            point: Some(point),
-            ..Default::default()
-        };
+        let order = Order::at_point(3794, point);
         w.tick = 44;
-        w.allies.get_mut(&2).unwrap().orders.push(order.clone());
+        w.allies.get_mut(&2).unwrap().orders.push(order);
         let mut groups = vec![Group {
             id: ARMY,
             value: 2,
@@ -1880,17 +1854,14 @@ mod tests {
         site.progress = 0.5;
         world.allies.insert(6, site);
         let mut builder = unit(7, 45, 13., 1.);
-        builder.orders.push(Order {
-            ability: 318,
-            point: Some((15., 1.)),
-            ..Order::default()
-        });
+        builder.orders.push(Order::point(318, 15., 1.));
         world.allies.insert(7, builder);
-        world.allies.get_mut(&3).unwrap().orders.push(Order {
-            ability: 16,
-            point: Some((8., 8.)),
-            ..Order::default()
-        });
+        world
+            .allies
+            .get_mut(&3)
+            .unwrap()
+            .orders
+            .push(Order::point(16, 8., 8.));
         let mut ops = Operations {
             build_hall: Some(318),
             ..Default::default()
@@ -1912,11 +1883,7 @@ mod tests {
         world.allies.insert(9, unit(9, 18, 8., 7.));
         let goal = (13., 2.);
         let mut builder = unit(12, 45, 8., 6.);
-        builder.orders.push(Order {
-            ability: 318,
-            point: Some(goal),
-            ..Order::default()
-        });
+        builder.orders.push(Order::at_point(318, goal));
         world.allies.insert(12, builder);
         data.units.get_mut(&48).unwrap().movement_speed = 3.;
         data.units.insert(
@@ -2072,11 +2039,12 @@ mod tests {
         base.radius = 2.;
         base.assigned_harvesters = 12;
         world.allies.insert(9, base);
-        world.allies.get_mut(&3).unwrap().orders.push(Order {
-            ability: 16,
-            point: Some((4., 4.)),
-            ..Default::default()
-        });
+        world
+            .allies
+            .get_mut(&3)
+            .unwrap()
+            .orders
+            .push(Order::point(16, 4., 4.));
         // One guard already has a shot. The last unit is a reinforcement
         // that has yet to be posted.
         world.allies.insert(4, unit(4, 48, 12., 7.));
@@ -2136,11 +2104,7 @@ mod tests {
 
         world.allies.insert(2, unit(2, 48, 13., 11.));
         let mut busy = unit(3, 48, 13., 11.);
-        busy.orders.push(Order {
-            ability: 16,
-            point: Some((14., 12.)),
-            ..Default::default()
-        });
+        busy.orders.push(Order::point(16, 14., 12.));
         world.allies.insert(3, busy);
         world.allies.insert(4, unit(4, 51, 13., 11.));
         world.allies.insert(5, unit(5, 48, 32., 11.));
@@ -2225,11 +2189,12 @@ mod tests {
         assert!(orders(&world, 0).is_empty());
         assert!(orders(&world, 3).is_empty());
         assert_eq!(orders(&world, 6), [(16, vec![2])]);
-        world.allies.get_mut(&2).unwrap().orders.push(Order {
-            ability: ATTACK,
-            target: 100,
-            ..Default::default()
-        });
+        world
+            .allies
+            .get_mut(&2)
+            .unwrap()
+            .orders
+            .push(Order::unit(ATTACK, 100));
         assert!(orders(&world, 6).is_empty());
     }
 
@@ -2290,13 +2255,9 @@ mod tests {
         d.units.insert(84, worker);
         w.enemies.insert(9, unit(9, 18, 5., 2.));
         w.enemies.insert(10, unit(10, 84, 2.1, 2.));
-        let order = Order {
-            ability: 23,
-            target: 9,
-            point: None,
-        };
+        let order = Order::unit(23, 9);
         for tag in [2, 3, 4, 5] {
-            w.allies.get_mut(&tag).unwrap().orders.push(order.clone());
+            w.allies.get_mut(&tag).unwrap().orders.push(order);
         }
         w.allies.get_mut(&3).unwrap().cooldown = 9.;
         w.allies.get_mut(&4).unwrap().orders.push(order);
@@ -2505,13 +2466,9 @@ mod tests {
         let Target::Point { x, y } = target else {
             panic!("expected an outbound point")
         };
-        let route = Order {
-            ability: ATTACK,
-            point: Some((x, y)),
-            ..Default::default()
-        };
+        let route = Order::point(ATTACK, x, y);
         for tag in army {
-            w.allies.get_mut(&tag).unwrap().orders.push(route.clone());
+            w.allies.get_mut(&tag).unwrap().orders.push(route);
         }
         w.enemies.insert(10, raid);
         orders.clear();
@@ -2528,8 +2485,9 @@ mod tests {
             },
             true,
         );
-        w.allies.get_mut(&4).unwrap().orders.push(route.clone());
-        w.allies.get_mut(&5).unwrap().orders[0].point = Some((12., 14.));
+        w.allies.get_mut(&4).unwrap().orders.push(route);
+        w.allies.get_mut(&5).unwrap().orders[0].target =
+            mothman::world::OrderTarget::from_point_raw(12., 14.);
         let groups = ops.plan(&w, &d, &map, &army, &mut orders);
         assert_eq!(groups[0].tags, army);
         assert_eq!(orders.len(), 1);
@@ -2544,7 +2502,8 @@ mod tests {
         assert!(!ops.is_wave_launch(&action));
         ops.record(&action, true);
         for tag in [2, 3] {
-            w.allies.get_mut(&tag).unwrap().orders[0].point = Some((1.65, 5.));
+            w.allies.get_mut(&tag).unwrap().orders[0].target =
+                mothman::world::OrderTarget::from_point_raw(1.65, 5.);
         }
         // New idle support must not get sent after an already assigned pair.
         for tag in [4, 5] {
@@ -2817,11 +2776,10 @@ mod tests {
         let mut ops = Operations::default();
         for tag in 2..=5 {
             let guard = w.allies.get_mut(&tag).unwrap();
-            guard.orders.push(Order {
-                ability: ATTACK,
-                target: 0,
-                point: Some(if tag == 4 { (0., 15.) } else { (15., 15.) }),
-            });
+            guard.orders.push(Order::at_point(
+                ATTACK,
+                if tag == 4 { (0., 15.) } else { (15., 15.) },
+            ));
             if tag == 5 {
                 guard.x = 3.;
             }
@@ -2970,22 +2928,15 @@ mod tests {
             queue: false,
         };
         ops.record(&route, true);
-        let outbound = Order {
-            ability: 3674,
-            target: 0,
-            point: Some((14.0, 14.0)),
-        };
+        let outbound = Order::point(3674, 14.0, 14.0);
         for tag in army {
-            world
-                .allies
-                .get_mut(&tag)
-                .unwrap()
-                .orders
-                .push(outbound.clone());
+            world.allies.get_mut(&tag).unwrap().orders.push(outbound);
         }
         world.allies.get_mut(&3).unwrap().orders.push(outbound);
-        world.allies.get_mut(&4).unwrap().orders[0].target = 10;
-        world.allies.get_mut(&5).unwrap().orders[0].point = Some((7.0, 13.0));
+        world.allies.get_mut(&4).unwrap().orders[0].target =
+            mothman::world::OrderTarget::from_unit_raw(10);
+        world.allies.get_mut(&5).unwrap().orders[0].target =
+            mothman::world::OrderTarget::from_point_raw(7.0, 13.0);
         world.allies.insert(6, unit(6, 48, 4.0, 2.0));
         world.enemies.insert(10, unit(10, 48, 3.0, 2.0));
         orders.clear();
@@ -3017,11 +2968,12 @@ mod tests {
         assert_eq!(orders[0].tags, [6]);
         orders.clear();
         world.allies.remove(&2);
-        world.allies.get_mut(&6).unwrap().orders.push(Order {
-            ability: ATTACK,
-            point: Some((14., 14.)),
-            target: 0,
-        });
+        world
+            .allies
+            .get_mut(&6)
+            .unwrap()
+            .orders
+            .push(Order::point(ATTACK, 14., 14.));
         ops.plan(&world, &data, &map, &army, &mut orders);
         assert!(orders.is_empty());
         assert_eq!(ops.guards.len(), 3);
@@ -3169,11 +3121,10 @@ mod tests {
                 panic!("expected an assembly point")
             };
             let marine = world.allies.get_mut(&2).unwrap();
-            marine.orders.push(Order {
-                ability: ATTACK,
-                target: 0,
-                point: Some(if replaced { (13., 10.) } else { (x, y) }),
-            });
+            marine.orders.push(Order::at_point(
+                ATTACK,
+                if replaced { (13., 10.) } else { (x, y) },
+            ));
             if queued {
                 marine.orders.push(Order::default());
             }
@@ -3243,18 +3194,8 @@ mod tests {
         let mut ops = Operations::default();
         ops.set_wave(Some((105, 10, 0)));
         let mut orders = Vec::new();
-        world.allies.get_mut(&2).unwrap().orders = vec![
-            Order {
-                ability: ATTACK,
-                target: 50,
-                point: None,
-            },
-            Order {
-                ability: 16,
-                target: 0,
-                point: Some((2., 2.)),
-            },
-        ];
+        world.allies.get_mut(&2).unwrap().orders =
+            vec![Order::unit(ATTACK, 50), Order::point(16, 2., 2.)];
         ops.plan(&world, &data, &map, &army, &mut orders);
         assert!(orders.is_empty());
 
@@ -3354,11 +3295,11 @@ mod tests {
         assert_eq!(orders[0].target, Target::Point { x: 14., y: 4. });
         ops.record(&action_for(&orders[0]), true);
         for tag in [2, 3] {
-            w.allies.get_mut(&tag).unwrap().orders.push(Order {
-                ability: ATTACK,
-                point: Some((14., 4.)),
-                target: 0,
-            });
+            w.allies
+                .get_mut(&tag)
+                .unwrap()
+                .orders
+                .push(Order::point(ATTACK, 14., 4.));
         }
         // The scout moved more than the arrival radius. Both orders still
         // cover it. A second contact beyond local capacity must break the hold.
@@ -3390,11 +3331,12 @@ mod tests {
         ops.plan(&world, &data, &map, &army, &mut orders);
         ops.record(&action_for(&orders[0]), true);
         for tag in 2..=11 {
-            world.allies.get_mut(&tag).unwrap().orders.push(Order {
-                ability: ATTACK,
-                target: 0,
-                point: Some((14.0, 14.0)),
-            });
+            world
+                .allies
+                .get_mut(&tag)
+                .unwrap()
+                .orders
+                .push(Order::point(ATTACK, 14.0, 14.0));
         }
 
         orders.clear();
@@ -3526,16 +3468,18 @@ mod tests {
         let (mut world, data, map) = fixture();
         world.enemies.insert(10, unit(10, 18, 14.0, 12.0));
         world.enemies.insert(11, unit(11, 48, 7.0, 2.0));
-        world.allies.get_mut(&3).unwrap().orders.push(Order {
-            ability: ATTACK,
-            target: 11,
-            point: None,
-        });
-        world.allies.get_mut(&4).unwrap().orders.push(Order {
-            ability: ATTACK,
-            target: 0,
-            point: Some((11.0, 14.0)),
-        });
+        world
+            .allies
+            .get_mut(&3)
+            .unwrap()
+            .orders
+            .push(Order::unit(ATTACK, 11));
+        world
+            .allies
+            .get_mut(&4)
+            .unwrap()
+            .orders
+            .push(Order::point(ATTACK, 11.0, 14.0));
         let mut ops = Operations::default();
         let mut orders = Vec::new();
         ops.plan(&world, &data, &map, &[2, 3, 4, 5], &mut orders);
@@ -3591,11 +3535,12 @@ mod tests {
                 assert_eq!(ours[0].ability, 16);
                 assert_eq!(ours[0].target, Target::Unit(5));
             }
-            world.allies.get_mut(&2).unwrap().orders.push(Order {
-                ability: 16,
-                target: 5,
-                point: None,
-            });
+            world
+                .allies
+                .get_mut(&2)
+                .unwrap()
+                .orders
+                .push(Order::unit(16, 5));
             orders.clear();
         }
     }
@@ -3611,11 +3556,12 @@ mod tests {
         assert_eq!(groups[0].tags, army);
         assert_eq!(route_for(&candidates, 5), Some((14.0, 14.0)));
         assert!((distance(stage, (2.0, 5.0)) - 6.0).abs() < 0.01);
-        world.allies.get_mut(&2).unwrap().orders.push(Order {
-            ability: ATTACK,
-            target: 0,
-            point: Some(stage),
-        });
+        world
+            .allies
+            .get_mut(&2)
+            .unwrap()
+            .orders
+            .push(Order::at_point(ATTACK, stage));
 
         world.allies.get_mut(&5).unwrap().x += 1.0;
         candidates.clear();
@@ -3630,7 +3576,8 @@ mod tests {
             assert!(distance(route_for(&candidates, 2).unwrap(), stage) > 3.0);
         }
         let replacement = route_for(&candidates, 2).unwrap();
-        world.allies.get_mut(&2).unwrap().orders[0].point = Some(replacement);
+        world.allies.get_mut(&2).unwrap().orders[0].target =
+            mothman::world::OrderTarget::from_point_raw(replacement.0, replacement.1);
         candidates.clear();
         ops.plan(&world, &data, &map, &army, &mut candidates);
         assert_eq!(route_for(&candidates, 2), None);
@@ -3648,11 +3595,12 @@ mod tests {
 
         world.enemies.clear();
         candidates.clear();
-        world.allies.get_mut(&2).unwrap().orders.push(Order {
-            ability: ATTACK,
-            target: 0,
-            point: Some((13.0, 12.0)),
-        });
+        world
+            .allies
+            .get_mut(&2)
+            .unwrap()
+            .orders
+            .push(Order::point(ATTACK, 13.0, 12.0));
         ops.plan(&world, &data, &map, &army, &mut candidates);
         assert_eq!(route_for(&candidates, 2), None);
     }

@@ -3726,7 +3726,7 @@ mod tests {
         assert!(funds_stim(&world, 225));
 
         let busy = world.allies.get_mut(&1).unwrap();
-        busy.orders = vec![tank_order.clone()];
+        busy.orders = vec![tank_order];
         busy.order_progress = 0.5;
         assert_eq!(reserve(&world), 82);
         assert!(!funds_stim(&world, 181));
@@ -3738,7 +3738,7 @@ mod tests {
         world.allies.insert(
             6,
             Unit {
-                orders: vec![tank_order.clone(), tank_order],
+                orders: vec![tank_order, tank_order],
                 ..unit(6, 27, 0.)
             },
         );
@@ -3925,7 +3925,7 @@ mod tests {
         let building = Unit {
             kind: 62,
             tag: tag.0,
-            orders: vec![order.clone()],
+            orders: vec![order],
             progress: 1.,
             order_progress: 0.5,
             ..Default::default()
@@ -3935,7 +3935,7 @@ mod tests {
         assert!(!ready_next(&world, &data, tag, 73, 299.));
         for unit in [
             Unit {
-                orders: vec![order.clone(), order],
+                orders: vec![order, order],
                 ..building.clone()
             },
             Unit {

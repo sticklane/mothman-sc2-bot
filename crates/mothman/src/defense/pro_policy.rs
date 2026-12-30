@@ -689,6 +689,55 @@ pub struct UnitDecision {
     pub move_dir: Option<(f64, f64)>,
 }
 
+/// Typed partition of unit decisions that makes Invariant #4 (B1) structurally
+/// enforceable at compile time: ONLY `ATTACK` and `MOVE` point orders can ever
+/// construct `BatchablePoint` and enter centroid-averaging `point_groups`.
+/// Every other point-targeted ability unconditionally becomes `ExactPointSpell`.
+pub(crate) enum BatchOrder {
+    NoTarget {
+        ability: u32,
+    },
+    UnitTarget {
+        ability: u32,
+        target_tag: u64,
+    },
+    ExactPointSpell {
+        ability: u32,
+        x: f32,
+        y: f32,
+    },
+    BatchablePoint {
+        ability: u32,
+        x: f32,
+        y: f32,
+        move_dir: Option<(f64, f64)>,
+    },
+}
+
+impl BatchOrder {
+    pub(crate) fn classify(ability: u32, target: Target, move_dir: Option<(f64, f64)>) -> Self {
+        match target {
+            Target::None => Self::NoTarget { ability },
+            Target::Unit(target_tag) => Self::UnitTarget {
+                ability,
+                target_tag,
+            },
+            Target::Point { x, y } => {
+                if matches!(ability, ATTACK | MOVE) {
+                    Self::BatchablePoint {
+                        ability,
+                        x,
+                        y,
+                        move_dir,
+                    }
+                } else {
+                    Self::ExactPointSpell { ability, x, y }
+                }
+            }
+        }
+    }
+}
+
 /// Deterministically batch compatible per-unit decisions into squad-level commands
 /// to match pro box/control-group EPM and APM cadence.
 pub fn batch_proposals(
@@ -712,46 +761,46 @@ pub fn batch_proposals(
             Intent::Production => 4,
             Intent::Queue => 5,
         };
-        match d.target {
-            Target::None => {
+        match BatchOrder::classify(d.ability, d.target, d.move_dir) {
+            BatchOrder::NoTarget { ability } => {
                 exact
-                    .entry((intent_key, d.ability, 0))
+                    .entry((intent_key, ability, 0))
                     .or_insert_with(|| (d.intent, Target::None, Vec::new()))
                     .2
                     .push(d.tag);
             }
-            Target::Unit(target_tag) => {
+            BatchOrder::UnitTarget {
+                ability,
+                target_tag,
+            } => {
                 exact
-                    .entry((intent_key, d.ability, target_tag))
+                    .entry((intent_key, ability, target_tag))
                     .or_insert_with(|| (d.intent, Target::Unit(target_tag), Vec::new()))
                     .2
                     .push(d.tag);
             }
-            Target::Point { x, y } => {
-                // Centroid-average target points ONLY for ATTACK and MOVE squad orders.
-                // Keep all point-targeted spells (Bile, Storm, Fungal, EMP, KD8, ForceField,
-                // BlindingCloud, Shade, Revelation, Blink) as individual exact-point orders.
-                if !matches!(d.ability, ATTACK | MOVE) {
-                    exact_points.push(super::Proposal {
-                        tags: vec![d.tag],
-                        order: Order {
-                            ability: d.ability,
-                            target: 0,
-                            point: Some((x, y)),
-                        },
-                        intent: d.intent,
-                    });
-                    continue;
-                }
+            BatchOrder::ExactPointSpell { ability, x, y } => {
+                exact_points.push(super::Proposal {
+                    tags: vec![d.tag],
+                    order: Order::point(ability, x, y),
+                    intent: d.intent,
+                });
+            }
+            BatchOrder::BatchablePoint {
+                ability,
+                x,
+                y,
+                move_dir,
+            } => {
                 let p = (f64::from(x), f64::from(y));
                 let unit_pos = world.allies.get(&d.tag).map_or(p, xy);
                 let compatible = point_groups.iter_mut().find(|bucket| {
-                    if bucket.intent_key != intent_key || bucket.ability != d.ability {
+                    if bucket.intent_key != intent_key || bucket.ability != ability {
                         return false;
                     }
                     let units_near = distance_sq(bucket.unit_anchor, unit_pos) <= unit_radius_sq;
                     let points_near = distance_sq(bucket.anchor, p) <= point_tol_sq;
-                    let dir_aligned = match (bucket.dir, d.move_dir) {
+                    let dir_aligned = match (bucket.dir, move_dir) {
                         (Some((bx, by)), Some((dx, dy))) => {
                             bx * dx + by * dy >= BATCH_COS_THRESHOLD
                         }
@@ -768,12 +817,12 @@ pub fn batch_proposals(
                     point_groups.push(PointBucket {
                         intent_key,
                         intent: d.intent,
-                        ability: d.ability,
+                        ability,
                         unit_anchor: unit_pos,
                         anchor: p,
                         sum_x: p.0,
                         sum_y: p.1,
-                        dir: d.move_dir,
+                        dir: move_dir,
                         tags: vec![d.tag],
                     });
                 }
@@ -789,21 +838,9 @@ pub fn batch_proposals(
             continue;
         }
         let order = match target {
-            Target::None => Order {
-                ability,
-                target: 0,
-                point: None,
-            },
-            Target::Unit(target) => Order {
-                ability,
-                target,
-                point: None,
-            },
-            Target::Point { x, y } => Order {
-                ability,
-                target: 0,
-                point: Some((x, y)),
-            },
+            Target::None => Order::none(ability),
+            Target::Unit(target) => Order::unit(ability, target),
+            Target::Point { x, y } => Order::point(ability, x, y),
         };
         proposals.push(super::Proposal {
             tags,
@@ -837,11 +874,7 @@ pub fn batch_proposals(
         };
         proposals.push(super::Proposal {
             tags: bucket.tags,
-            order: Order {
-                ability: bucket.ability,
-                target: 0,
-                point: Some((point.0 as f32, point.1 as f32)),
-            },
+            order: Order::point(bucket.ability, point.0 as f32, point.1 as f32),
             intent: bucket.intent,
         });
     }
@@ -860,7 +893,7 @@ struct PointBucket {
     tags: Vec<u64>,
 }
 
-fn throttle_front_proposals(
+pub fn throttle_front_proposals(
     proposals: Vec<super::Proposal>,
     max_routine: usize,
 ) -> Vec<super::Proposal> {
@@ -2044,9 +2077,7 @@ impl ProCombatBundle {
                 }
             }
             h
-        } else {
-            let fc1 = w.fc1.as_ref().expect("schema=2 validated fc1");
-            let ln1 = w.ln1.as_ref().expect("schema=2 validated ln1");
+        } else if let (Some(fc1), Some(ln1)) = (&w.fc1, &w.ln1) {
             let mut h1 = fc1.apply(&h0);
             for (dst, &src) in h1.iter_mut().zip(&h0) {
                 *dst += src;
@@ -2056,6 +2087,8 @@ impl ProCombatBundle {
                 *v = v.max(0.0);
             }
             h1
+        } else {
+            h0
         };
 
         let mut h2 = [0.0_f32; HEAD_HIDDEN_DIM];
@@ -2368,6 +2401,10 @@ pub struct ProPolicyState {
     recent_aoe_casts: Vec<(u32, u32, Point)>,
     hazard_effect_births: BTreeMap<(u32, i32, i32), u32>,
     hazard_unit_births: BTreeMap<u64, u32>,
+    combat_start_tick: Option<u32>,
+    last_combat_tick: Option<u32>,
+    air_or_colossus_seen: bool,
+    last_air_or_colossus_tick: Option<u32>,
 }
 
 impl ProPolicyState {
@@ -2481,6 +2518,10 @@ impl ProPolicyState {
         self.recent_aoe_casts.clear();
         self.hazard_effect_births.clear();
         self.hazard_unit_births.clear();
+        self.combat_start_tick = None;
+        self.last_combat_tick = None;
+        self.air_or_colossus_seen = false;
+        self.last_air_or_colossus_tick = None;
         Ok(())
     }
 
@@ -2520,6 +2561,26 @@ impl ProPolicyState {
                     && enemy_visible(world, e)
             })
             .collect();
+        if world.food_used == 0 && visible_enemies.is_empty() {
+            self.combat_start_tick = None;
+            self.last_combat_tick = None;
+            self.air_or_colossus_seen = false;
+            self.last_air_or_colossus_tick = None;
+        } else if !visible_enemies.is_empty() {
+            if self
+                .last_combat_tick
+                .is_none_or(|lt| tick < lt || tick.saturating_sub(lt) > 112)
+            {
+                self.combat_start_tick = Some(tick);
+                self.air_or_colossus_seen = false;
+                self.last_air_or_colossus_tick = None;
+            }
+            self.last_combat_tick = Some(tick);
+            if visible_enemies.iter().any(|e| e.flying || e.kind == 4) {
+                self.air_or_colossus_seen = true;
+                self.last_air_or_colossus_tick = Some(tick);
+            }
+        }
         self.tracks
             .retain(|tag, _| world.allies.contains_key(tag) && !world.dead_units.contains(tag));
         self.recent_aoe_casts
@@ -2817,7 +2878,7 @@ impl ProPolicyState {
                 .flatten();
             if let Some(dmg_struct) = repair_target {
                 let already_repairing = w.orders.first().is_some_and(|o| {
-                    matches!(o.ability, REPAIR_ABILITY | 3685) && o.target == dmg_struct.tag
+                    matches!(o.ability, REPAIR_ABILITY | 3685) && o.targets_unit(dmg_struct.tag)
                 });
                 let w_hp_frac = w.health / w.health_max.max(1.0);
                 if already_repairing {
@@ -2913,7 +2974,7 @@ impl ProPolicyState {
                         if let Some(patch) =
                             super::mineral_escape::escape_patch(world, data, w, threat)
                         {
-                            if !w.orders.first().is_some_and(|o| o.target == patch) {
+                            if !w.orders.first().is_some_and(|o| o.targets_unit(patch)) {
                                 decisions.push(UnitDecision {
                                     tag: w.tag,
                                     kind: w.kind,
@@ -2953,7 +3014,7 @@ impl ProPolicyState {
                                     .min_by(|a, b| super::by_distance(wp, a, b))
                             });
                         if let Some(patch) = safe_local_patch {
-                            if !w.orders.first().is_some_and(|o| o.target == patch.tag) {
+                            if !w.orders.first().is_some_and(|o| o.targets_unit(patch.tag)) {
                                 decisions.push(UnitDecision {
                                     tag: w.tag,
                                     kind: w.kind,
@@ -3331,7 +3392,7 @@ impl ProPolicyState {
                         // MineralWalkEscape
                         if let Some(patch) =
                             super::mineral_escape::escape_patch(world, data, w, nearest)
-                            && !w.orders.first().is_some_and(|o| o.target == patch)
+                            && !w.orders.first().is_some_and(|o| o.targets_unit(patch))
                         {
                             decisions.push(UnitDecision {
                                 tag: w.tag,
@@ -3462,57 +3523,154 @@ impl ProPolicyState {
         visible_enemies.sort_unstable_by_key(|e| e.tag);
 
         // Mobile detector illumination (Observer 82, Overseer 129, Raven 56): steer toward any
-        // nearby undetected cloaked/burrowed enemy in `world.hidden_enemies` (within 28t) so
-        // Cloaked Ghosts, Cloaked Banshees, Burrowed Lurkers, and Widow Mines get revealed even
-        // when `visible_enemies` is empty.
+        // nearby undetected cloaked/burrowed enemy (`world.hidden_enemies` or `EffectId == 12`
+        // LurkerSpines) AND keep `detector_seen` active at an 8-9t standoff whenever a detected
+        // cloaked/burrowed enemy (`is_burrowed || cloak == 2 || cloak == 3` burrowed kind) is in
+        // combat range, preventing reveal-then-flee re-cloak oscillation (#571 pg34-07).
         let mut detector_decisions = Vec::new();
         let mut detector_seen = BTreeSet::new();
-        if !world.hidden_enemies.is_empty() {
+        let mut detect_targets: Vec<(Point, bool)> = Vec::new();
+        for e in world.hidden_enemies.values() {
+            if !e.hallucination && !world.dead_units.contains(&e.tag) {
+                detect_targets.push((xy(e), false));
+            }
+        }
+        for ef in &world.effects {
+            if ef.id == 12
+                && ef.alliance != 1
+                && let Some(&(lx, ly)) = ef.positions.first()
+            {
+                let lp = (f64::from(lx), f64::from(ly));
+                if !detect_targets
+                    .iter()
+                    .any(|&(p, _)| distance_sq(p, lp) <= 9.0)
+                {
+                    detect_targets.push((lp, false));
+                }
+            }
+        }
+        let combat_ally_pts: Vec<Point> = sorted_tags
+            .iter()
+            .filter_map(|t| world.allies.get(t))
+            .filter(|a| {
+                a.health > 0.0
+                    && !a.hallucination
+                    && !matches!(a.kind, 56 | 82 | 129)
+                    && !worker(a)
+                    && data.units.get(&a.kind).is_some_and(|k| {
+                        !k.structure && (k.ground_range > 0.0 || k.air_range > 0.0)
+                    })
+            })
+            .map(xy)
+            .collect();
+        for &e in &visible_enemies {
+            let needs_detection = e.is_burrowed
+                || e.cloak == 2
+                || (e.cloak == 3 && matches!(e.kind, 115 | 118 | 127 | 493 | 500 | 503 | 689));
+            if !needs_detection {
+                continue;
+            }
+            let ep = xy(e);
+            let in_combat_range = combat_ally_pts.is_empty()
+                || combat_ally_pts
+                    .iter()
+                    .any(|&ap| distance_sq(ap, ep) <= 18.0_f64.powi(2));
+            if in_combat_range {
+                detect_targets.push((ep, true));
+            }
+        }
+        if !detect_targets.is_empty() {
             let ((lo_x, lo_y), (hi_x, hi_y)) = map.playable;
-            let hidden_list: Vec<&Unit> = world
-                .hidden_enemies
-                .values()
-                .filter(|e| !e.hallucination && !world.dead_units.contains(&e.tag))
+            let enemy_aa_pts: Vec<Point> = visible_enemies
+                .iter()
+                .filter(|e| data.units.get(&e.kind).is_some_and(|k| k.air_range > 0.0))
+                .map(|e| xy(e))
                 .collect();
-            if !hidden_list.is_empty() {
-                for &tag in &sorted_tags {
-                    let Some(u) = world.allies.get(&tag) else {
-                        continue;
-                    };
-                    if !matches!(u.kind, 56 | 82 | 129)
-                        || u.health <= 0.0
-                        || u.hallucination
-                        || world.dead_units.contains(&tag)
-                    {
-                        continue;
-                    }
-                    let up = xy(u);
-                    if let Some(&he) = hidden_list
+            for &tag in &sorted_tags {
+                let Some(u) = world.allies.get(&tag) else {
+                    continue;
+                };
+                if !matches!(u.kind, 56 | 82 | 129)
+                    || u.health <= 0.0
+                    || u.hallucination
+                    || world.dead_units.contains(&tag)
+                {
+                    continue;
+                }
+                let up = xy(u);
+                if let Some(&(dt, revealed)) = detect_targets
+                    .iter()
+                    .filter(|&&(p, _)| distance_sq(up, p) <= 28.0_f64.powi(2))
+                    .min_by(|a, b| distance_sq(up, a.0).total_cmp(&distance_sq(up, b.0)))
+                {
+                    let d = distance_sq(up, dt).sqrt();
+                    let desired_r = if revealed { 8.5 } else { 7.5 };
+                    let base_dir = if let Some(&ally_pt) = combat_ally_pts
                         .iter()
-                        .filter(|e| distance_sq(up, xy(e)) <= 28.0_f64.powi(2))
-                        .min_by(|a, b| super::by_distance(up, a, b))
+                        .min_by(|&&a, &&b| distance_sq(dt, a).total_cmp(&distance_sq(dt, b)))
+                        && distance_sq(dt, ally_pt) > 0.25
                     {
-                        let d = distance_sq(up, xy(he)).sqrt();
-                        if d > 6.5 {
-                            let approach = direction(xy(he), up);
-                            let pt = step(xy(he), approach, 5.0);
-                            let gx = pt.0.clamp(f64::from(lo_x) + 1.0, f64::from(hi_x) - 1.0);
-                            let gy = pt.1.clamp(f64::from(lo_y) + 1.0, f64::from(hi_y) - 1.0);
-                            let target = Target::Point {
-                                x: gx as f32,
-                                y: gy as f32,
-                            };
-                            detector_seen.insert(tag);
-                            if !has_equivalent_active_order(u, MOVE, target) {
-                                detector_decisions.push(UnitDecision {
-                                    tag,
-                                    kind: u.kind,
-                                    ability: MOVE,
-                                    target,
-                                    intent: Intent::Routine,
-                                    move_dir: unit_direction_vec(up, (gx, gy)),
-                                });
+                        direction(dt, ally_pt)
+                    } else {
+                        direction(dt, up)
+                    };
+                    // Pick the safest point along the 8.5t (or 7.5t) standoff arc around `dt`
+                    // so the detector stays strictly inside its 11.0t detection radius while
+                    // maximizing separation from enemy anti-air (Hydras, Marines, Spores).
+                    let clamp_pt = |pt: Point| -> Point {
+                        (
+                            pt.0.clamp(f64::from(lo_x) + 1.0, f64::from(hi_x) - 1.0),
+                            pt.1.clamp(f64::from(lo_y) + 1.0, f64::from(hi_y) - 1.0),
+                        )
+                    };
+                    let min_aa_dist_sq = |pt: Point| -> f64 {
+                        enemy_aa_pts
+                            .iter()
+                            .map(|&aa| distance_sq(pt, aa))
+                            .fold(f64::INFINITY, f64::min)
+                    };
+                    let mut best_pt = clamp_pt(step(dt, base_dir, desired_r));
+                    if !enemy_aa_pts.is_empty() && min_aa_dist_sq(best_pt) < 7.5_f64.powi(2) {
+                        let mut best_aa = min_aa_dist_sq(best_pt);
+                        for offset in [
+                            std::f64::consts::FRAC_PI_4,
+                            -std::f64::consts::FRAC_PI_4,
+                            std::f64::consts::FRAC_PI_2,
+                            -std::f64::consts::FRAC_PI_2,
+                        ] {
+                            let cand = clamp_pt(step(dt, base_dir + offset, desired_r));
+                            let aa_d2 = min_aa_dist_sq(cand);
+                            if aa_d2 > best_aa {
+                                best_aa = aa_d2;
+                                best_pt = cand;
                             }
+                        }
+                    }
+                    // Always claim the detector in `detector_seen` so AA-avoidance never
+                    // pushes it past 11.0t and re-cloaks the burrowed/cloaked enemy.
+                    detector_seen.insert(tag);
+                    let in_aa_danger = min_aa_dist_sq(up) <= 6.5_f64.powi(2);
+                    let need_reposition = if revealed {
+                        d > 9.2
+                            || d < 7.0
+                            || (in_aa_danger && min_aa_dist_sq(best_pt) > min_aa_dist_sq(up) + 2.0)
+                    } else {
+                        d > 8.5
+                    };
+                    if need_reposition {
+                        let target = Target::Point {
+                            x: best_pt.0 as f32,
+                            y: best_pt.1 as f32,
+                        };
+                        if !has_equivalent_active_order(u, MOVE, target) {
+                            detector_decisions.push(UnitDecision {
+                                tag,
+                                kind: u.kind,
+                                ability: MOVE,
+                                target,
+                                intent: Intent::Routine,
+                                move_dir: unit_direction_vec(up, best_pt),
+                            });
                         }
                     }
                 }
@@ -3900,7 +4058,10 @@ impl ProPolicyState {
                 let track = self.tracks.get(&tag);
                 let sweep_bypass = unit.orders.is_empty()
                     || has_distant_route_order(unit, nearest_enemy)
-                    || unit.orders.first().is_some_and(|o| o.target == hall.tag);
+                    || unit
+                        .orders
+                        .first()
+                        .is_some_and(|o| o.targets_unit(hall.tag));
                 if !routine_cooldown_blocks(world, unit, track, ATTACK, sweep_bypass, sweep_cadence)
                 {
                     let dir = direction(xy(unit), (mx, my));
@@ -4825,6 +4986,116 @@ impl ProPolicyState {
                             chosen = 0;
                         }
                     }
+                    // (4d) Surviving VikingFighter (35) air-only cleanup fix (#571 pg34-01 + #581):
+                    // NEVER land on tick-0 vanguard fog before enemy air/Colossi enter vision!
+                    // Only land once air/Colossi were actually seen and have stayed dead for >=24L,
+                    // OR after >=160L of pure ground combat with no Siege Tank spotting standoff.
+                    let air_clear_confirmed = (self.air_or_colossus_seen
+                        && self
+                            .last_air_or_colossus_tick
+                            .is_some_and(|lt| world.tick.saturating_sub(lt) >= 24))
+                        || (self
+                            .combat_start_tick
+                            .is_some_and(|st| world.tick.saturating_sub(st) >= 160)
+                            && !(local_allies.iter().any(|a| matches!(a.kind, 32 | 33))
+                                && visible_enemies.iter().any(|e| e.kind == 32)));
+                    if maybe_decision.is_none()
+                        && unit.kind == 35
+                        && unit.flying
+                        && !in_hazard
+                        && air_clear_confirmed
+                        && !visible_enemies.iter().any(|e| e.flying || e.kind == 4)
+                        && let Some(ground_enemy) = local_enemies
+                            .iter()
+                            .copied()
+                            .find(|e| !e.flying && targetable(e))
+                    {
+                        let gd = distance_sq(xy(unit), xy(ground_enemy)).sqrt();
+                        let ready_land = unit
+                            .ready
+                            .as_ref()
+                            .is_none_or(|r| r.contains(&VIKING_ASSAULT_ABILITY));
+                        if gd <= 14.0
+                            && map.pathable(unit.x, unit.y)
+                            && ready_land
+                            && !cast_cooldown_blocks(world, track)
+                        {
+                            chosen = 11;
+                            maybe_decision = Some(UnitDecision {
+                                tag,
+                                kind: unit.kind,
+                                ability: VIKING_ASSAULT_ABILITY,
+                                target: Target::None,
+                                intent: Intent::Routine,
+                                move_dir: None,
+                            });
+                        } else if matches!(chosen, 1..=3)
+                            || gd > 14.0
+                            || !map.pathable(unit.x, unit.y)
+                        {
+                            let start = xy(unit);
+                            let toward = direction(start, xy(ground_enemy));
+                            let approach_len = (gd - 5.0).clamp(2.5, 8.0);
+                            if let Some((mx, my)) = resolve_move_destination(
+                                world,
+                                data,
+                                map,
+                                unit,
+                                toward,
+                                approach_len,
+                                hazards,
+                            ) {
+                                let target = Target::Point {
+                                    x: mx as f32,
+                                    y: my as f32,
+                                };
+                                chosen = 4;
+                                if !has_equivalent_active_order(unit, MOVE, target)
+                                    && !routine_cooldown_blocks(
+                                        world,
+                                        unit,
+                                        track,
+                                        MOVE,
+                                        distant_route,
+                                        cadence,
+                                    )
+                                {
+                                    maybe_decision = Some(UnitDecision {
+                                        tag,
+                                        kind: unit.kind,
+                                        ability: MOVE,
+                                        target,
+                                        intent: Intent::Routine,
+                                        move_dir: unit_direction_vec(start, (mx, my)),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    // (4e) Symmetric emergency takeoff for landed VikingAssault (34): if ANY
+                    // visible enemy flying unit or Colossus (4) appears, immediately lift off
+                    // (`VIKING_FIGHTER_ABILITY = 405`) instead of dying grounded (#581).
+                    if maybe_decision.is_none()
+                        && unit.kind == 34
+                        && !unit.flying
+                        && visible_enemies.iter().any(|e| e.flying || e.kind == 4)
+                    {
+                        let ready_takeoff = unit
+                            .ready
+                            .as_ref()
+                            .is_none_or(|r| r.contains(&VIKING_FIGHTER_ABILITY));
+                        if ready_takeoff && !cast_cooldown_blocks(world, track) {
+                            chosen = 11;
+                            maybe_decision = Some(UnitDecision {
+                                tag,
+                                kind: unit.kind,
+                                ability: VIKING_FIGHTER_ABILITY,
+                                target: Target::None,
+                                intent: Intent::Routine,
+                                move_dir: None,
+                            });
+                        }
+                    }
                     // (5) Legacy schema=2 wounded focus-finish (in schema>=3, ProCombat v3 uses
                     // MAT-lite + live 18-dim planned_incoming_dmg_frac for focus-fire directly!).
                     if !v3_model_first
@@ -5523,7 +5794,7 @@ fn execute_worker_v2_action(
         1 => {
             // MineralWalkEscape
             let patch = super::mineral_escape::escape_patch(world, data, w, nearest)?;
-            if w.orders.first().is_some_and(|o| o.target == patch) {
+            if w.orders.first().is_some_and(|o| o.targets_unit(patch)) {
                 return None;
             }
             Some(UnitDecision {
@@ -5547,7 +5818,7 @@ fn execute_worker_v2_action(
                         .total_cmp(&distance_sq(ep, xy(b)))
                         .then(a.tag.cmp(&b.tag))
                 })?;
-            if w.orders.first().is_some_and(|o| o.target == patch.tag) {
+            if w.orders.first().is_some_and(|o| o.targets_unit(patch.tag)) {
                 return None;
             }
             Some(UnitDecision {
@@ -5629,7 +5900,7 @@ fn execute_worker_v2_action(
             let tgt = repair_target?;
             if w.orders
                 .first()
-                .is_some_and(|o| o.ability == REPAIR_ABILITY && o.target == tgt.tag)
+                .is_some_and(|o| o.ability == REPAIR_ABILITY && o.targets_unit(tgt.tag))
             {
                 return None;
             }
@@ -6432,8 +6703,7 @@ fn build_features(
         .orders
         .first()
         .filter(|o| matches!(o.ability, ATTACK | 3674))
-        .map(|o| o.target)
-        .filter(|&t| t != 0)
+        .and_then(|o| o.target_tag())
         .or_else(|| (unit.engaged_target_tag != 0).then_some(unit.engaged_target_tag));
 
     for (k, &e) in slot_enemies.iter().take(K_ENEMIES).enumerate() {
@@ -6679,10 +6949,37 @@ fn ability_is_legal(world: &World, unit: &Unit, meta: &AbilityMeta) -> bool {
                 || (api == 3661
                     && matches!(
                         id,
-                        1360 | 1372 | 1374 | 1376 | 1380 | 1382 | 1386 | 2095 | 2108 | 2332
+                        1360 | 1372
+                            | 1374
+                            | 1378
+                            | 1382
+                            | 1386
+                            | 1390
+                            | 1433
+                            | 1444
+                            | 1512
+                            | 2014
+                            | 2095
+                            | 2108
+                            | 2340
                     ))
                 || (api == 3662
-                    && matches!(id, 1362 | 1370 | 1378 | 1384 | 1388 | 2097 | 2110 | 2334))
+                    && matches!(
+                        id,
+                        1362 | 1370
+                            | 1376
+                            | 1380
+                            | 1384
+                            | 1388
+                            | 1392
+                            | 1435
+                            | 1446
+                            | 1514
+                            | 2016
+                            | 2097
+                            | 2110
+                            | 2342
+                    ))
         });
         if !ok {
             return false;
@@ -6975,8 +7272,7 @@ fn has_distant_route_order(unit: &Unit, nearest_enemy: &Unit) -> bool {
     let r2 = DISTANT_ROUTE_RADIUS * DISTANT_ROUTE_RADIUS;
     unit.orders.iter().any(|o| {
         matches!(o.ability, ATTACK | 3674 | MOVE | 3794)
-            && o.target == 0
-            && o.point.is_some_and(|(px, py)| {
+            && o.point_xy().is_some_and(|(px, py)| {
                 let pt = (f64::from(px), f64::from(py));
                 distance_sq(pt, pos) > r2 && distance_sq(pt, epos) > r2
             })
@@ -7030,10 +7326,10 @@ fn has_equivalent_active_order(unit: &Unit, ability: u32, target: Target) -> boo
             let new_dy = new_pt.1 - pos.1;
             let new_len = new_dx.hypot(new_dy);
             unit.orders.iter().any(|o| {
-                if !matches!(o.ability, ATTACK | 3674) || o.target != 0 {
+                if !matches!(o.ability, ATTACK | 3674) {
                     return false;
                 }
-                let Some((px, py)) = o.point else {
+                let Some((px, py)) = o.point_xy() else {
                     return false;
                 };
                 let old_pt = (f64::from(px), f64::from(py));
@@ -7064,7 +7360,7 @@ fn has_equivalent_active_order(unit: &Unit, ability: u32, target: Target) -> boo
                 if !matches!(o.ability, MOVE | 3794) {
                     return false;
                 }
-                let Some((px, py)) = o.point else {
+                let Some((px, py)) = o.point_xy() else {
                     return false;
                 };
                 let old_pt = (f64::from(px), f64::from(py));
@@ -7088,7 +7384,7 @@ fn has_equivalent_active_order(unit: &Unit, ability: u32, target: Target) -> boo
         (ATTACK, Target::Unit(tgt)) => unit
             .orders
             .iter()
-            .any(|o| matches!(o.ability, ATTACK | 3674) && o.target == tgt),
+            .any(|o| matches!(o.ability, ATTACK | 3674) && o.targets_unit(tgt)),
         _ => false,
     }
 }
@@ -7101,6 +7397,42 @@ fn specific_stim_ability(unit_kind: u32) -> u32 {
     }
 }
 
+fn specific_burrow_down_ability(unit_kind: u32) -> u32 {
+    match unit_kind {
+        9 => 1374,   // Baneling
+        104 => 1378, // Drone
+        107 => 1382, // Hydralisk
+        110 => 1386, // Roach
+        105 => 1390, // Zergling
+        126 => 1433, // Queen
+        111 => 1444, // Infestor
+        109 => 1512, // Ultralisk
+        494 => 2014, // SwarmHost
+        498 => 2095, // WidowMine
+        502 => 2108, // Lurker
+        688 => 2340, // Ravager
+        _ => 3661,
+    }
+}
+
+fn specific_burrow_up_ability(unit_kind: u32) -> u32 {
+    match unit_kind {
+        115 => 1376, // BanelingBurrowed
+        116 => 1380, // DroneBurrowed
+        117 => 1384, // HydraliskBurrowed
+        118 => 1388, // RoachBurrowed
+        119 => 1392, // ZerglingBurrowed
+        125 => 1435, // QueenBurrowed
+        127 => 1446, // InfestorBurrowed
+        131 => 1514, // UltraliskBurrowed
+        493 => 2016, // SwarmHostBurrowed
+        500 => 2097, // WidowMineBurrowed
+        503 => 2110, // LurkerBurrowed
+        690 => 2342, // RavagerBurrowed
+        _ => 3662,
+    }
+}
+
 fn point_in_hazards(point: Point, unit_radius: f32, hazards: &[Hazard]) -> bool {
     hazards
         .iter()
@@ -7110,7 +7442,7 @@ fn point_in_hazards(point: Point, unit_radius: f32, hazards: &[Hazard]) -> bool 
 fn already_exiting_hazard(unit: &Unit, hazards: &[Hazard]) -> bool {
     unit.orders.first().is_some_and(|o| {
         matches!(o.ability, MOVE | 3794)
-            && o.point.is_some_and(|(px, py)| {
+            && o.point_xy().is_some_and(|(px, py)| {
                 !point_in_hazards((f64::from(px), f64::from(py)), unit.radius, hazards)
             })
     })
@@ -7215,11 +7547,12 @@ fn has_active_cast_order(bundle: &ProCombatBundle, unit: &Unit) -> bool {
 fn current_direct_target_dead(world: &World, unit: &Unit) -> bool {
     unit.orders.first().is_some_and(|o| {
         matches!(o.ability, ATTACK | 3674)
-            && o.target != 0
-            && world
-                .enemies
-                .get(&o.target)
-                .is_none_or(|e| e.health <= 0.0 || world.dead_units.contains(&o.target))
+            && o.target_tag().is_some_and(|target_tag| {
+                world
+                    .enemies
+                    .get(&target_tag)
+                    .is_none_or(|e| e.health <= 0.0 || world.dead_units.contains(&target_tag))
+            })
     })
 }
 
@@ -8348,11 +8681,11 @@ fn spell_sanity_guard(
         }
         VIKING_ASSAULT_ABILITY => {
             !in_hazard
-                && hp_frac >= 0.50
+                && hp_frac >= 0.25
                 && !local_enemies.iter().any(|e| e.flying || e.kind == 4)
                 && local_enemies
                     .iter()
-                    .any(|e| !e.flying && distance_sq(start, xy(e)) <= 100.0)
+                    .any(|e| !e.flying && distance_sq(start, xy(e)) <= 196.0)
         }
         VIKING_FIGHTER_ABILITY => {
             in_hazard || hp_frac < 0.45 || local_enemies.iter().any(|e| e.flying || e.kind == 4)
@@ -9216,6 +9549,10 @@ fn execute_action(
             }
             let ability = if meta.base75689_api_id == super::stim::ACTIVATE {
                 specific_stim_ability(unit.kind)
+            } else if meta.base75689_api_id == 3661 {
+                specific_burrow_down_ability(unit.kind)
+            } else if meta.base75689_api_id == 3662 {
+                specific_burrow_up_ability(unit.kind)
             } else if meta.base75689_api_id == THOR_AP_MODE_ABILITY && unit.kind == 691 {
                 THOR_NORMAL_MODE_ABILITY
             } else {
@@ -9513,7 +9850,23 @@ fn execute_action(
                 }
                 LIBERATOR_AG_ABILITY => {
                     // Center Defender mode circle over enemy workers (mineral-line centroid) when
-                    // harassing a mineral line so the zone covers the whole mining arc (`harass30-06`).
+                    // harassing a mineral line (`harass30-06`), and spatially de-overlap across
+                    // `front_ctx.reserved_aoe_points` (4.0t spacing) so multiple Liberators cover
+                    // distinct ground clusters instead of stacking identical circles (#585).
+                    let overlaps_reserved = |pt: Point| {
+                        front_ctx
+                            .reserved_aoe_points
+                            .iter()
+                            .any(|&rp| distance_sq(pt, rp) < 16.0)
+                    };
+                    let clamp_to_range = |gp: Point| {
+                        let d = distance_sq(start, gp).sqrt();
+                        if d <= range {
+                            gp
+                        } else {
+                            step(start, direction(start, gp), range)
+                        }
+                    };
                     let near_workers: Vec<&Unit> = local_enemies
                         .iter()
                         .copied()
@@ -9523,27 +9876,29 @@ fn execute_action(
                                 && distance_sq(start, xy(e)) <= (range + 4.5).powi(2)
                         })
                         .collect();
-                    let gp = if !near_workers.is_empty() {
+                    let worker_pt = (!near_workers.is_empty()).then(|| {
                         let inv = 1.0 / near_workers.len() as f64;
-                        near_workers.iter().fold((0.0, 0.0), |(ax, ay), w| {
+                        let wc = near_workers.iter().fold((0.0, 0.0), |(ax, ay), w| {
                             (ax + f64::from(w.x) * inv, ay + f64::from(w.y) * inv)
-                        })
+                        });
+                        clamp_to_range(wc)
+                    });
+                    let chosen_pt = if let Some(wp) = worker_pt.filter(|&p| !overlaps_reserved(p)) {
+                        wp
                     } else {
-                        let ground_target = local_enemies
+                        let g = local_enemies
                             .iter()
                             .copied()
                             .filter(|e| {
-                                !e.flying && distance_sq(start, xy(e)) <= (range + 4.0).powi(2)
+                                !e.flying
+                                    && distance_sq(start, xy(e)) <= (range + 4.0).powi(2)
+                                    && !overlaps_reserved(clamp_to_range(xy(e)))
                             })
                             .min_by(|a, b| super::by_distance(start, a, b))?;
-                        xy(ground_target)
+                        clamp_to_range(xy(g))
                     };
-                    let d = distance_sq(start, gp).sqrt();
-                    if d <= range {
-                        gp
-                    } else {
-                        step(start, direction(start, gp), range)
-                    }
+                    front_ctx.reserved_aoe_points.push(chosen_pt);
+                    chosen_pt
                 }
                 SPAWN_LOCUSTS_ABILITY => {
                     let ep = xy(nearest);
@@ -9736,9 +10091,18 @@ fn execute_action(
                                     })))
                             && (meta.base75689_api_id != ANTI_ARMOR_MISSILE_ABILITY
                                 || (!e.buffs.contains(&280)
+                                    && !front_ctx
+                                        .reserved_aoe_points
+                                        .iter()
+                                        .any(|&rp| distance_sq(xy(e), rp) <= 9.0)
                                     && !local_allies
                                         .iter()
                                         .any(|a| distance_sq(xy(e), xy(a)) <= 8.1225)))
+                            && (meta.base75689_api_id != 2542
+                                || !front_ctx
+                                    .reserved_aoe_points
+                                    .iter()
+                                    .any(|&rp| distance_sq(xy(e), rp) <= 9.0))
                             && (meta.base75689_api_id != YAMATO_CANNON_ABILITY
                                 || (e.health + e.shield >= 100.0
                                     || matches!(e.kind, 23 | 66 | 99 | 130)))
@@ -9751,6 +10115,9 @@ fn execute_action(
                             .then(eb.tag.cmp(&ea.tag))
                     })
                     .map(|(_, e)| *e)?;
+                if matches!(meta.base75689_api_id, ANTI_ARMOR_MISSILE_ABILITY | 2542) {
+                    front_ctx.reserved_aoe_points.push(xy(target_enemy));
+                }
                 Some(UnitDecision {
                     tag: unit.tag,
                     kind: unit.kind,
@@ -10811,18 +11178,7 @@ mod tests {
         // 2. Order-persistence dedup inspects ALL unit.orders (auto-acquired target at orders[0]
         //    with AttackPoint at orders[1] still deduplicates).
         let mut adept = unit(10, 311, 5.0, 5.0);
-        adept.orders = vec![
-            Order {
-                ability: ATTACK,
-                target: 999,
-                point: None,
-            },
-            Order {
-                ability: ATTACK,
-                target: 0,
-                point: Some((12.0, 5.0)),
-            },
-        ];
+        adept.orders = vec![Order::unit(ATTACK, 999), Order::point(ATTACK, 12.0, 5.0)];
         assert!(has_equivalent_active_order(
             &adept,
             ATTACK,
@@ -10896,11 +11252,7 @@ mod tests {
 
         // 4. Legality predicates: morphing tank, sieged tank, zero-weapon Medivac.
         let mut morphing_tank = unit(20, 33, 6.0, 6.0);
-        morphing_tank.orders.push(Order {
-            ability: 388,
-            target: 0,
-            point: None,
-        });
+        morphing_tank.orders.push(Order::none(388));
         assert!(is_morphing(&morphing_tank));
         let sieged = unit(21, 32, 6.0, 6.0);
         assert!(is_immobile_deployed(&sieged, &data.units[&32]));
@@ -10912,47 +11264,27 @@ mod tests {
             vec![
                 super::super::Proposal {
                     tags: vec![1],
-                    order: Order {
-                        ability: 2714, // Snipe spell
-                        target: 500,
-                        point: None,
-                    },
+                    order: Order::unit(2714, 500), // Snipe spell
                     intent: Intent::Routine,
                 },
                 super::super::Proposal {
                     tags: vec![2],
-                    order: Order {
-                        ability: MOVE,
-                        target: 0,
-                        point: Some((1.0, 1.0)),
-                    },
+                    order: Order::point(MOVE, 1.0, 1.0),
                     intent: Intent::Escape,
                 },
                 super::super::Proposal {
                     tags: vec![3],
-                    order: Order {
-                        ability: MOVE,
-                        target: 0,
-                        point: Some((2.0, 2.0)),
-                    },
+                    order: Order::point(MOVE, 2.0, 2.0),
                     intent: Intent::Routine,
                 },
                 super::super::Proposal {
                     tags: vec![4, 5, 6],
-                    order: Order {
-                        ability: ATTACK,
-                        target: 0,
-                        point: Some((8.0, 8.0)),
-                    },
+                    order: Order::point(ATTACK, 8.0, 8.0),
                     intent: Intent::Routine,
                 },
                 super::super::Proposal {
                     tags: vec![7, 8],
-                    order: Order {
-                        ability: MOVE,
-                        target: 0,
-                        point: Some((9.0, 9.0)),
-                    },
+                    order: Order::point(MOVE, 9.0, 9.0),
                     intent: Intent::Routine,
                 },
             ],
@@ -10999,11 +11331,7 @@ mod tests {
         // 8. v2.1.1: distant cross-map route (>20t from unit & enemy) triggers immediate break-off
         //    and does NOT deduplicate against a local front AttackPoint in the same rough direction.
         let mut zealot = unit(50, 73, 84.0, 90.0);
-        zealot.orders.push(Order {
-            ability: ATTACK,
-            target: 0,
-            point: Some((131.9, 26.0)),
-        });
+        zealot.orders.push(Order::point(ATTACK, 131.9, 26.0));
         let local_ling = unit(300, 105, 92.0, 86.0);
         assert!(has_distant_route_order(&zealot, &local_ling));
         assert!(!has_equivalent_active_order(
@@ -11228,6 +11556,7 @@ mod tests {
             recent_aoe_casts: Vec::new(),
             hazard_effect_births: BTreeMap::new(),
             hazard_unit_births: BTreeMap::new(),
+            ..ProPolicyState::default()
         }
     }
 
@@ -11324,7 +11653,7 @@ mod tests {
         // Healthy Stalker (tag 2) at cd == 0 in reach of low-HP Roach (102) must focus-finish (DirectTarget).
         let finish_prop = proposals
             .iter()
-            .find(|p| p.tags.contains(&2) && p.order.ability == ATTACK && p.order.target == 102)
+            .find(|p| p.tags.contains(&2) && p.order.ability == ATTACK && p.order.targets_unit(102))
             .expect("ProHybrid must focus-finish wounded Roach 102 at cd == 0");
         assert_eq!(finish_prop.intent, Intent::ReadyShot);
 
@@ -11470,7 +11799,7 @@ mod tests {
             .iter()
             .find(|p| p.order.ability == BLINK_ABILITY)
             .unwrap();
-        let (bx, by) = bp.order.point.expect("blink point");
+        let (bx, by) = bp.order.point_xy().expect("blink point");
         let dist = f64::from(bx - 8.0).hypot(f64::from(by - 7.5));
         assert!(
             (2.0..=BLINK_RESCUE_STRIDE + 0.25).contains(&dist),
@@ -11652,11 +11981,7 @@ mod tests {
 
         // 2. DirectTarget obeys phase-quantized routine cooldown unless idle or current target died.
         let mut busy_marine = unit(2, 48, 6.0, 8.0);
-        busy_marine.orders.push(Order {
-            ability: ATTACK,
-            target: 100,
-            point: None,
-        });
+        busy_marine.orders.push(Order::unit(ATTACK, 100));
         let recent_track = UnitTrack {
             last_routine_tick: Some(240),
             last_routine_ability: Some(ATTACK),
@@ -11684,11 +12009,7 @@ mod tests {
         // 3. Low-HP retreat & hazard escape respect 12-loop escape cooldown and already_exiting_hazard.
         let mut low_marine = unit(3, 48, 6.0, 8.0);
         low_marine.health = 10.0;
-        low_marine.orders.push(Order {
-            ability: MOVE,
-            target: 0,
-            point: Some((2.0, 8.0)),
-        });
+        low_marine.orders.push(Order::point(MOVE, 2.0, 8.0));
         assert!(escape_cooldown_blocks(
             &world,
             &low_marine,
@@ -11705,11 +12026,7 @@ mod tests {
         ));
         // A unit with an active MOVE ending INSIDE the hazard is NOT yet exiting.
         let mut bad_move = unit(4, 48, 6.0, 8.0);
-        bad_move.orders.push(Order {
-            ability: MOVE,
-            target: 0,
-            point: Some((6.5, 8.0)),
-        });
+        bad_move.orders.push(Order::point(MOVE, 6.5, 8.0));
         assert!(!already_exiting_hazard(
             &bad_move,
             std::slice::from_ref(&hazard)
@@ -11767,11 +12084,7 @@ mod tests {
                 state_with_synthetic_bundle(CombatPolicy::ProImitation, 3, None, atk_bias, None);
 
             let mut ghost = unit(10, 50, 5.0, 8.0);
-            ghost.orders.push(Order {
-                ability: 2714, // active Snipe channel
-                target: 100,
-                point: None,
-            });
+            ghost.orders.push(Order::unit(2714, 100)); // active Snipe channel
             world.allies.insert(10, ghost);
             let frame = FramePerception::new(&world);
             let ghost_props = state.plan_front(&frame, &data, &map, &[10], &[], false);
@@ -11782,11 +12095,7 @@ mod tests {
 
             // Worker cooldown blocks repeat worker orders for 12 loops while busy.
             let mut scv = unit(20, 45, 7.0, 8.0);
-            scv.orders.push(Order {
-                ability: MOVE,
-                target: 0,
-                point: Some((3.0, 8.0)),
-            });
+            scv.orders.push(Order::point(MOVE, 3.0, 8.0));
             world.allies.insert(20, scv);
             state.accepted(
                 240,
@@ -11920,11 +12229,7 @@ mod tests {
         assert!(is_routine_phase_tick(256, cadence));
 
         let mut busy = unit(1, 74, 5.0, 5.0);
-        busy.orders.push(Order {
-            ability: MOVE,
-            target: 0,
-            point: Some((2.0, 5.0)),
-        });
+        busy.orders.push(Order::point(MOVE, 2.0, 5.0));
         let old_track = UnitTrack {
             last_routine_tick: Some(200),
             last_routine_ability: Some(MOVE),
@@ -12110,11 +12415,7 @@ mod tests {
 
         // 2. Queen actively injecting (251) is never hijacked even at 6t from an enemy Marine.
         let mut injecting_queen = unit(3, 126, 24.0, 20.0);
-        injecting_queen.orders.push(Order {
-            ability: 251,
-            target: 99,
-            point: None,
-        });
+        injecting_queen.orders.push(Order::unit(251, 99));
         world.allies.insert(3, injecting_queen);
         assert!(
             active_front_clusters_for_policy(&world, &data, &[3], CombatPolicy::ProHybrid)
@@ -12385,7 +12686,7 @@ mod tests {
             assert_eq!(a.tags, b.tags);
             assert_eq!(a.order.ability, b.order.ability);
             assert_eq!(a.order.target, b.order.target);
-            assert_eq!(a.order.point, b.order.point);
+            assert_eq!(a.order.point_xy(), b.order.point_xy());
         }
     }
 
@@ -12705,7 +13006,7 @@ mod tests {
             .iter()
             .map(|p| {
                 assert_eq!(p.tags.len(), 1);
-                (p.tags[0], (p.order.ability, p.order.point))
+                (p.tags[0], (p.order.ability, p.order.point_xy()))
             })
             .collect();
         assert_eq!(by_tag[&1], (CORROSIVE_BILE_ABILITY, Some((10.0, 6.0))));
@@ -13108,11 +13409,7 @@ mod tests {
         {
             let tag = 10 + idx as u64;
             let mut q = unit(tag, 126, 8.0, 8.0);
-            q.orders.push(Order {
-                ability: ab,
-                target: 0,
-                point: Some((9.0, 8.0)),
-            });
+            q.orders.push(Order::point(ab, 9.0, 8.0));
             world.allies.insert(tag, q);
         }
         assert!(
@@ -13158,29 +13455,17 @@ mod tests {
         let proposals = vec![
             super::super::Proposal {
                 tags: vec![1, 2, 3, 4, 5],
-                order: Order {
-                    ability: MOVE,
-                    target: 0,
-                    point: Some((2.0, 2.0)),
-                },
+                order: Order::point(MOVE, 2.0, 2.0),
                 intent: Intent::Routine,
             },
             super::super::Proposal {
                 tags: vec![6],
-                order: Order {
-                    ability: ATTACK,
-                    target: 100,
-                    point: None,
-                },
+                order: Order::unit(ATTACK, 100),
                 intent: Intent::ReadyShot,
             },
             super::super::Proposal {
                 tags: vec![7, 8],
-                order: Order {
-                    ability: ATTACK,
-                    target: 0,
-                    point: Some((10.0, 10.0)),
-                },
+                order: Order::point(ATTACK, 10.0, 10.0),
                 intent: Intent::Routine,
             },
         ];
@@ -13257,11 +13542,7 @@ mod tests {
         stalker.shield = 80.0;
         stalker.shield_max = 80.0;
         stalker.cooldown = 12.0;
-        stalker.orders.push(Order {
-            ability: ATTACK,
-            target: 0,
-            point: Some((11.0, 8.0)),
-        });
+        stalker.orders.push(Order::point(ATTACK, 11.0, 8.0));
         world.allies.insert(1, stalker);
         world.enemies.insert(100, unit(100, 48, 11.0, 8.0));
         st.observe(&world);
@@ -13422,7 +13703,7 @@ mod tests {
         assert!(
             rep_props
                 .iter()
-                .any(|p| p.order.ability == REPAIR_ABILITY && p.order.target == 70),
+                .any(|p| p.order.ability == REPAIR_ABILITY && p.order.targets_unit(70)),
             "SCV behind damaged Bunker must emit Repair (316) even when enemies sit 13t away"
         );
     }
@@ -13467,11 +13748,7 @@ mod tests {
         stalker.shield = 80.0;
         stalker.shield_max = 80.0;
         stalker.cooldown = 0.0;
-        stalker.orders.push(Order {
-            ability: MOVE,
-            target: 0,
-            point: Some((1.0, 8.0)),
-        });
+        stalker.orders.push(Order::point(MOVE, 1.0, 8.0));
         world.allies.insert(1, stalker);
         world.enemies.insert(100, unit(100, 110, 13.5, 8.0)); // 5.5t away (in 6t range)
         st.observe(&world);
@@ -13534,7 +13811,7 @@ mod tests {
             .iter()
             .find(|p| p.order.ability == MOVE)
             .expect("reloading Stalker should emit compact MoveBack kite");
-        let (mx, my) = mv.order.point.expect("move point");
+        let (mx, my) = mv.order.point_xy().expect("move point");
         let stride = f64::from(mx - 8.0).hypot(f64::from(my - 8.0));
         assert!(
             (1.1..=3.6).contains(&stride),
@@ -13613,7 +13890,7 @@ mod tests {
             .iter()
             .find(|p| p.order.ability == MOVE)
             .expect("reloading Stalker MoveForward should emit compact move");
-        let (fx, fy) = fmv.order.point.expect("fwd point");
+        let (fx, fy) = fmv.order.point_xy().expect("fwd point");
         let fstride = f64::from(fx - 6.0).hypot(f64::from(fy - 8.0));
         assert!(
             (1.1..=3.6).contains(&fstride),
@@ -13716,12 +13993,12 @@ mod tests {
         );
         let on_e1: usize = props
             .iter()
-            .filter(|p| p.order.ability == ATTACK && p.order.target == 100)
+            .filter(|p| p.order.ability == ATTACK && p.order.targets_unit(100))
             .map(|p| p.tags.len())
             .sum();
         let on_e2: usize = props
             .iter()
-            .filter(|p| p.order.ability == ATTACK && p.order.target == 101)
+            .filter(|p| p.order.ability == ATTACK && p.order.targets_unit(101))
             .map(|p| p.tags.len())
             .sum();
         assert_eq!(
@@ -13765,7 +14042,7 @@ mod tests {
         assert!(
             !dt_props
                 .iter()
-                .any(|p| p.order.ability == ATTACK && p.order.target == 201),
+                .any(|p| p.order.ability == ATTACK && p.order.targets_unit(201)),
             "DirectTarget must not chase out-of-range wounded enemy 201 past closer frontline enemy 200"
         );
     }
@@ -13775,29 +14052,17 @@ mod tests {
         // 1. throttle_front_proposals with max_routine == 2 preserves a large (>=3 unit) squad
         //    Routine proposal when 2 small ReadyShot proposals would otherwise crowd it out.
         let p_shot1 = super::super::Proposal {
-            order: Order {
-                ability: ATTACK,
-                target: 100,
-                point: None,
-            },
+            order: Order::unit(ATTACK, 100),
             tags: vec![1],
             intent: Intent::ReadyShot,
         };
         let p_shot2 = super::super::Proposal {
-            order: Order {
-                ability: ATTACK,
-                target: 101,
-                point: None,
-            },
+            order: Order::unit(ATTACK, 101),
             tags: vec![2],
             intent: Intent::ReadyShot,
         };
         let p_squad = super::super::Proposal {
-            order: Order {
-                ability: ATTACK,
-                target: 0,
-                point: Some((10.0, 8.0)),
-            },
+            order: Order::point(ATTACK, 10.0, 8.0),
             tags: vec![3, 4, 5, 6],
             intent: Intent::Routine,
         };
@@ -13945,7 +14210,7 @@ mod tests {
             .iter()
             .find(|p| p.order.ability == MOVE && p.tags == vec![30])
             .expect("DisruptorPhased (733) must emit MOVE steering toward enemy cluster");
-        let (nx, ny) = nova_mv.order.point.expect("nova steer point");
+        let (nx, ny) = nova_mv.order.point_xy().expect("nova steer point");
         assert!(
             ny > 9.5 && nx > 8.5,
             "Disruptor Nova must steer toward clean 3-Marine cluster near (10, 11), not ally-adjacent solo Marine near (9, 5); got ({nx:.2}, {ny:.2})"
@@ -14141,11 +14406,7 @@ mod tests {
         s_in.shield = 80.0;
         s_in.shield_max = 80.0;
         s_in.cooldown = 0.0;
-        s_in.orders.push(Order {
-            ability: MOVE,
-            target: 0,
-            point: Some((1.0, 8.0)),
-        });
+        s_in.orders.push(Order::point(MOVE, 1.0, 8.0));
         w_in.allies.insert(30, s_in);
         w_in.enemies.insert(300, unit(300, 74, 11.5, 8.0)); // 5.5t <= reach(6)+1.5
         st_in.observe(&w_in);
@@ -14288,7 +14549,7 @@ mod tests {
         assert!(
             ok_props
                 .iter()
-                .any(|p| p.order.ability == ATTACK && p.order.target == 200),
+                .any(|p| p.order.ability == ATTACK && p.order.targets_unit(200)),
             "SiegeTankSieged must still target enemy cleanly at 12.0t (<= 13.0t)"
         );
         // Edge-to-edge min range guard: Zealot (r=0.50) at center 3.37t from Tank (r=0.875)
@@ -14661,7 +14922,7 @@ mod tests {
                 p.order.ability == MOVE
                     && p.intent == Intent::Escape
                     && p.order
-                        .point
+                        .point_xy()
                         .is_some_and(|(x, y)| (x - 12.0).hypot(y - 8.0) >= 9.0)
             }),
             "Medivac inside Missile Turret AA range must peel cleanly outside turret range, got {med_props:?}"
@@ -14719,7 +14980,7 @@ mod tests {
         assert!(
             props
                 .iter()
-                .any(|p| p.order.ability == ATTACK && p.order.target == 500),
+                .any(|p| p.order.ability == ATTACK && p.order.targets_unit(500)),
             "Marine near emerging Nydus Worm must immediately focus-fire it, got {props:?}"
         );
     }
@@ -14820,7 +15081,7 @@ mod tests {
         assert!(
             pf_props
                 .iter()
-                .any(|p| p.order.ability == ATTACK && p.order.target == 301),
+                .any(|p| p.order.ability == ATTACK && p.order.targets_unit(301)),
             "Marine should focus-fire repairing SCV next to PF, got {pf_props:?}"
         );
 
@@ -14871,7 +15132,7 @@ mod tests {
             bat_props
                 .iter()
                 .any(|p| p.order.ability == MOVE && p.intent == Intent::Escape)
-                && !bat_props.iter().any(|p| p.order.target == 401),
+                && !bat_props.iter().any(|p| p.order.targets_unit(401)),
             "should pull back from Overcharged Battery and ignore Hallucination, got {bat_props:?}"
         );
 
@@ -14896,7 +15157,7 @@ mod tests {
         assert!(
             prism_props
                 .iter()
-                .any(|p| p.order.ability == ATTACK && p.order.target == 500),
+                .any(|p| p.order.ability == ATTACK && p.order.targets_unit(500)),
             "Marine must immediately AA focus-fire phasing Warp Prism (136), got {prism_props:?}"
         );
 
@@ -14957,7 +15218,7 @@ mod tests {
         assert!(
             air_props
                 .iter()
-                .any(|p| p.order.ability == ATTACK && p.order.target == 601),
+                .any(|p| p.order.ability == ATTACK && p.order.targets_unit(601)),
             "Corruptor must ignore Interceptor (85) and focus Carrier (79), got {air_props:?}"
         );
 
@@ -14995,10 +15256,10 @@ mod tests {
         assert!(
             hydra_far_props.iter().any(|p| {
                 p.order.ability == ATTACK
-                    && p.order.target != 603
-                    && (p.order.target == 602
+                    && !p.order.targets_unit(603)
+                    && (p.order.targets_unit(602)
                         || p.order
-                            .point
+                            .point_xy()
                             .is_some_and(|(x, y)| (x - 8.0).hypot(y - 10.0) <= 1.5))
             }),
             "Hydralisk with out-of-range Carrier (11t) must attack reachable Interceptor (4t) instead of chasing Carrier, got {hydra_far_props:?}"
@@ -15025,7 +15286,7 @@ mod tests {
         assert!(
             hydra_near_props
                 .iter()
-                .any(|p| p.order.ability == ATTACK && p.order.target == 604),
+                .any(|p| p.order.ability == ATTACK && p.order.targets_unit(604)),
             "Hydralisk with in-range Carrier (5t) must focus Carrier over Interceptor, got {hydra_near_props:?}"
         );
 
@@ -15425,11 +15686,7 @@ mod tests {
             );
         }
         let mut morphing_ling = unit(600, 105, 10.0, 10.0);
-        morphing_ling.orders.push(crate::world::Order {
-            ability: 4121,
-            target: 0,
-            point: None,
-        });
+        morphing_ling.orders.push(crate::world::Order::none(4121));
         assert!(is_immobile_unit(&morphing_ling, &data));
         let mut mobile_ling = unit(601, 105, 10.0, 10.0);
         mobile_ling.is_burrowed = false;
@@ -15646,11 +15903,9 @@ mod tests {
             radius: 0.5,
             ..Default::default()
         };
-        zealot.orders.push(crate::world::Order {
-            ability: MOVE,
-            target: 0,
-            point: Some((3.0, 8.0)),
-        });
+        zealot
+            .orders
+            .push(crate::world::Order::point(MOVE, 3.0, 8.0));
         let marine = Unit {
             tag: 20,
             kind: 48,
@@ -15722,7 +15977,7 @@ mod tests {
         let air_props = state_car.plan_front(&air_frame, &data, &map, &[30], &[], true);
         assert_eq!(air_props.len(), 1);
         assert_eq!(air_props[0].order.ability, MOVE);
-        let (mx, _) = air_props[0].order.point.expect("move point");
+        let (mx, _) = air_props[0].order.point_xy().expect("move point");
         assert!(
             mx < 8.0,
             "Carrier must kite away from Corruptor at x=13.0, got x={mx}"
@@ -16211,6 +16466,203 @@ mod tests {
         assert!(
             !props.is_empty() && props.iter().all(|p| p.order.ability == ATTACK),
             "5+ rushing enemy workers must trigger active defending worker focus-fire micro"
+        );
+    }
+
+    #[test]
+    fn observer_maintains_standoff_on_revealed_burrowed_lurkers_without_recloaking() {
+        let mut data = UnitData::default();
+        data.units.insert(
+            82,
+            UnitType {
+                movement_speed: 2.625,
+                ..Default::default()
+            },
+        );
+        data.units.insert(
+            83,
+            UnitType {
+                ground_range: 6.0,
+                movement_speed: 3.15,
+                ..Default::default()
+            },
+        );
+        data.units.insert(
+            503,
+            UnitType {
+                ground_range: 8.0,
+                ..Default::default()
+            },
+        );
+        data.units.insert(
+            107,
+            UnitType {
+                ground_range: 6.0,
+                air_range: 6.0,
+                movement_speed: 3.15,
+                ..Default::default()
+            },
+        );
+        let map = test_map([0xff; 32]);
+        let mut bias = [0.0_f32; NUM_ACTIONS];
+        bias[6] = 6.0; // neural head would flee backward if detector_seen did not claim Observer
+        let st = state_with_synthetic_bundle(CombatPolicy::ProHybrid, 1, None, bias, None);
+
+        // Revealed burrowed Lurker (cloak == 3, is_burrowed == true) with EMPTY hidden_enemies
+        // and nearby Hydralisk AA: Observer MUST stay in `detector_seen` inside 11.0t detection
+        // radius (holding 7-9.2t standoff), never retreating past 11.0t and re-cloaking Lurker!
+        let mut w = World {
+            tick: 400,
+            ..World::default()
+        };
+        let mut obs = unit(10, 82, 4.0, 8.0);
+        obs.flying = true;
+        w.allies.insert(10, obs);
+        w.allies.insert(11, unit(11, 83, 5.0, 8.0));
+
+        let mut lurker = unit(100, 503, 14.5, 8.0); // 10.5t from Observer (about to lose 11t vision)
+        lurker.is_burrowed = true;
+        lurker.cloak = 3;
+        w.enemies.insert(100, lurker);
+        w.enemies.insert(101, unit(101, 107, 15.0, 8.0)); // Hydra AA right behind Lurker
+        assert!(w.hidden_enemies.is_empty());
+
+        let props = st.plan_front(&FramePerception::new(&w), &data, &map, &[10, 11], &[], true);
+        let obs_prop = props
+            .iter()
+            .find(|p| p.tags.contains(&10))
+            .expect("Observer at 10.5t must step inward to maintain 8.5t standoff");
+        assert_eq!(obs_prop.order.ability, MOVE);
+        let (gx, gy) = obs_prop.order.point_xy().expect("move point");
+        let dist_to_lurker = (gx - 14.5).hypot(gy - 8.0);
+        assert!(
+            (7.0..=9.5).contains(&dist_to_lurker),
+            "Observer target ({gx:.2}, {gy:.2}) must keep 7-9.5t detection standoff from Lurker, got {dist_to_lurker:.2}"
+        );
+
+        // Once Observer is already cleanly at 8.5t from Lurker and outside 6.5t Hydra AA,
+        // it must hold steady (zero flee proposals past 11t).
+        w.allies.get_mut(&10).unwrap().x = 6.0; // 8.5t from Lurker (14.5), 9.0t from Hydra (15.0)
+        let hold_props =
+            st.plan_front(&FramePerception::new(&w), &data, &map, &[10, 11], &[], true);
+        assert!(
+            !hold_props.iter().any(|p| p.tags.contains(&10)),
+            "Observer at clean 8.5t standoff must hold steady rather than fleeing past 11t, got {hold_props:?}"
+        );
+    }
+
+    #[test]
+    fn viking_fighter_lands_when_all_enemy_air_dead_and_ground_targets_remain() {
+        let mut data = UnitData::default();
+        data.units.insert(
+            35,
+            UnitType {
+                air_range: 9.0,
+                ground_range: 0.0,
+                movement_speed: 3.85,
+                ..Default::default()
+            },
+        );
+        data.units.insert(
+            34,
+            UnitType {
+                ground_range: 6.0,
+                air_range: 0.0,
+                movement_speed: 2.25,
+                ..Default::default()
+            },
+        );
+        data.units.insert(
+            33,
+            UnitType {
+                ground_range: 7.0,
+                air_range: 0.0,
+                movement_speed: 3.15,
+                ..Default::default()
+            },
+        );
+        data.units.insert(
+            4,
+            UnitType {
+                ground_range: 7.0,
+                air_range: 0.0,
+                movement_speed: 2.25,
+                ..Default::default()
+            },
+        );
+        data.units.insert(
+            54,
+            UnitType {
+                movement_speed: 3.5,
+                ..Default::default()
+            },
+        );
+        let map = test_map([0xff; 32]);
+        let mut bias = [0.0_f32; NUM_ACTIONS];
+        bias[1] = 6.0; // neural head prefers AttackPointNear even when air-only
+        let mut st = state_with_synthetic_bundle(CombatPolicy::ProHybrid, 0, None, bias, None);
+
+        // 1. Opening tick with ONLY ground vanguard visible: VikingFighter MUST stay airborne
+        //    so it never lands prematurely into fogged Liberators or Colossi (#581).
+        let mut w = World {
+            tick: 1200,
+            ..World::default()
+        };
+        let mut vik = unit(20, 35, 6.0, 8.0);
+        vik.flying = true;
+        vik.ready = Some(vec![VIKING_ASSAULT_ABILITY]);
+        w.allies.insert(20, vik);
+        w.enemies.insert(200, unit(200, 33, 12.0, 8.0));
+        st.observe(&w);
+        let opening_props = st.plan_front(&FramePerception::new(&w), &data, &map, &[20], &[], true);
+        assert!(
+            !opening_props
+                .iter()
+                .any(|p| p.order.ability == VIKING_ASSAULT_ABILITY),
+            "VikingFighter must NOT land on tick-0 ground vanguard fog, got {opening_props:?}"
+        );
+
+        // 2. While enemy air (Medivac 54) is alive, VikingFighter stays airborne.
+        w.tick = 1208;
+        let mut med = unit(201, 54, 14.0, 8.0);
+        med.flying = true;
+        w.enemies.insert(201, med);
+        st.observe(&w);
+        let air_props = st.plan_front(&FramePerception::new(&w), &data, &map, &[20], &[], true);
+        assert!(
+            !air_props
+                .iter()
+                .any(|p| p.order.ability == VIKING_ASSAULT_ABILITY),
+            "VikingFighter must NOT land while enemy air units remain alive, got {air_props:?}"
+        );
+
+        // 3. Once previously-seen enemy air dies and stays gone >=24L, VikingFighter lands (`403`).
+        w.enemies.remove(&201);
+        w.tick = 1236;
+        st.observe(&w);
+        let props = st.plan_front(&FramePerception::new(&w), &data, &map, &[20], &[], true);
+        assert!(
+            props
+                .iter()
+                .any(|p| p.tags.contains(&20) && p.order.ability == VIKING_ASSAULT_ABILITY),
+            "surviving VikingFighter after confirmed air kill must land (403) against ground Tanks, got {props:?}"
+        );
+
+        // 4. Symmetric emergency takeoff: landed VikingAssault (34) seeing a Colossus (4)
+        //    must immediately lift off (`VIKING_FIGHTER_ABILITY = 405`).
+        let mut landed = unit(20, 34, 6.0, 8.0);
+        landed.flying = false;
+        landed.ready = Some(vec![VIKING_FIGHTER_ABILITY]);
+        w.allies.insert(20, landed);
+        w.enemies.insert(202, unit(202, 4, 13.0, 8.0));
+        w.tick = 1244;
+        st.observe(&w);
+        let takeoff_props = st.plan_front(&FramePerception::new(&w), &data, &map, &[20], &[], true);
+        assert!(
+            takeoff_props
+                .iter()
+                .any(|p| p.tags.contains(&20) && p.order.ability == VIKING_FIGHTER_ABILITY),
+            "landed VikingAssault seeing Colossus must immediately take off (405), got {takeoff_props:?}"
         );
     }
 }

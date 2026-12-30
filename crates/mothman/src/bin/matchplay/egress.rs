@@ -123,7 +123,7 @@ fn open_lane(world: &World, data: &UnitData, rear: &Unit, goal: Point) -> Option
             let [order] = front.orders.as_slice() else {
                 return None;
             };
-            let target = world.enemies.get(&order.target)?;
+            let target = world.enemies.get(&order.target_tag()?)?;
             let victim = data.units.get(&target.kind)?;
             let kind = data.units.get(&front.kind)?;
             let step = (kind.movement_speed * front.cooldown / 22.4).min(EXIT_DISTANCE);
@@ -210,7 +210,8 @@ impl Egress {
                 return false;
             };
             let owns_order = u.orders.first().is_some_and(|order| {
-                locomotion(order.ability) == Some(route.ability) && order.point == Some(route.goal)
+                locomotion(order.ability) == Some(route.ability)
+                    && order.point_xy() == Some(route.goal)
             });
             if !mobile(u, data)
                 || world.dead_units.contains(tag)
@@ -384,11 +385,7 @@ mod tests {
             ally.x = x;
             ally.y = y;
             ally.cooldown = 24.;
-            ally.orders.push(Order {
-                ability: ATTACK,
-                target: 2,
-                point: None,
-            });
+            ally.orders.push(Order::unit(ATTACK, 2));
             world.allies.insert(tag, ally);
         }
         (world, data, command)
@@ -545,11 +542,12 @@ mod tests {
             .propose::<()>(&world, &data, |_, _| panic!("unit moved"), &mut vec![])
             .unwrap();
         world.tick += STALLED_LOOPS;
-        world.allies.get_mut(&UNIT).unwrap().orders.push(Order {
-            ability: ATTACK,
-            target: 99,
-            point: None,
-        });
+        world
+            .allies
+            .get_mut(&UNIT)
+            .unwrap()
+            .orders
+            .push(Order::unit(ATTACK, 99));
         recovery
             .propose::<()>(
                 &world,

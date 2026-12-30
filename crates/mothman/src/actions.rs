@@ -109,50 +109,67 @@ pub fn encode_request(actions: &[Action], id: Option<u32>) -> Result<Vec<u8>, Ac
     .encode_to_vec())
 }
 
-fn to_raw(action: &Action) -> Result<wire::Raw, &'static str> {
+/// Encode one outer SC2 Request from already-validated actions.
+/// Cannot fail with `InvalidAction` because every wire invariant is upheld by `ValidatedAction`.
+pub fn encode_validated_request(
+    actions: &[crate::ids::ValidatedAction],
+    id: Option<u32>,
+) -> Result<Vec<u8>, ActionCodecError> {
+    if actions.is_empty() {
+        return Err(ActionCodecError::EmptyBatch);
+    }
+    let actions = actions
+        .iter()
+        .map(|action| wire::Action {
+            raw: Some(wire::RawAction {
+                action: Some(validated_to_raw(action)),
+            }),
+        })
+        .collect();
+    Ok(wire::Request {
+        action: Some(wire::RequestAction { actions }),
+        id,
+    }
+    .encode_to_vec())
+}
+
+fn validated_to_raw(action: &crate::ids::ValidatedAction) -> wire::Raw {
+    use crate::ids::{ValidatedAction, ValidatedTarget};
     match action {
-        Action::UnitCommand {
+        ValidatedAction::UnitCommand {
             ability,
             target,
             tags,
             queue,
         } => {
-            let ability = i32::try_from(*ability)
-                .ok()
-                .filter(|id| *id > 0)
-                .ok_or("ability ID must be a positive int32")?;
-            if tags.is_empty() || tags.contains(&0) {
-                return Err("unit groups require nonzero tags");
-            }
             let target = match *target {
-                Target::None => None,
-                Target::Point { x, y } if x.is_finite() && y.is_finite() => {
-                    Some(wire::Target::Point(wire::Point2D {
-                        x: Some(x),
-                        y: Some(y),
-                    }))
-                }
-                Target::Unit(tag) if tag != 0 => Some(wire::Target::Unit(tag)),
-                _ => return Err("target requires finite coordinates or a nonzero unit tag"),
+                ValidatedTarget::None => None,
+                ValidatedTarget::Point(p) => Some(wire::Target::Point(wire::Point2D {
+                    x: Some(p.x()),
+                    y: Some(p.y()),
+                })),
+                ValidatedTarget::Unit(tag) => Some(wire::Target::Unit(tag.raw())),
             };
-            Ok(wire::Raw::UnitCommand(wire::UnitCommand {
-                ability: Some(ability),
+            wire::Raw::UnitCommand(wire::UnitCommand {
+                ability: Some(ability.as_i32()),
                 target,
-                tags: tags.clone(),
+                tags: tags.raw_tags(),
                 queue: Some(*queue),
-            }))
+            })
         }
-        Action::CameraMove { x, y, z } if x.is_finite() && y.is_finite() && z.is_finite() => {
-            Ok(wire::Raw::CameraMove(wire::CameraMove {
-                center: Some(wire::Point3D {
-                    x: Some(*x),
-                    y: Some(*y),
-                    z: Some(*z),
-                }),
-            }))
-        }
-        Action::CameraMove { .. } => Err("camera requires finite coordinates"),
+        ValidatedAction::CameraMove(cam) => wire::Raw::CameraMove(wire::CameraMove {
+            center: Some(wire::Point3D {
+                x: Some(cam.x()),
+                y: Some(cam.y()),
+                z: Some(cam.z()),
+            }),
+        }),
     }
+}
+
+fn to_raw(action: &Action) -> Result<wire::Raw, &'static str> {
+    let validated = crate::ids::ValidatedAction::try_from(action)?;
+    Ok(validated_to_raw(&validated))
 }
 
 /// Raw SC2 ActionResult enum value. Unknown values are preserved for diagnostics.

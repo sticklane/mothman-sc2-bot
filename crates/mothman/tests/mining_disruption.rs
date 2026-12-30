@@ -31,11 +31,12 @@ fn measures_score_and_distinguishes_idle_missing_and_dead_worker_loops() {
     });
     let mut report = MiningDisruption::start(&world, 84);
     world.tick = 4;
-    world.allies.get_mut(&2).unwrap().orders.push(Order {
-        ability: 298,
-        target: 3,
-        ..Order::default()
-    });
+    world
+        .allies
+        .get_mut(&2)
+        .unwrap()
+        .orders
+        .push(Order::unit(298, 3));
     report.observe(&world);
     world.tick = 8;
     world.allies.remove(&2);

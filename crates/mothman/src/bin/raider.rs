@@ -162,11 +162,14 @@ impl WorkerWalk {
             && actor.cooldown > previous_cooldown
             && actor.orders.first().is_some_and(|order| {
                 matches!(order.ability, ATTACK | 3674)
-                    && world.enemies.get(&order.target).is_some_and(|target| {
-                        worker(target)
-                            && enemy_visible(world, target)
-                            && (actor.x - target.x).hypot(actor.y - target.y) <= 1.
-                    })
+                    && order
+                        .target_tag()
+                        .and_then(|t| world.enemies.get(&t))
+                        .is_some_and(|target| {
+                            worker(target)
+                                && enemy_visible(world, target)
+                                && (actor.x - target.x).hypot(actor.y - target.y) <= 1.
+                        })
             }))
         .then_some(resume)
     }
@@ -663,7 +666,7 @@ impl Raid {
         if !worker(actor) && !beam_active(actor) {
             return None;
         }
-        let current = actor.orders.first().map(|o| o.target);
+        let current = actor.orders.first().and_then(|o| o.target_tag());
         let rank = |u: &Unit| {
             (
                 current != Some(u.tag),
@@ -1100,10 +1103,9 @@ fn main() -> Result<(), Box<dyn Error>> {
                 walkers.insert(actor.tag, walk);
             }
             if let Some((x, y)) = observe_walk.remove(&actor.tag) {
-                let (ability, tag) = actor
-                    .orders
-                    .first()
-                    .map_or((0, 0), |order| (order.ability, order.target));
+                let (ability, tag) = actor.orders.first().map_or((0, 0), |order| {
+                    (order.ability, order.target_tag().unwrap_or(0))
+                });
                 stats.worker_walk_observed.push((
                     world.tick,
                     actor.tag,
@@ -1369,7 +1371,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             if ordered.get(&actor.tag) == Some(&target)
                 || (!raid.attack_base
                     && !(raid.focus && worker(actor))
-                    && matches!(target, Target::Unit(tag) if actor.orders.first().is_some_and(|order| order.target == tag)))
+                    && matches!(target, Target::Unit(tag) if actor.orders.first().is_some_and(|order| order.targets_unit(tag))))
             {
                 continue;
             }
@@ -1873,13 +1875,9 @@ mod tests {
             },
         );
         assert_eq!(plan.next_attack(&world, &actor, 0., None, 100), None);
-        actor.orders.push(mothman::world::Order {
-            ability: ATTACK,
-            target: 3,
-            ..Default::default()
-        });
+        actor.orders.push(mothman::world::Order::unit(ATTACK, 3));
         assert_eq!(plan.next_attack(&world, &actor, 0., None, 100), None);
-        actor.orders[0].target = 2;
+        actor.orders[0].target = mothman::world::OrderTarget::from_unit_raw(2);
         actor.x = 3.;
         assert_eq!(plan.next_attack(&world, &actor, 2., None, 100), None);
         actor.x = 8.;
@@ -1952,10 +1950,7 @@ mod tests {
             );
         }
         assert_eq!(Raid::worker_target(&actor, &world), Some(Target::Unit(2)));
-        actor.orders.push(mothman::world::Order {
-            target: 4,
-            ..Default::default()
-        });
+        actor.orders.push(mothman::world::Order::unit(0, 4));
         assert_eq!(Raid::worker_target(&actor, &world), Some(Target::Unit(4)));
         world.dead_units.push(4);
         assert_eq!(Raid::worker_target(&actor, &world), Some(Target::Unit(2)));

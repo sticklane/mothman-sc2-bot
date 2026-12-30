@@ -48,7 +48,7 @@ impl Approach {
         };
         world.allies.get(&builder.0).is_some_and(|unit| {
             matches!(unit.orders.as_slice(), [o] if matches!(o.ability, MOVE | 3794)
-                && o.point == Some((x,y)))
+                && o.point_xy() == Some((x,y)))
         })
     }
 
@@ -133,16 +133,12 @@ mod tests {
             y: 9.,
         }));
         let mut world = World::default();
-        let order = Order {
-            ability: 3794,
-            point: Some((8., 9.)),
-            ..Default::default()
-        };
+        let order = Order::point(3794, 8., 9.);
         world.allies.insert(
             42,
             Unit {
                 tag: 42,
-                orders: vec![order.clone()],
+                orders: vec![order],
                 ..Default::default()
             },
         );
@@ -151,7 +147,7 @@ mod tests {
         assert!(!approach.walking(&world));
         let orders = &mut world.allies.get_mut(&42).unwrap().orders;
         orders.pop();
-        orders[0].point = Some((8., 10.));
+        orders[0].target = mothman::world::OrderTarget::from_point_raw(8., 10.);
         assert!(!approach.walking(&world));
     }
 

@@ -14,9 +14,9 @@ fn marching(unit: &Unit, queued: Option<&HashSet<u64>>) -> bool {
         // SC2 inserts an auto-acquired target before the attack-move.
         [o, route] => {
             attack(o)
-                && o.target != 0
+                && o.unit_target().is_some()
                 && attack(route)
-                && route.point.is_some()
+                && route.point_xy().is_some()
                 && queued.is_some_and(|tags| !tags.contains(&unit.tag))
         }
         _ => false,
@@ -227,11 +227,7 @@ mod tests {
         world.enemies.insert(8, unit(8, 3, 5., 9.));
         for tag in 1..=3 {
             let mut actor = unit(tag, 1, 3., 5. + tag as f32);
-            actor.orders.push(Order {
-                ability: ATTACK,
-                target: 8,
-                point: None,
-            });
+            actor.orders.push(Order::unit(ATTACK, 8));
             world.allies.insert(tag, actor);
         }
         (world, data)
@@ -241,7 +237,7 @@ mod tests {
         let map = super::super::assault_tests::terrain(passable);
         plan(w, d, &map, &[1, 2, 3])
             .into_iter()
-            .filter(|p| p.order.target == 7)
+            .filter(|p| p.order.targets_unit(7))
             .flat_map(|p| p.tags)
             .collect()
     }
@@ -282,14 +278,11 @@ mod tests {
     #[test]
     fn preserves_real_queues_and_never_reissues_an_active_attack() {
         let (mut w, d) = setup();
-        w.allies.get_mut(&1).unwrap().orders[0].target = 7;
+        w.allies.get_mut(&1).unwrap().orders[0].target =
+            crate::world::OrderTarget::from_unit_raw(7);
         assert_eq!(redirects(&w, &d, true), [2, 3]);
         let actor = w.allies.get_mut(&2).unwrap();
-        actor.orders.push(Order {
-            ability: ATTACK,
-            target: 0,
-            point: Some((14., 7.)),
-        });
+        actor.orders.push(Order::point(ATTACK, 14., 7.));
         assert!(!marching(actor, None));
         assert!(!marching(actor, Some(&HashSet::from([2]))));
         assert!(marching(actor, Some(&HashSet::new())));

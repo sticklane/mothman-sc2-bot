@@ -1,7 +1,7 @@
 //! Rolling fairplay budgets and per-frame arbitration for raw command batches.
 
 use crate::actions::{Action, Target};
-use crate::arbitration::{Decision, Frame, Intent, can_append};
+use crate::arbitration::{Frame, Intent, OwnedDecision, can_append};
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
 use std::fmt;
@@ -286,7 +286,7 @@ impl Scheduler {
                 - self.minute.used.effective_events,
         };
         let mut frame = Frame::default();
-        let mut primary_owner = HashMap::new();
+        let mut primary_attempted = HashSet::new();
         let mut primary = BinaryHeap::new();
         let mut queue = Queue::default();
         for (index, candidate) in candidates.iter().enumerate() {
@@ -302,9 +302,7 @@ impl Scheduler {
             if candidate.intent == Intent::Queue {
                 queue.add(rank, candidate.source, tags);
             } else {
-                for &tag in &tags {
-                    primary_owner.entry(tag).or_insert(None);
-                }
+                primary_attempted.extend(tags.iter().copied());
                 primary.push((rank, tags));
             }
         }
@@ -321,20 +319,27 @@ impl Scheduler {
                 continue;
             }
             tags.retain(|&tag| {
-                let decision = frame.admit(tag, candidate.intent, true, recovering.contains(&tag));
+                let decision = frame.admit_with_owner(
+                    tag,
+                    candidate.source,
+                    candidate.intent,
+                    true,
+                    recovering.contains(&tag),
+                );
                 let issued = decision.emits();
                 if TRACE && !issued {
                     let reason = match decision {
-                        Decision::ContinueRecovery => OmissionReason::ContinueRecovery,
-                        Decision::Claimed => OmissionReason::PrimaryClaimed {
-                            owner: primary_owner[&tag].expect("claimed primary has an owner"),
-                        },
-                        _ => unreachable!("funded primary decision"),
+                        OwnedDecision::ContinueRecovery => Some(OmissionReason::ContinueRecovery),
+                        OwnedDecision::Claimed { owner } => {
+                            Some(OmissionReason::PrimaryClaimed { owner })
+                        }
+                        OwnedDecision::NoBudget | OwnedDecision::Append | OwnedDecision::Issue => {
+                            None
+                        }
                     };
-                    traces[rank.index].omit(Some(tag), reason);
-                }
-                if issued {
-                    primary_owner.insert(tag, Some(candidate.source));
+                    if let Some(reason) = reason {
+                        traces[rank.index].omit(Some(tag), reason);
+                    }
                 }
                 issued
             });
@@ -352,22 +357,21 @@ impl Scheduler {
             let candidate = &candidates[rank.index];
             let source = candidate.source;
             tags.retain(|tag| {
-                let primary = primary_owner.get(tag);
-                let queue = queue_owner.get(tag);
-                let blocked = blocked.contains(&(source, *tag));
-                let primary_allows = primary.is_none_or(|owner| *owner == Some(source));
-                let queue_allows = queue.is_none_or(|&owner| owner == source);
-                let allowed = can_append(primary_allows, queue_allows, blocked);
+                let primary_owner = frame.owner_of(*tag);
+                let primary_attempted_tag = primary_attempted.contains(tag);
+                let queue = queue_owner.get(tag).copied();
+                let is_blocked = blocked.contains(&(source, *tag));
+                let primary_allows = !primary_attempted_tag || primary_owner == Some(source);
+                let queue_allows = queue.is_none_or(|owner| owner == source);
+                let allowed = can_append(primary_allows, queue_allows, is_blocked);
                 if TRACE && !allowed {
                     let reason = if !primary_allows {
-                        match primary.copied().flatten() {
+                        match primary_owner {
                             Some(owner) => OmissionReason::QueuePrimaryOwned { owner },
                             None => OmissionReason::QueuePrimaryNotAdmitted,
                         }
-                    } else if !queue_allows {
-                        OmissionReason::QueueChainOwned {
-                            owner: queue.copied().expect("queue owner exists"),
-                        }
+                    } else if let Some(owner) = queue.filter(|&owner| owner != source) {
+                        OmissionReason::QueueChainOwned { owner }
                     } else {
                         OmissionReason::QueuePredecessorUnfunded
                     };

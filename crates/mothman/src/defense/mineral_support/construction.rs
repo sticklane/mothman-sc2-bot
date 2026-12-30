@@ -168,11 +168,7 @@ pub(super) fn dispatch<'a>(
     }
     Some(Proposal {
         tags: team,
-        order: Order {
-            ability: ATTACK,
-            target: site.tag,
-            point: None,
-        },
+        order: Order::unit(ATTACK, site.tag),
         intent: Intent::Routine,
     })
 }
@@ -206,11 +202,7 @@ mod tests {
             w.allies.insert(
                 t,
                 Unit {
-                    orders: vec![Order {
-                        ability: GATHER,
-                        target: 2,
-                        ..Default::default()
-                    }],
+                    orders: vec![Order::unit(GATHER, 2)],
                     ..unit(t, worker, 14.)
                 },
             );
@@ -287,7 +279,7 @@ mod tests {
         let team = &orders[0];
         for &tag in &team.tags {
             line.accepted(&w, ATTACK, tag, 3);
-            w.allies.get_mut(&tag).unwrap().orders = vec![team.order.clone()];
+            w.allies.get_mut(&tag).unwrap().orders = vec![team.order];
         }
         let tag = team.tags[0];
         w.allies.get_mut(&tag).unwrap().health = 20.;
@@ -296,7 +288,7 @@ mod tests {
         assert_eq!(gather.order.ability, GATHER);
         line.accepted(&w, GATHER, tag, 2);
         let u = w.allies.get_mut(&tag).unwrap();
-        u.orders = vec![gather.order.clone()];
+        u.orders = vec![gather.order];
         u.health = 40.;
         let replenish = line.plan(&w, &d, &[], &Default::default());
         assert_eq!(replenish.len(), 1);
@@ -328,8 +320,8 @@ mod tests {
                 assert_eq!(p.tags.len(), 3);
                 for tag in p.tags {
                     assert!(tag > 11 && sent.insert(tag));
-                    defense.accepted(&w, ATTACK, tag, p.order.target);
-                    w.allies.get_mut(&tag).unwrap().orders = vec![p.order.clone()];
+                    defense.accepted(&w, ATTACK, tag, p.order.target_tag().unwrap_or(0));
+                    w.allies.get_mut(&tag).unwrap().orders = vec![p.order];
                 }
             }
             assert!(defense.plan(&w, &d, &[], &Default::default()).is_empty());
@@ -337,7 +329,7 @@ mod tests {
             let back = defense.plan(&w, &d, &[], &Default::default());
             assert!(
                 back.iter()
-                    .all(|p| p.order.ability == GATHER && p.order.target == 2)
+                    .all(|p| p.order.ability == GATHER && p.order.targets_unit(2))
             );
             assert_eq!(
                 back.into_iter()

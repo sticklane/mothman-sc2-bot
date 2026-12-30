@@ -26,11 +26,7 @@ fn patch(tag: u64, x: f32, y: f32) -> Unit {
 }
 
 fn order(ability: u32, target: u64) -> Order {
-    Order {
-        ability,
-        target,
-        point: None,
-    }
+    Order::unit(ability, target)
 }
 
 fn world(allies: impl IntoIterator<Item = Unit>, neutral: impl IntoIterator<Item = Unit>) -> World {

@@ -63,14 +63,15 @@ impl Cohesion {
             route.observed = match unit.orders.as_slice() {
                 [] => None,
                 [order]
-                    if matches!(order.ability, ATTACK | GENERIC_ATTACK) && order.target == 0 =>
+                    if matches!(order.ability, ATTACK | GENERIC_ATTACK)
+                        && order.point_xy().is_some() =>
                 {
                     route
                         .proposed
                         .into_iter()
                         .chain(route.observed)
                         .find(|(point, _)| {
-                            order.point.is_some_and(|observed| {
+                            order.point_xy().is_some_and(|observed| {
                                 distance(observed, *point) <= ORDER_POINT_TOLERANCE
                             })
                         })

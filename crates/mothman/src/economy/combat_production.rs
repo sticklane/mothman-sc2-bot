@@ -1244,11 +1244,7 @@ impl CombatReservation<'_> {
 
     pub fn commit(self, admitted: bool) {
         if admitted {
-            let slot = self.slot();
-            let ledger = self
-                .order
-                .settle(&[slot])
-                .expect("the receipt uses the reserved producer");
+            let ledger = self.order.settle_all();
             ledger.opening_combat_committed.insert(self.kind);
         }
     }
@@ -1536,7 +1532,7 @@ mod tests {
             1,
             Unit {
                 add_on_tag: 2,
-                orders: vec![order.clone()],
+                orders: vec![order],
                 ..unit(1, FACTORY)
             },
         );

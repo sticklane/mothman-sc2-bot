@@ -76,9 +76,11 @@ fn local_patch(
             && distance_sq(start, xy(patch)) <= LOCAL_WORKER_RADIUS.powi(2)
             && clear(patch)
     };
-    if world
-        .neutral
-        .get(&worker.orders.first()?.target)
+    if worker
+        .orders
+        .first()
+        .and_then(|o| o.target_tag())
+        .and_then(|tag| world.neutral.get(&tag))
         .is_some_and(safe)
     {
         return None;
@@ -131,7 +133,7 @@ pub(super) fn mining_base<'a>(
             return local_hall(world, worker, None);
         }
         super::ATTACK | 3674 => assigned_patch?,
-        ability if crate::perception::gather(ability) => order.target,
+        ability if crate::perception::gather(ability) => order.target_tag()?,
         _ => return None,
     };
     let resource = world.neutral.get(&patch).filter(|p| minerals(world, p))?;
@@ -148,7 +150,7 @@ fn local_hall<'a>(world: &'a World, worker: &Unit, resource: Option<&Unit>) -> O
     if !alive(worker) || worker.flying || world.dead_units.contains(&worker.tag) {
         return None;
     }
-    let target = worker.orders.first()?.target;
+    let target = worker.orders.first()?.target_tag();
     let start = xy(worker);
     world
         .allies
@@ -159,7 +161,7 @@ fn local_hall<'a>(world: &'a World, worker: &Unit, resource: Option<&Unit>) -> O
                 && distance_sq(start, xy(u)) <= LOCAL_WORKER_RADIUS.powi(2)
                 && match resource {
                     Some(p) => distance_sq(xy(u), xy(p)) <= MINERAL_RADIUS.powi(2),
-                    None => target == 0 || target == u.tag,
+                    None => target.is_none_or(|tag| tag == u.tag),
                 }
         })
         .min_by(|a, b| super::by_distance(start, a, b))
@@ -694,7 +696,7 @@ fn gas_diversion(world: &World, data: &UnitData, worker: &Unit) -> Option<u64> {
     let [order] = worker.orders.as_slice() else {
         return None;
     };
-    let gas = world.allies.get(&order.target)?;
+    let gas = world.allies.get(&order.target_tag()?)?;
     if !crate::perception::gather(order.ability)
         || !crate::perception::gas_structure(gas.kind)
         || !alive(gas)
@@ -987,19 +989,11 @@ mod tests {
         };
         let threat = u(7, 49, -2.0);
         let mut worker = u(2, 84, 0.0);
-        worker.orders.push(Order {
-            ability: 298,
-            target: 4,
-            ..Order::default()
-        });
+        worker.orders.push(Order::unit(298, 4));
         assert_eq!(escape_patch(&world, &data, &worker, &threat), Some(5));
-        worker.orders[0].target = 5;
+        worker.orders[0].target = crate::world::OrderTarget::from_unit_raw(5);
         assert_eq!(escape_patch(&world, &data, &worker, &threat), None);
-        worker.orders[0] = Order {
-            ability: 299,
-            target: 1,
-            ..Order::default()
-        };
+        worker.orders[0] = Order::unit(299, 1);
         assert_eq!(escape_patch(&world, &data, &worker, &threat), None);
         worker.buffs.push(271);
         assert_eq!(escape_patch(&world, &data, &worker, &threat), Some(5));
@@ -1035,11 +1029,7 @@ mod tests {
         {
             let mut world = World::default();
             let mut worker = site(1, kind, 0.);
-            worker.orders.push(Order {
-                ability: gather,
-                target: 3,
-                ..Default::default()
-            });
+            worker.orders.push(Order::unit(gather, 3));
             world.allies.insert(2, site(2, base, 0.));
             world.allies.insert(
                 3,
@@ -1098,11 +1088,7 @@ mod tests {
             },
         );
         let mut miner = unit(1, 45, 0.);
-        miner.orders.push(Order {
-            ability: 3666,
-            target: 3,
-            ..Default::default()
-        });
+        miner.orders.push(Order::unit(3666, 3));
         world.allies.insert(2, unit(2, 18, 0.));
         world.enemies.insert(7, unit(7, 49, -4.));
         for (tag, x) in [(3, -2.), (4, 2.5), (5, 5.), (6, 8.)] {
@@ -1130,9 +1116,9 @@ mod tests {
         assert_eq!(escape(&world, &miner, true), None);
         world.dead_units.push(8);
         assert_eq!(escape(&world, &miner, true), Some(6));
-        miner.orders[0].target = 5;
+        miner.orders[0].target = crate::world::OrderTarget::from_unit_raw(5);
         assert_eq!(escape(&world, &miner, true), None);
-        miner.orders[0].target = 3;
+        miner.orders[0].target = crate::world::OrderTarget::from_unit_raw(3);
         world.dead_units.extend([5, 6]);
         // Patch 4 is 6.5 from the attacker. The worker stops 5.5 away.
         assert_eq!(escape(&world, &miner, true), None);
@@ -1266,11 +1252,7 @@ mod tests {
             world.allies.insert(
                 tag,
                 Unit {
-                    orders: vec![Order {
-                        ability: 3666,
-                        target: 3,
-                        ..Default::default()
-                    }],
+                    orders: vec![Order::unit(3666, 3)],
                     ..unit(tag, 45, 2.5)
                 },
             );
@@ -1369,11 +1351,7 @@ mod tests {
                 );
             }
             let mut miner = unit(5, worker, 14.);
-            miner.orders.push(Order {
-                ability: 3666,
-                target: 3,
-                ..Default::default()
-            });
+            miner.orders.push(Order::unit(3666, 3));
             world.enemies.clear();
             world.enemies.insert(6, unit(6, 48, 6.));
             assert!(deadlines(&world, &data).is_empty());
@@ -1398,7 +1376,7 @@ mod tests {
                 let orders = plan(&lifting, Some(1));
                 assert_eq!(orders.len(), 1);
                 assert_eq!(orders[0].tags, [5]);
-                assert_eq!(orders[0].order.target, 4);
+                assert_eq!(orders[0].order.target_tag(), Some(4));
                 // A departing base cannot justify crossing a gun line.
                 lifting.enemies.get_mut(&6).unwrap().x = 25.;
                 assert!(plan(&lifting, Some(1)).is_empty());
@@ -1467,10 +1445,10 @@ mod tests {
             data.units.get_mut(&48).unwrap().weapons[0].damage = 5.;
             for (ability, target) in [(3666, 99), (881, 0), (3666, 4)] {
                 miner.orders[0].ability = ability;
-                miner.orders[0].target = target;
+                miner.orders[0].target = crate::world::OrderTarget::from_unit_raw(target);
                 assert_eq!(refuge(&world, &data, &miner, false, None, &times), None);
             }
-            miner.orders[0].target = 3;
+            miner.orders[0].target = crate::world::OrderTarget::from_unit_raw(3);
             miner.orders.push(Order::default());
             assert_eq!(refuge(&world, &data, &miner, false, None, &times), None);
             miner.orders.pop();
@@ -1530,11 +1508,7 @@ mod tests {
                 );
             }
             let mut miner = unit(5, worker, 2.);
-            miner.orders.push(Order {
-                ability: 3666,
-                target: 3,
-                ..Default::default()
-            });
+            miner.orders.push(Order::unit(3666, 3));
             world.enemies.clear();
             world.enemies.insert(6, unit(6, 49, -2.));
             assert_eq!(
@@ -1641,22 +1615,18 @@ mod tests {
                 None
             );
             world.enemies.remove(&12);
-            miner.orders[0].target = 4;
+            miner.orders[0].target = crate::world::OrderTarget::from_unit_raw(4);
             assert_eq!(
                 refuge(&world, &data, &miner, true, None, &deadlines(&world, &data)),
                 None
             );
-            miner.orders[0].target = 3;
+            miner.orders[0].target = crate::world::OrderTarget::from_unit_raw(3);
             miner.orders.push(Order::default());
             assert_eq!(
                 refuge(&world, &data, &miner, true, None, &deadlines(&world, &data)),
                 None
             );
-            miner.orders = vec![Order {
-                ability: 299,
-                target: 1,
-                ..Default::default()
-            }];
+            miner.orders = vec![Order::unit(299, 1)];
             miner.buffs.push(271);
             assert_eq!(
                 refuge(&world, &data, &miner, true, None, &deadlines(&world, &data)),
@@ -1724,11 +1694,7 @@ mod tests {
             world.allies.insert(
                 tag,
                 Unit {
-                    orders: vec![Order {
-                        ability: 3666,
-                        target: 3,
-                        ..Default::default()
-                    }],
+                    orders: vec![Order::unit(3666, 3)],
                     ..unit(tag, 84, 14.)
                 },
             );
@@ -1855,15 +1821,11 @@ mod tests {
                 },
             );
         }
-        let gather = Order {
-            ability: 3666,
-            target: 4,
-            ..Default::default()
-        };
+        let gather = Order::unit(3666, 4);
         w.allies.insert(
             5,
             Unit {
-                orders: vec![gather.clone()],
+                orders: vec![gather],
                 ..unit(5, 84, 12.)
             },
         );
@@ -1900,7 +1862,7 @@ mod tests {
         w.enemies.clear();
         let actions = run(&mut support, &w);
         assert_eq!(actions.len(), 1);
-        assert_eq!(actions[0].order.target, 3);
+        assert_eq!(actions[0].order.target_tag(), Some(3));
         w.allies.get_mut(&5).unwrap().orders.push(gather);
         assert!(run(&mut support, &w).is_empty());
         w.allies.get_mut(&5).unwrap().orders.pop();

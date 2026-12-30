@@ -8,6 +8,7 @@ pub mod defense;
 pub mod economy;
 pub mod engagement;
 pub mod features;
+pub mod ids;
 pub mod local;
 pub mod neural;
 pub mod owm;
@@ -18,3 +19,6 @@ pub mod scheduler;
 pub mod tactics;
 pub mod transport;
 pub mod world;
+
+#[cfg(kani)]
+mod kani_proofs;

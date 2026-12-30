@@ -169,13 +169,15 @@ fn build_order_is_not_start_and_drone_disappearance_needs_a_matching_foundation(
     assert_eq!(b.progress(&world, placement), BuildingProgress::Pending);
     assert_eq!(ledger.available(), resources(100, 4));
 
-    world.allies.get_mut(&1).unwrap().orders.push(Order {
-        ability: 1152,
-        target: 0,
-        point: Some((30.5, 30.5)),
-    });
+    world
+        .allies
+        .get_mut(&1)
+        .unwrap()
+        .orders
+        .push(Order::point(1152, 30.5, 30.5));
     assert_eq!(b.progress(&world, placement), BuildingProgress::Pending);
-    world.allies.get_mut(&1).unwrap().orders[0].point = Some((placement.x, placement.y));
+    world.allies.get_mut(&1).unwrap().orders[0].target =
+        mothman::world::OrderTarget::from_point_raw(placement.x, placement.y);
     assert_eq!(b.progress(&world, placement), BuildingProgress::Ordered);
     assert!(
         ProductionBuilding::observe(&world, &data, OpeningBuilding::Hatchery)
@@ -328,11 +330,12 @@ fn tech_structures_require_ready_prerequisites_and_recognize_pending_constructio
         assert!(!plan.observed_pending());
         let mut ledger = ResourceLedger::new(plan.price(), plan.open_slots(), [], []);
         assert!(plan.reserve(&mut ledger, site(1)).is_some());
-        observation.allies.get_mut(&1).unwrap().orders.push(Order {
-            ability,
-            point: Some((25.5, 30.5)),
-            ..Order::default()
-        });
+        observation
+            .allies
+            .get_mut(&1)
+            .unwrap()
+            .orders
+            .push(Order::point(ability, 25.5, 30.5));
         let plan = observe(&observation);
         assert!(plan.observed_pending());
         assert_eq!(
@@ -507,11 +510,7 @@ fn batch_counts_foundations_and_waits_for_workers_in_transit() {
         ]);
         let plan =
             |world: &World| ProductionBuilding::observe_batch(world, &data, kind, 2).unwrap();
-        let busy = Order {
-            ability,
-            point: Some((35.5, 30.5)),
-            ..Default::default()
-        };
+        let busy = Order::point(ability, 35.5, 30.5);
         w.allies.get_mut(&2).unwrap().orders.push(busy);
         assert!(!plan(&w).needs_site());
         w.allies.insert(4, unit(4, kind.kind(), 0.5, 35.5, 30.5));
@@ -521,7 +520,8 @@ fn batch_counts_foundations_and_waits_for_workers_in_transit() {
         first.reserve(&mut funds, site(1)).unwrap().commit(true);
         assert_eq!(funds.available(), resources(150, 4));
         assert!(first.reserve(&mut funds, site(1)).is_none());
-        w.allies.get_mut(&2).unwrap().orders[0].point = Some((36.5, 35.5));
+        w.allies.get_mut(&2).unwrap().orders[0].target =
+            mothman::world::OrderTarget::from_point_raw(36.5, 35.5);
         assert!(!plan(&w).needs_site());
         w.allies.get_mut(&2).unwrap().orders.clear();
         w.allies.insert(5, unit(5, kind.kind(), 0.1, 36.5, 35.5));

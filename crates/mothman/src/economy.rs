@@ -79,7 +79,7 @@ impl Resources {
         }
     }
 
-    fn affordable_count(self, price: Self, limit: u32) -> u32 {
+    pub(crate) fn affordable_count(self, price: Self, limit: u32) -> u32 {
         limit
             .min(self.minerals.checked_div(price.minerals).unwrap_or(limit))
             .min(self.gas.checked_div(price.gas).unwrap_or(limit))
@@ -90,7 +90,7 @@ impl Resources {
             )
     }
 
-    fn spend(&mut self, price: Self, count: u32) {
+    pub(crate) fn spend(&mut self, price: Self, count: u32) {
         self.minerals -= price.minerals * count;
         self.gas -= price.gas * count;
         self.supply_halves -= price.supply_halves * count;
@@ -363,6 +363,20 @@ impl<'a> Reservation<'a> {
         self.settle(admitted).map(|_| ())
     }
 
+    /// Infallibly commit every slot held by this reservation.
+    /// Because all slots were already validated at reservation time, no receipt
+    /// error is representable.
+    pub fn commit_all(self) {
+        let _ = self.settle_all();
+    }
+
+    pub(crate) fn settle_all(self) -> &'a mut ResourceLedger {
+        let count = self.slots.len() as u32;
+        self.ledger
+            .spend_admitted(self.price, self.claim, self.upgrade, count, self.slots);
+        self.ledger
+    }
+
     fn settle(self, admitted: &[ProductionSlot]) -> Result<&'a mut ResourceLedger, InvalidReceipt> {
         validate_receipt(
             self.slots,
@@ -418,6 +432,18 @@ impl PairReservation<'_> {
             admitted.iter().copied().flatten(),
         );
         Ok(())
+    }
+
+    /// Infallibly commit every pair held by this reservation.
+    pub fn commit_all(self) {
+        let count = self.pairs.len() as u32;
+        self.ledger.spend_admitted(
+            self.price,
+            Claim::Producer,
+            None,
+            count,
+            self.pairs.into_iter().flatten(),
+        );
     }
 }
 

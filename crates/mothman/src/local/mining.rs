@@ -57,9 +57,8 @@ impl Mining {
             && let Some(u) = self.builder.and_then(|t| world.allies.get(&t))
             && u.orders.first().is_some_and(|o| {
                 matches!(o.ability, 1 | 295 | 298 | 3666)
-                    && world
-                        .neutral
-                        .get(&o.target)
+                    && o.target_tag()
+                        .and_then(|t| world.neutral.get(&t))
                         .is_some_and(|m| m.mineral_contents > 0)
             })
         {
@@ -324,11 +323,7 @@ mod gas_tests {
     fn worker(tag: u64, x: f32, target: Option<u64>) -> Unit {
         Unit {
             orders: target
-                .map(|target| Order {
-                    ability: gas::GATHER,
-                    target,
-                    point: None,
-                })
+                .map(|target| Order::unit(gas::GATHER, target))
                 .into_iter()
                 .collect(),
             ..unit(tag, 104, x)
@@ -379,7 +374,7 @@ mod gas_tests {
         let u = w.allies.get_mut(&1).unwrap();
         u.buffs.push(275);
         u.orders[0].ability = 1184;
-        u.orders[0].target = 30;
+        u.orders[0].target = crate::world::OrderTarget::from_unit_raw(30);
         w.tick += 4;
         state.observe(&w, race);
         assert!(
@@ -429,11 +424,7 @@ mod gas_tests {
             }
             if race == WorkerRace::Terran {
                 let mut scv = unit(1, kind, 5.);
-                scv.orders.push(Order {
-                    ability: 320,
-                    target: 77,
-                    point: None,
-                });
+                scv.orders.push(Order::unit(320, 77));
                 world.allies.insert(1, scv);
             }
             let mut orders = vec![];
@@ -524,7 +515,7 @@ mod gas_tests {
             (8, worker(8, 5.5, Some(40))),
         ]);
         world.allies.get_mut(&1).unwrap().buffs.push(271);
-        let queue = world.allies[&5].orders[0].clone();
+        let queue = world.allies[&5].orders[0];
         world.allies.get_mut(&5).unwrap().orders.push(queue);
         world.allies.get_mut(&6).unwrap().orders[0].ability = 23;
         let mut mining = Mining {

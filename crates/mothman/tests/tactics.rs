@@ -28,11 +28,7 @@ fn defense() -> (World, UnitData, Unit) {
         shield: 30.0,
         shield_max: 70.0,
         cooldown: 15.0,
-        orders: vec![Order {
-            ability: 16,
-            point: Some((4.0, 2.25)),
-            ..Order::default()
-        }],
+        orders: vec![Order::point(16, 4.0, 2.25)],
         ..Unit::default()
     };
     let battery = Unit {
@@ -105,9 +101,9 @@ fn requires_the_active_order_to_be_a_short_point_move() {
     );
     assert!(!recovering(&world, &data, &map, &guard));
     guard.orders.remove(0);
-    guard.orders[0].point = Some((guard.x, guard.y));
+    guard.orders[0].target = mothman::world::OrderTarget::from_point_raw(guard.x, guard.y);
     assert!(!recovering(&world, &data, &map, &guard));
-    guard.orders[0].point = Some((5.0, 2.25));
+    guard.orders[0].target = mothman::world::OrderTarget::from_point_raw(5.0, 2.25);
     assert!(!recovering(&world, &data, &map, &guard));
 }
 
@@ -185,11 +181,7 @@ fn releases_for_live_hazards_near_the_guard() {
 #[test]
 fn recognizes_identical_active_target_for_every_surviving_attacker() {
     let (mut world, _, mut guard) = defense();
-    guard.orders = vec![Order {
-        ability: 23,
-        target: 3,
-        point: None,
-    }];
+    guard.orders = vec![Order::unit(23, 3)];
     world.allies.insert(guard.tag, guard.clone());
     guard.tag = 4;
     guard.orders[0].ability = 3674;
@@ -204,11 +196,7 @@ fn recognizes_identical_active_target_for_every_surviving_attacker() {
 #[test]
 fn keeps_new_attack_when_the_matching_order_is_only_queued() {
     let (mut world, _, mut guard) = defense();
-    guard.orders.push(Order {
-        ability: 23,
-        target: 3,
-        point: None,
-    });
+    guard.orders.push(Order::unit(23, 3));
     world.allies.insert(guard.tag, guard);
     assert!(!already_attacking(&world, &[1], 3));
 }

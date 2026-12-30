@@ -127,7 +127,7 @@ impl Operations {
             if !owned && !u.orders.is_empty() {
                 return true;
             }
-            let dest = u.orders.first().and_then(|o| o.point).unwrap_or(goal);
+            let dest = u.orders.first().and_then(|o| o.point_xy()).unwrap_or(goal);
             if !mobile(u)
                 || !blocked.iter().any(|&(gun, required)| {
                     gun.gap(u) <= ARRIVAL_RADIUS
@@ -210,11 +210,7 @@ mod tests {
 
     fn march(tag: u64) -> Unit {
         let mut u = unit(tag, 48, 44.);
-        u.orders.push(Order {
-            ability: ATTACK,
-            point: Some((80., 0.)),
-            ..Order::default()
-        });
+        u.orders.push(Order::point(ATTACK, 80., 0.));
         u
     }
 
@@ -228,10 +224,10 @@ mod tests {
         let manual = march(3);
         let mut back = march(4);
         ops.retreat.record(4, true);
-        back.orders[0].point = Some((0., 0.));
+        back.orders[0].target = mothman::world::OrderTarget::from_point_raw(0., 0.);
         let mut parallel = march(7);
         ops.retreat.record(7, true);
-        parallel.orders[0].point = Some((44., 80.));
+        parallel.orders[0].target = mothman::world::OrderTarget::from_point_raw(44., 80.);
         let idle = unit(5, 48, 44.);
         let exposed = unit(6, 48, 50.);
         let mut force = vec![&lead, &queued, &manual, &back, &idle, &exposed, &parallel];
@@ -290,7 +286,7 @@ mod tests {
             let mut column: Vec<_> = (1..=10).map(march).collect();
             for u in &mut column {
                 (u.x, u.y) = if u.tag == 1 { (66., -15.) } else { (56., -16.) };
-                u.orders[0].point = Some((66., 0.));
+                u.orders[0].target = mothman::world::OrderTarget::from_point_raw(66., 0.);
                 ops.retreat.record(u.tag, true);
             }
             let mut force: Vec<_> = column.iter().collect();

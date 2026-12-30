@@ -75,9 +75,8 @@ impl Hunt {
             return false;
         };
         matches!(order.ability, ATTACK | 3674)
-            && order.target == 0
             && self.waypoint.is_some_and(|(tag, p)| {
-                tag == unit.tag && order.point.is_some_and(|q| distance(p, q) < 0.1)
+                tag == unit.tag && order.point_xy().is_some_and(|q| distance(p, q) < 0.1)
             })
     }
 
@@ -98,7 +97,11 @@ impl Hunt {
             if unit.lifted() || out.iter().any(|c| c.tags.contains(&unit.tag)) {
                 continue;
             }
-            if unit.orders.first().is_some_and(|o| o.target == site.tag) {
+            if unit
+                .orders
+                .first()
+                .is_some_and(|o| o.targets_unit(site.tag))
+            {
                 return;
             }
             if self.following(unit) {

@@ -162,7 +162,7 @@ impl SiegeMode {
                 && tank
                     .orders
                     .first()
-                    .is_some_and(|o| matches!(o.ability, 23 | 3674) && o.point.is_some())
+                    .is_some_and(|o| matches!(o.ability, 23 | 3674) && o.point_xy().is_some())
                 && targets.iter().any(|enemy| {
                     enemy.kind == SIEGED_TANK
                         && edges(tank, enemy) > range
@@ -278,7 +278,7 @@ fn counter_fire(tank: &Unit, range: f32, targets: &[&Unit], world: &World) -> Op
         return None;
     }
     if let Some(order) = tank.orders.first()
-        && let Some(current) = targets.iter().find(|u| u.tag == order.target)
+        && let Some(current) = targets.iter().find(|u| order.targets_unit(u.tag))
         && can_hit(tank, current, range)
         && (current.kind == SIEGED_TANK
             || targets
@@ -383,12 +383,8 @@ mod tests {
         assert_eq!(counter_fire(&tank, 13., &[&edge], &world), None);
         let foot = unit(5, 48, 7.);
         let nearby = unit(6, 48, 8.);
-        let shot = Order {
-            ability: 23,
-            target: foot.tag,
-            ..Default::default()
-        };
-        tank.orders.push(shot.clone());
+        let shot = Order::unit(23, foot.tag);
+        tank.orders.push(shot);
         let targets = [&enemy, &foot];
         assert_eq!(counter_fire(&tank, 13., &targets, &world), Some(4));
         assert_eq!(

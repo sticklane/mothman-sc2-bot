@@ -30,12 +30,12 @@ fn can_withdraw(world: &World, w: &Unit, hall: &Unit, contacts: &[&Unit]) -> boo
         [target, point] => {
             attack(target)
                 && attack(point)
-                && target.target != 0
-                && point.target == 0
-                && point.point.is_some_and(|(x, y)| {
+                && point.point_xy().is_some_and(|(x, y)| {
                     distance_sq(xy(hall), (x.into(), y.into())) <= MINERAL_RADIUS.powi(2)
                 })
-                && contacts.iter().any(|e| e.tag == target.target)
+                && target
+                    .target_tag()
+                    .is_some_and(|tag| contacts.iter().any(|e| e.tag == tag))
         }
         _ => false,
     }
@@ -237,11 +237,7 @@ impl MineralSupport {
                 claimed.extend(&tags);
                 out.push(Proposal {
                     tags,
-                    order: Order {
-                        ability: ATTACK,
-                        target: 0,
-                        point: Some((foe.x, foe.y)),
-                    },
+                    order: Order::point(ATTACK, foe.x, foe.y),
                     intent: Intent::Routine,
                 });
             }
@@ -275,11 +271,7 @@ mod tests {
             world.allies.insert(
                 offset + i,
                 Unit {
-                    orders: vec![Order {
-                        ability: GATHER,
-                        target: offset + 2,
-                        ..Default::default()
-                    }],
+                    orders: vec![Order::unit(GATHER, offset + 2)],
                     ..unit(i, 84, 6.)
                 },
             );
@@ -324,11 +316,7 @@ mod tests {
         }
         assert!(respond(&world).is_empty());
         let mut engaged = world.clone();
-        engaged.allies.get_mut(&10).unwrap().orders = vec![Order {
-            ability: ATTACK,
-            point: Some((-8., 0.)),
-            target: 0,
-        }];
+        engaged.allies.get_mut(&10).unwrap().orders = vec![Order::point(ATTACK, -8., 0.)];
         assert_eq!(respond(&engaged)[0].tags, [11, 12, 13, 14, 15]);
         for e in world.enemies.values_mut() {
             e.x = 10.;
@@ -417,18 +405,7 @@ mod tests {
         miner.x = 7.9;
         miner.health = 8.;
         miner.health_max = 40.;
-        miner.orders = vec![
-            Order {
-                ability: ATTACK,
-                target: 3,
-                point: None,
-            },
-            Order {
-                ability: ATTACK,
-                target: 0,
-                point: Some((8., 0.)),
-            },
-        ];
+        miner.orders = vec![Order::unit(ATTACK, 3), Order::point(ATTACK, 8., 0.)];
         assert_eq!(respond(&world)[0], harvest(10, 2, Intent::Escape));
 
         let miner = world.allies.get_mut(&10).unwrap();
@@ -437,15 +414,11 @@ mod tests {
 
         let miner = world.allies.get_mut(&10).unwrap();
         miner.buffs.clear();
-        miner.orders[1].point = Some((90., 120.));
+        miner.orders[1].target = crate::world::OrderTarget::from_point_raw(90., 120.);
         assert!(respond(&world).iter().all(|p| p.intent != Intent::Escape));
 
         let miner = world.allies.get_mut(&10).unwrap();
-        miner.orders[1] = Order {
-            ability: GATHER,
-            target: 2,
-            point: None,
-        };
+        miner.orders[1] = Order::unit(GATHER, 2);
         assert!(respond(&world).iter().all(|p| p.intent != Intent::Escape));
     }
 
@@ -466,7 +439,7 @@ mod tests {
         assert_eq!(proposals.len(), 1);
         assert_eq!(proposals[0].tags, [10, 11]);
         assert_eq!(proposals[0].order.ability, ATTACK);
-        assert_eq!(proposals[0].order.point, Some((8., 0.)));
+        assert_eq!(proposals[0].order.point_xy(), Some((8., 0.)));
     }
 
     #[test]
@@ -479,9 +452,9 @@ mod tests {
         assert_eq!(attacks[0].intent, Intent::Routine);
         assert_eq!(attacks[0].tags, [10, 11, 12, 13]);
         assert_eq!(attacks[1].tags, [110, 111, 112, 113]);
-        assert_eq!(attacks[1].order.point, Some((108., 0.)));
+        assert_eq!(attacks[1].order.point_xy(), Some((108., 0.)));
         for tag in &attacks[0].tags {
-            w.allies.get_mut(tag).unwrap().orders = vec![attacks[0].order.clone()];
+            w.allies.get_mut(tag).unwrap().orders = vec![attacks[0].order];
         }
         w.dead_units.push(103);
         assert!(respond(&w).is_empty());
@@ -511,7 +484,7 @@ mod tests {
         for tag in 10..13 {
             let w = world.allies.get_mut(&tag).unwrap();
             w.orders[0].ability = 299;
-            w.orders[0].target = 1;
+            w.orders[0].target = crate::world::OrderTarget::from_unit_raw(1);
             w.buffs = vec![if tag == 11 { 273 } else { 271 }];
         }
         world
@@ -548,7 +521,7 @@ mod tests {
         for tag in 10..13 {
             let w = world.allies.get_mut(&tag).unwrap();
             w.orders[0].ability = 299;
-            w.orders[0].target = 1;
+            w.orders[0].target = crate::world::OrderTarget::from_unit_raw(1);
             w.buffs = vec![if tag == 11 { 273 } else { 271 }];
         }
         world

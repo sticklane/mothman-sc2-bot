@@ -1,0 +1,6 @@
+name = "mothman_proofs"
+version = "0.1.0"
+defaultTargets = ["MothmanProofs"]
+
+[[lean_lib]]
+name = "MothmanProofs"

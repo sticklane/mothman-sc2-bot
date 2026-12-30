@@ -214,11 +214,7 @@ fn queued_attempts_observed_orders_and_incomplete_errors_preserve_history() {
         .get_mut(&2)
         .unwrap()
         .orders
-        .push(crate::world::Order {
-            ability: 23,
-            target: 70,
-            point: None,
-        });
+        .push(crate::world::Order::unit(23, 70));
     step(&mut runtime, &later, &[]).unwrap();
     assert!(runtime.last_primary(1).is_some());
     assert!(runtime.last_primary(2).is_some());
@@ -294,11 +290,7 @@ fn only_an_accepted_recall_holds_passengers_and_starts_the_shared_cooldown() {
     // next frame. An unrelated miner beside it still has its order.
     w.allies.insert(3, probe.clone());
     probe.tag = 4;
-    probe.orders.push(Order {
-        ability: 3666,
-        target: 19,
-        ..Default::default()
-    });
+    probe.orders.push(Order::unit(3666, 19));
     w.allies.insert(4, probe);
     let cast = Candidate {
         target: Target::Point { x: 0., y: 0. },
@@ -680,11 +672,9 @@ fn the_last_event_goes_to_the_more_urgent_exit_across_worker_types() {
             // priority just because the route starts outside the blast.
             let approaching = obs.allies.get_mut(&1).unwrap();
             approaching.x = 5.;
-            approaching.orders.push(crate::world::Order {
-                ability: 16,
-                point: Some((2., 2.)),
-                ..Default::default()
-            });
+            approaching
+                .orders
+                .push(crate::world::Order::point(16, 2., 2.));
         }
         other.kind = kind;
         obs.allies.insert(2, other.clone());
@@ -737,11 +727,7 @@ fn failed_placement_can_be_read_before_planning_without_clearing_live_orders() {
         .get_mut(&1)
         .unwrap()
         .orders
-        .push(crate::world::Order {
-            ability: 1152,
-            point: Some((20.5, 30.5)),
-            target: 0,
-        });
+        .push(crate::world::Order::point(1152, 20.5, 30.5));
     assert!(rt.failed_site(&later, &error).is_none());
     let mut sites = crate::world::PlacementFailures::default();
     assert!(sites.record_deferred(8, order.ability, (20.5, 30.5), error.result.unwrap()));

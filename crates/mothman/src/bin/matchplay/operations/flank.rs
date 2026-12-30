@@ -167,7 +167,7 @@ impl Operations {
         let blocked = |u: &Unit, p: Point| {
             let here = xy(u);
             let gap = distance(here, p);
-            let to = u.orders.first().and_then(|o| o.point).unwrap_or(goal);
+            let to = u.orders.first().and_then(|o| o.point_xy()).unwrap_or(goal);
             let range = data.units[&u.kind].ground_range;
             if gap <= radius + u.radius || gap >= 2. * HOME_RADIUS {
                 return false;
@@ -352,13 +352,9 @@ mod tests {
                 ..Default::default()
             })
             .collect();
-        let attack = Order {
-            ability: ATTACK,
-            point: Some(goal),
-            ..Order::default()
-        };
+        let attack = Order::at_point(ATTACK, goal);
         for u in &mut units[1..4] {
-            u.orders.push(attack.clone());
+            u.orders.push(attack);
         }
         ops.retreat.record(2, true);
         ops.retreat.record(3, true);

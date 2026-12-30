@@ -113,8 +113,9 @@ impl Expansion {
             }
             workers.push(unit);
             let order = unit.orders.iter().find_map(|order| {
-                (is_gather(order.ability) && patches.contains_key(&order.target))
-                    .then_some(order.target)
+                order
+                    .target_tag()
+                    .filter(|tag| is_gather(order.ability) && patches.contains_key(tag))
             });
             let pending = self.pending.get(&tag).and_then(|&(tick, patch)| {
                 (world.tick >= tick
@@ -178,7 +179,7 @@ impl Expansion {
                 && !carrying(w)
                 && !world.dead_units.contains(tag)
                 && is_gather(order.ability)
-                && order.target == *target
+                && order.targets_unit(*target)
                 && world.neutral.get(target).is_some_and(|p| {
                     p.mineral_contents > 0 && distance2(w, p) > MINERAL_RADIUS.powi(2)
                 })
@@ -296,7 +297,7 @@ impl Expansion {
                 && !world.allies.get(tag).is_some_and(|u| {
                     u.orders
                         .iter()
-                        .any(|o| is_gather(o.ability) && o.target == *patch)
+                        .any(|o| is_gather(o.ability) && o.targets_unit(*patch))
                 })
         });
         if self.proposed_tick == Some(world.tick)
@@ -332,9 +333,9 @@ impl Expansion {
             let mineral = match unit.orders.as_slice() {
                 [order] => {
                     is_gather(order.ability)
-                        && census
-                            .patches
-                            .get(&order.target)
+                        && order
+                            .target_tag()
+                            .and_then(|tag| census.patches.get(&tag))
                             .is_some_and(|&(_, line)| line == origin)
                 }
                 _ => false,
@@ -488,11 +489,7 @@ mod tests {
     }
     fn fixture() -> World {
         let gather = |tag| Unit {
-            orders: vec![Order {
-                ability: 3666,
-                target: 10,
-                point: None,
-            }],
+            orders: vec![Order::unit(3666, 10)],
             ..unit(tag, 104, 5., 5.)
         };
         World {
@@ -543,7 +540,8 @@ mod tests {
         let mut data = UnitData::default();
         let race = WorkerRace::Zerg;
         let none = HashSet::new();
-        world.allies.get_mut(&1).unwrap().orders[0].target = 11;
+        world.allies.get_mut(&1).unwrap().orders[0].target =
+            crate::world::OrderTarget::from_unit_raw(11);
         world.enemies.insert(99, unit(99, 105, 31., 5.));
         data.units.insert(
             105,
@@ -584,15 +582,11 @@ mod tests {
             state.record(world.tick, 1, 11);
             world.tick += 8;
             let w = world.allies.get_mut(&1).unwrap();
-            w.orders[0].target = 11;
+            w.orders[0].target = crate::world::OrderTarget::from_unit_raw(11);
             match reason {
                 "arrival" => w.x = 30.,
-                "other target" => w.orders[0].target = 10,
-                "queued" => w.orders.push(Order {
-                    ability: 3666,
-                    target: 10,
-                    point: None,
-                }),
+                "other target" => w.orders[0].target = crate::world::OrderTarget::from_unit_raw(10),
+                "queued" => w.orders.push(Order::unit(3666, 10)),
                 "move" => w.orders[0].ability = 16,
                 "carrying" => w.buffs.push(271),
                 _ => unreachable!(),
@@ -699,11 +693,12 @@ mod tests {
         );
         world.enemies.clear();
         world.allies.get_mut(&1).unwrap().buffs.push(271);
-        world.allies.get_mut(&2).unwrap().orders.push(Order {
-            ability: 23,
-            target: 300,
-            point: None,
-        });
+        world
+            .allies
+            .get_mut(&2)
+            .unwrap()
+            .orders
+            .push(Order::unit(23, 300));
         assert_eq!(
             expansion.propose(&world, WorkerRace::Zerg, &HashSet::from([3, 4])),
             None
@@ -728,7 +723,8 @@ mod tests {
             }
             world.allies.remove(&4);
             world.allies.get_mut(&3).unwrap().x = 31.;
-            world.allies.get_mut(&3).unwrap().orders[0].target = 11;
+            world.allies.get_mut(&3).unwrap().orders[0].target =
+                crate::world::OrderTarget::from_unit_raw(11);
             for tag in [5, 6] {
                 let mut miner = world.allies[&3].clone();
                 miner.tag = tag;

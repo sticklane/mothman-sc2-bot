@@ -136,6 +136,7 @@ pub fn signals(world: &World, data: &UnitData, starts: &[Point]) -> (Threats, Sc
     let mut zealots = 0;
     let mut crossed_zealots = 0;
     let mut zerglings = 0;
+    let mut crossed_zerglings = 0;
     let mut roaches = 0;
     let mut reapers = 0;
     let mut early_unit = false;
@@ -207,6 +208,7 @@ pub fn signals(world: &World, data: &UnitData, starts: &[Point]) -> (Threats, Sc
         zealots += usize::from(kind == ZEALOT);
         crossed_zealots += usize::from(kind == ZEALOT && crossed);
         zerglings += usize::from(matches!(kind, 105 | 119));
+        crossed_zerglings += usize::from(matches!(kind, 105 | 119) && crossed);
         roaches += usize::from(matches!(kind, 110 | 118));
         reapers += usize::from(kind == 49);
         early_unit |= (kind == MARAUDER && crossed) || matches!(kind, 32 | 33 | 688 | 690 | 692);
@@ -221,8 +223,9 @@ pub fn signals(world: &World, data: &UnitData, starts: &[Point]) -> (Threats, Sc
     let one_base = enemy_halls <= 1;
     let early_pool = world.tick <= EARLY_POOL_END
         && zerglings > 0
-        && (one_base
-            || (world.tick <= TWO_BASE_EARLY_POOL_END && zerglings >= 4)
+        && ((world.tick <= TWO_BASE_EARLY_POOL_END
+            && (zerglings >= 4 || (one_base && crossed_zerglings >= 2)))
+            || (one_base && crossed_zerglings >= 6)
             || zerglings >= 10
             || home_breach);
     let unit_signature = world.tick <= EARLY_RUSH_UNITS_END
@@ -333,7 +336,7 @@ fn natural_pad(world: &World, data: &UnitData, main: &Unit, halls: &[&Unit]) -> 
             .filter(|unit| unit.kind == 104 && live(world, unit))
             .flat_map(|unit| &unit.orders)
             .filter(|order| order.ability == ability)
-            .filter_map(|order| order.point)
+            .filter_map(|order| order.point_xy())
             .filter(|&pad| pad.0.is_finite() && pad.1.is_finite() && separate(pad))
             .min_by(closest)
     })
@@ -485,11 +488,7 @@ mod tests {
             },
         );
         let mut builder = unit(2, 104, 16.0, 10.0);
-        builder.orders.push(Order {
-            ability: 1152,
-            point: Some((33.0, 10.0)),
-            ..Order::default()
-        });
+        builder.orders.push(Order::point(1152, 33.0, 10.0));
         world.allies.insert(builder.tag, builder);
         world.enemies.insert(3, unit(3, ZEALOT, 33.0, 10.0));
         assert_eq!(

@@ -65,7 +65,7 @@ impl Progress {
             {
                 continue;
             }
-            let Some(site) = world.enemies.get(&order.target) else {
+            let Some(site) = order.target_tag().and_then(|t| world.enemies.get(&t)) else {
                 continue;
             };
             if matches!(site.kind, 18 | 132 | 59 | 86 | 100 | 101)

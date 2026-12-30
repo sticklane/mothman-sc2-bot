@@ -492,12 +492,7 @@ impl Runtime {
             .get(&tag)
             .and_then(|unit| unit.orders.first())
             .is_some_and(|order| {
-                let target = match (order.point, order.target) {
-                    (Some((x, y)), _) => Target::Point { x, y },
-                    (None, 0) => Target::None,
-                    (None, tag) => Target::Unit(tag),
-                };
-                order.ability == primary.ability && target == primary.target
+                order.ability == primary.ability && order.to_target() == primary.target
             });
         (!still_observed).then_some((*primary, history))
     }
@@ -571,11 +566,7 @@ fn proposals<const TRACE: bool>(
             )
             .into_iter()
             .map(|proposal| {
-                let target = match (proposal.order.point, proposal.order.target) {
-                    (Some((x, y)), _) => Target::Point { x, y },
-                    (None, 0) => Target::None,
-                    (None, tag) => Target::Unit(tag),
-                };
+                let target = proposal.order.to_target();
                 Candidate {
                     source: group.id,
                     intent: proposal.intent,

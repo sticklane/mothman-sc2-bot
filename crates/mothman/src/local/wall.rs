@@ -537,7 +537,8 @@ impl Wall {
                     && u.health > 0.
                     && ((u.x, u.y) == p && matches!(u.kind, 19 | 47 | 60 | 21 | 62 | 72 | 133)
                         || u.orders.iter().any(|o| {
-                            o.point == Some(p) && matches!(o.ability, 319 | 321 | 881 | 883 | 894)
+                            o.point_xy() == Some(p)
+                                && matches!(o.ability, 319 | 321 | 881 | 883 | 894)
                         }))
             })
         });

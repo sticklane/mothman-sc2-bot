@@ -364,14 +364,8 @@ fn builder_and_foundation_are_one_commitment_only_at_the_same_site() {
         progress: 0.25,
         ..unit(1, 19)
     };
-    let building = Order {
-        point: Some((148., 129.)),
-        ..order(319)
-    };
-    let walking = Order {
-        point: Some((148., 131.)),
-        ..order(319)
-    };
+    let building = Order::point(319, 148., 129.);
+    let walking = Order::point(319, 148., 131.);
     let observe = |orders, site: Unit| {
         let scv = Unit {
             orders,
@@ -380,13 +374,7 @@ fn builder_and_foundation_are_one_commitment_only_at_the_same_site() {
         let w = world([scv, unit(3, 45), site]);
         SupplyProduction::observe(&w, &data, WorkerRace::Terran).unwrap()
     };
-    for active in [
-        building.clone(),
-        Order {
-            target: 1,
-            ..order(319)
-        },
-    ] {
+    for active in [building, Order::unit(319, 1)] {
         let supply = observe(vec![active], foundation.clone());
         assert!(supply.observed_pending());
         assert!(!supply.can_start(1));
@@ -394,13 +382,10 @@ fn builder_and_foundation_are_one_commitment_only_at_the_same_site() {
         assert_eq!(supply.producer_tags().collect::<Vec<_>>(), [ProducerTag(3)]);
     }
     for orders in [
-        vec![walking.clone()],
-        vec![building.clone(), walking],
+        vec![walking],
+        vec![building, walking],
         vec![order(319)],
-        vec![Order {
-            target: 4,
-            ..order(319)
-        }],
+        vec![Order::unit(319, 4)],
     ] {
         assert!(!observe(orders, foundation.clone()).can_start(2));
     }
@@ -418,6 +403,6 @@ fn builder_and_foundation_are_one_commitment_only_at_the_same_site() {
             ..foundation
         },
     ] {
-        assert!(!observe(vec![building.clone()], invalid).can_start(2));
+        assert!(!observe(vec![building], invalid).can_start(2));
     }
 }

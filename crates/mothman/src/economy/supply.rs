@@ -100,13 +100,11 @@ impl SupplyProduction {
         }
         // SCVs retain the build order until completion. Only a destination
         // without a matching foundation indicates a builder still in transit.
-        let ordered = orders.iter().any(|order| {
-            !foundations.iter().any(|site| {
-                if order.target != 0 {
-                    order.target == site.tag
-                } else {
-                    order.point == Some((site.x, site.y))
-                }
+        let ordered = orders.iter().any(|order: &&crate::world::Order| {
+            !foundations.iter().any(|site| match order.target {
+                crate::world::OrderTarget::Unit(tag) => tag.raw() == site.tag,
+                crate::world::OrderTarget::Point(p) => p.as_tuple() == (site.x, site.y),
+                crate::world::OrderTarget::None => false,
             })
         });
         producers.sort_unstable_by_key(|slot| slot.producer.0);
@@ -139,7 +137,7 @@ impl SupplyProduction {
             && !world.dead_units.contains(&u.tag)
             && let [order] = u.orders.as_slice()
             && matches!(order.ability, 16 | 3794)
-            && order.point == Some(point)
+            && order.point_xy() == Some(point)
             && let Err(at) = self
                 .producers
                 .binary_search_by_key(&builder.0, |s| s.producer.0)
@@ -281,11 +279,7 @@ impl SupplyReservation<'_> {
 
     pub fn commit(self, admitted: bool) {
         if admitted {
-            let slot = self.slot();
-            let ledger = self
-                .order
-                .settle(&[slot])
-                .expect("the receipt uses the reserved slot");
+            let ledger = self.order.settle_all();
             ledger.first_supply_committed = true;
         }
     }
@@ -301,13 +295,13 @@ fn free_builder(world: &World, worker: &Unit) -> bool {
         // yield to the validated building request.
         295 | 296 | 298 | 299 | 3666 | 3667 => true,
         1 => {
-            world
-                .neutral
-                .get(&order.target)
+            order
+                .target_tag()
+                .and_then(|tag| world.neutral.get(&tag))
                 .is_some_and(|target| target.mineral_contents > 0)
-                || world
-                    .allies
-                    .get(&order.target)
+                || order
+                    .target_tag()
+                    .and_then(|tag| world.allies.get(&tag))
                     .is_some_and(|target| matches!(target.kind, 18 | 59 | 130 | 132))
         }
         _ => false,
@@ -352,11 +346,7 @@ mod approach_tests {
         let mut world = World::default();
         let builder = ProducerTag(7);
         let target = (8., 11.);
-        let movement = Order {
-            ability: 16,
-            point: Some(target),
-            ..Default::default()
-        };
+        let movement = Order::at_point(16, target);
         world.allies.insert(
             7,
             Unit {
@@ -364,7 +354,7 @@ mod approach_tests {
                 tag: 7,
                 health: 45.,
                 progress: 1.,
-                orders: vec![movement.clone()],
+                orders: vec![movement],
                 ..Default::default()
             },
         );

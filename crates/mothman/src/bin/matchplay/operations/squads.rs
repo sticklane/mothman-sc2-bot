@@ -733,7 +733,7 @@ impl SquadManager {
                 .filter(|u| {
                     dist((u.x, u.y), bpad) > 3.5
                         && u.orders.first().is_none_or(|o| {
-                            o.ability != ATTACK || o.point.is_none_or(|p| dist(p, bpad) > 4.0)
+                            o.ability != ATTACK || o.point_xy().is_none_or(|p| dist(p, bpad) > 4.0)
                         })
                 })
                 .map(|u| u.tag)
@@ -882,7 +882,7 @@ impl SquadManager {
                     owned.insert(tag);
                     if dist((u.x, u.y), hub) > 6.0
                         && u.orders.first().is_none_or(|o| {
-                            o.ability != MOVE || o.point.is_none_or(|p| dist(p, hub) > 3.0)
+                            o.ability != MOVE || o.point_xy().is_none_or(|p| dist(p, hub) > 3.0)
                         })
                     {
                         external.push(Candidate {
@@ -950,7 +950,8 @@ impl SquadManager {
                     owned.insert(t);
                     if dist((u.x, u.y), escort_pt) > 5.0
                         && u.orders.first().is_none_or(|o| {
-                            o.ability != MOVE || o.point.is_none_or(|p| dist(p, escort_pt) > 3.5)
+                            o.ability != MOVE
+                                || o.point_xy().is_none_or(|p| dist(p, escort_pt) > 3.5)
                         })
                     {
                         escort_tags.push(t);
@@ -1024,7 +1025,9 @@ impl SquadManager {
                             external.push(Candidate {
                                 source: SQUAD_SOURCE,
                                 intent: Intent::Routine,
-                                ability: BURROW_DOWN,
+                                // Emit Zergling-specific BurrowDown (1390) rather than generic
+                                // 3661 so SC2 replay recording does not expand 1 order into 10.
+                                ability: 1390,
                                 tags: vec![ltag],
                                 target: Target::None,
                                 value: 2,
@@ -1032,7 +1035,7 @@ impl SquadManager {
                             });
                         }
                     } else if ling.orders.first().is_none_or(|o| {
-                        o.ability != MOVE || o.point.is_none_or(|p| dist(p, sq.goal) > 2.5)
+                        o.ability != MOVE || o.point_xy().is_none_or(|p| dist(p, sq.goal) > 2.5)
                     }) {
                         external.push(Candidate {
                             source: SQUAD_SOURCE,
@@ -1069,7 +1072,7 @@ impl SquadManager {
                             && dist((u.x, u.y), target_pt) > 3.5
                             && u.orders.first().is_none_or(|o| {
                                 o.ability != ability
-                                    || o.point.is_none_or(|p| dist(p, target_pt) > 3.5)
+                                    || o.point_xy().is_none_or(|p| dist(p, target_pt) > 3.5)
                             })
                     })
                 })
@@ -1404,7 +1407,7 @@ impl SquadManager {
                         && !transport_owned.contains(&m.tag)
                         && !owned.contains(&m.tag)
                         && dist((m.x, m.y), (bunker.x, bunker.y)) <= 8.0
-                        && m.orders.first().is_none_or(|o| o.target != bunker.tag)
+                        && m.orders.first().is_none_or(|o| !o.targets_unit(bunker.tag))
                 })
                 .take(free_slots)
                 .map(|m| m.tag)
@@ -1494,7 +1497,7 @@ impl SquadManager {
                 .filter(|p| {
                     dist((p.x, p.y), goal) > 5.0
                         && p.orders.first().is_none_or(|o| {
-                            o.ability != MOVE || o.point.is_none_or(|pt| dist(pt, goal) > 5.0)
+                            o.ability != MOVE || o.point_xy().is_none_or(|pt| dist(pt, goal) > 5.0)
                         })
                 })
                 .map(|p| p.tag)
@@ -1561,7 +1564,7 @@ impl SquadManager {
                     owned.insert(c.tag);
                     dist((c.x, c.y), goal) > 5.0
                         && c.orders.first().is_none_or(|o| {
-                            o.ability != MOVE || o.point.is_none_or(|pt| dist(pt, goal) > 5.0)
+                            o.ability != MOVE || o.point_xy().is_none_or(|pt| dist(pt, goal) > 5.0)
                         })
                 })
                 .map(|c| c.tag)
@@ -1654,7 +1657,7 @@ impl SquadManager {
                         && !active_front_tags.contains(&u.tag)
                         && dist((u.x, u.y), rgoal) > 4.0
                         && u.orders.first().is_none_or(|o| {
-                            o.ability != MOVE || o.point.is_none_or(|pt| dist(pt, rgoal) > 4.0)
+                            o.ability != MOVE || o.point_xy().is_none_or(|pt| dist(pt, rgoal) > 4.0)
                         })
                 })
                 .map(|u| u.tag)
@@ -2070,9 +2073,8 @@ mod tests {
             &mut ext,
         );
         assert!(
-            ext.iter()
-                .any(|c| c.ability == BURROW_DOWN && c.tags == vec![50]),
-            "Zergling on clear expansion pad with Burrow must issue BURROW_DOWN, got {ext:?}"
+            ext.iter().any(|c| c.ability == 1390 && c.tags == vec![50]),
+            "Zergling on clear expansion pad with Burrow must issue Zergling-specific BurrowDown (1390), got {ext:?}"
         );
 
         // 3. Small skirmish / tactical drill (no Town Hall or low spare_val) NEVER steals

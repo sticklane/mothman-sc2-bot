@@ -301,7 +301,7 @@ impl Shades {
                     parent.orders.first().is_some_and(|order| {
                         matches!(order.ability, MOVE | MOVE_MOVE)
                             && order
-                                .point
+                                .point_xy()
                                 .is_some_and(|point| distance(point, to) <= 0.0625)
                     }) && distance(from, to) > parent.radius
                         && clearance_on_retreat(&screen, map, parent, active.destination, to)
@@ -654,11 +654,7 @@ mod tests {
         world.tick += 4;
         let parent = world.allies.get_mut(&1).unwrap();
         parent.x -= 0.4;
-        parent.orders.push(Order {
-            ability: MOVE_MOVE,
-            point: Some((x, y)),
-            ..Default::default()
-        });
+        parent.orders.push(Order::point(MOVE_MOVE, x, y));
         assert!(propose(&mut state, &world, &data, &map, &[]).is_empty());
         assert_eq!(state.held, HashSet::from([1]));
 

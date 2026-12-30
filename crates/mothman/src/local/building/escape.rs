@@ -58,11 +58,11 @@ impl FirstBuilding {
             return None;
         }
         let constructing = match unit.orders.as_slice() {
-            [o] if o.ability == route.ability && o.point == Some((pos.x, pos.y)) => true,
+            [o] if o.ability == route.ability && o.point_xy() == Some((pos.x, pos.y)) => true,
             // SC2 moves the released builder out of the new footprint.
             [] => false,
             [o] if matches!(o.ability, 16 | 3794)
-                && o.point
+                && o.point_xy()
                     .is_some_and(|p| distance(p, site) <= HALL_WIDTH + unit.radius) =>
             {
                 false
@@ -240,17 +240,9 @@ mod tests {
             let builder = world.allies.get_mut(&1).unwrap();
             builder.x = 28.;
             builder.orders.push(if race == WorkerRace::Terran {
-                Order {
-                    ability,
-                    point: Some((30., 0.)),
-                    ..Default::default()
-                }
+                Order::point(ability, 30., 0.)
             } else {
-                Order {
-                    ability: 16,
-                    point: Some((34., 0.)),
-                    ..Default::default()
-                }
+                Order::point(16, 34., 0.)
             });
             world.allies.insert(
                 4,
@@ -301,9 +293,11 @@ mod tests {
     #[test]
     fn preserve_new_jobs_queues_and_unrelated_workers() {
         let mut d = Drill::started(WorkerRace::Terran, 318);
-        d.world.allies.get_mut(&1).unwrap().orders[0].point = Some((20., 0.));
+        d.world.allies.get_mut(&1).unwrap().orders[0].target =
+            crate::world::OrderTarget::from_point_raw(20., 0.);
         assert_eq!(d.response(), None);
-        d.world.allies.get_mut(&1).unwrap().orders[0].point = Some((30., 0.));
+        d.world.allies.get_mut(&1).unwrap().orders[0].target =
+            crate::world::OrderTarget::from_point_raw(30., 0.);
         d.world
             .allies
             .get_mut(&1)
@@ -337,11 +331,7 @@ mod tests {
         d.world.tick += 28;
         let builder = d.world.allies.get_mut(&1).unwrap();
         builder.x = 26.5;
-        builder.orders = vec![Order {
-            ability: 16,
-            point: Some((25., 0.)),
-            ..Default::default()
-        }];
+        builder.orders = vec![Order::point(16, 25., 0.)];
         d.world.enemies.get_mut(&5).unwrap().x = 26.;
         let response = |d: &Drill| {
             d.job

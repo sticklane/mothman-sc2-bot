@@ -256,7 +256,7 @@ pub(super) fn point_attack_clear(actor: &Unit, target: Point, hazards: &[Hazard]
     }
     let point = match actor.orders.first() {
         Some(order) => {
-            let Some((x, y)) = order.point else {
+            let Some((x, y)) = order.point_xy() else {
                 return false;
             };
             (f64::from(x), f64::from(y))
@@ -376,11 +376,7 @@ mod tests {
     fn keeping_an_existing_point_attack_checks_its_own_path() {
         let actor = Unit {
             radius: 0.5,
-            orders: vec![Order {
-                ability: ATTACK,
-                point: Some((10., 0.)),
-                ..Default::default()
-            }],
+            orders: vec![Order::point(ATTACK, 10., 0.)],
             ..Default::default()
         };
         let hazard = Hazard {

@@ -11,7 +11,7 @@ fn units(units: &std::collections::HashMap<u64, Unit>) -> Value {
                 let orders: Vec<_> = u
                     .orders
                     .iter()
-                    .map(|o| json!([o.ability, o.target, o.point]))
+                    .map(|o| json!([o.ability, o.target_tag().unwrap_or(0), o.point_xy()]))
                     .collect();
                 (
                     tag.to_string(),
