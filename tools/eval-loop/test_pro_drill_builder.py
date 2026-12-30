@@ -1751,6 +1751,57 @@ class TestFortifiedAndOutnumberedDrills(unittest.TestCase):
             cat_p.write_text(json.dumps(suite), encoding="utf-8")
             self.assertEqual(pdb.validate_catalog_file(cat_p), [])
 
+    def test_prod_gaps_v34_suite_balanced_and_construct_valid(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            maps_dir = Path(tmp) / "maps"
+            maps_dir.mkdir()
+            (maps_dir / "AcropolisAIE.SC2Map").write_bytes(b"")
+            suite = pdb.build_prod_gaps_v34_suite(maps_dir)
+            scens = suite["scenarios"]
+            self.assertEqual(len(scens), 9)
+            by_race = {"Protoss": 0, "Terran": 0, "Zerg": 0}
+            matchups: set[str] = set()
+            all_units: set[str] = set()
+            for s in scens:
+                self.assertEqual(s["source"], "prod-gaps-v3.4")
+                self.assertNotIn("origin_match_id", s)
+                by_race[s["our_race"]] += 1
+                matchups.add(f"{s['our_race'][0]}v{s['enemy_race'][0]}")
+                for u in s["p1_units"] + s["p2_units"]:
+                    all_units.add(str(u[0]))
+            self.assertEqual(by_race, {"Protoss": 3, "Terran": 3, "Zerg": 3})
+            self.assertEqual(
+                matchups,
+                {"TvT", "TvZ", "TvP", "PvP", "PvT", "PvZ", "ZvZ", "ZvP", "ZvT"},
+            )
+            for req_u in (
+                "raven",
+                "liberator",
+                "siege-tank-sieged",
+                "shield-battery",
+                "pylon",
+                "adept",
+                "swarm-host",
+                "spine-crawler",
+                "creep-tumor-burrowed",
+                "colossus",
+                "marauder",
+                "viking-fighter",
+                "ghost",
+                "high-templar",
+                "archon",
+                "observer",
+                "lurker-mp",
+                "lurker-mp-burrowed",
+                "ravager",
+                "baneling",
+            ):
+                self.assertIn(req_u, all_units)
+            self.assertEqual(pdb.lint_suite_construct_validity(scens, arena_mod=ARENA), [])
+            cat_p = Path(tmp) / "prod-gaps-v3.4.json"
+            cat_p.write_text(json.dumps(suite), encoding="utf-8")
+            self.assertEqual(pdb.validate_catalog_file(cat_p), [])
+
 
 if __name__ == "__main__":
     unittest.main()

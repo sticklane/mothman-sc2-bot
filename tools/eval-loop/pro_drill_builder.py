@@ -6942,6 +6942,270 @@ def build_hazard_train_v33_suite(
     }
 
 
+def build_prod_gaps_v34_suite(
+    maps_dir: Path,
+    arena_mod: Any | None = None,
+) -> dict[str, Any]:
+    """Build 9 balanced (3T/3P/3Z, all 9 matchups) live-prod-gap tactics drills for W14-v3.4.
+
+    Covers all 8 live AI Arena W12 loss & pro-composition gap archetypes (#5256031,
+    #5256034, #5256038, #5256048/#5256072, #5256052, #5256068, plus PvZ and ZvP pro
+    midgame composition gaps) and adds the ZvT Ling/Bane/Hydra pro midgame drill for
+    exact 3T/3P/3Z symmetry across all 9 SC2 matchups. 100% synthetic (0 pro/test/HSC28
+    origins).
+    """
+    arena_mod = arena_mod or load_arena_module()
+    available_maps = discover_maps(maps_dir)
+
+    def _pick_map(idx: int) -> str:
+        return available_maps[idx % len(available_maps)]
+
+    def _pg_drill(
+        sid: str,
+        archetype: str,
+        our_race: str,
+        enemy_race: str,
+        p1_mob: dict[str, int],
+        p2_mob: dict[str, int],
+        *,
+        p1_structs: list[list[Any]] | None = None,
+        p2_structs: list[list[Any]] | None = None,
+        p1_upgs: list[str] | None = None,
+        p2_upgs: list[str] | None = None,
+        p1_energy: dict[str, float] | None = None,
+        p2_energy: dict[str, float] | None = None,
+        category: str = "kiting-concave",
+        extra_patterns: list[str] | None = None,
+        allow_incompatible_base75689: bool = False,
+        map_idx: int = 0,
+        desc: str = "",
+    ) -> dict[str, Any]:
+        p1_e = list(p1_structs or []) + build_concave_entries(
+            p1_mob, side=1, base_x=3.95, layer_step=1.7, row_step=1.15, spacing=1.1
+        )
+        p2_e = list(p2_structs or []) + build_concave_entries(
+            p2_mob, side=2, base_x=3.95, layer_step=1.7, row_step=1.15, spacing=1.1
+        )
+        sc: dict[str, Any] = {
+            "id": sid,
+            "our_race": our_race,
+            "enemy_race": enemy_race,
+            "description": desc,
+            "source": "prod-gaps-v3.4",
+            "prod_gap_archetype": archetype,
+            "tier": "canonical",
+            "category": category,
+            "terrain": "open",
+            "scoring_mode": "combat",
+            "map": _pick_map(map_idx),
+            "duel_seed": _seed_for_id(sid),
+            "max_loops": 1344,
+            "stalemate_no_damage_loops": 336,
+            "disperse_spawns": True,
+            "p1_upgrades": list(p1_upgs or []),
+            "p2_upgrades": list(p2_upgs or []),
+            "p1_units": p1_e,
+            "p2_units": p2_e,
+            "patterns": ["prod-gaps-v34", archetype, *(extra_patterns or [])],
+        }
+        e1 = dict(caster_energy_map(p1_mob) or {})
+        e1.update(p1_energy or {})
+        e2 = dict(caster_energy_map(p2_mob) or {})
+        e2.update(p2_energy or {})
+        if e1:
+            sc["p1_energy"] = e1
+        if e2:
+            sc["p2_energy"] = e2
+        if allow_incompatible_base75689:
+            sc["allow_incompatible_base75689"] = True
+        sc["base75689_compat"] = arena_mod.classify_base75689_compat(sc)
+        return sc
+
+    scenarios: list[dict[str, Any]] = [
+        # 1. TvT vs mass Liberators + Siege Tanks (#5256031)
+        _pg_drill(
+            "pg34-01-tvt-viking-raven-bio-tank-vs-mass-lib-tank",
+            "tvt_mass_liberator_tank",
+            "Terran",
+            "Terran",
+            {"viking-fighter": 6, "raven": 2, "siege-tank": 2, "marine": 12, "medivac": 1},
+            {"liberator": 5, "siege-tank-sieged": 3, "marine": 10, "viking-fighter": 2},
+            p1_upgs=["Stim", "CombatShield"],
+            p2_upgs=["Stim", "CombatShield", "AdvancedBallistics"],
+            p1_energy={"raven": 125.0, "medivac": 100.0},
+            category="spellcasters",
+            extra_patterns=["fortified-line", "siege-breach", "raven-interference-matrix"],
+            allow_incompatible_base75689=True,
+            map_idx=0,
+            desc="Prod Gap #1 (#5256031 TvT): Vikings + Raven Interference Matrix + Bio/Tank breaking mass Liberators + Sieged Tanks.",
+        ),
+        # 2. PvP vs Glaive Adept flood with defensive Shield Battery (#5256048 / #5256072)
+        _pg_drill(
+            "pg34-02-pvp-stalker-immortal-battery-vs-glaive-adepts",
+            "pvp_glaive_adept_battery_hold",
+            "Protoss",
+            "Protoss",
+            {"stalker": 8, "immortal": 2, "zealot": 4},
+            {"adept": 18, "stalker": 4},
+            p1_structs=[
+                ["shield-battery", 1, -5.0, -2.0],
+                ["shield-battery", 1, -5.0, 2.0],
+                ["pylon", 1, -6.8, 0.0],
+            ],
+            p1_upgs=["Blink"],
+            p2_upgs=["ResonatingGlaives", "Blink"],
+            p1_energy={"shield-battery": 100.0},
+            category="kiting-concave",
+            extra_patterns=["shield-battery-hold", "glaive-adept-flood"],
+            map_idx=1,
+            desc="Prod Gap #2 (#5256048/#5256072 PvP): Blink Stalkers + Immortals + powered Shield Batteries holding mass Glaive Adepts.",
+        ),
+        # 3. PvT vs Stim Bio timing push with defensive Shield Battery (#5256052)
+        _pg_drill(
+            "pg34-03-pvt-blink-colossus-battery-vs-stim-bio-push",
+            "pvt_stim_bio_battery_hold",
+            "Protoss",
+            "Terran",
+            {"stalker": 8, "colossus": 2, "immortal": 1, "zealot": 4},
+            {"marine": 16, "marauder": 8, "medivac": 3, "viking-fighter": 3, "siege-tank": 1},
+            p1_structs=[
+                ["shield-battery", 1, -5.2, -2.0],
+                ["shield-battery", 1, -5.2, 2.0],
+                ["pylon", 1, -7.0, 0.0],
+            ],
+            p1_upgs=["Blink", "ThermalLance", "Charge"],
+            p2_upgs=["Stim", "CombatShield", "ConcussiveShells"],
+            p1_energy={"shield-battery": 100.0},
+            p2_energy={"medivac": 100.0},
+            category="kiting-concave",
+            extra_patterns=["shield-battery-hold", "stim-bio-timing"],
+            map_idx=2,
+            desc="Prod Gap #3 (#5256052 PvT): Blink Stalkers + Colossi + Immortal + powered Shield Batteries holding Stim Bio/Medivac push.",
+        ),
+        # 4. TvZ vs Swarm Host + Spine Crawler siege (#5256034)
+        _pg_drill(
+            "pg34-04-tvz-bio-tank-lib-ghost-vs-swarmhost-spines",
+            "tvz_swarmhost_spine_breach",
+            "Terran",
+            "Zerg",
+            {"siege-tank": 3, "liberator": 2, "ghost": 3, "marine": 10, "marauder": 4, "medivac": 2},
+            {"swarm-host": 5, "hydralisk": 8, "roach": 6, "queen": 2},
+            p2_structs=[
+                ["spine-crawler", 1, 5.4, -2.6],
+                ["spine-crawler", 1, 5.4, 0.0],
+                ["spine-crawler", 1, 5.4, 2.6],
+                ["spore-crawler", 1, 6.8, -1.8],
+                ["creep-tumor-burrowed", 1, 5.8, 0.0],
+            ],
+            p1_upgs=["Stim", "CombatShield", "ConcussiveShells", "AdvancedBallistics"],
+            p2_upgs=["GroovedSpines", "MuscularAugments", "GlialReconstitution"],
+            p1_energy={"ghost": 125.0, "medivac": 100.0},
+            p2_energy={"queen": 100.0},
+            category="spellcasters",
+            extra_patterns=["fortified-line", "siege-breach", "swarmhost-locust-siege"],
+            map_idx=3,
+            desc="Prod Gap #4 (#5256034 TvZ): Bio/Tank/Liberator/Ghost breaking Swarm Host Locust waves and Spine Crawler wall.",
+        ),
+        # 5. ZvZ vs Swarm Host / Roach-Hydra + Spine wall (#5256068)
+        _pg_drill(
+            "pg34-05-zvz-roach-ravager-hydra-lurker-vs-swarmhost-spines",
+            "zvz_swarmhost_spine_breach",
+            "Zerg",
+            "Zerg",
+            {"ravager": 5, "lurker-mp": 3, "hydralisk": 7, "roach": 6, "overseer": 1},
+            {"swarm-host": 4, "roach": 8, "hydralisk": 7, "ravager": 2, "overseer": 1},
+            p2_structs=[
+                ["spine-crawler", 1, 5.4, -2.5],
+                ["spine-crawler", 1, 5.4, 0.0],
+                ["spine-crawler", 1, 5.4, 2.5],
+                ["creep-tumor-burrowed", 1, 5.8, 0.0],
+            ],
+            p1_upgs=["GlialReconstitution", "GroovedSpines", "MuscularAugments", "LurkerRange", "AdaptiveTalons"],
+            p2_upgs=["GlialReconstitution", "GroovedSpines", "MuscularAugments"],
+            category="kiting-concave",
+            extra_patterns=["fortified-line", "siege-breach", "swarmhost-locust-siege"],
+            map_idx=4,
+            desc="Prod Gap #5 (#5256068 ZvZ): Roach/Ravager/Hydra/Lurker breaching fortified Swarm Host + Roach/Hydra + Spine wall.",
+        ),
+        # 6. TvP vs Colossus/Stalker with Marauder/Viking/Ghost (#5256038)
+        _pg_drill(
+            "pg34-06-tvp-marauder-viking-ghost-vs-colossus-stalker",
+            "tvp_marauder_viking_ghost_vs_colossus",
+            "Terran",
+            "Protoss",
+            {"marauder": 9, "viking-fighter": 5, "ghost": 3, "marine": 8, "medivac": 2},
+            {"colossus": 3, "stalker": 7, "zealot": 5, "high-templar": 2, "warp-prism": 1, "observer": 1},
+            p1_upgs=["Stim", "CombatShield", "ConcussiveShells"],
+            p2_upgs=["ThermalLance", "Blink", "Charge", "PsiStorm"],
+            p1_energy={"ghost": 125.0, "medivac": 100.0},
+            p2_energy={"high-templar": 125.0},
+            category="spellcasters",
+            extra_patterns=["marauder-viking-ghost", "colossus-stalker-ht"],
+            map_idx=5,
+            desc="Prod Gap #6 (#5256038 TvP): Marauder/Viking/Ghost EMP + Medivac countering Colossus/Stalker/HT/Prism.",
+        ),
+        # 7. PvZ vs Roach/Hydra/Lurker with HT/Archon/Observer (pro PvZ midgame composition gap)
+        _pg_drill(
+            "pg34-07-pvz-ht-archon-immortal-obs-vs-roach-hydra-lurker",
+            "pvz_ht_archon_obs_vs_lurker",
+            "Protoss",
+            "Zerg",
+            {"high-templar": 3, "archon": 3, "immortal": 3, "stalker": 5, "zealot": 4, "observer": 2},
+            {"lurker-mp-burrowed": 3, "hydralisk": 9, "roach": 6, "ravager": 4, "overseer": 1},
+            p1_upgs=["PsiStorm", "Blink", "Charge"],
+            p2_upgs=["LurkerRange", "AdaptiveTalons", "GroovedSpines", "MuscularAugments", "GlialReconstitution"],
+            p1_energy={"high-templar": 125.0},
+            category="detection-snipe",
+            extra_patterns=["fortified-line", "ht-archon-lurker-breach"],
+            map_idx=6,
+            desc="Prod Gap #7 (PvZ Pro Midgame): High Templar Storm + Archons + Immortals + Observers breaking Roach/Hydra/Lurker.",
+        ),
+        # 8. ZvP vs Blink Stalker/Immortal with Ling/Bane/Ravager/Lurker (pro ZvP midgame composition gap)
+        _pg_drill(
+            "pg34-08-zvp-ling-bane-ravager-lurker-vs-blink-immortal",
+            "zvp_ling_bane_lurker_vs_blink_immortal",
+            "Zerg",
+            "Protoss",
+            {"zergling": 12, "baneling": 6, "ravager": 4, "lurker-mp": 3, "hydralisk": 5},
+            {"stalker": 8, "immortal": 3, "zealot": 4, "sentry": 2, "observer": 2},
+            p1_upgs=["MetabolicBoost", "CentrifugalHooks", "LurkerRange", "AdaptiveTalons", "GroovedSpines"],
+            p2_upgs=["Blink", "Charge"],
+            p2_energy={"sentry": 100.0},
+            category="spellcasters",
+            extra_patterns=["zvp-ling-bane-lurker", "blink-immortal-clash"],
+            map_idx=7,
+            desc="Prod Gap #8 (ZvP Pro Midgame): Ling/Bane/Ravager/Lurker/Hydra engaging Blink Stalker/Immortal/Sentry/Observer.",
+        ),
+        # 9. ZvT vs Bio/Tank/Mine with pro Ling/Bane/Hydra (completes 3T/3P/3Z and all 9 matchups)
+        _pg_drill(
+            "pg34-09-zvt-ling-bane-hydra-vs-bio-tank-medivac",
+            "zvt_ling_bane_hydra_vs_bio_tank",
+            "Zerg",
+            "Terran",
+            {"zergling": 12, "baneling": 7, "hydralisk": 9, "ravager": 3, "overseer": 1},
+            {"siege-tank-sieged": 2, "marine": 12, "marauder": 4, "widow-mine-burrowed": 1, "medivac": 2},
+            p1_upgs=["MetabolicBoost", "CentrifugalHooks", "GroovedSpines", "MuscularAugments"],
+            p2_upgs=["Stim", "CombatShield", "ConcussiveShells", "DrillingClaws"],
+            p2_energy={"medivac": 100.0},
+            category="detection-snipe",
+            extra_patterns=["fortified-line", "zvt-ling-bane-hydra"],
+            map_idx=8,
+            desc="Prod Gap #9 (ZvT Pro Midgame): Ling/Bane/Hydra/Ravager + Overseer breaking Sieged Tank + Bio + Widow Mine line.",
+        ),
+    ]
+
+    lint_errs = lint_suite_construct_validity(scenarios, arena_mod=arena_mod)
+    if lint_errs:
+        raise ValueError(f"prod-gaps-v3.4 failed construct-validity lint: {lint_errs}")
+    return {
+        "schema_version": 3,
+        "suite_name": "prod-gaps-v3.4",
+        "splits_used": ["synthetic-dev"],
+        "archetypes_covered": [s["prod_gap_archetype"] for s in scenarios],
+        "scenarios": scenarios,
+    }
+
+
 def validate_catalog_file(catalog_path: Path, arena_script: Path = ARENA_SCRIPT) -> list[str]:
     """Load and validate a generated catalog with sc2-tactics-arena.py."""
     arena_mod = load_arena_module(arena_script)
@@ -6992,6 +7256,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--pro-harass-out", type=Path, default=None, help="Optional output JSON path for leak-free v3.0 12-drill pro harass, drops, burrow denial, and endgame caster suite")
     parser.add_argument("--shortfalls-out", type=Path, default=None, help="Optional output JSON path for leak-free W11-v3.1 12-drill shortfall suite (T3 air, siege breach, stealth standoff, active recon/exp-block)")
     parser.add_argument("--hazard-train-out", type=Path, default=None, help="Optional output JSON path for synthetic train-only W13-v3.3 18-drill live hazard & Z/P skirmish suite")
+    parser.add_argument("--prod-gaps-out", type=Path, default=None, help="Optional output JSON path for leak-free W14-v3.4 9-drill live AI Arena prod-gaps & pro-comp suite")
     parser.add_argument("--endgame-ladder-out", type=Path, default=None, help="Optional output JSON path for v2.9 6-game 25m endgame ladder probe config")
     parser.add_argument("--completed-catalog", type=Path, default=None, help="Path to full-live-1421/completed-catalog.json (required with --legacy-excluded-out)")
     parser.add_argument("--drill-results-csv", type=Path, default=None, help="Path to drill-results.csv (required with --legacy-excluded-out)")
@@ -7012,9 +7277,10 @@ def main(argv: list[str] | None = None) -> int:
         and args.pro_harass_out is None
         and args.shortfalls_out is None
         and args.hazard_train_out is None
+        and args.prod_gaps_out is None
         and args.endgame_ladder_out is None
     ):
-        parser.error("Specify --out-dir, --train-out, --blind-out, --legacy-excluded-out, --worker-rush-out, --noncombat-out, --fortified-train-out, --fortified-dev-out, --detect-dev-out, --ops-dev-out, --defend-cliffs-out, --pro-harass-out, --shortfalls-out, --hazard-train-out, and/or --endgame-ladder-out")
+        parser.error("Specify --out-dir, --train-out, --blind-out, --legacy-excluded-out, --worker-rush-out, --noncombat-out, --fortified-train-out, --fortified-dev-out, --detect-dev-out, --ops-dev-out, --defend-cliffs-out, --pro-harass-out, --shortfalls-out, --hazard-train-out, --prod-gaps-out, and/or --endgame-ladder-out")
     if args.blind_out is not None and args.test_replays_dir is None:
         parser.error("--blind-out requires --test-replays-dir")
     if args.legacy_excluded_out is not None and (args.completed_catalog is None or args.drill_results_csv is None):
@@ -7379,6 +7645,23 @@ def main(argv: list[str] | None = None) -> int:
             "by_scoring_mode": dict(Counter(s["scoring_mode"] for s in ht_sc)),
             "by_compat": dict(Counter(s["base75689_compat"]["tier"] for s in ht_sc)),
             "geometry": suite_gap_summary(ht_sc),
+        }
+
+    if args.prod_gaps_out is not None:
+        args.prod_gaps_out.parent.mkdir(parents=True, exist_ok=True)
+        pg_suite = build_prod_gaps_v34_suite(args.maps_dir)
+        args.prod_gaps_out.write_text(json.dumps(pg_suite, indent=2) + "\n", encoding="utf-8")
+        to_validate.append(("prod-gaps-v3.4", args.prod_gaps_out))
+        pg_sc = pg_suite["scenarios"]
+        summary["prod_gaps_v34"] = {
+            "path": str(args.prod_gaps_out),
+            "count": len(pg_sc),
+            "archetypes_covered": pg_suite["archetypes_covered"],
+            "by_p1_race": dict(Counter(s["our_race"] for s in pg_sc)),
+            "by_matchup": dict(Counter(f"{s['our_race'][0]}v{s['enemy_race'][0]}" for s in pg_sc)),
+            "by_scoring_mode": dict(Counter(s["scoring_mode"] for s in pg_sc)),
+            "by_compat": dict(Counter(s["base75689_compat"]["tier"] for s in pg_sc)),
+            "geometry": suite_gap_summary(pg_sc),
         }
 
     if args.endgame_ladder_out is not None:

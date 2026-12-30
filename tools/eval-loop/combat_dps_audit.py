@@ -1264,6 +1264,186 @@ EXP_BLOCKER_UNIT_TYPES: frozenset[str] = frozenset({
     "WidowMineBurrowed",
     "OracleStasisTrap",
 })
+GAME_CMD_EVENTS: frozenset[str] = frozenset({
+    "NNet.Game.SCmdEvent",
+    "NNet.Game.SCmdUpdateTargetPointEvent",
+    "NNet.Game.SCmdUpdateTargetUnitEvent",
+})
+GAS_STRUCT_ALL_TYPES: frozenset[str] = frozenset({
+    "Assimilator",
+    "AssimilatorRich",
+    "Refinery",
+    "RefineryRich",
+    "Extractor",
+    "ExtractorRich",
+})
+GHOST_UNIT_TYPES: frozenset[str] = frozenset({"Ghost", "GhostAlternate", "GhostNova"})
+WIDOW_MINE_UNIT_TYPES: frozenset[str] = frozenset({"WidowMine", "WidowMineBurrowed"})
+DRILL_CLAWS_UPGRADE_NAMES: frozenset[str] = frozenset({"DrillClaws", "DrillingClaws"})
+PERSONAL_CLOAKING_MIN_GHOSTS: int = 2
+DRILL_CLAWS_MIN_MINES: int = 3
+GAS_5M_TICK: int = 6720
+GAS_7M_TICK: int = 9408
+BURST_BUCKET_LOOPS: int = 224
+
+# Verified from 358 non-HSC28 pro replays (Dallas 2025, EWC 2025, FEL 2025, HSC27, IEM Katowice 2024).
+PRO_APM_BENCHMARKS: dict[str, dict[str, Any]] = {
+    "All": {
+        "apm_p25": 278.0,
+        "apm_median": 333.5,
+        "apm_p75": 401.0,
+        "effective_cmds_per_min": 130.1,
+        "selections_per_min": 60.4,
+        "control_groups_per_min": 139.5,
+        "camera_per_min": 133.4,
+        "peak_10s_cmds_per_min": 264.0,
+        "peak_10s_apm": 558.0,
+    },
+    "Protoss": {
+        "apm_p25": 245.0,
+        "apm_median": 281.0,
+        "apm_p75": 338.0,
+        "effective_cmds_per_min": 130.4,
+        "selections_per_min": 41.5,
+        "control_groups_per_min": 103.5,
+        "camera_per_min": 126.0,
+        "peak_10s_cmds_per_min": 246.0,
+        "gas_5m_range": "2.19..3.49",
+        "shield_batteries_per_game": 3.74,
+    },
+    "Terran": {
+        "apm_p25": 288.0,
+        "apm_median": 303.9,
+        "apm_p75": 368.0,
+        "effective_cmds_per_min": 121.5,
+        "selections_per_min": 55.7,
+        "control_groups_per_min": 137.7,
+        "camera_per_min": 133.5,
+        "peak_10s_cmds_per_min": 246.0,
+        "gas_5m_range": "2.61..3.13",
+    },
+    "Zerg": {
+        "apm_p25": 385.0,
+        "apm_median": 421.1,
+        "apm_p75": 461.0,
+        "effective_cmds_per_min": 142.8,
+        "selections_per_min": 104.9,
+        "control_groups_per_min": 162.5,
+        "camera_per_min": 159.1,
+        "peak_10s_cmds_per_min": 342.0,
+        "gas_5m_range": "2.75..3.29",
+    },
+}
+
+
+def extract_apm_burst_metrics(
+    game_events: Any,
+    our_user_id: int,
+    end_tick: int,
+) -> dict[str, Any]:
+    """Compute SC2 APM, effective Cmds/min, Peak 10s bursts, and Camera/min from game events."""
+    n_cmd = 0
+    n_sel = 0
+    n_grp = 0
+    n_cam = 0
+    cmd_buckets: Counter[int] = Counter()
+    apm_buckets: Counter[int] = Counter()
+
+    for ev in game_events or ():
+        uid = (ev.get("_userid") or {}).get("m_userId")
+        if uid != our_user_id:
+            continue
+        et = ev.get("_event")
+        bucket = int(ev.get("_gameloop") or 0) // BURST_BUCKET_LOOPS
+        if et in GAME_CMD_EVENTS:
+            n_cmd += 1
+            cmd_buckets[bucket] += 1
+            apm_buckets[bucket] += 1
+        elif et == "NNet.Game.SSelectionDeltaEvent":
+            n_sel += 1
+            apm_buckets[bucket] += 1
+        elif et == "NNet.Game.SControlGroupUpdateEvent":
+            n_grp += 1
+            apm_buckets[bucket] += 1
+        elif et == "NNet.Game.SCameraUpdateEvent":
+            n_cam += 1
+
+    if end_tick <= 0:
+        return {
+            "apm": 0.0,
+            "effective_cmds_per_min": 0.0,
+            "selections_per_min": 0.0,
+            "control_groups_per_min": 0.0,
+            "camera_per_min": 0.0,
+            "peak_10s_cmds_per_min": 0.0,
+            "peak_10s_apm": 0.0,
+            "cmd_events": 0,
+            "selection_events": 0,
+            "control_group_events": 0,
+            "camera_events": 0,
+        }
+
+    dur_min = float(end_tick) / (LOOPS_PER_SEC * 60.0)
+    peak_10s_cmds = float(max(cmd_buckets.values()) * 6) if cmd_buckets else 0.0
+    peak_10s_apm = float(max(apm_buckets.values()) * 6) if apm_buckets else 0.0
+    return {
+        "apm": round((n_cmd + n_sel + n_grp) / dur_min, 1),
+        "effective_cmds_per_min": round(n_cmd / dur_min, 1),
+        "selections_per_min": round(n_sel / dur_min, 1),
+        "control_groups_per_min": round(n_grp / dur_min, 1),
+        "camera_per_min": round(n_cam / dur_min, 1),
+        "peak_10s_cmds_per_min": round(peak_10s_cmds, 1),
+        "peak_10s_apm": round(peak_10s_apm, 1),
+        "cmd_events": n_cmd,
+        "selection_events": n_sel,
+        "control_group_events": n_grp,
+        "camera_events": n_cam,
+    }
+
+
+def extract_early_gas_and_hygiene_metrics(
+    our_race: str,
+    end_tick: int,
+    gas_init_ticks_by_tag: dict[int, int],
+    upgrade_names: set[str],
+    ghost_count: int,
+    widow_mine_count: int,
+    shield_battery_count: int,
+) -> dict[str, Any]:
+    """Compute 5m/7m gas counts, wasted Terran upgrades, and Protoss Shield Batteries."""
+    gas_5m = (
+        sum(1 for t in gas_init_ticks_by_tag.values() if t <= GAS_5M_TICK)
+        if end_tick >= GAS_5M_TICK
+        else None
+    )
+    gas_7m = (
+        sum(1 for t in gas_init_ticks_by_tag.values() if t <= GAS_7M_TICK)
+        if end_tick >= GAS_7M_TICK
+        else None
+    )
+    cloak_done = "PersonalCloaking" in upgrade_names
+    cloak_wasted = bool(cloak_done and ghost_count < PERSONAL_CLOAKING_MIN_GHOSTS)
+    drill_done = bool(upgrade_names & DRILL_CLAWS_UPGRADE_NAMES)
+    drill_wasted = bool(drill_done and widow_mine_count < DRILL_CLAWS_MIN_MINES)
+    wasted: list[str] = []
+    if cloak_wasted:
+        wasted.append("PersonalCloaking")
+    if drill_wasted:
+        wasted.append("DrillClaws")
+    return {
+        "our_race": our_race,
+        "gas_started_by_5m": gas_5m,
+        "gas_started_by_7m": gas_7m,
+        "personal_cloaking_researched": cloak_done,
+        "personal_cloaking_wasted": cloak_wasted,
+        "drill_claws_researched": drill_done,
+        "drill_claws_wasted": drill_wasted,
+        "ghost_count": int(ghost_count),
+        "widow_mine_count": int(widow_mine_count),
+        "wasted_upgrades": wasted,
+        "wasted_upgrade_count": len(wasted),
+        "shield_batteries": int(shield_battery_count),
+    }
 
 
 def _cluster_mineral_bases(
@@ -1765,11 +1945,21 @@ def parse_replay_upgrades_and_endgame(
             own_static_life: list[tuple[int, int | None]] = []
             unit_types_by_tag: dict[int, tuple[int, str]] = {}
             t3_built: Counter[str] = Counter()
+            pid_to_uid: dict[int, int] = {}
+            gas_init_ticks: dict[int, int] = {}
+            shield_battery_tags: set[int] = set()
+            ghost_tags: set[int] = set()
+            widow_mine_tags: set[int] = set()
 
             for ev in proto.decode_replay_tracker_events(tracker_raw):
                 et = ev["_event"]
                 t = int(ev["_gameloop"])
-                if et == "NNet.Replay.Tracker.SUpgradeEvent":
+                if et == "NNet.Replay.Tracker.SPlayerSetupEvent":
+                    uid_ev = ev.get("m_userId")
+                    pid_ev = ev.get("m_playerId")
+                    if isinstance(uid_ev, int) and pid_ev in (1, 2):
+                        pid_to_uid[int(pid_ev)] = int(uid_ev)
+                elif et == "NNet.Replay.Tracker.SUpgradeEvent":
                     pid = int(ev.get("m_playerId") or 0)
                     if pid == our_pid:
                         uname = _decode_str(ev.get("m_upgradeTypeName"))
@@ -1799,6 +1989,16 @@ def parse_replay_upgrades_and_endgame(
                         own_static_life.append((t, None))
                     if ut in PME.HIGH_TIER_SWITCH_UNITS:
                         t3_built[ut] += 1
+                    if ut in GAS_STRUCT_ALL_TYPES:
+                        prev_t = gas_init_ticks.get(tag)
+                        if prev_t is None or t < prev_t:
+                            gas_init_ticks[tag] = t
+                    elif ut == "ShieldBattery":
+                        shield_battery_tags.add(tag)
+                    elif ut in GHOST_UNIT_TYPES:
+                        ghost_tags.add(tag)
+                    elif ut in WIDOW_MINE_UNIT_TYPES:
+                        widow_mine_tags.add(tag)
                 elif et == "NNet.Replay.Tracker.SUnitTypeChangeEvent":
                     tag = (int(ev["m_unitTagIndex"]) << 18) | int(ev["m_unitTagRecycle"])
                     if tag in unit_types_by_tag:
@@ -1808,6 +2008,10 @@ def parse_replay_upgrades_and_endgame(
                         if ut in PME.STATIC_DEF_TYPES and not unit_types_by_tag[tag][1].startswith("STATIC:"):
                             unit_types_by_tag[tag] = (len(own_static_life), f"STATIC:{ut}")
                             own_static_life.append((t, None))
+                        if ut in GHOST_UNIT_TYPES:
+                            ghost_tags.add(tag)
+                        elif ut in WIDOW_MINE_UNIT_TYPES:
+                            widow_mine_tags.add(tag)
                 elif et == "NNet.Replay.Tracker.SUnitDiedEvent":
                     tag = (int(ev["m_unitTagIndex"]) << 18) | int(ev["m_unitTagRecycle"])
                     info = unit_types_by_tag.get(tag)
@@ -1819,6 +2023,27 @@ def parse_replay_upgrades_and_endgame(
                         elif kind_s in PME.WORKER_TYPES and idx_l >= 0:
                             b0, _ = own_workers_life[idx_l]
                             own_workers_life[idx_l] = (b0, t)
+
+            our_uid = pid_to_uid.get(our_pid, our_pid - 1)
+            game_raw = archive.read_file("replay.game.events")
+            apm_burst = (
+                extract_apm_burst_metrics(
+                    proto.decode_replay_game_events(game_raw),
+                    our_uid,
+                    end_tick,
+                )
+                if game_raw
+                else None
+            )
+            macro_hygiene = extract_early_gas_and_hygiene_metrics(
+                our_race,
+                end_tick,
+                gas_init_ticks,
+                seen_upg_names,
+                len(ghost_tags),
+                len(widow_mine_tags),
+                len(shield_battery_tags),
+            )
 
         def _workers_at(target_t: int) -> int | None:
             if end_tick < target_t:
@@ -1892,6 +2117,8 @@ def parse_replay_upgrades_and_endgame(
             ],
             "intel": intel_eco["intel"],
             "eco_buckets": intel_eco["eco_buckets"],
+            "apm_burst": apm_burst,
+            "macro_hygiene": macro_hygiene,
         }
     except (OSError, KeyError, ValueError, TypeError, RuntimeError):
         return None
@@ -2174,19 +2401,125 @@ def compute_pro_intel_eco_benchmarks(
     }
 
 
+def _ladder_replay_worker(job: tuple[str, str]) -> dict[str, Any] | None:
+    rp_str, bot_prefix = job
+    return parse_replay_upgrades_and_endgame(Path(rp_str), bot_prefix=bot_prefix)
+
+
+def summarize_apm_burst_and_hygiene(
+    records: list[dict[str, Any]],
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Aggregate APM/burst/camera telemetry and early-gas/wasted-upgrade/ShieldBattery hygiene."""
+    by_race: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for rec in records:
+        by_race[str(rec.get("our_race") or "Unknown")].append(rec)
+
+    apm_burst_audit: dict[str, Any] = {}
+    for label, recs in (
+        ("All", records),
+        ("Protoss", by_race.get("Protoss") or []),
+        ("Terran", by_race.get("Terran") or []),
+        ("Zerg", by_race.get("Zerg") or []),
+    ):
+        a_rows = [r["apm_burst"] for r in recs if r.get("apm_burst")]
+        if not a_rows:
+            continue
+        apms = [float(a["apm"]) for a in a_rows]
+        cmds = [float(a["effective_cmds_per_min"]) for a in a_rows]
+        sels = [float(a["selections_per_min"]) for a in a_rows]
+        grps = [float(a["control_groups_per_min"]) for a in a_rows]
+        cams = [float(a["camera_per_min"]) for a in a_rows]
+        p10c = [float(a["peak_10s_cmds_per_min"]) for a in a_rows]
+        p10a = [float(a["peak_10s_apm"]) for a in a_rows]
+        entry: dict[str, Any] = {
+            "games": len(a_rows),
+            "apm": _iqr_summary(apms, ndigits=1),
+            "effective_cmds_per_min": _iqr_summary(cmds, ndigits=1),
+            "selections_per_min": _iqr_summary(sels, ndigits=1),
+            "control_groups_per_min": _iqr_summary(grps, ndigits=1),
+            "camera_per_min": _iqr_summary(cams, ndigits=1),
+            "peak_10s_cmds_per_min": {
+                **_iqr_summary(p10c, ndigits=1),
+                "max": round(max(p10c), 1),
+            },
+            "peak_10s_apm": {
+                **_iqr_summary(p10a, ndigits=1),
+                "max": round(max(p10a), 1),
+            },
+        }
+        pro_ref = PRO_APM_BENCHMARKS.get(label)
+        if pro_ref:
+            entry["pro_ref"] = dict(pro_ref)
+        apm_burst_audit[label] = entry
+
+    macro_hygiene_audit: dict[str, Any] = {}
+    for label, recs in (
+        ("Protoss", by_race.get("Protoss") or []),
+        ("Terran", by_race.get("Terran") or []),
+        ("Zerg", by_race.get("Zerg") or []),
+        ("All", records),
+    ):
+        h_rows = [r["macro_hygiene"] for r in recs if r.get("macro_hygiene")]
+        if not h_rows:
+            continue
+        g5 = [float(h["gas_started_by_5m"]) for h in h_rows if h.get("gas_started_by_5m") is not None]
+        g7 = [float(h["gas_started_by_7m"]) for h in h_rows if h.get("gas_started_by_7m") is not None]
+        batts = [int(h.get("shield_batteries") or 0) for h in h_rows]
+        cloak_n = sum(1 for h in h_rows if h.get("personal_cloaking_researched"))
+        cloak_w = sum(1 for h in h_rows if h.get("personal_cloaking_wasted"))
+        drill_n = sum(1 for h in h_rows if h.get("drill_claws_researched"))
+        drill_w = sum(1 for h in h_rows if h.get("drill_claws_wasted"))
+        tot_w = sum(int(h.get("wasted_upgrade_count") or 0) for h in h_rows)
+        games_w = sum(1 for h in h_rows if int(h.get("wasted_upgrade_count") or 0) > 0)
+        entry_h: dict[str, Any] = {
+            "games": len(h_rows),
+            "games_ge_5m": len(g5),
+            "games_ge_7m": len(g7),
+            "gas_5m_mean": round(sum(g5) / len(g5), 2) if g5 else None,
+            "gas_5m_median": round(quantile(g5, 0.50), 2) if g5 else None,
+            "gas_7m_mean": round(sum(g7) / len(g7), 2) if g7 else None,
+            "gas_7m_median": round(quantile(g7, 0.50), 2) if g7 else None,
+            "personal_cloaking_games": cloak_n,
+            "personal_cloaking_wasted_games": cloak_w,
+            "drill_claws_games": drill_n,
+            "drill_claws_wasted_games": drill_w,
+            "total_wasted_upgrades": tot_w,
+            "games_with_wasted_upgrade": games_w,
+            "shield_batteries_total": sum(batts),
+            "shield_batteries_mean": round(sum(batts) / len(batts), 2),
+        }
+        pro_ref = PRO_APM_BENCHMARKS.get(label) or {}
+        if "gas_5m_range" in pro_ref:
+            entry_h["pro_gas_5m_range"] = pro_ref["gas_5m_range"]
+        if "shield_batteries_per_game" in pro_ref:
+            entry_h["pro_shield_batteries_per_game"] = pro_ref["shield_batteries_per_game"]
+        macro_hygiene_audit[label] = entry_h
+
+    return apm_burst_audit, macro_hygiene_audit
+
+
 def audit_ladder_replays(
     replay_paths: list[Path],
     *,
     pro_benchmarks: dict[str, Any] | None = None,
     pro_intel_eco_benchmarks: dict[str, Any] | None = None,
     bot_prefix: str = "Mothman",
+    workers: int = 1,
 ) -> dict[str, Any]:
-    """Audit full-game ladder replays for pro upgrade timings, intel freshness, and endgame eco curves."""
+    """Audit full-game ladder replays for pro upgrade timings, intel freshness, endgame eco, APM/burst, and hygiene."""
+    sorted_paths = sorted(replay_paths)
     records: list[dict[str, Any]] = []
-    for rp in sorted(replay_paths):
-        rec = parse_replay_upgrades_and_endgame(rp, bot_prefix=bot_prefix)
-        if rec is not None:
-            records.append(rec)
+    if workers > 1 and len(sorted_paths) > 4:
+        jobs = [(str(rp), bot_prefix) for rp in sorted_paths]
+        with ProcessPoolExecutor(max_workers=min(workers, os.cpu_count() or 4)) as pool:
+            for rec in pool.map(_ladder_replay_worker, jobs, chunksize=1):
+                if rec is not None:
+                    records.append(rec)
+    else:
+        for rp in sorted_paths:
+            rec = parse_replay_upgrades_and_endgame(rp, bot_prefix=bot_prefix)
+            if rec is not None:
+                records.append(rec)
 
     by_race_recs: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for rec in records:
@@ -2352,22 +2685,104 @@ def audit_ladder_replays(
         if eco_race_cmp:
             eco_curve_audit[rname] = eco_race_cmp
 
+    apm_burst_audit, macro_hygiene_audit = summarize_apm_burst_and_hygiene(records)
+
     return {
         "replays_audited": len(records),
         "upgrade_audit": upgrade_audit,
         "endgame_audit": endgame_audit,
         "intel_audit": intel_audit,
         "eco_curve_audit": eco_curve_audit,
+        "apm_burst_audit": apm_burst_audit,
+        "macro_hygiene_audit": macro_hygiene_audit,
         "replays": records,
     }
 
 
 def render_upgrade_endgame_markdown(report: dict[str, Any]) -> str:
-    """Render concise Markdown summary of Pro Upgrade Timing and Endgame Replay Audit."""
+    """Render concise Markdown summary of Pro Upgrade Timing, APM/Burst, Hygiene, and Endgame Replay Audit."""
     lines: list[str] = [
         f"# Ladder Pro Upgrade Timing & Endgame Audit ({report['replays_audited']} replays)",
         "",
     ]
+
+    apm_audit = report.get("apm_burst_audit") or {}
+    if apm_audit:
+        lines.append("## APM, Effective Commands, Peak 10s Burst & Camera Cadence vs Pro IQR")
+        lines.append("")
+        lines.append(
+            "| Group | n | Bot APM Med [p25..p75] | Pro APM Med [p25..p75] | "
+            "Cmds/m (Bot/Pro) | Peak10s Cmds/m (Bot/Pro) | Peak10s APM | Cam/m (Bot/Pro) |"
+        )
+        lines.append("| :--- | ---: | :---: | :---: | :---: | :---: | ---: | :---: |")
+        for lbl in ("All", "Protoss", "Terran", "Zerg"):
+            row = apm_audit.get(lbl)
+            if not row:
+                continue
+            pr = row.get("pro_ref") or PRO_APM_BENCHMARKS.get(lbl) or {}
+            apm_s = row["apm"]
+            b_apm = f"{apm_s['median']:.1f} [{apm_s['p25']:.0f}..{apm_s['p75']:.0f}]"
+            p_apm = (
+                f"{pr['apm_median']:.1f} [{pr['apm_p25']:.0f}..{pr['apm_p75']:.0f}]"
+                if "apm_median" in pr
+                else "-"
+            )
+            b_cmd = f"{row['effective_cmds_per_min']['median']:.1f}"
+            p_cmd = f"{pr['effective_cmds_per_min']:.1f}" if "effective_cmds_per_min" in pr else "-"
+            b_p10c = f"{row['peak_10s_cmds_per_min']['median']:.0f}"
+            p_p10c = f"{pr['peak_10s_cmds_per_min']:.0f}" if "peak_10s_cmds_per_min" in pr else "-"
+            b_p10a = f"{row['peak_10s_apm']['median']:.0f}"
+            b_cam = f"{row['camera_per_min']['median']:.1f}"
+            p_cam = f"{pr['camera_per_min']:.1f}" if "camera_per_min" in pr else "-"
+            lines.append(
+                f"| {lbl} | {row['games']} | {b_apm} | {p_apm} | {b_cmd}/{p_cmd} "
+                f"| {b_p10c}/{p_p10c} | {b_p10a} | {b_cam}/{p_cam} |"
+            )
+        lines.append("")
+
+    hyg_audit = report.get("macro_hygiene_audit") or {}
+    if hyg_audit:
+        lines.append("## Early Gas (5:00/7:00), Wasted Upgrades & Protoss Shield Batteries")
+        lines.append("")
+        lines.append(
+            "| Race | Games | Gas@5m Mean (Med) | Pro Gas@5m | Gas@7m Mean (Med) | "
+            "Wasted Cloak (<2 Ghost) | Wasted DrillClaws (<3 Mine) | Shield Batteries/g |"
+        )
+        lines.append("| :--- | ---: | :---: | :---: | :---: | :---: | :---: | :---: |")
+        for lbl in ("Protoss", "Terran", "Zerg"):
+            hr = hyg_audit.get(lbl)
+            if not hr:
+                continue
+            g5_s = (
+                f"{hr['gas_5m_mean']:.2f} ({hr['gas_5m_median']:.1f})"
+                if hr.get("gas_5m_mean") is not None
+                else "-"
+            )
+            g7_s = (
+                f"{hr['gas_7m_mean']:.2f} ({hr['gas_7m_median']:.1f})"
+                if hr.get("gas_7m_mean") is not None
+                else "-"
+            )
+            pg5 = str(hr.get("pro_gas_5m_range") or "-")
+            clk_s = (
+                f"{hr['personal_cloaking_wasted_games']}/{hr['personal_cloaking_games']}"
+                if lbl == "Terran"
+                else "-"
+            )
+            drl_s = (
+                f"{hr['drill_claws_wasted_games']}/{hr['drill_claws_games']}"
+                if lbl == "Terran"
+                else "-"
+            )
+            bat_s = (
+                f"{hr['shield_batteries_mean']:.2f} (pro {hr['pro_shield_batteries_per_game']:.2f})"
+                if lbl == "Protoss" and hr.get("pro_shield_batteries_per_game") is not None
+                else (f"{hr['shield_batteries_mean']:.2f}" if lbl == "Protoss" else "-")
+            )
+            lines.append(
+                f"| {lbl} | {hr['games']} | {g5_s} | {pg5} | {g7_s} | {clk_s} | {drl_s} | {bat_s} |"
+            )
+        lines.append("")
     for rname in ("Protoss", "Terran", "Zerg"):
         ua = (report.get("upgrade_audit") or {}).get(rname)
         ea = (report.get("endgame_audit") or {}).get(rname)
@@ -2549,6 +2964,7 @@ def main(argv: list[str] | None = None) -> int:
             pro_benchmarks=pro_bench,
             pro_intel_eco_benchmarks=pro_ie_bench,
             bot_prefix=args.bot_prefix,
+            workers=args.workers,
         )
         md = render_upgrade_endgame_markdown(report)
         if args.json_out is not None:

@@ -440,6 +440,123 @@ class TestCombatDpsAudit(unittest.TestCase):
         self.assertIn("Endgame Eco Curves vs Pro IQR", md)
         self.assertTrue(all(ord(ch) <= 127 for ch in md))
 
+    def test_apm_burst_camera_and_macro_hygiene_metrics(self) -> None:
+        # 2-minute game (2688 loops):
+        # - Player user_id=0:
+        #   - Bucket 1 (loops 224..447): 40 SCmd + 10 SCmdUpdateTargetPoint + 5 SCmdUpdateTargetUnit = 55 cmds,
+        #     plus 30 SSelectionDeltaEvent + 5 SControlGroupUpdateEvent = 90 APM events -> peak 10s = 330 cmds/m, 540 APM.
+        #   - Bucket 5 (loops 1120..1343): 15 SCmd + 10 SSelectionDelta = 25 APM events.
+        #   - Total: 70 cmds (35.0/m), 40 sel (20.0/m), 5 grp (2.5/m) -> APM = 57.5/m; 240 camera updates -> 120.0/m.
+        # - Opponent user_id=1 events must be completely ignored.
+        evs: list[dict[str, object]] = []
+        for i in range(40):
+            evs.append({"_event": "NNet.Game.SCmdEvent", "_userid": {"m_userId": 0}, "_gameloop": 224 + i})
+        for i in range(10):
+            evs.append({"_event": "NNet.Game.SCmdUpdateTargetPointEvent", "_userid": {"m_userId": 0}, "_gameloop": 280 + i})
+        for i in range(5):
+            evs.append({"_event": "NNet.Game.SCmdUpdateTargetUnitEvent", "_userid": {"m_userId": 0}, "_gameloop": 300 + i})
+        for i in range(30):
+            evs.append({"_event": "NNet.Game.SSelectionDeltaEvent", "_userid": {"m_userId": 0}, "_gameloop": 320 + i})
+        for i in range(5):
+            evs.append({"_event": "NNet.Game.SControlGroupUpdateEvent", "_userid": {"m_userId": 0}, "_gameloop": 360 + i})
+        for i in range(15):
+            evs.append({"_event": "NNet.Game.SCmdEvent", "_userid": {"m_userId": 0}, "_gameloop": 1120 + i})
+        for i in range(10):
+            evs.append({"_event": "NNet.Game.SSelectionDeltaEvent", "_userid": {"m_userId": 0}, "_gameloop": 1150 + i})
+        for i in range(240):
+            evs.append({"_event": "NNet.Game.SCameraUpdateEvent", "_userid": {"m_userId": 0}, "_gameloop": 10 + i * 10})
+        # Noise from opponent userId=1
+        for i in range(500):
+            evs.append({"_event": "NNet.Game.SCmdEvent", "_userid": {"m_userId": 1}, "_gameloop": 224 + (i % 100)})
+
+        apm = CDA.extract_apm_burst_metrics(evs, our_user_id=0, end_tick=2688)
+        self.assertAlmostEqual(apm["effective_cmds_per_min"], 35.0, places=1)
+        self.assertAlmostEqual(apm["selections_per_min"], 20.0, places=1)
+        self.assertAlmostEqual(apm["control_groups_per_min"], 2.5, places=1)
+        self.assertAlmostEqual(apm["apm"], 57.5, places=1)
+        self.assertAlmostEqual(apm["camera_per_min"], 120.0, places=1)
+        self.assertAlmostEqual(apm["peak_10s_cmds_per_min"], 330.0, places=1)
+        self.assertAlmostEqual(apm["peak_10s_apm"], 540.0, places=1)
+
+        zero_apm = CDA.extract_apm_burst_metrics([], our_user_id=0, end_tick=0)
+        self.assertEqual(zero_apm["apm"], 0.0)
+        self.assertEqual(zero_apm["peak_10s_cmds_per_min"], 0.0)
+
+        # Wasted Terran upgrades: PersonalCloaking with 1 Ghost (<2) + DrillClaws with 2 Mines (<3)
+        h_terran_bad = CDA.extract_early_gas_and_hygiene_metrics(
+            "Terran",
+            12000,
+            {1: 1200, 2: 6700, 3: 8500, 4: 10000},
+            {"PersonalCloaking", "DrillClaws", "Stimpack"},
+            ghost_count=1,
+            widow_mine_count=2,
+            shield_battery_count=0,
+        )
+        self.assertEqual(h_terran_bad["gas_started_by_5m"], 2)
+        self.assertEqual(h_terran_bad["gas_started_by_7m"], 3)
+        self.assertTrue(h_terran_bad["personal_cloaking_wasted"])
+        self.assertTrue(h_terran_bad["drill_claws_wasted"])
+        self.assertEqual(h_terran_bad["wasted_upgrades"], ["PersonalCloaking", "DrillClaws"])
+        self.assertEqual(h_terran_bad["wasted_upgrade_count"], 2)
+
+        # Legitimate Terran upgrades: 2 Ghosts + 3 Widow Mines -> 0 wasted
+        h_terran_ok = CDA.extract_early_gas_and_hygiene_metrics(
+            "Terran",
+            12000,
+            {1: 1200, 2: 4000, 3: 6000},
+            {"PersonalCloaking", "DrillClaws"},
+            ghost_count=2,
+            widow_mine_count=3,
+            shield_battery_count=0,
+        )
+        self.assertFalse(h_terran_ok["personal_cloaking_wasted"])
+        self.assertFalse(h_terran_ok["drill_claws_wasted"])
+        self.assertEqual(h_terran_ok["wasted_upgrade_count"], 0)
+
+        # Short Protoss game (<5m): gas@5m and gas@7m are None; Shield Batteries counted
+        h_protoss_short = CDA.extract_early_gas_and_hygiene_metrics(
+            "Protoss",
+            5000,
+            {1: 1100, 2: 2600},
+            {"WarpGateResearch"},
+            ghost_count=0,
+            widow_mine_count=0,
+            shield_battery_count=3,
+        )
+        self.assertIsNone(h_protoss_short["gas_started_by_5m"])
+        self.assertIsNone(h_protoss_short["gas_started_by_7m"])
+        self.assertEqual(h_protoss_short["shield_batteries"], 3)
+
+        # Aggregate + Markdown rendering verification
+        apm_audit, hyg_audit = CDA.summarize_apm_burst_and_hygiene([
+            {"our_race": "Terran", "apm_burst": apm, "macro_hygiene": h_terran_bad},
+            {"our_race": "Terran", "apm_burst": apm, "macro_hygiene": h_terran_ok},
+            {"our_race": "Protoss", "apm_burst": apm, "macro_hygiene": h_protoss_short},
+        ])
+        self.assertEqual(apm_audit["All"]["games"], 3)
+        self.assertEqual(apm_audit["All"]["pro_ref"]["apm_p25"], 278.0)
+        self.assertEqual(hyg_audit["Terran"]["personal_cloaking_wasted_games"], 1)
+        self.assertEqual(hyg_audit["Terran"]["personal_cloaking_games"], 2)
+        self.assertEqual(hyg_audit["Terran"]["drill_claws_wasted_games"], 1)
+        self.assertEqual(hyg_audit["Terran"]["gas_5m_mean"], 2.5)
+        self.assertEqual(hyg_audit["Protoss"]["shield_batteries_mean"], 3.0)
+
+        md = CDA.render_upgrade_endgame_markdown({
+            "replays_audited": 3,
+            "upgrade_audit": {},
+            "endgame_audit": {},
+            "intel_audit": {},
+            "eco_curve_audit": {},
+            "apm_burst_audit": apm_audit,
+            "macro_hygiene_audit": hyg_audit,
+        })
+        self.assertIn("APM, Effective Commands, Peak 10s Burst & Camera Cadence vs Pro IQR", md)
+        self.assertIn("Early Gas (5:00/7:00), Wasted Upgrades & Protoss Shield Batteries", md)
+        self.assertIn("278..401", md)
+        self.assertIn("1/2", md)
+        self.assertIn("3.00 (pro 3.74)", md)
+        self.assertTrue(all(ord(ch) <= 127 for ch in md))
+
 
 if __name__ == "__main__":
     unittest.main()
