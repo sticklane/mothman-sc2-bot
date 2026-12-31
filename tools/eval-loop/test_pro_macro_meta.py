@@ -653,6 +653,161 @@ class TestProMacroMeta(unittest.TestCase):
             self.assertIn("by_window", report["val_stratified"])
             self.assertIn("terran_mech_minus_bio_delta_p_hellion", report["counterfactual_probes"])
 
+    def test_train_and_export_end_to_end_synthetic_v6_with_phase_cal_and_audit(self) -> None:
+        import pro_macro_audit as PMA
+        from train_pro_macro_meta import FEATURE_DIM_V6, SCHEMA_NAME_V6, SCHEMA_VERSION_V6
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            npz_path = tdir / "macro_meta_v6.npz"
+            rng = np.random.default_rng(166)
+            n_train, n_val = 240, 120
+            total = n_train + n_val
+            x = rng.normal(0.0, 0.5, size=(total, FEATURE_DIM_V6)).astype(np.float32)
+            x[:, 0:3] = 0.0
+            for i in range(total):
+                x[i, i % 3] = 1.0
+            # Exact log_tick matching tick buckets 0-5m, 5-10m, 10-15m, 15m+
+            ticks = np.tile(np.array([2240, 9000, 16000, 23500], dtype=np.int32), total // 4)
+            x[:, 7] = (np.log1p(ticks.astype(np.float64) / 1344.0) / 3.0).astype(np.float32)
+            x[:, 30] = rng.choice([0.0, 0.6], size=total, p=[0.6, 0.4]).astype(np.float32)
+            x[:, 31] = rng.choice([0.0, 1.0], size=total, p=[0.7, 0.3]).astype(np.float32)
+            x[:, 35] = rng.choice([-1.0, 0.0, 1.0], size=total, p=[0.25, 0.45, 0.30]).astype(np.float32)
+            x[:, 55] = (ticks >= 20160).astype(np.float32)
+            x[:, 60:98] = rng.uniform(0.0, 1.0, size=(total, 38)).astype(np.float32)
+            x[:, 88] = 1.0
+
+            split = np.zeros(total, dtype=np.int8)
+            split[n_train:] = 1
+            src = np.zeros(total, dtype=np.int8)
+            done = np.zeros(total, dtype=np.bool_)
+            for ep_end in range(19, total, 20):
+                done[ep_end] = True
+            done[n_train - 1] = True
+            done[-1] = True
+
+            y_res_m = np.ones((total, NUM_RESEARCH_V5), dtype=np.bool_)
+            y_res_m[:, 7] = x[:, 2] > 0.5
+            comp_m = np.zeros((total, NUM_COMP_V5), dtype=np.bool_)
+            comp_m[np.ix_(x[:, 1] > 0.5, [0, 1, 2, 8, 9, 10, 17, 18, 19])] = True
+            comp_m[np.ix_(x[:, 0] > 0.5, [3, 4, 11, 12, 13, 20, 21, 22, 23])] = True
+            comp_m[np.ix_(x[:, 2] > 0.5, [5, 6, 7, 14, 15, 16, 24])] = True
+            intel_m = np.ones((total, DEFAULT_NUM_INTEL_V5), dtype=np.bool_)
+            intel_m[:, 8] = x[:, 1] > 0.5
+            eco_m = np.ones((total, DEFAULT_NUM_ECO_TARGETS_V4), dtype=np.bool_)
+            eco_m[:, 3] = x[:, 1] > 0.5
+
+            np.savez_compressed(
+                npz_path,
+                X=x,
+                split=split,
+                source=src,
+                done=done,
+                r_step=rng.normal(0.0, 0.1, size=total).astype(np.float32),
+                y_posture=rng.integers(0, NUM_POSTURES, size=total, dtype=np.int64),
+                y_threats=np.stack(
+                    [(x[:, 31] > 0.5).astype(np.float32), (x[:, 30] > 0.2).astype(np.float32)],
+                    axis=1,
+                ),
+                y_intent=rng.integers(0, NUM_INTENTS, size=total, dtype=np.int64),
+                y_research=(rng.random((total, NUM_RESEARCH_V5)) < 0.25).astype(np.float32),
+                y_research_valid=np.ones(total, dtype=np.bool_),
+                y_research_mask=y_res_m,
+                y_comp=(rng.random((total, NUM_COMP_V5)) < 0.20).astype(np.float32),
+                y_comp_mask=comp_m,
+                y_endgame=(rng.random((total, NUM_ENDGAME)) < 0.25).astype(np.float32),
+                y_endgame_mask=(ticks >= 16128),
+                y_intel=(rng.random((total, DEFAULT_NUM_INTEL_V5)) < 0.25).astype(np.float32),
+                y_intel_mask=intel_m,
+                y_eco_targets=rng.uniform(0.1, 1.1, size=(total, DEFAULT_NUM_ECO_TARGETS_V4)).astype(
+                    np.float32
+                ),
+                y_eco_target_mask=eco_m,
+                y_harass_opener=(rng.random(total) < 0.3).astype(np.float32),
+                sample_weight=np.ones(total, dtype=np.float32),
+                tick=ticks,
+                matchup_id=rng.integers(0, 9, size=total, dtype=np.int8),
+                own_strat_id=rng.integers(1, 5, size=total, dtype=np.int8),
+                opp_strat_id=rng.integers(1, 5, size=total, dtype=np.int8),
+                milestone_flags=np.zeros(total, dtype=np.uint8),
+                strategy_names=np.asarray(["Unknown", "Stargate", "Mech", "Bio-Tank-Mine", "Roach-Ravager"]),
+                matchup_names=np.asarray(["PvP", "PvT", "PvZ", "TvP", "TvT", "TvZ", "ZvP", "ZvT", "ZvZ"]),
+                feature_names=np.asarray([f"f{i}" for i in range(FEATURE_DIM_V6)]),
+                posture_names=np.asarray([f"p{i}" for i in range(NUM_POSTURES)]),
+                threat_names=np.asarray(["cloak_or_burrow_threat", "air_tech_threat"]),
+                intent_names=np.asarray([f"i{i}" for i in range(NUM_INTENTS)]),
+                research_names=np.asarray(DEFAULT_RESEARCH_NAMES_V5),
+                comp_names=np.asarray(DEFAULT_COMP_NAMES_V5),
+                endgame_names=np.asarray(DEFAULT_ENDGAME_NAMES),
+                intel_names=np.asarray(DEFAULT_INTEL_NAMES_V5),
+                eco_target_names=np.asarray(DEFAULT_ECO_TARGET_NAMES),
+            )
+            summary_path = tdir / "macro_meta_v6_summary.json"
+            summary_path.write_text(
+                json.dumps(
+                    {
+                        "feature_dim": FEATURE_DIM_V6,
+                        "total_rows": total,
+                        "finite_check": True,
+                        "leakage_audit": {
+                            "test_origins": 0,
+                            "reserved_origins": 0,
+                            "hsc28_origins": 0,
+                            "year_2026_plus": 0,
+                            "blind_origins": 0,
+                        },
+                    }
+                )
+            )
+            out_dir = tdir / "exported_v6"
+            report = train_and_export(
+                npz_path,
+                out_dir,
+                summary_path=summary_path,
+                d=16,
+                loop_mid_dim=12,
+                max_loops=4,
+                pol_h=8,
+                strat_h=12,
+                crit_h=8,
+                use_step_emb=True,
+                belief_epochs=1,
+                critic_epochs=1,
+                awr_epochs=0,
+                distill_epochs=1,
+                batch_size=64,
+                device_str="cpu",
+                cpu_threads=2,
+            )
+            bundle_path = out_dir / "macro_meta_v6.json"
+            bundle = json.loads(bundle_path.read_text())
+            validate_macro_bundle(bundle)
+            self.assertEqual(bundle["schema"], SCHEMA_VERSION_V6)
+            self.assertEqual(bundle["name"], SCHEMA_NAME_V6)
+            self.assertEqual(bundle["feature_dim"], FEATURE_DIM_V6)
+            self.assertLess(report["golden_parity_max_abs_diff"], 1e-4)
+            cal = bundle["calibration"]
+            self.assertEqual(len(cal["phase_posture_temps"]), 4)
+            self.assertEqual(len(cal["phase_intent_temps"]), 4)
+            self.assertEqual(np.asarray(cal["phase_comp_temps"]).shape, (4, NUM_COMP_V5))
+            self.assertEqual(np.asarray(cal["phase_comp_biases"]).shape, (4, NUM_COMP_V5))
+            self.assertEqual(len(cal["comp_base_rates"]), NUM_COMP_V5)
+            self.assertEqual(len(cal["comp_calibrated_thresholds"]), NUM_COMP_V5)
+            self.assertEqual(len(cal["threat_base_rates"]), 2)
+
+            # Reject bad phase calibration shape
+            bad_ph = copy.deepcopy(bundle)
+            bad_ph["calibration"]["phase_comp_temps"] = bad_ph["calibration"]["phase_comp_temps"][:-1]
+            with self.assertRaises(ValueError):
+                validate_macro_bundle(bad_ph)
+
+            # Verify full roundtrip through M1-M4 audit harness (30 golden vectors + parity <= 1e-4)
+            ev = PMA.evaluate_macro_bundle(bundle_path, npz_path, summary_json=summary_path)
+            self.assertTrue(ev["all_finite"])
+            self.assertTrue(ev["leakage"]["passed"])
+            self.assertGreaterEqual(ev["parity"]["checked_golden_vectors"], 20)
+            self.assertLessEqual(ev["parity"]["max_abs_diff"], 1e-4)
+
 
 def _write_synthetic_v4_dataset(
     path: Path,

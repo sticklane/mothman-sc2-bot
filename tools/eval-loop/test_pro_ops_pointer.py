@@ -468,6 +468,143 @@ class TestProOpsPointer(unittest.TestCase):
             self.assertEqual(gf_s.shape, (4, GLOBAL_FEAT_DIM_V2))
             self.assertTrue(np.isfinite(nf_s).all() and np.isfinite(gf_s).all())
 
+    def test_train_and_export_end_to_end_synthetic_v4_edge_bias_and_audit(self) -> None:
+        import pro_ops_audit as POA
+        from train_pro_ops_pointer import (
+            DEFAULT_EDGE_FEATURE_NAMES_V4,
+            EDGE_FEAT_DIM_V4,
+            GLOBAL_FEAT_DIM_V4,
+            NODE_FEAT_DIM_V4,
+            SCHEMA_NAME_V4,
+            SCHEMA_VERSION_V4,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            rng = np.random.default_rng(404)
+            n_tr, n_va = 128, 64
+            total = n_tr + n_va
+            nf = rng.normal(0.0, 0.5, size=(total, MAX_NODES, NODE_FEAT_DIM_V4)).astype(np.float32)
+            nm = np.zeros((total, MAX_NODES), dtype=np.float32)
+            for i in range(total):
+                k = 8 + (i % 8)
+                nm[i, :k] = 1.0
+            gf = rng.normal(0.0, 0.5, size=(total, GLOBAL_FEAT_DIM_V4)).astype(np.float32)
+            gf[:, 0:3] = 0.0
+            for i in range(total):
+                gf[i, i % 3] = 1.0
+            ticks = np.tile(np.array([2240, 9000, 16000, 23500], dtype=np.int32), total // 4)
+            gf[:, 6] = (np.log1p(ticks.astype(np.float64) / 1344.0) / 3.0).astype(np.float32)
+            gf[:, 16] = 1.0
+
+            # Compact graph_edge_feats [G, 16, 16, 6] + graph_id [N]
+            n_graphs = 8
+            graph_edge_feats = rng.uniform(-0.5, 1.0, size=(n_graphs, MAX_NODES, MAX_NODES, EDGE_FEAT_DIM_V4)).astype(np.float32)
+            graph_id = np.arange(total, dtype=np.int32) % n_graphs
+
+            yt = np.zeros((total, 8), dtype=np.int64)
+            for i in range(total):
+                k = int(nm[i].sum())
+                yt[i] = rng.integers(0, k, size=(8,), dtype=np.int64)
+            yv = np.ones((total, 8), dtype=np.bool_)
+            yr = rng.integers(0, 3, size=(total,), dtype=np.int64)
+            yrv = np.ones((total,), dtype=np.bool_)
+            split = np.array([0] * n_tr + [1] * n_va, dtype=np.int8)
+
+            npz = tdir / "ops_pointer_v4.npz"
+            np.savez_compressed(
+                npz,
+                node_feats=nf,
+                node_mask=nm,
+                global_feats=gf,
+                graph_edge_feats=graph_edge_feats,
+                graph_id=graph_id,
+                y_node_target=yt,
+                y_node_valid=yv,
+                y_reinforce_mode=yr,
+                y_reinforce_valid=yrv,
+                split=split,
+                tick=ticks,
+                matchup_id=rng.integers(0, 9, size=(total,), dtype=np.int8),
+                own_strat_id=rng.integers(0, 3, size=(total,), dtype=np.int8),
+                opp_strat_id=rng.integers(0, 3, size=(total,), dtype=np.int8),
+                milestone_flags=np.zeros((total,), dtype=np.uint8),
+                strategy_names=np.asarray(["Unknown", "Stargate", "Ling-Bane-Hydra"]),
+                matchup_names=np.asarray(["PvP", "PvT", "PvZ", "TvP", "TvT", "TvZ", "ZvP", "ZvT", "ZvZ"]),
+                node_feature_names=np.asarray([f"nf_{i}" for i in range(NODE_FEAT_DIM_V4)]),
+                global_feature_names=np.asarray([f"gf_{i}" for i in range(GLOBAL_FEAT_DIM_V4)]),
+                edge_feature_names=np.asarray(DEFAULT_EDGE_FEATURE_NAMES_V4),
+                task_names=np.asarray([
+                    "main_push",
+                    "flank_backstab",
+                    "runby_target",
+                    "rally_hub",
+                    "defend_anchor",
+                    "spot_target",
+                    "active_recon_target",
+                    "next_expand_or_anchor_target",
+                ]),
+                reinforce_names=np.asarray(["stream", "batch_hold", "divert_home"]),
+            )
+            summary_path = tdir / "ops_pointer_v4_summary.json"
+            summary_path.write_text(
+                json.dumps(
+                    {
+                        "total_rows": total,
+                        "leakage_audit": {
+                            "test_origins": 0,
+                            "reserved_origins": 0,
+                            "hsc28_origins": 0,
+                            "year_2026_plus": 0,
+                            "blind_origins": 0,
+                        },
+                    }
+                )
+            )
+            out_dir = tdir / "exported_v4"
+            report = train_and_export(
+                npz,
+                out_dir,
+                summary_path=summary_path,
+                d=16,
+                n_heads=4,
+                ff_dim=16,
+                loop_steps=3,
+                reinforce_h=12,
+                edge_h=8,
+                use_step_emb=True,
+                epochs=1,
+                batch_size=64,
+                device_str="cpu",
+                cpu_threads=2,
+            )
+            bundle_path = out_dir / "ops_pointer_v4.json"
+            bundle = json.loads(bundle_path.read_text())
+            validate_ops_bundle(bundle)
+            self.assertEqual(bundle["schema"], SCHEMA_VERSION_V4)
+            self.assertEqual(bundle["name"], SCHEMA_NAME_V4)
+            self.assertEqual(bundle["node_feat_dim"], NODE_FEAT_DIM_V4)
+            self.assertEqual(bundle["edge_feat_dim"], EDGE_FEAT_DIM_V4)
+            self.assertEqual(bundle["dims"]["edge_h"], 8)
+            self.assertIn("edge_fc1", bundle["weights"])
+            self.assertIn("edge_fc2", bundle["weights"])
+            self.assertEqual(np.asarray(bundle["calibration"]["phase_pointer_temps"]).shape, (4, 8))
+            self.assertEqual(len(bundle["calibration"]["phase_reinforce_temps"]), 4)
+            self.assertLess(report["golden_parity_max_abs_diff"], 1e-4)
+
+            # Reject bad edge_fc2 shape
+            bad_edge = copy.deepcopy(bundle)
+            bad_edge["weights"]["edge_fc2"]["w"] = bad_edge["weights"]["edge_fc2"]["w"][:-1]
+            with self.assertRaises(ValueError):
+                validate_ops_bundle(bad_edge)
+
+            # Verify full roundtrip through O1-O4 audit harness (30 golden vectors + parity <= 1e-4)
+            ev = POA.evaluate_ops_bundle(bundle_path, npz, summary_json=summary_path)
+            self.assertTrue(ev["all_finite"])
+            self.assertTrue(ev["leakage"]["passed"])
+            self.assertEqual(ev["parity"]["checked_golden_vectors"], 30)
+            self.assertLessEqual(ev["parity"]["max_abs_diff"], 1e-4)
+
 
 if __name__ == "__main__":
     unittest.main()

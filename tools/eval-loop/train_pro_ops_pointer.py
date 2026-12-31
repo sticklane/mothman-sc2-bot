@@ -52,6 +52,51 @@ NODE_FEAT_DIM_V3 = 28
 GLOBAL_FEAT_DIM_V3 = 22
 NUM_POINTER_TASKS_V3 = 8
 
+SCHEMA_VERSION_V4 = 4
+SCHEMA_NAME_V4 = "pro-ops-pointer-v4"
+NODE_FEAT_DIM_V4 = 32
+GLOBAL_FEAT_DIM_V4 = 22
+EDGE_FEAT_DIM_V4 = 6
+NUM_POINTER_TASKS_V4 = 8
+DEFAULT_EDGE_H_V4 = 16
+
+NUM_PHASE_BUCKETS = 4
+PHASE_BUCKET_BOUNDS: tuple[tuple[int, int], ...] = (
+    (0, 6720),
+    (6720, 13440),
+    (13440, 20160),
+    (20160, 10**9),
+)
+
+DEFAULT_EDGE_FEATURE_NAMES_V4: tuple[str, ...] = (
+    "dist_ij_norm",
+    "forward_delta_ij",
+    "lateral_delta_ij",
+    "same_half_flag",
+    "neighbor_ring_flag",
+    "flank_arc_score_ij",
+)
+
+
+def _phase_bucket_from_log_tick(log_tick: float) -> int:
+    """Map global_feats col 6 (`log1p(tick / 1344.0) / 3.0`) to 0..3 (`0-5m/5-10m/10-15m/15m+`)."""
+    tick_est = int(round(1344.0 * math.expm1(3.0 * float(log_tick))))
+    for b, (lo, hi) in enumerate(PHASE_BUCKET_BOUNDS):
+        if lo <= tick_est < hi:
+            return b
+    return NUM_PHASE_BUCKETS - 1
+
+
+def _phase_buckets_array(ticks: np.ndarray | None, gf: np.ndarray) -> np.ndarray:
+    if ticks is not None:
+        tk = np.asarray(ticks, dtype=np.int64)
+    else:
+        tk = np.rint(1344.0 * np.expm1(3.0 * gf[:, 6].astype(np.float64))).astype(np.int64)
+    out = np.full((len(tk),), NUM_PHASE_BUCKETS - 1, dtype=np.int64)
+    for b, (lo, hi) in enumerate(PHASE_BUCKET_BOUNDS):
+        out[(tk >= lo) & (tk < hi)] = b
+    return out
+
 # Backward-compatible aliases imported by v1 tests
 SCHEMA_VERSION = SCHEMA_VERSION_V1
 SCHEMA_NAME = SCHEMA_NAME_V1
@@ -125,7 +170,7 @@ def macro_f1(y_true: np.ndarray, y_pred: np.ndarray, n_cls: int) -> tuple[float,
 
 
 class LoopedOpsPointerNet(nn.Module):
-    """Exact Contract D (`schema=1`, `16x26+12`, 6 tasks) & W11 (`schema=2`, `16x27+14`, 8 tasks)."""
+    """Exact Contract D (`schema=1`), W11 (`schema=2`), W16 (`schema=3`), and W21 (`schema=4`, pairwise edge bias)."""
 
     def __init__(
         self,
@@ -138,6 +183,8 @@ class LoopedOpsPointerNet(nn.Module):
         node_feat_dim: int = NODE_FEAT_DIM_V1,
         global_feat_dim: int = GLOBAL_FEAT_DIM_V1,
         num_pointer_tasks: int = NUM_POINTER_TASKS_V1,
+        edge_feat_dim: int = 0,
+        edge_h: int = DEFAULT_EDGE_H_V4,
         use_step_emb: bool = False,
         dropout: float = 0.12,
     ) -> None:
@@ -153,6 +200,8 @@ class LoopedOpsPointerNet(nn.Module):
         self.node_feat_dim = int(node_feat_dim)
         self.global_feat_dim = int(global_feat_dim)
         self.num_pointer_tasks = int(num_pointer_tasks)
+        self.edge_feat_dim = int(edge_feat_dim)
+        self.edge_h = int(edge_h) if self.edge_feat_dim > 0 else 0
         self.use_step_emb = bool(use_step_emb)
 
         self.node_fc = nn.Linear(self.node_feat_dim + self.global_feat_dim, d)
@@ -163,6 +212,15 @@ class LoopedOpsPointerNet(nn.Module):
         self.attn_proj = nn.Linear(d, d)
         nn.init.normal_(self.attn_proj.weight, mean=0.0, std=0.02)
         nn.init.zeros_(self.attn_proj.bias)
+
+        if self.edge_feat_dim > 0:
+            self.edge_fc1: nn.Linear | None = nn.Linear(self.edge_feat_dim, self.edge_h)
+            self.edge_fc2: nn.Linear | None = nn.Linear(self.edge_h, self.n_heads)
+            nn.init.zeros_(self.edge_fc2.weight)
+            nn.init.zeros_(self.edge_fc2.bias)
+        else:
+            self.edge_fc1 = None
+            self.edge_fc2 = None
 
         self.ffn_ln = nn.LayerNorm(d, eps=LN_EPS)
         self.ffn_fc1 = nn.Linear(d, ff_dim)
@@ -212,6 +270,7 @@ class LoopedOpsPointerNet(nn.Module):
         xn: torch.Tensor,
         xg: torch.Tensor,
         node_mask: torch.Tensor,
+        edge_feats: torch.Tensor | None = None,
     ) -> list[tuple[torch.Tensor, torch.Tensor]]:
         """Run exact `loop_steps` weight-tied iterations returning per-step outputs for deep supervision."""
         bsz, n_nodes, _ = xn.shape
@@ -220,6 +279,14 @@ class LoopedOpsPointerNet(nn.Module):
         node_in = torch.cat([xn, xg_exp], dim=-1)
         x_inj = F.relu(self.node_ln(self.node_fc(node_in))) * m3
         h = x_inj
+
+        edge_bias: torch.Tensor | None = None
+        if self.edge_feat_dim > 0 and self.edge_fc1 is not None and self.edge_fc2 is not None:
+            if edge_feats is None:
+                raise ValueError("edge_feats is required when edge_feat_dim > 0")
+            edge_bias = self.edge_fc2(self.drop(F.relu(self.edge_fc1(edge_feats)))).permute(0, 3, 1, 2)
+            if self.training and self.drop.p > 0.0:
+                edge_bias = F.dropout(edge_bias, p=0.20, training=True)
 
         km = node_mask[:, None, None, :] <= 0.5  # (B, 1, 1, N)
         has_any = (node_mask.sum(dim=1) > 0.5)[:, None, None, None]
@@ -237,6 +304,8 @@ class LoopedOpsPointerNet(nn.Module):
             k = qkv[:, :, 1].transpose(1, 2)
             v = qkv[:, :, 2].transpose(1, 2)
             scores = (q @ k.transpose(-2, -1)) * scale
+            if edge_bias is not None:
+                scores = scores + edge_bias
             scores = scores.masked_fill(km & has_any, -1e9)
             attn = F.softmax(scores, dim=-1)
             attn = attn * (node_mask[:, None, None, :] * has_any.to(attn.dtype))
@@ -254,8 +323,9 @@ class LoopedOpsPointerNet(nn.Module):
         xn: torch.Tensor,
         xg: torch.Tensor,
         node_mask: torch.Tensor,
+        edge_feats: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        return self.forward_steps(xn, xg, node_mask)[-1]
+        return self.forward_steps(xn, xg, node_mask, edge_feats=edge_feats)[-1]
 
 
 def _round_list(arr: np.ndarray, decimals: int = 6) -> Any:
@@ -297,9 +367,11 @@ def _np_softmax(logits: np.ndarray) -> np.ndarray:
 
 
 def validate_ops_bundle(bundle: dict[str, Any]) -> None:
-    """Validate Contract D (`schema=1`), W11 (`schema=2`), or W16 (`schema=3`) ops_pointer JSON bundle."""
+    """Validate Contract D (`schema=1`), W11 (`schema=2`), W16 (`schema=3`), or W21 (`schema=4`) ops_pointer JSON bundle."""
     schema = bundle.get("schema")
     name = bundle.get("name")
+    is_v4 = False
+    exp_edim = 0
     if schema == SCHEMA_VERSION_V1 and name == SCHEMA_NAME_V1:
         exp_ndim = NODE_FEAT_DIM_V1
         exp_gdim = GLOBAL_FEAT_DIM_V1
@@ -315,6 +387,13 @@ def validate_ops_bundle(bundle: dict[str, Any]) -> None:
         exp_gdim = GLOBAL_FEAT_DIM_V3
         min_tasks = NUM_POINTER_TASKS_V1 + 1
         max_tasks = 10
+    elif schema == SCHEMA_VERSION_V4 and name == SCHEMA_NAME_V4:
+        exp_ndim = NODE_FEAT_DIM_V4
+        exp_gdim = GLOBAL_FEAT_DIM_V4
+        exp_edim = EDGE_FEAT_DIM_V4
+        min_tasks = NUM_POINTER_TASKS_V1 + 1
+        max_tasks = 10
+        is_v4 = True
     else:
         raise ValueError(f"unexpected ops_pointer schema={schema!r} name={name!r}")
     if int(bundle.get("step_loops", 0)) != STEP_LOOPS:
@@ -337,8 +416,16 @@ def validate_ops_bundle(bundle: dict[str, Any]) -> None:
     ff_dim = int(dims["ff_dim"])
     loop_steps = int(dims["loop_steps"])
     reinforce_h = int(dims["reinforce_h"])
+    edge_h = int(dims.get("edge_h", 0))
     if min(d, n_heads, ff_dim, loop_steps, reinforce_h) < 1 or d % n_heads != 0:
         raise ValueError(f"invalid dims: {dims}")
+    if is_v4:
+        if int(bundle.get("edge_feat_dim", 0)) != exp_edim:
+            raise ValueError(f"edge_feat_dim must be {exp_edim}")
+        if len(bundle.get("edge_feature_names", ())) != exp_edim:
+            raise ValueError("edge_feature_names length mismatch")
+        if edge_h < 1:
+            raise ValueError(f"schema=4 requires positive dims.edge_h: {dims}")
 
     norm = bundle["norm"]
     if (
@@ -360,6 +447,9 @@ def validate_ops_bundle(bundle: dict[str, Any]) -> None:
         "reinforce_fc": (reinforce_h, 2 * d + exp_gdim),
         "reinforce_head": (NUM_REINFORCE_MODES, reinforce_h),
     }
+    if is_v4:
+        lin_shapes["edge_fc1"] = (edge_h, exp_edim)
+        lin_shapes["edge_fc2"] = (n_heads, edge_h)
     for key, (r_o, c_i) in lin_shapes.items():
         if np.asarray(w[key]["w"]).shape != (r_o, c_i) or np.asarray(w[key]["b"]).shape != (r_o,):
             raise ValueError(f"weights.{key} shape mismatch")
@@ -378,14 +468,23 @@ def validate_ops_bundle(bundle: dict[str, Any]) -> None:
         or float(cal["reinforce_temp"]) <= 0.0
     ):
         raise ValueError(f"invalid calibration: {cal}")
+    if is_v4:
+        pt_ph = np.asarray(cal.get("phase_pointer_temps", ()), dtype=np.float32)
+        if pt_ph.shape != (NUM_PHASE_BUCKETS, num_tasks) or bool((pt_ph <= 0.0).any()):
+            raise ValueError(f"invalid calibration.phase_pointer_temps shape={pt_ph.shape}")
+        rt_ph = cal.get("phase_reinforce_temps", ())
+        if len(rt_ph) != NUM_PHASE_BUCKETS or any(float(t) <= 0.0 for t in rt_ph):
+            raise ValueError(f"invalid calibration.phase_reinforce_temps: {rt_ph}")
 
 
 def load_ops_net_from_bundle(bundle: dict[str, Any]) -> LoopedOpsPointerNet:
-    """Hydrate LoopedOpsPointerNet from a validated Contract D / W11 JSON bundle."""
+    """Hydrate LoopedOpsPointerNet from a validated Contract D / W11 / W16 / W21 JSON bundle."""
     validate_ops_bundle(bundle)
     dims = bundle["dims"]
     w = bundle["weights"]
     has_step_emb = w.get("step_emb") is not None
+    edge_feat_dim = int(bundle.get("edge_feat_dim", 0))
+    edge_h = int(dims.get("edge_h", DEFAULT_EDGE_H_V4))
     net = LoopedOpsPointerNet(
         d=int(dims["d"]),
         n_heads=int(dims["n_heads"]),
@@ -395,13 +494,15 @@ def load_ops_net_from_bundle(bundle: dict[str, Any]) -> LoopedOpsPointerNet:
         node_feat_dim=int(bundle["node_feat_dim"]),
         global_feat_dim=int(bundle["global_feat_dim"]),
         num_pointer_tasks=len(bundle["task_names"]),
+        edge_feat_dim=edge_feat_dim,
+        edge_h=edge_h,
         use_step_emb=has_step_emb,
         dropout=0.0,
     )
     with torch.no_grad():
         if has_step_emb and net.step_emb is not None:
             net.step_emb.copy_(torch.tensor(w["step_emb"], dtype=torch.float32))
-        for name in (
+        lin_list = [
             "node_fc",
             "attn_qkv",
             "attn_proj",
@@ -410,7 +511,10 @@ def load_ops_net_from_bundle(bundle: dict[str, Any]) -> LoopedOpsPointerNet:
             "pointer_head",
             "reinforce_fc",
             "reinforce_head",
-        ):
+        ]
+        if edge_feat_dim > 0:
+            lin_list.extend(["edge_fc1", "edge_fc2"])
+        for name in lin_list:
             mod = getattr(net, name)
             mod.weight.copy_(torch.tensor(w[name]["w"], dtype=torch.float32))
             mod.bias.copy_(torch.tensor(w[name]["b"], dtype=torch.float32))
@@ -426,8 +530,9 @@ def reference_ops_forward(
     node_feats_raw: list[list[float]] | np.ndarray,
     global_feats_raw: list[float] | np.ndarray,
     node_mask_raw: list[float] | np.ndarray,
+    edge_feats_raw: list[list[list[float]]] | np.ndarray | None = None,
 ) -> dict[str, Any]:
-    """Exact zero-PyTorch NumPy forward pass matching Contract D Rust 1:1."""
+    """Exact zero-PyTorch NumPy forward pass matching Contract D/W11/W16/W21 Rust 1:1."""
     nf = np.asarray(node_feats_raw, dtype=np.float32)
     gf = np.asarray(global_feats_raw, dtype=np.float32)
     nm = np.asarray(node_mask_raw, dtype=np.float32)
@@ -462,6 +567,14 @@ def reference_ops_forward(
     step_emb = (
         np.asarray(w["step_emb"], dtype=np.float32) if w.get("step_emb") is not None else None
     )
+    edge_bias: np.ndarray | None = None
+    if int(bundle.get("edge_feat_dim", 0)) > 0:
+        if edge_feats_raw is None:
+            raise ValueError("edge_feats_raw is required for schema=4 reference_ops_forward")
+        ef = np.asarray(edge_feats_raw, dtype=np.float32)
+        ef = np.where(np.isfinite(ef), ef, 0.0)
+        eh = np.maximum(_np_linear(ef, w["edge_fc1"]), 0.0)
+        edge_bias = _np_linear(eh, w["edge_fc2"])
     scale = 1.0 / math.sqrt(hd)
     for step in range(loop_steps):
         q = np.zeros((MAX_NODES, n_heads, hd), dtype=np.float32)
@@ -486,7 +599,10 @@ def reference_ops_forward(
                 scores = np.full((MAX_NODES,), -1e9, dtype=np.float32)
                 for j in range(MAX_NODES):
                     if valid[j]:
-                        scores[j] = float(np.dot(q[i, m], k[j, m])) * scale
+                        sc = float(np.dot(q[i, m], k[j, m])) * scale
+                        if edge_bias is not None:
+                            sc += float(edge_bias[i, j, m])
+                        scores[j] = sc
                 if has_any:
                     attn = _np_softmax(scores)
                     attn = np.where(valid, attn, 0.0)
@@ -508,7 +624,11 @@ def reference_ops_forward(
             node_logits[:, i] = pi
 
     cal = bundle["calibration"]
-    p_temps = [float(t) for t in cal["pointer_temps"]]
+    pb = _phase_bucket_from_log_tick(float(gf[6]))
+    if cal.get("phase_pointer_temps") is not None:
+        p_temps = [float(t) for t in cal["phase_pointer_temps"][pb]]
+    else:
+        p_temps = [float(t) for t in cal["pointer_temps"]]
     node_probs = np.zeros((num_tasks, MAX_NODES), dtype=np.float32)
     if has_any:
         for t in range(num_tasks):
@@ -527,7 +647,12 @@ def reference_ops_forward(
     r_in = np.concatenate([h_mean, h_max, xg], axis=-1)
     hr = np.maximum(_np_layernorm(_np_linear(r_in, w["reinforce_fc"]), w["reinforce_ln"]), 0.0)
     r_logits = _np_linear(hr, w["reinforce_head"])
-    r_probs = _np_softmax(r_logits / float(cal["reinforce_temp"]))
+    r_temp = (
+        float(cal["phase_reinforce_temps"][pb])
+        if cal.get("phase_reinforce_temps") is not None
+        else float(cal["reinforce_temp"])
+    )
+    r_probs = _np_softmax(r_logits / r_temp)
 
     return {
         "node_logits": [[round(float(v), 6) for v in row] for row in node_logits],
@@ -538,7 +663,12 @@ def reference_ops_forward(
 
 
 def fit_temperature_masked_ce(
-    logits: np.ndarray, targets: np.ndarray, mask: np.ndarray | None = None
+    logits: np.ndarray,
+    targets: np.ndarray,
+    mask: np.ndarray | None = None,
+    *,
+    min_temp: float = 0.25,
+    max_temp: float = 5.0,
 ) -> float:
     """Fit positive scalar temperature via LBFGS on masked validation logits."""
     if len(targets) < 10:
@@ -551,7 +681,7 @@ def fit_temperature_masked_ce(
 
     def closure() -> torch.Tensor:
         opt.zero_grad()
-        temp = torch.exp(log_t).clamp(0.25, 5.0)
+        temp = torch.exp(log_t).clamp(min_temp, max_temp)
         scaled = lt / temp
         if m_t is not None:
             scaled = scaled.masked_fill(m_t, -1e9)
@@ -560,7 +690,39 @@ def fit_temperature_masked_ce(
         return loss
 
     opt.step(closure)
-    return round(float(torch.exp(log_t).clamp(0.25, 5.0).item()), 4)
+    t_lbfgs = float(torch.exp(log_t).clamp(min_temp, max_temp).item())
+    if not math.isfinite(t_lbfgs):
+        return 1.0
+    # Strictly monotone ECE-aware refinement (preserves 100% of top-1/top-2 ranking)
+    lg_np = np.asarray(logits, dtype=np.float64)
+    yt_np = np.asarray(targets, dtype=np.int64)
+    m_np = (np.asarray(mask, dtype=np.float64) > 0.5) if mask is not None else None
+
+    def _eval_t(t_v: float) -> tuple[float, float]:
+        sc = lg_np / t_v
+        if m_np is not None:
+            sc = np.where(m_np, sc, -1e9)
+        pr = _np_softmax(sc)
+        if m_np is not None:
+            pr = np.where(m_np, pr, 0.0)
+        p_true = np.clip(pr[np.arange(len(yt_np)), yt_np], 1e-7, 1.0)
+        nll_v = float(-np.mean(np.log(p_true)))
+        ece_v = float(multiclass_ece(yt_np, pr))
+        return nll_v, ece_v
+
+    nll0, ece0 = _eval_t(t_lbfgs)
+    best_t = t_lbfgs
+    best_obj = nll0 + 3.0 * ece0
+    for tc in np.geomspace(min_temp, max_temp, 41):
+        t_f = float(tc)
+        nll_c, ece_c = _eval_t(t_f)
+        if nll_c > nll0 + 0.05:
+            continue
+        obj_c = nll_c + 3.0 * ece_c
+        if obj_c < best_obj:
+            best_obj = obj_c
+            best_t = t_f
+    return round(best_t, 4)
 
 
 def train_and_export(
@@ -573,6 +735,7 @@ def train_and_export(
     ff_dim: int = 24,
     loop_steps: int = 3,
     reinforce_h: int = 16,
+    edge_h: int = DEFAULT_EDGE_H_V4,
     use_step_emb: bool = False,
     epochs: int = 22,
     batch_size: int = 1024,
@@ -604,6 +767,8 @@ def train_and_export(
     if cand_summary is None:
         for name in (
             dataset_path.with_suffix(".summary.json"),
+            dataset_path.with_name(f"{dataset_path.stem}_summary.json"),
+            dataset_path.parent / "ops_pointer_v4_summary.json",
             dataset_path.parent / "ops_pointer_v3_summary.json",
             dataset_path.parent / "ops_pointer_v2_summary.json",
             dataset_path.parent / "ops_pointer_v1_summary.json",
@@ -649,21 +814,66 @@ def train_and_export(
     n_dim = int(nf.shape[2])
     g_dim = int(gf.shape[1])
     num_tasks = int(y_node.shape[1])
-    is_v3 = (n_dim == NODE_FEAT_DIM_V3) or (g_dim == GLOBAL_FEAT_DIM_V3)
-    is_v2 = (not is_v3) and (
+    is_v4 = (n_dim == NODE_FEAT_DIM_V4) or ("graph_edge_feats" in raw.files) or ("edge_feats" in raw.files)
+    is_v3 = (not is_v4) and ((n_dim == NODE_FEAT_DIM_V3) or (g_dim == GLOBAL_FEAT_DIM_V3))
+    is_v3_plus = is_v3 or is_v4
+    is_v2 = (not is_v3_plus) and (
         (n_dim == NODE_FEAT_DIM_V2)
         or (g_dim == GLOBAL_FEAT_DIM_V2)
         or (num_tasks > NUM_POINTER_TASKS_V1)
     )
-    has_v2_tasks = is_v2 or is_v3
-    schema_ver = SCHEMA_VERSION_V3 if is_v3 else (SCHEMA_VERSION_V2 if is_v2 else SCHEMA_VERSION_V1)
-    schema_name = SCHEMA_NAME_V3 if is_v3 else (SCHEMA_NAME_V2 if is_v2 else SCHEMA_NAME_V1)
-    exp_ndim = NODE_FEAT_DIM_V3 if is_v3 else (NODE_FEAT_DIM_V2 if is_v2 else NODE_FEAT_DIM_V1)
-    exp_gdim = GLOBAL_FEAT_DIM_V3 if is_v3 else (GLOBAL_FEAT_DIM_V2 if is_v2 else GLOBAL_FEAT_DIM_V1)
-    erm_prob = (0.15 if is_v3 else 0.0) if enemy_race_mask_prob is None else float(enemy_race_mask_prob)
+    has_v2_tasks = is_v2 or is_v3_plus
+    schema_ver = (
+        SCHEMA_VERSION_V4
+        if is_v4
+        else (SCHEMA_VERSION_V3 if is_v3 else (SCHEMA_VERSION_V2 if is_v2 else SCHEMA_VERSION_V1))
+    )
+    schema_name = (
+        SCHEMA_NAME_V4
+        if is_v4
+        else (SCHEMA_NAME_V3 if is_v3 else (SCHEMA_NAME_V2 if is_v2 else SCHEMA_NAME_V1))
+    )
+    exp_ndim = (
+        NODE_FEAT_DIM_V4
+        if is_v4
+        else (NODE_FEAT_DIM_V3 if is_v3 else (NODE_FEAT_DIM_V2 if is_v2 else NODE_FEAT_DIM_V1))
+    )
+    exp_gdim = (
+        GLOBAL_FEAT_DIM_V4
+        if is_v4
+        else (GLOBAL_FEAT_DIM_V3 if is_v3 else (GLOBAL_FEAT_DIM_V2 if is_v2 else GLOBAL_FEAT_DIM_V1))
+    )
+    e_dim = EDGE_FEAT_DIM_V4 if is_v4 else 0
+    erm_prob = (0.15 if is_v3_plus else 0.0) if enemy_race_mask_prob is None else float(enemy_race_mask_prob)
+
+    graph_edge_feats_np: np.ndarray | None = None
+    graph_id_np: np.ndarray | None = None
+    edge_feats_dense_np: np.ndarray | None = None
+    edge_feature_names: list[str] = []
+    if is_v4:
+        if "graph_edge_feats" in raw.files and "graph_id" in raw.files:
+            graph_edge_feats_np = raw["graph_edge_feats"].astype(np.float32)
+            graph_id_np = raw["graph_id"].astype(np.int64)
+            if graph_edge_feats_np.shape[1:] != (MAX_NODES, MAX_NODES, EDGE_FEAT_DIM_V4):
+                raise ValueError(f"Unexpected graph_edge_feats shape: {graph_edge_feats_np.shape}")
+            if not np.isfinite(graph_edge_feats_np).all():
+                raise ValueError("Non-finite values in graph_edge_feats")
+        elif "edge_feats" in raw.files:
+            edge_feats_dense_np = raw["edge_feats"].astype(np.float32)
+            if edge_feats_dense_np.shape[1:] != (MAX_NODES, MAX_NODES, EDGE_FEAT_DIM_V4):
+                raise ValueError(f"Unexpected edge_feats shape: {edge_feats_dense_np.shape}")
+            if not np.isfinite(edge_feats_dense_np).all():
+                raise ValueError("Non-finite values in edge_feats")
+        else:
+            raise ValueError("v4 ops_pointer dataset requires graph_edge_feats+graph_id or edge_feats")
+        edge_feature_names = (
+            [str(v) for v in raw["edge_feature_names"].tolist()]
+            if "edge_feature_names" in raw.files
+            else list(DEFAULT_EDGE_FEATURE_NAMES_V4)
+        )
 
     print(
-        f"Training {schema_name} (N={exp_ndim}, G={exp_gdim}, d={d}, H={n_heads}, ff={ff_dim}, "
+        f"Training {schema_name} (N={exp_ndim}, G={exp_gdim}, E={e_dim}, d={d}, H={n_heads}, ff={ff_dim}, "
         f"L={loop_steps}, step_emb={use_step_emb}, erm={erm_prob}) on {device}",
         flush=True,
     )
@@ -715,21 +925,33 @@ def train_and_export(
     global_mean = gf[tr_m].mean(axis=0).astype(np.float32)
     g_std = gf[tr_m].std(axis=0).astype(np.float32)
     global_inv_std = (1.0 / np.where(g_std < 1e-3, 1.0, g_std)).astype(np.float32)
-    if is_v3 and erm_prob > 0.0:
+    if is_v3_plus and erm_prob > 0.0:
         global_mean[ENEMY_RACE_KNOWN_GLOBAL_COL_V3] = 0.5
         global_inv_std[ENEMY_RACE_KNOWN_GLOBAL_COL_V3] = 2.0
 
     xn_all = (((nf - node_mean) * node_inv_std) * nm[:, :, None]).astype(np.float32)
     xg_all = ((gf - global_mean) * global_inv_std).astype(np.float32)
-    sw_all = (
-        np.where(tick_all >= 16128, float(late_weight), 1.0).astype(np.float32)
-        if (tick_all is not None and float(late_weight) > 1.0)
-        else np.ones((len(nf),), dtype=np.float32)
-    )
+    phase_all = _phase_buckets_array(tick_all, gf)
+    if is_v4:
+        phase_mult_ops = np.asarray([1.0, 1.05, 1.25, 1.35], dtype=np.float32)
+        sw_v4 = phase_mult_ops[phase_all].copy()
+        is_zerg = gf[:, 2] > 0.5
+        sw_v4[is_zerg] *= 1.50
+        tr_mean = float(sw_v4[tr_m].mean()) if tr_m.any() else 1.0
+        if tr_mean > 1e-6:
+            sw_v4[tr_m] /= tr_mean
+        sw_v4[va_m] = 1.0
+        sw_all = sw_v4
+    else:
+        sw_all = (
+            np.where(tick_all >= 16128, float(late_weight), 1.0).astype(np.float32)
+            if (tick_all is not None and float(late_weight) > 1.0)
+            else np.ones((len(nf),), dtype=np.float32)
+        )
 
     race_cols_g = (
         (*ENEMY_RACE_GLOBAL_COLS, ENEMY_RACE_KNOWN_GLOBAL_COL_V3)
-        if is_v3
+        if is_v3_plus
         else ENEMY_RACE_GLOBAL_COLS
     )
     race_cols_gt = torch.tensor(race_cols_g, dtype=torch.long, device=device)
@@ -762,6 +984,25 @@ def train_and_export(
     yr_d = torch.from_numpy(y_reinf).to(device)
     yrv_d = torch.from_numpy(y_rval).to(device)
     sw_d = torch.from_numpy(sw_all).to(device)
+    ge_d = torch.from_numpy(graph_edge_feats_np).to(device) if graph_edge_feats_np is not None else None
+    gid_d = torch.from_numpy(graph_id_np).to(device) if graph_id_np is not None else None
+    ef_dense_d = torch.from_numpy(edge_feats_dense_np).to(device) if edge_feats_dense_np is not None else None
+
+    def _batch_edges(idx_t: torch.Tensor) -> torch.Tensor | None:
+        if not is_v4:
+            return None
+        if ge_d is not None and gid_d is not None:
+            return ge_d[gid_d[idx_t]]
+        assert ef_dense_d is not None
+        return ef_dense_d[idx_t]
+
+    def _row_edge_np(row_idx: int) -> np.ndarray | None:
+        if not is_v4:
+            return None
+        if graph_edge_feats_np is not None and graph_id_np is not None:
+            return graph_edge_feats_np[int(graph_id_np[row_idx])]
+        assert edge_feats_dense_np is not None
+        return edge_feats_dense_np[row_idx]
 
     tr_idx = torch.from_numpy(np.flatnonzero(tr_m)).to(device)
     va_idx = torch.from_numpy(np.flatnonzero(va_m)).to(device)
@@ -775,6 +1016,8 @@ def train_and_export(
         node_feat_dim=n_dim,
         global_feat_dim=g_dim,
         num_pointer_tasks=num_tasks,
+        edge_feat_dim=e_dim,
+        edge_h=edge_h,
         use_step_emb=use_step_emb,
         dropout=dropout,
     ).to(device)
@@ -785,25 +1028,41 @@ def train_and_export(
 
     step_w = [float(k + 1) / float(loop_steps * (loop_steps + 1) / 2) for k in range(loop_steps)]
     # Emphasize high-leverage rare tactical + info-gathering tasks evenly with main_push
-    base_tw = [1.0, 1.2, 1.3, 1.0, 1.2, 0.8]
-    task_loss_w = tuple(base_tw + [1.3] * max(0, num_tasks - len(base_tw)))
+    if is_v4:
+        base_tw = [1.0, 1.4, 1.4, 1.3, 1.2, 0.8, 1.1, 1.5]
+        task_loss_w = tuple(base_tw[:num_tasks] + [1.3] * max(0, num_tasks - len(base_tw)))
+    else:
+        base_tw = [1.0, 1.2, 1.3, 1.0, 1.2, 0.8]
+        task_loss_w = tuple(base_tw + [1.3] * max(0, num_tasks - len(base_tw)))
 
     best_score = -1e9
     best_ep = 0
     best_state = copy.deepcopy(net.state_dict())
+    ema_net = copy.deepcopy(net).eval() if is_v4 else None
+    if ema_net is not None:
+        for p_e in ema_net.parameters():
+            p_e.requires_grad_(False)
     bs = min(batch_size, max(32, len(tr_idx)))
 
     for ep in range(1, epochs + 1):
         net.train()
         perm = tr_idx[torch.randperm(len(tr_idx), device=device)]
         for bi in perm.split(bs):
+            b_xn = xn_d[bi]
             b_xg = xg_d[bi]
+            b_nm = nm_d[bi]
+            b_ef = _batch_edges(bi)
+            if is_v4:
+                b_xn = (b_xn + 0.035 * torch.randn_like(b_xn)) * b_nm.unsqueeze(-1)
+                b_xg = b_xg + 0.05 * torch.randn_like(b_xg)
+                if b_ef is not None:
+                    b_ef = b_ef + 0.06 * torch.randn_like(b_ef)
             if erm_prob > 0.0:
                 rm_g = torch.rand((len(bi),), device=device) < erm_prob
                 if rm_g.any():
                     b_xg = b_xg.clone()
                     b_xg[:, race_cols_gt] = torch.where(rm_g.unsqueeze(-1), race_zero_gn, b_xg[:, race_cols_gt])
-            outs = net.forward_steps(xn_d[bi], b_xg, nm_d[bi])
+            outs = net.forward_steps(b_xn, b_xg, b_nm, edge_feats=b_ef)
             loss = xg_d.new_zeros(())
             yn_b = yn_d[bi]
             ynv_b = ynv_d[bi]
@@ -817,7 +1076,10 @@ def train_and_export(
                     if tm.any():
                         tw_b = bsw[tm]
                         ce_t = F.cross_entropy(
-                            nl[tm, t, :], yn_b[tm, t], label_smoothing=0.02, reduction="none"
+                            nl[tm, t, :],
+                            yn_b[tm, t],
+                            label_smoothing=(0.05 if is_v4 else 0.02),
+                            reduction="none",
                         )
                         step_l = step_l + task_loss_w[t] * (ce_t * tw_b).sum() / tw_b.sum().clamp_min(1e-6)
                 if yrv_b.any():
@@ -825,22 +1087,28 @@ def train_and_export(
                     ce_r = F.cross_entropy(
                         rl[yrv_b], yr_b[yrv_b], weight=rw_t, label_smoothing=0.02, reduction="none"
                     )
-                    step_l = step_l + 1.0 * (ce_r * rw_b).sum() / rw_b.sum().clamp_min(1e-6)
+                    reinf_w = 2.2 if is_v4 else 1.0
+                    step_l = step_l + reinf_w * (ce_r * rw_b).sum() / rw_b.sum().clamp_min(1e-6)
                 loss = loss + wk * step_l
 
             opt.zero_grad(set_to_none=True)
             loss.backward()
             torch.nn.utils.clip_grad_norm_(net.parameters(), 2.0)
             opt.step()
+            if ema_net is not None:
+                with torch.no_grad():
+                    for p_e, p_s in zip(ema_net.parameters(), net.parameters()):
+                        p_e.data.lerp_(p_s.data, 0.01)
         sched.step()
 
-        net.eval()
+        eval_net = ema_net if (ema_net is not None and ep >= 4) else net
+        eval_net.eval()
         with torch.no_grad():
             nl_chunks: list[np.ndarray] = []
             rl_chunks: list[np.ndarray] = []
             for s in range(0, len(va_idx), 4096):
                 b = va_idx[s : s + 4096]
-                nl_v, rl_v = net(xn_d[b], xg_d[b], nm_d[b])
+                nl_v, rl_v = eval_net(xn_d[b], xg_d[b], nm_d[b], edge_feats=_batch_edges(b))
                 nl_chunks.append(nl_v.cpu().numpy())
                 rl_chunks.append(rl_v.cpu().numpy())
             nl_va = np.concatenate(nl_chunks, axis=0)
@@ -854,15 +1122,38 @@ def train_and_export(
         mean_t_acc = float(np.mean(t_accs)) if t_accs else 0.0
         rm = y_rval[va_m]
         r_f1 = macro_f1(y_reinf[va_m][rm], rl_va[rm].argmax(axis=1), NUM_REINFORCE_MODES)[0] if rm.any() else 0.0
-        sel_score = 0.75 * mean_t_acc + 0.25 * r_f1
+        v4_diag = ""
+        if is_v4:
+            z_va = gf[va_m, 2] > 0.5
+            z_accs = []
+            for t in range(num_tasks):
+                tm = z_va & y_nval[va_m, t] & (y_node[va_m, t] >= 0)
+                if tm.any():
+                    z_accs.append(float((nl_va[tm, t, :].argmax(axis=1) == y_node[va_m, t][tm]).mean()))
+            zerg_t1 = float(np.mean(z_accs)) if z_accs else mean_t_acc
+            pb_va_ep = phase_all[va_m]
+            m15_ep = pb_va_ep == 3
+            l15_accs = []
+            for t in (1, 2, 7):
+                if t < num_tasks:
+                    tm = m15_ep & y_nval[va_m, t] & (y_node[va_m, t] >= 0)
+                    if tm.any():
+                        l15_accs.append(float((nl_va[tm, t, :].argmax(axis=1) == y_node[va_m, t][tm]).mean()))
+            l15_t1 = float(np.mean(l15_accs)) if l15_accs else mean_t_acc
+            rm10 = (pb_va_ep == 2) & rm
+            r10_acc = float((rl_va[rm10].argmax(axis=1) == y_reinf[va_m][rm10]).mean()) if rm10.any() else r_f1
+            sel_score = 0.40 * mean_t_acc + 0.25 * zerg_t1 + 0.15 * l15_t1 + 0.10 * r_f1 + 0.10 * r10_acc
+            v4_diag = f" zerg={100 * zerg_t1:5.2f}% l15={100 * l15_t1:5.2f}% r10={100 * r10_acc:5.2f}%"
+        else:
+            sel_score = 0.75 * mean_t_acc + 0.25 * r_f1
         if sel_score > best_score:
             best_score = sel_score
             best_ep = ep
-            best_state = copy.deepcopy(net.state_dict())
-        if ep in (1, 5, 10, 15, epochs):
+            best_state = copy.deepcopy(eval_net.state_dict())
+        if ep in (1, 5, 10, 15, 20, epochs):
             print(
                 f"OpsPointer Ep {ep:2d}/{epochs} | mean_node_top1={100 * mean_t_acc:5.2f}% "
-                f"reinf_f1={r_f1:.4f} score={sel_score:.4f}",
+                f"reinf_f1={r_f1:.4f}{v4_diag} score={sel_score:.4f}",
                 flush=True,
             )
 
@@ -876,7 +1167,7 @@ def train_and_export(
         rl_chunks = []
         for s in range(0, len(va_idx), 4096):
             b = va_idx[s : s + 4096]
-            nl_v, rl_v = net(xn_d[b], xg_d[b], nm_d[b])
+            nl_v, rl_v = net(xn_d[b], xg_d[b], nm_d[b], edge_feats=_batch_edges(b))
             nl_chunks.append(nl_v.cpu().numpy())
             rl_chunks.append(rl_v.cpu().numpy())
         nl_va = np.concatenate(nl_chunks, axis=0)
@@ -892,13 +1183,46 @@ def train_and_export(
         )
     rm_va = y_rval[va_m]
     reinforce_temp = (
-        fit_temperature_masked_ce(rl_va[rm_va], y_reinf[va_m][rm_va]) if rm_va.any() else 1.0
+        fit_temperature_masked_ce(
+            rl_va[rm_va], y_reinf[va_m][rm_va], min_temp=(0.50 if is_v4 else 0.25), max_temp=(6.0 if is_v4 else 5.0)
+        )
+        if rm_va.any()
+        else 1.0
     )
 
-    calibration = {
+    calibration: dict[str, Any] = {
         "pointer_temps": pointer_temps,
         "reinforce_temp": reinforce_temp,
     }
+    if is_v4:
+        pb_va = phase_all[va_m]
+        phase_pointer_temps: list[list[float]] = []
+        phase_reinforce_temps: list[float] = []
+        for b in range(NUM_PHASE_BUCKETS):
+            bm = pb_va == b
+            pt_row: list[float] = []
+            for t in range(num_tasks):
+                tm = bm & y_nval[va_m, t] & (y_node[va_m, t] >= 0)
+                if int(tm.sum()) >= 20:
+                    pt_row.append(
+                        fit_temperature_masked_ce(
+                            nl_va[tm, t, :], y_node[va_m, t][tm], nm[va_m][tm], min_temp=0.50, max_temp=6.0
+                        )
+                    )
+                else:
+                    pt_row.append(pointer_temps[t])
+            phase_pointer_temps.append(pt_row)
+            rm_b = bm & rm_va
+            if int(rm_b.sum()) >= 20:
+                phase_reinforce_temps.append(
+                    fit_temperature_masked_ce(
+                        rl_va[rm_b], y_reinf[va_m][rm_b], min_temp=0.50, max_temp=6.0
+                    )
+                )
+            else:
+                phase_reinforce_temps.append(reinforce_temp)
+        calibration["phase_pointer_temps"] = phase_pointer_temps
+        calibration["phase_reinforce_temps"] = phase_reinforce_temps
 
     weights_doc: dict[str, Any] = {
         "node_fc": _export_linear(net.node_fc, 6),
@@ -914,8 +1238,24 @@ def train_and_export(
         "reinforce_ln": _export_ln(net.reinforce_ln, 6),
         "reinforce_head": _export_linear(net.reinforce_head, 6),
     }
+    if is_v4 and net.edge_fc1 is not None and net.edge_fc2 is not None:
+        weights_doc["edge_fc1"] = _export_linear(net.edge_fc1, 6)
+        weights_doc["edge_fc2"] = _export_linear(net.edge_fc2, 6)
     if net.step_emb is not None:
         weights_doc["step_emb"] = _round_list(net.step_emb.detach().cpu().numpy(), 6)
+
+    dims_doc: dict[str, Any] = {
+        "d": net.d,
+        "n_heads": net.n_heads,
+        "ff_dim": net.ff_dim,
+        "loop_steps": net.loop_steps,
+        "reinforce_h": net.reinforce_h,
+    }
+    extra_meta: dict[str, Any] = {}
+    if is_v4:
+        dims_doc["edge_h"] = net.edge_h
+        extra_meta["edge_feat_dim"] = e_dim
+        extra_meta["edge_feature_names"] = edge_feature_names
 
     bundle: dict[str, Any] = {
         "schema": schema_ver,
@@ -924,17 +1264,12 @@ def train_and_export(
         "max_nodes": MAX_NODES,
         "node_feat_dim": n_dim,
         "global_feat_dim": g_dim,
+        **extra_meta,
         "node_feature_names": node_feature_names,
         "global_feature_names": global_feature_names,
         "task_names": task_names,
         "reinforce_names": reinforce_names,
-        "dims": {
-            "d": net.d,
-            "n_heads": net.n_heads,
-            "ff_dim": net.ff_dim,
-            "loop_steps": net.loop_steps,
-            "reinforce_h": net.reinforce_h,
-        },
+        "dims": dims_doc,
         "norm": {
             "node_mean": _round_list(node_mean, 6),
             "node_inv_std": _round_list(node_inv_std, 6),
@@ -948,7 +1283,9 @@ def train_and_export(
 
     out_dir.mkdir(parents=True, exist_ok=True)
     model_path = out_dir / (
-        "ops_pointer_v3.json" if is_v3 else ("ops_pointer_v2.json" if is_v2 else "ops_pointer_v1.json")
+        "ops_pointer_v4.json"
+        if is_v4
+        else ("ops_pointer_v3.json" if is_v3 else ("ops_pointer_v2.json" if is_v2 else "ops_pointer_v1.json"))
     )
     model_bytes = (
         json.dumps(bundle, separators=(",", ":"), allow_nan=False) + "\n"
@@ -989,18 +1326,31 @@ def train_and_export(
         nf_i = nf[idx_g]
         gf_i = gf[idx_g]
         nm_i = nm[idx_g]
-        ref = reference_ops_forward(bundle, nf_i, gf_i, nm_i)
+        ef_i = _row_edge_np(idx_g)
+        ref = reference_ops_forward(bundle, nf_i, gf_i, nm_i, edge_feats_raw=ef_i)
         with torch.no_grad():
             nm_t = torch.from_numpy(nm_i).unsqueeze(0)
             xn_t = (((torch.from_numpy(nf_i) - n_mean_t) * n_inv_t) * nm_t[0].unsqueeze(-1)).unsqueeze(0)
             xg_t = ((torch.from_numpy(gf_i) - g_mean_t) * g_inv_t).unsqueeze(0)
-            nl_p, rl_p = reloaded(xn_t, xg_t, nm_t)
+            ef_t = torch.from_numpy(ef_i).unsqueeze(0) if ef_i is not None else None
+            nl_p, rl_p = reloaded(xn_t, xg_t, nm_t, edge_feats=ef_t)
             valid_np = nm_i > 0.5
             nl_ref = np.asarray(ref["node_logits"], dtype=np.float32)
             np_ref = np.asarray(ref["node_probs"], dtype=np.float32)
+            pb_g = _phase_bucket_from_log_tick(float(gf_i[6]))
+            pt_use = (
+                torch.tensor(calibration["phase_pointer_temps"][pb_g], dtype=torch.float32)
+                if is_v4
+                else pt_t
+            )
+            rt_use = (
+                float(calibration["phase_reinforce_temps"][pb_g])
+                if is_v4
+                else float(reinforce_temp)
+            )
             if valid_np.any():
                 d_nl = float(np.max(np.abs(nl_ref[:, valid_np] - nl_p[0, :, valid_np].numpy())))
-                scaled = (nl_p[0] / pt_t.unsqueeze(-1)).masked_fill(nm_t[0].unsqueeze(0) <= 0.5, -1e9)
+                scaled = (nl_p[0] / pt_use.unsqueeze(-1)).masked_fill(nm_t[0].unsqueeze(0) <= 0.5, -1e9)
                 probs_pt = F.softmax(scaled, dim=-1).numpy()
                 probs_pt[:, ~valid_np] = 0.0
                 d_np = float(np.max(np.abs(np_ref - probs_pt)))
@@ -1012,21 +1362,22 @@ def train_and_export(
                 np.max(
                     np.abs(
                         np.asarray(ref["reinforce_probs"])
-                        - F.softmax(rl_p[0] / float(reinforce_temp), dim=-1).numpy()
+                        - F.softmax(rl_p[0] / rt_use, dim=-1).numpy()
                     )
                 )
             )
             max_diff = max(max_diff, d_nl, d_np, d_rl, d_rp)
 
-        golden_cases.append(
-            {
-                "active_nodes": int((nm_i > 0.5).sum()),
-                "node_feats": [[round(float(v), 6) for v in row] for row in nf_i],
-                "global_feats": [round(float(v), 6) for v in gf_i],
-                "node_mask": [round(float(v), 1) for v in nm_i],
-                "expected": ref,
-            }
-        )
+        g_case: dict[str, Any] = {
+            "active_nodes": int((nm_i > 0.5).sum()),
+            "node_feats": [[round(float(v), 6) for v in row] for row in nf_i],
+            "global_feats": [round(float(v), 6) for v in gf_i],
+            "node_mask": [round(float(v), 1) for v in nm_i],
+            "expected": ref,
+        }
+        if ef_i is not None:
+            g_case["edge_feats"] = _round_list(ef_i, 6)
+        golden_cases.append(g_case)
 
     if not golden_cases or max_diff > 1e-4:
         raise RuntimeError(
@@ -1106,6 +1457,11 @@ def train_and_export(
             nf0 = nf_sub[ok_m].copy()
             gf0 = gf_sub[ok_m].copy()
             nm0 = nm_sub[ok_m].copy()
+            ef0_t = (
+                _batch_edges(torch.from_numpy(sub_idx[ok_m]).to(device))
+                if is_v4
+                else None
+            )
 
             def _run_probe(
                 nf_in: np.ndarray, gf_in: np.ndarray | None = None
@@ -1117,6 +1473,7 @@ def train_and_export(
                     torch.from_numpy(xn_p).to(device),
                     torch.from_numpy(xg_p).to(device),
                     torch.from_numpy(nm0).to(device),
+                    edge_feats=ef0_t,
                 )
                 return F.softmax(nl_p, dim=-1).cpu().numpy(), F.softmax(rl_p / reinforce_temp, dim=-1).cpu().numpy()
 
@@ -1353,6 +1710,7 @@ def main() -> None:
     p.add_argument("--ff-dim", type=int, default=24)
     p.add_argument("--loop-steps", type=int, default=3)
     p.add_argument("--reinforce-h", type=int, default=16)
+    p.add_argument("--edge-h", type=int, default=DEFAULT_EDGE_H_V4)
     p.add_argument("--use-step-emb", action="store_true")
     p.add_argument("--epochs", type=int, default=22)
     p.add_argument("--batch-size", type=int, default=1024)
@@ -1377,6 +1735,7 @@ def main() -> None:
         ff_dim=args.ff_dim,
         loop_steps=args.loop_steps,
         reinforce_h=args.reinforce_h,
+        edge_h=args.edge_h,
         use_step_emb=args.use_step_emb,
         epochs=args.epochs,
         batch_size=args.batch_size,

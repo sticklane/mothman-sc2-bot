@@ -237,6 +237,109 @@ class TestProOpsExtract(unittest.TestCase):
         self.assertAlmostEqual(float(gf[1, 15]), 0.5, places=3)
         self.assertTrue(bool(ms[1] & 8))
 
+    def test_v4_pairwise_edges_rotation_invariance_zerg_features_and_stream_fix(self) -> None:
+        self.assertEqual(POE.NODE_FEAT_DIM_V4, 32)
+        self.assertEqual(POE.EDGE_FEAT_DIM_V4, 6)
+
+        # 1. Rotation & mirror invariance of compute_pairwise_edge_feats + flank_arc_score_ij
+        home = (30.0, 30.0)
+        opp = (150.0, 150.0)
+        # Slot 0: home, Slot 1: head-on staging between home and enemy 3rd, Slot 2: off-axis flank staging,
+        # Slot 3: enemy 3rd target, Slot 4: opp main (behind slot 3 within 55t)
+        node_xy = [home, (100.0, 100.0), (145.0, 75.0), (125.0, 110.0), opp]
+        e0 = POE.compute_pairwise_edge_feats(node_xy, len(node_xy), home, opp)
+        self.assertEqual(e0.shape, (16, 16, 6))
+        self.assertTrue(np.isfinite(e0).all())
+        # Flank staging (slot 2 -> slot 3) must beat head-on staging (slot 1 -> slot 3) on flank_arc_score_ij (ch 5)
+        self.assertEqual(float(e0[1, 3, 5]), 0.0)
+        self.assertGreater(float(e0[2, 3, 5]), float(e0[1, 3, 5]))
+        self.assertGreater(float(e0[2, 3, 5]), 0.25)
+        # Behind-target backstab staging (slot 4 -> slot 3) scores highest
+        self.assertGreater(float(e0[4, 3, 5]), 0.80)
+
+        # Rotate all points by 90 deg and reflect across x-axis -> all 6 channels must be identical!
+        def _rot_flip(pt: tuple[float, float]) -> tuple[float, float]:
+            return (pt[1], -pt[0])
+
+        e_rf = POE.compute_pairwise_edge_feats(
+            [_rot_flip(p) for p in node_xy],
+            len(node_xy),
+            _rot_flip(home),
+            _rot_flip(opp),
+        )
+        self.assertLess(float(np.max(np.abs(e0 - e_rf))), 1e-5)
+
+        # 2. v4 Zerg creep/hatchery rally features, isolated enemy cleanup flag, and fixed stream reinforcement mode
+        bases = [
+            {"x": 30.0, "y": 30.0, "kind": "base", "mineral_total": 8, "mineral_died_ticks": [], "geyser_total": 2},
+            {"x": 55.0, "y": 35.0, "kind": "base", "mineral_total": 8, "mineral_died_ticks": [], "geyser_total": 2},
+            {"x": 145.0, "y": 65.0, "kind": "base", "mineral_total": 8, "mineral_died_ticks": [], "geyser_total": 2},
+            {"x": 150.0, "y": 150.0, "kind": "base", "mineral_total": 8, "mineral_died_ticks": [], "geyser_total": 2},
+        ]
+        units = [
+            (1, 1, 0, None, "Hatchery", 30.0, 30.0, []),
+            (2, 1, 800, None, "Hatchery", 55.0, 35.0, []),
+            (3, 1, 1100, None, "CreepTumorBurrowed", 58.0, 37.0, []),
+            (4, 1, 1200, None, "CreepTumorBurrowed", 60.0, 38.0, []),
+            # Active established forward Zerg army fighting at side flank base (145, 65)
+            *[(100 + i, 1, 800, None, "Roach", 140.0, 65.0, []) for i in range(6)],
+            # Fresh reinforcements born near own natural (55, 35) streaming laterally toward forward army (140, 65)!
+            # Notice: moving (55,35)->(75,45) moves 22.4t toward army (140,65), while moving toward opp (150,150) too;
+            # even better: move (60,90)->(80,75) which moves +24t closer to army (140,65) but ONLY -4t closer to opp (150,150)!
+            (200, 1, 1300, None, "Roach", 60.0, 90.0, []),
+            (201, 1, 1310, None, "Roach", 61.0, 90.0, []),
+            # Enemy main + isolated undefended enemy Pylon at side base (145, 65) seen by our Roaches
+            (300, 2, 0, None, "Nexus", 150.0, 150.0, []),
+            (301, 2, 1000, None, "Pylon", 145.0, 65.0, []),
+        ]
+        pos_ticks = {200: [1300, 1680], 201: [1310, 1680]}
+        pos_xy = {
+            200: [(60.0, 90.0), (80.0, 75.0)],
+            201: [(61.0, 90.0), (81.0, 75.0)],
+        }
+        res_v3 = POE._extract_ops_perspective(
+            units=units,
+            pos_ticks_by_tag=pos_ticks,
+            pos_xy_by_tag=pos_xy,
+            econ_by_side={},
+            bases=bases,
+            watchtowers=[],
+            our_side=1,
+            matchup="ZvP",
+            end_tick=2240,
+            schema_version=3,
+        )
+        res_v4 = POE._extract_ops_perspective(
+            units=units,
+            pos_ticks_by_tag=pos_ticks,
+            pos_xy_by_tag=pos_xy,
+            econ_by_side={},
+            bases=bases,
+            watchtowers=[],
+            our_side=1,
+            matchup="ZvP",
+            end_tick=2240,
+            schema_version=4,
+        )
+        self.assertEqual(len(res_v4), 13)
+        nf4 = res_v4[0]
+        yr3, yrv3 = res_v3[5], res_v3[6]
+        yr4, yrv4 = res_v4[5], res_v4[6]
+        edge4 = res_v4[12]
+        self.assertEqual(nf4.shape[1:], (16, 32))
+        self.assertEqual(edge4.shape, (16, 16, 6))
+        self.assertTrue(np.isfinite(nf4).all())
+        self.assertTrue(np.isfinite(edge4).all())
+        # Zerg natural (slot 1): creep coverage (col 28) == 1.0 (Hatchery + 2 Tumors), own prod (col 29) > 0
+        self.assertAlmostEqual(float(nf4[0, 1, 28]), 1.0, places=3)
+        self.assertGreater(float(nf4[0, 1, 29]), 0.0)
+        # Side base (slot 2): isolated undefended enemy Pylon -> isolated_enemy_struct_flag (col 30) == 1.0
+        self.assertEqual(float(nf4[0, 2, 30]), 1.0)
+        # v3 mislabeled lateral army reinforcement as batch_hold (1), while v4 labels it stream (0)!
+        self.assertTrue(bool(yrv3[0]) and bool(yrv4[0]))
+        self.assertEqual(int(yr3[0]), 1)
+        self.assertEqual(int(yr4[0]), 0)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -504,6 +504,92 @@ class TestProMacroExtract(unittest.TestCase):
         self.assertEqual(int(ticks[idx_pre]), 5376)
         self.assertTrue(bool(milestones[idx_pre] & 8))  # at_depleted_main set after tick 5000!
 
+    def test_v6_schema_posture_cliff_fix_intent_recovery_and_features(self) -> None:
+        self.assertEqual(len(PME.MACRO_FEATURE_NAMES_V6), 98)
+
+        # 1. PvT 9408L Stargate-into-3rd cliff fix: 3rd Nexus at 9385L vs 9430L MUST BOTH be macro-3base
+        def _pvt_sg_units(third_tick: int) -> list:
+            return [
+                (1, 1, 0, None, "Nexus", 30.0, 30.0, []),
+                (2, 1, 2200, None, "Nexus", 45.0, 35.0, []),
+                (3, 1, 3500, None, "Stargate", 34.0, 32.0, []),
+                (4, 1, 4400, None, "Oracle", 35.0, 32.0, []),
+                (5, 1, third_tick, None, "Nexus", 60.0, 40.0, []),
+            ]
+
+        u_pre = _pvt_sg_units(9385)
+        u_post = _pvt_sg_units(9430)
+        # Legacy v5 flipped right at 9408L:
+        self.assertEqual(PME._infer_posture(u_pre, 1), PME.POSTURE_TO_IDX["macro-3base"])
+        self.assertEqual(PME._infer_posture(u_post, 1), PME.POSTURE_TO_IDX["tech-harass-expand"])
+        # v6 removes the cliff while preserving explicit harass_opener signal:
+        self.assertEqual(PME._infer_posture_v6(u_pre, 1, "P"), PME.POSTURE_TO_IDX["macro-3base"])
+        self.assertEqual(PME._infer_posture_v6(u_post, 1, "P"), PME.POSTURE_TO_IDX["macro-3base"])
+        self.assertEqual(PME._infer_harass_opener(u_post, 1), 1.0)
+
+        # 2. True 2-base timing (heavy combat value, no 3rd by 10752) -> two-base-timing
+        u_tbt = [
+            (1, 1, 0, None, "Nexus", 30.0, 30.0, []),
+            (2, 1, 2200, None, "Nexus", 45.0, 35.0, []),
+            *[(10 + i, 1, 5000 + i * 100, None, "Stalker", 45.0, 36.0, []) for i in range(10)],
+        ]
+        self.assertEqual(PME._infer_posture_v6(u_tbt, 1, "P"), PME.POSTURE_TO_IDX["two-base-timing"])
+
+        # 3. Defensive anti-allin (2+ static def <= 7500, no 3rd by cutoff) -> defensive-anti-allin
+        u_def = [
+            (1, 1, 0, None, "Nexus", 30.0, 30.0, []),
+            (2, 1, 2200, None, "Nexus", 45.0, 35.0, []),
+            (3, 1, 4500, None, "ShieldBattery", 46.0, 36.0, []),
+            (4, 1, 4800, None, "ShieldBattery", 47.0, 36.0, []),
+        ]
+        self.assertEqual(PME._infer_posture_v6(u_def, 1, "P"), PME.POSTURE_TO_IDX["defensive-anti-allin"])
+
+        # 4. Pro post-pressure recovery triggers intent==6 (no longer dead!) + 98 finite v6 features
+        units_v6 = [
+            (1, 1, 0, None, "Nexus", 30.0, 30.0, []),
+            (2, 1, 2000, None, "Nexus", 45.0, 35.0, []),
+            (3, 1, 1500, None, "Assimilator", 32.0, 28.0, []),
+            (4, 1, 1800, None, "Gateway", 36.0, 30.0, []),
+            (5, 1, 2500, None, "RoboticsFacility", 38.0, 32.0, []),
+            # 4 Probes die at tick 5600 (pressure survived; no enemy at home) -> rebuilds Nexus at tick 6000!
+            *[(20 + i, 1, 0, 5600, "Probe", 31.0, 31.0, []) for i in range(4)],
+            (30, 1, 6000, None, "Nexus", 60.0, 40.0, []),
+            (40, 2, 0, None, "CommandCenter", 150.0, 150.0, []),
+            (41, 2, 3000, None, "Banshee", 148.0, 148.0, []),
+        ]
+        res = PME._extract_perspective_rows(
+            units=units_v6,
+            pos_ticks_by_tag={},
+            pos_xy_by_tag={},
+            econ_by_side={1: [(5712, 400.0, 600.0, 900.0, 300.0, 90.0, 110.0)]},
+            upgrades_by_side={1: [4000, 5000]},
+            our_side=1,
+            matchup="PvT",
+            outcome=1.0,
+            opp_posture_idx=PME.POSTURE_TO_IDX["macro-3base"],
+            is_rush_profile=False,
+            end_tick=7500,
+            mineral_born_total=16,
+            mineral_died_ticks=[5000] * 8,
+            mineral_patches=[(30.0, 30.0, 5000)] * 8 + [(45.0, 35.0, None)] * 8,
+            is_pro_source=True,
+            schema_version=6,
+        )
+        self.assertEqual(len(res), 24)
+        X = res[0]
+        y_intent = res[3]
+        y_harass = res[23]
+        self.assertEqual(X.shape[1], 98)
+        self.assertTrue(np.isfinite(X).all())
+        self.assertEqual(float(y_harass[0]), 1.0)  # enemy Banshee <= 8064
+        # Tick 5712 (idx = 5712//112 - 1 = 50): 4 workers lost in last 30s, home safe, Nexus built in next 30s -> intent==6!
+        idx_rec = (5712 // PME.STEP_LOOPS) - 1
+        self.assertEqual(int(y_intent[idx_rec]), 6)
+        c_mined = PME.MACRO_FEATURE_NAMES_V6.index("mined_out_bases_count_norm")
+        c_gas_r = PME.MACRO_FEATURE_NAMES_V6.index("gas_bank_to_min_ratio")
+        self.assertGreater(float(X[idx_rec, c_mined]), 0.0)
+        self.assertAlmostEqual(float(X[idx_rec, c_gas_r]), 0.6, places=2)
+
 
 if __name__ == "__main__":
     unittest.main()

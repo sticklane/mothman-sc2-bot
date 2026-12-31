@@ -85,6 +85,35 @@ assert NODE_FEAT_DIM_V2 == 27
 NODE_FEATURE_NAMES_V3: tuple[str, ...] = (*NODE_FEATURE_NAMES_V2, "node_local_val_adv")
 NODE_FEAT_DIM_V3: int = len(NODE_FEATURE_NAMES_V3)
 assert NODE_FEAT_DIM_V3 == 28
+NODE_FEATURE_NAMES_V4: tuple[str, ...] = (
+    *NODE_FEATURE_NAMES_V3,
+    "creep_or_vision_coverage_frac",
+    "own_production_near_node_norm",
+    "isolated_enemy_struct_flag",
+    "prev_10s_own_army_centroid_dist_norm",
+)
+NODE_FEAT_DIM_V4: int = len(NODE_FEATURE_NAMES_V4)
+assert NODE_FEAT_DIM_V4 == 32
+
+EDGE_FEATURE_NAMES_V4: tuple[str, ...] = (
+    "dist_ij_norm",
+    "forward_delta_ij",
+    "lateral_delta_ij",
+    "same_half_flag",
+    "neighbor_ring_flag",
+    "flank_arc_score_ij",
+)
+EDGE_FEAT_DIM_V4: int = len(EDGE_FEATURE_NAMES_V4)
+assert EDGE_FEAT_DIM_V4 == 6
+
+CREEP_SOURCE_TYPES: frozenset[str] = frozenset({
+    "CreepTumor",
+    "CreepTumorBurrowed",
+    "CreepTumorQueen",
+    "Hatchery",
+    "Lair",
+    "Hive",
+})
 
 GLOBAL_FEATURE_NAMES: tuple[str, ...] = (
     "own_protoss",
@@ -547,6 +576,74 @@ def _point_to_segment_perp(px: float, py: float, ax: float, ay: float, bx: float
     return math.hypot(px - proj_x, py - proj_y)
 
 
+def compute_pairwise_edge_feats(
+    node_xy: list[tuple[float, float]],
+    k_nodes: int,
+    home_xy: tuple[float, float],
+    opp_xy: tuple[float, float],
+) -> np.ndarray:
+    """Compute rotation/reflection-invariant [MAX_NODES, MAX_NODES, 6] pairwise spatial edge features.
+
+    Channels (EDGE_FEATURE_NAMES_V4):
+      0: dist_ij_norm       min(1.5, ||p_j - p_i|| / 140.0)
+      1: forward_delta_ij   clip(dot(p_j - p_i, u_fwd) / 140.0, -1.5, 1.5)
+      2: lateral_delta_ij   clip(|dot(p_j - p_i, u_perp)| / 140.0, 0.0, 1.5)
+      3: same_half_flag     1.0 if i and j lie on the same half of the map
+      4: neighbor_ring_flag 1.0 if 0 < dist_ij <= 42.0
+      5: flank_arc_score_ij staging-to-target flank arc score in [0, 1]
+    """
+    edges = np.zeros((MAX_NODES, MAX_NODES, EDGE_FEAT_DIM_V4), dtype=np.float32)
+    n_act = min(k_nodes, MAX_NODES)
+    if n_act <= 0:
+        return edges
+    hx, hy = home_xy
+    ox, oy = opp_xy
+    ax_dx = ox - hx
+    ax_dy = oy - hy
+    ax_len = max(1e-6, math.hypot(ax_dx, ax_dy))
+    ux = ax_dx / ax_len
+    uy = ax_dy / ax_len
+    vx = -uy
+    vy = ux
+
+    is_own_half = [
+        math.hypot(node_xy[i][0] - hx, node_xy[i][1] - hy)
+        <= math.hypot(node_xy[i][0] - ox, node_xy[i][1] - oy)
+        for i in range(n_act)
+    ]
+
+    for i in range(n_act):
+        xi, yi = node_xy[i]
+        for j in range(n_act):
+            xj, yj = node_xy[j]
+            dx = xj - xi
+            dy = yj - yi
+            dist = math.hypot(dx, dy)
+            fwd = (dx * ux + dy * uy) / 140.0
+            lat = abs(dx * vx + dy * vy) / 140.0
+            same_half = 1.0 if is_own_half[i] == is_own_half[j] else 0.0
+            nbr_ring = 1.0 if (0.0 < dist <= 42.0) else 0.0
+
+            flank_arc = 0.0
+            if 18.0 <= dist <= 55.0:
+                # Angle between ray (j -> i) and ray (j -> home): wide off-axis staging scores high
+                hj_x = hx - xj
+                hj_y = hy - yj
+                hj_len = math.hypot(hj_x, hj_y)
+                if hj_len > 1e-6:
+                    cos_th = ((-dx) * hj_x + (-dy) * hj_y) / (dist * hj_len)
+                    if cos_th < 0.5:
+                        flank_arc = min(1.0, (0.5 - cos_th) * (2.0 / 3.0) * 1.5)
+
+            edges[i, j, 0] = min(1.5, dist / 140.0)
+            edges[i, j, 1] = max(-1.5, min(1.5, fwd))
+            edges[i, j, 2] = min(1.5, lat)
+            edges[i, j, 3] = same_half
+            edges[i, j, 4] = nbr_ring
+            edges[i, j, 5] = flank_arc
+    return edges
+
+
 def _extract_ops_perspective(
     units: list[tuple[int, int, int, int | None, str, float, float, list[Any]]],
     pos_ticks_by_tag: dict[int, list[int]],
@@ -566,9 +663,13 @@ def _extract_ops_perspective(
     """Extract 2.5s spatial operations snapshots & causal targets for one replay perspective."""
     opp_side = 3 - our_side
     nf_dim = (
-        NODE_FEAT_DIM_V3
-        if schema_version >= 3
-        else (NODE_FEAT_DIM_V2 if schema_version >= 2 else NODE_FEAT_DIM)
+        NODE_FEAT_DIM_V4
+        if schema_version >= 4
+        else (
+            NODE_FEAT_DIM_V3
+            if schema_version >= 3
+            else (NODE_FEAT_DIM_V2 if schema_version >= 2 else NODE_FEAT_DIM)
+        )
     )
     n_tasks = NUM_TASKS_V2 if schema_version >= 2 else NUM_TASKS
     start_tick_ops = OPS_START_TICK_V3 if schema_version >= 3 else OPS_START_TICK
@@ -628,6 +729,11 @@ def _extract_ops_perspective(
         min(1.0, _point_to_segment_perp(nx, ny, hx, hy, ox, oy) / max(15.0, 0.45 * main_dist))
         for nx, ny in node_xy
     ]
+    edge_mat_v4 = (
+        compute_pairwise_edge_feats(node_xy, k_nodes, home_xy, opp_xy)
+        if schema_version >= 4
+        else None
+    )
 
     # Precompute gas-extractor active spans per node for remaining_gas_frac (schema v2)
     node_gas_spans: list[list[tuple[int, int]]] = [[] for _ in range(k_nodes)]
@@ -768,6 +874,7 @@ def _extract_ops_perspective(
     out_y_valid: list[list[bool]] = []
     out_y_reinf: list[int] = []
     out_y_reinf_v: list[bool] = []
+    army_centroid_hist: list[tuple[float, float]] = []
 
     fog_r2 = PME.FOG_SIGHT_RADIUS * PME.FOG_SIGHT_RADIUS
     scout_node_r2 = 12.0 * 12.0
@@ -871,6 +978,18 @@ def _extract_ops_perspective(
             for _, cur, px, py, _ in own_live
             if PME.COMBAT_UNIT_VALUE.get(cur, 0.0) > 0.0 and cur not in PME.STATIC_DEF_TYPES
         ]
+        if own_combat_pts:
+            tot_cv = sum(v for _, _, v in own_combat_pts)
+            cur_cx = sum(px * v for px, _, v in own_combat_pts) / max(1.0, tot_cv)
+            cur_cy = sum(py * v for _, py, v in own_combat_pts) / max(1.0, tot_cv)
+        else:
+            cur_cx, cur_cy = hx, hy
+        prev_10s_cx, prev_10s_cy = (
+            army_centroid_hist[-4]
+            if len(army_centroid_hist) >= 4
+            else (army_centroid_hist[0] if army_centroid_hist else (cur_cx, cur_cy))
+        )
+        army_centroid_hist.append((cur_cx, cur_cy))
         seen_e_combat_pts = [
             (ex, ey, PME.COMBAT_UNIT_VALUE.get(cur, 0.0))
             for cur, ex, ey in seen_e_mobiles
@@ -905,6 +1024,8 @@ def _extract_ops_perspective(
             own_g_stat_val = 0.0
             own_aa_stat_val = 0.0
             own_transit_here = 0.0
+            own_creep_or_vis_cnt = 0
+            own_prod_near = 0
             for _, cur, ax, ay, _ in own_live:
                 d = math.hypot(ax - nx, ay - ny)
                 if d > 16.0:
@@ -924,16 +1045,27 @@ def _extract_ops_perspective(
                     own_val_near += PME.COMBAT_UNIT_VALUE[cur]
                 if cur in TRANSIT_NODE_TYPES or (cur == "Pylon" and math.hypot(ax - hx, ay - hy) > 45.0):
                     own_transit_here = 1.0
+                if schema_version >= 4:
+                    if own_r == "Z":
+                        if cur in CREEP_SOURCE_TYPES:
+                            own_creep_or_vis_cnt += 1
+                    else:
+                        if cur in ("Pylon", "SupplyDepot", "SupplyDepotLowered", "SensorTower") or cur in SPOTTER_UNIT_TYPES:
+                            own_creep_or_vis_cnt += 1
+                    if cur in PME.PROD_STRUCT_TYPES or (own_r == "Z" and cur in PME.TOWNHALL_TYPES):
+                        own_prod_near += 1
 
             seen_e_base_here = False
             seen_e_stat_val = 0.0
             seen_e_g_stat_val = 0.0
             seen_e_aa_stat_val = 0.0
             seen_e_transit_here = 0.0
+            seen_e_struct_cnt = 0
             for cur, ex, ey in seen_e_structs:
                 d = math.hypot(ex - nx, ey - ny)
                 if d > 16.0:
                     continue
+                seen_e_struct_cnt += 1
                 if cur in PME.TOWNHALL_TYPES and d <= 12.0:
                     seen_e_base_here = True
                 if cur in PME.STATIC_DEF_TYPES and d <= 14.0:
@@ -1041,6 +1173,15 @@ def _extract_ops_perspective(
                 nf[ni, 27] = math.tanh(
                     math.log((own_val_near + own_stat_val + 200.0) / (seen_e_val_near + seen_e_stat_val + 200.0))
                 )
+            if schema_version >= 4:
+                nf[ni, 28] = min(1.0, own_creep_or_vis_cnt / 3.0)
+                nf[ni, 29] = min(1.5, own_prod_near / 4.0)
+                nf[ni, 30] = (
+                    1.0
+                    if (seen_e_struct_cnt > 0 and seen_e_val_near <= 300.0 and seen_e_stat_val <= 200.0)
+                    else 0.0
+                )
+                nf[ni, 31] = min(1.5, math.hypot(nx - prev_10s_cx, ny - prev_10s_cy) / 140.0)
 
         # Global features (12 in v1, 14 in v2, 22 in v3)
         if econ_ticks:
@@ -1155,7 +1296,7 @@ def _extract_ops_perspective(
             is_rally_new = is_combat and (tick - OPS_LOOKAHEAD_20S < born <= tick)
 
             if is_fresh and (died is None or died > t_reinf):
-                rx, ry = _pos_at(tag, t_reinf, u[5], u[6])
+                rx, ry = _pos_at(tag, t_fut if schema_version >= 4 else t_reinf, u[5], u[6])
                 fresh_reinf_moves.append((ax0, ay0, rx, ry))
 
             if not (is_combat or is_transit or cur_f in SPOTTER_UNIT_TYPES):
@@ -1310,7 +1451,8 @@ def _extract_ops_perspective(
             )
             is_transit_hit = own_transit_fut[ni] > 0.5
             if is_worker_raid or is_small_raid or is_transit_hit:
-                sc = 400.0 * opp_w_killed[ni] + combat_here[ni] + 500.0 * own_transit_fut[ni]
+                seen_mult = 1.25 if (schema_version >= 4 and node_is_seen_e_base[ni]) else 1.0
+                sc = seen_mult * (400.0 * opp_w_killed[ni] + combat_here[ni] + 500.0 * own_transit_fut[ni])
                 if sc > best_rb_sc:
                     best_rb_sc = sc
                     best_rb_i = ni
@@ -1318,13 +1460,20 @@ def _extract_ops_perspective(
             y_t[2] = best_rb_i
             y_v[2] = True
 
-        # Task 3: rally_hub (where newly produced combat units stage/rally)
+        # Task 3: rally_hub (where newly produced combat units & staging army gather)
         best_rl_i = -1
         best_rl_sc = 0.0
         for ni in range(k_nodes):
             if not (node_is_own_base[ni] or node_is_fwd_rally[ni]):
                 continue
-            if own_new_rally_cnt[ni] >= 2:
+            if schema_version >= 4:
+                if own_new_rally_cnt[ni] >= 2 or own_val_fut[ni] >= 400.0:
+                    fwd_bonus = 1.45 if node_is_fwd_rally[ni] else 1.0
+                    sc = (own_val_fut[ni] / 120.0 + own_new_rally_cnt[ni]) * fwd_bonus
+                    if sc > best_rl_sc:
+                        best_rl_sc = sc
+                        best_rl_i = ni
+            elif own_new_rally_cnt[ni] >= 2:
                 # Prefer forward rally bases over back-corner main when counts are comparable
                 fwd_bonus = 1.25 if node_is_fwd_rally[ni] else 1.0
                 sc = own_new_rally_cnt[ni] * fwd_bonus + 0.0005 * own_val_fut[ni]
@@ -1459,12 +1608,14 @@ def _extract_ops_perspective(
 
             # Task 7: next_expand_or_anchor_target (60s causal lookahead: next TownHall expansion or outer fortification)
             exp_sc = [0.0] * k_nodes
+            fort_cnt = [0] * k_nodes
             t_exp_hi = min(end_tick, tick + OPS_LOOKAHEAD_60S)
             ev_lo_ex = bisect.bisect_right(own_event_ticks, tick)
             ev_hi_ex = bisect.bisect_right(own_event_ticks, t_exp_hi)
             for ei in range(ev_lo_ex, ev_hi_ex):
                 _, tn_x, ex_x, ey_x = own_events_sorted[ei]
                 is_th_x = tn_x in PME.TOWNHALL_TYPES
+                is_pf_x = tn_x == "PlanetaryFortress"
                 is_fort_x = tn_x in PME.STATIC_DEF_TYPES
                 if not (is_th_x or is_fort_x):
                     continue
@@ -1479,28 +1630,81 @@ def _extract_ops_perspective(
                         best_ni = ni
                 if best_ni < 0:
                     continue
-                if is_th_x and not node_is_own_base[best_ni]:
-                    exp_sc[best_ni] += 3.0
-                elif is_fort_x and node_d_home[best_ni] >= 20.0:
-                    exp_sc[best_ni] += 1.5
+                if schema_version >= 4:
+                    if is_th_x and not node_is_own_base[best_ni]:
+                        exp_sc[best_ni] += 5.0
+                    elif is_pf_x and node_d_home[best_ni] >= 24.0:
+                        exp_sc[best_ni] += 3.0
+                    elif is_fort_x and node_d_home[best_ni] >= 24.0:
+                        fort_cnt[best_ni] += 1
+                else:
+                    if is_th_x and not node_is_own_base[best_ni]:
+                        exp_sc[best_ni] += 3.0
+                    elif is_fort_x and node_d_home[best_ni] >= 20.0:
+                        exp_sc[best_ni] += 1.5
+            if schema_version >= 4:
+                for ni in range(k_nodes):
+                    if fort_cnt[ni] >= 2:
+                        exp_sc[ni] += 1.5 * fort_cnt[ni]
             best_ex_i = max(range(k_nodes), key=lambda i: exp_sc[i])
             if exp_sc[best_ex_i] > 0.0:
                 y_t[7] = best_ex_i
                 y_v[7] = True
 
         # Reinforcement routing mode (0=stream, 1=batch_hold, 2=divert_home)
-        reinf_mode = 0
+        reinf_mode = 1
         reinf_valid = False
         if len(fresh_reinf_moves) >= 2 and own_army_val >= 400.0:
             reinf_valid = True
-            # Check divert_home first if an own base is threatened and fresh units stay/move there
+            diverted = False
             if best_df_i >= 0:
                 dx_b, dy_b = node_xy[best_df_i]
                 near_def = sum(
                     1 for _, _, rx, ry in fresh_reinf_moves if math.hypot(rx - dx_b, ry - dy_b) <= 22.0
                 )
-                if near_def >= max(2, len(fresh_reinf_moves) // 2):
+                if schema_version >= 4:
+                    # Ground divert_home in observable home threat/recent attack + defensive response
+                    home_alarm = (
+                        float(nf[best_df_i, 9]) >= 0.075
+                        or float(nf[best_df_i, 15]) >= 0.5
+                        or home_threat_val >= 200.0
+                    )
+                    if home_alarm:
+                        reinf_mode = 2  # divert_home
+                        diverted = True
+                elif near_def >= max(2, len(fresh_reinf_moves) // 2):
                     reinf_mode = 2  # divert_home
+                    diverted = True
+            if not diverted:
+                if schema_version >= 4:
+                    # v4: stream fires when our forward army is actively pushing (`best_mp_i >= 0`)
+                    # OR fresh units advance toward the forward army / enemy main.
+                    fwd_pts = [
+                        (px, py, v)
+                        for px, py, v in own_combat_pts
+                        if math.hypot(px - hx, py - hy) >= 18.0
+                    ]
+                    fwd_val = sum(v for _, _, v in fwd_pts)
+                    opp_deltas = sorted(
+                        math.hypot(rx - ox, ry - oy) - math.hypot(ax0 - ox, ay0 - oy)
+                        for ax0, ay0, rx, ry in fresh_reinf_moves
+                    )
+                    med_opp_delta = opp_deltas[len(opp_deltas) // 2]
+                    stream_to_army = False
+                    if fwd_val >= 500.0:
+                        ac_x = sum(px * v for px, _, v in fwd_pts) / fwd_val
+                        ac_y = sum(py * v for _, py, v in fwd_pts) / fwd_val
+                        army_deltas = sorted(
+                            math.hypot(rx - ac_x, ry - ac_y) - math.hypot(ax0 - ac_x, ay0 - ac_y)
+                            for ax0, ay0, rx, ry in fresh_reinf_moves
+                        )
+                        med_army_delta = army_deltas[len(army_deltas) // 2]
+                        if med_army_delta <= -5.0:
+                            stream_to_army = True
+                    active_push_flow = best_mp_i >= 0 and fwd_val >= 500.0
+                    reinf_mode = (
+                        0 if (active_push_flow or stream_to_army or (fwd_val >= 500.0 and med_opp_delta <= -7.0)) else 1
+                    )
                 else:
                     deltas = sorted(
                         math.hypot(rx - ox, ry - oy) - math.hypot(ax0 - ox, ay0 - oy)
@@ -1508,13 +1712,6 @@ def _extract_ops_perspective(
                     )
                     med_delta = deltas[len(deltas) // 2]
                     reinf_mode = 0 if med_delta <= -12.0 else 1
-            else:
-                deltas = sorted(
-                    math.hypot(rx - ox, ry - oy) - math.hypot(ax0 - ox, ay0 - oy)
-                    for ax0, ay0, rx, ry in fresh_reinf_moves
-                )
-                med_delta = deltas[len(deltas) // 2]
-                reinf_mode = 0 if med_delta <= -12.0 else 1
 
         out_node_feats.append(nf)
         out_node_mask.append(nm)
@@ -1537,7 +1734,7 @@ def _extract_ops_perspective(
     )
     if schema_version >= 3:
         n_rows = len(out_node_feats)
-        return (
+        v3_res = (
             *base_res,
             np.asarray(out_ticks, dtype=np.int32),
             np.full((n_rows,), matchup_id, dtype=np.int8),
@@ -1545,6 +1742,10 @@ def _extract_ops_perspective(
             np.full((n_rows,), opp_strat_id, dtype=np.int8),
             np.asarray(out_milestones, dtype=np.uint8),
         )
+        if schema_version >= 4:
+            assert edge_mat_v4 is not None
+            return (*v3_res, edge_mat_v4)
+        return v3_res
     return base_res
 
 
@@ -1552,9 +1753,13 @@ def _empty_ops_arrays(
     schema_version: int = 1,
 ) -> tuple[Any, ...]:
     nf_dim = (
-        NODE_FEAT_DIM_V3
-        if schema_version >= 3
-        else (NODE_FEAT_DIM_V2 if schema_version >= 2 else NODE_FEAT_DIM)
+        NODE_FEAT_DIM_V4
+        if schema_version >= 4
+        else (
+            NODE_FEAT_DIM_V3
+            if schema_version >= 3
+            else (NODE_FEAT_DIM_V2 if schema_version >= 2 else NODE_FEAT_DIM)
+        )
     )
     gf_dim = (
         GLOBAL_FEAT_DIM_V3
@@ -1572,7 +1777,7 @@ def _empty_ops_arrays(
         np.zeros((0,), dtype=np.bool_),
     )
     if schema_version >= 3:
-        return (
+        v3_empty = (
             *base,
             np.zeros((0,), dtype=np.int32),
             np.zeros((0,), dtype=np.int8),
@@ -1580,6 +1785,9 @@ def _empty_ops_arrays(
             np.zeros((0,), dtype=np.int8),
             np.zeros((0,), dtype=np.uint8),
         )
+        if schema_version >= 4:
+            return (*v3_empty, np.zeros((MAX_NODES, MAX_NODES, EDGE_FEAT_DIM_V4), dtype=np.float32))
+        return v3_empty
     return base
 
 
@@ -1612,7 +1820,10 @@ def _ops_replay_worker(
         nf = res[0]
         if len(nf) > 0:
             sp_arr = np.full((len(nf),), sp_id, dtype=np.int8)
-            if schema_version >= 3:
+            if schema_version >= 4:
+                nf, nm, gf, yt, yv, yr, yrv, tk, mu_a, ost, epst, ms, edge_m = res
+                persp.append((nf, nm, gf, yt, yv, yr, yrv, sp_arr, tk, mu_a, ost, epst, ms, edge_m))
+            elif schema_version >= 3:
                 nf, nm, gf, yt, yv, yr, yrv, tk, mu_a, ost, epst, ms = res
                 persp.append((nf, nm, gf, yt, yv, yr, yrv, sp_arr, tk, mu_a, ost, epst, ms))
             else:
@@ -1690,6 +1901,7 @@ def build_ops_dataset(
 
     nf_p, nm_p, gf_p, yt_p, yv_p, yr_p, yrv_p, sp_p = [], [], [], [], [], [], [], []
     tk_p, mu_p, ost_p, epst_p, ms_p = [], [], [], [], []
+    ge_p, gid_p = [], []
     used_shas: dict[str, str] = {}
     games_parsed = 0
 
@@ -1713,6 +1925,10 @@ def build_ops_dataset(
                 ost_p.append(item[10])
                 epst_p.append(item[11])
                 ms_p.append(item[12])
+            if schema_version >= 4:
+                gid = len(ge_p)
+                ge_p.append(item[13])
+                gid_p.append(np.full((len(item[0]),), gid, dtype=np.int32))
         used_shas[sha_r] = sp_r
         games_parsed += 1
 
@@ -1742,9 +1958,13 @@ def build_ops_dataset(
     split = np.concatenate(sp_p, axis=0)
 
     nf_names = (
-        NODE_FEATURE_NAMES_V3
-        if schema_version >= 3
-        else (NODE_FEATURE_NAMES_V2 if schema_version >= 2 else NODE_FEATURE_NAMES)
+        NODE_FEATURE_NAMES_V4
+        if schema_version >= 4
+        else (
+            NODE_FEATURE_NAMES_V3
+            if schema_version >= 3
+            else (NODE_FEATURE_NAMES_V2 if schema_version >= 2 else NODE_FEATURE_NAMES)
+        )
     )
     gf_names = (
         GLOBAL_FEATURE_NAMES_V3
@@ -1777,6 +1997,14 @@ def build_ops_dataset(
             "milestone_flags": np.concatenate(ms_p, axis=0),
             "strategy_names": np.asarray(PME.STRATEGY_ARCHETYPE_NAMES),
             "matchup_names": np.asarray(PME.MATCHUP_NAMES),
+        })
+    if schema_version >= 4:
+        graph_edge_feats = np.stack(ge_p, axis=0).astype(np.float32)
+        graph_id = np.concatenate(gid_p, axis=0)
+        save_kwargs.update({
+            "graph_edge_feats": graph_edge_feats,
+            "graph_id": graph_id,
+            "edge_feature_names": np.asarray(EDGE_FEATURE_NAMES_V4),
         })
 
     out_npz.parent.mkdir(parents=True, exist_ok=True)
@@ -1848,6 +2076,11 @@ def build_ops_dataset(
                 if int((ost_a == i).sum()) > 0
             },
         }
+    if schema_version >= 4:
+        ge_a = save_kwargs["graph_edge_feats"]
+        summary["edge_feat_dim"] = EDGE_FEAT_DIM_V4
+        summary["num_unique_graphs"] = int(len(ge_a))
+        summary["finite_check"] = bool(summary["finite_check"] and np.isfinite(ge_a).all())
     if summary_out is not None:
         summary_out.parent.mkdir(parents=True, exist_ok=True)
         summary_out.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
@@ -1861,7 +2094,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--expansion-contacts", type=Path, required=True, help="Path to expansion_contacts.json")
     ap.add_argument("--out-npz", type=Path, required=True, help="Output compressed NPZ dataset path")
     ap.add_argument("--summary-out", type=Path, default=None, help="Optional JSON summary path")
-    ap.add_argument("--schema-version", type=int, choices=(1, 2, 3), default=1, help="OpsPointer schema version (1, 2, or 3)")
+    ap.add_argument("--schema-version", type=int, choices=(1, 2, 3, 4), default=1, help="OpsPointer schema version (1, 2, 3, or 4)")
     ap.add_argument("--max-pro-games", type=int, default=0, help="Optional cap on pro games (0 = all train/val)")
     ap.add_argument("--workers", type=int, default=8, help="Worker processes")
     args = ap.parse_args(argv)

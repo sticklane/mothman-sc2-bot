@@ -171,6 +171,20 @@ V5_EXTRA_FEATURE_NAMES: tuple[str, ...] = (
 MACRO_FEATURE_NAMES_V5: tuple[str, ...] = MACRO_FEATURE_NAMES_V4 + V5_EXTRA_FEATURE_NAMES
 assert len(MACRO_FEATURE_NAMES_V5) == 90
 
+V6_EXTRA_FEATURE_NAMES: tuple[str, ...] = (
+    # Late-game eco, saturation, tech & fight momentum features (8: 90..97)
+    "own_rem_gas_patches_norm",
+    "active_prod_buildings_norm",
+    "own_completed_tech_tier_norm",
+    "enemy_air_to_ground_supply_ratio",
+    "own_worker_to_active_base_ratio",
+    "mined_out_bases_count_norm",
+    "recent_army_trade_30s",
+    "gas_bank_to_min_ratio",
+)
+MACRO_FEATURE_NAMES_V6: tuple[str, ...] = MACRO_FEATURE_NAMES_V5 + V6_EXTRA_FEATURE_NAMES
+assert len(MACRO_FEATURE_NAMES_V6) == 98
+
 STRATEGY_ARCHETYPE_NAMES: tuple[str, ...] = (
     "Unknown",
     "1-Base-Pressure",
@@ -1131,6 +1145,125 @@ def _infer_posture(
     return POSTURE_TO_IDX["two-base-timing"]
 
 
+EARLY_HARASS_UNIT_TYPES_V6: frozenset[str] = frozenset({
+    "Oracle",
+    "Phoenix",
+    "Banshee",
+    "DarkTemplar",
+    "Mutalisk",
+    "Liberator",
+    "LiberatorAG",
+})
+
+
+def _infer_harass_opener(
+    units: list[tuple[int, int, int, int | None, str, float, float, list[Any]]],
+    side: int,
+) -> float:
+    """Return 1.0 when `side` built dedicated early-game harass units by 6:00 (8064L)."""
+    reaper_cnt = 0
+    hellion_cnt = 0
+    adept_cnt = 0
+    for _, o, born, _, ut, _, _, _ in units:
+        if o != side or born > 8064:
+            continue
+        if ut in EARLY_HARASS_UNIT_TYPES_V6:
+            return 1.0
+        if ut == "Reaper":
+            reaper_cnt += 1
+        elif ut in ("Hellion", "HellionTank"):
+            hellion_cnt += 1
+        elif ut == "Adept":
+            adept_cnt += 1
+    if reaper_cnt >= 2 or hellion_cnt >= 4 or adept_cnt >= 4:
+        return 1.0
+    return 0.0
+
+
+def _infer_posture_v6(
+    units: list[tuple[int, int, int, int | None, str, float, float, list[Any]]],
+    side: int,
+    race: str,
+) -> int:
+    """Race-calibrated v6 5-class posture label removing the PvT/PvP 9408L 3rd-base cliff."""
+    hall_borns = sorted(
+        born for _, o, born, _, ut, _, _, _ in units if o == side and ut in TOWNHALL_TYPES
+    )
+    nat_tick = hall_borns[1] if len(hall_borns) >= 2 else 999999
+    third_tick = hall_borns[2] if len(hall_borns) >= 3 else 999999
+    third_cutoff = 8064 if race == "Z" else 10752
+
+    early_static = sum(
+        1
+        for _, o, born, _, ut, _, _, _ in units
+        if o == side and born <= 7500 and ut in STATIC_DEF_TYPES
+    )
+    early_combat_val = sum(
+        COMBAT_UNIT_VALUE.get(ut, 0.0)
+        for _, o, born, _, ut, _, _, _ in units
+        if o == side
+        and born <= 9408
+        and ut not in STATIC_DEF_TYPES
+        and COMBAT_UNIT_VALUE.get(ut, 0.0) > 0.0
+    )
+    has_harass = _infer_harass_opener(units, side) > 0.5
+
+    if nat_tick > 6048:
+        return POSTURE_TO_IDX["one-base-pressure-or-cheese"]
+    if early_static >= 2 and third_tick > third_cutoff:
+        return POSTURE_TO_IDX["defensive-anti-allin"]
+    if third_tick <= third_cutoff:
+        return POSTURE_TO_IDX["macro-3base"]
+    if early_combat_val >= 1200.0 and not has_harass:
+        return POSTURE_TO_IDX["two-base-timing"]
+    if has_harass and third_tick < 999999:
+        return POSTURE_TO_IDX["tech-harass-expand"]
+    if early_combat_val >= 900.0:
+        return POSTURE_TO_IDX["two-base-timing"]
+    if has_harass:
+        return POSTURE_TO_IDX["tech-harass-expand"]
+    return POSTURE_TO_IDX["two-base-timing"]
+
+
+def _infer_posture_v6_at_tick(
+    tick: int,
+    opp_hall_borns: list[int],
+    opp_static_borns: list[int],
+    opp_harass_borns: list[int],
+    opp_combat_borns: list[int],
+    opp_combat_prefix_val: list[float],
+) -> int:
+    """Causal 60s-lookahead opponent posture at `tick` for MacroMeta v6.
+
+    Grounds posture strictly in what the opponent executes up through `tick + 60s`
+    (eliminating time-travel oracle labels on 0:30-3:00 openings while making all 5
+    postures observable and actionable for live Mothman play).
+    """
+    t_win = tick + THREAT_60S_LOOPS
+    halls_w = bisect.bisect_right(opp_hall_borns, t_win)
+    nat_tick = opp_hall_borns[1] if len(opp_hall_borns) >= 2 else 999999
+    c_idx = bisect.bisect_right(opp_combat_borns, t_win)
+    cval_w = opp_combat_prefix_val[c_idx]
+
+    if halls_w <= 1 and (t_win >= 4704 or (nat_tick > 6048 and cval_w >= 250.0)):
+        return POSTURE_TO_IDX["one-base-pressure-or-cheese"]
+    if halls_w >= 3:
+        return POSTURE_TO_IDX["macro-3base"]
+
+    static_w = bisect.bisect_right(opp_static_borns, t_win)
+    if halls_w <= 2 and static_w >= 2 and tick <= 10752:
+        return POSTURE_TO_IDX["defensive-anti-allin"]
+
+    harass_w = bisect.bisect_right(opp_harass_borns, t_win)
+    if halls_w == 2 and tick >= 4704 and cval_w >= 900.0 and harass_w == 0:
+        return POSTURE_TO_IDX["two-base-timing"]
+    if halls_w == 2 and tick >= 4032 and harass_w >= 1:
+        return POSTURE_TO_IDX["tech-harass-expand"]
+    if halls_w == 2 and tick >= 6720 and cval_w >= 900.0:
+        return POSTURE_TO_IDX["two-base-timing"]
+    return POSTURE_TO_IDX["macro-3base"]
+
+
 def _extract_perspective_rows(
     *,
     units: list[tuple[int, int, int, int | None, str, float, float, list[Any]]],
@@ -1164,12 +1297,16 @@ def _extract_perspective_rows(
     """
     opp_side = 3 - our_side
     feat_dim = (
-        len(MACRO_FEATURE_NAMES_V5)
-        if schema_version >= 5
+        len(MACRO_FEATURE_NAMES_V6)
+        if schema_version >= 6
         else (
-            len(MACRO_FEATURE_NAMES_V4)
-            if schema_version >= 4
-            else (len(MACRO_FEATURE_NAMES_V3) if schema_version >= 3 else len(MACRO_FEATURE_NAMES))
+            len(MACRO_FEATURE_NAMES_V5)
+            if schema_version >= 5
+            else (
+                len(MACRO_FEATURE_NAMES_V4)
+                if schema_version >= 4
+                else (len(MACRO_FEATURE_NAMES_V3) if schema_version >= 3 else len(MACRO_FEATURE_NAMES))
+            )
         )
     )
     n_res = len(RESEARCH_NAMES_V5) if schema_version >= 5 else len(RESEARCH_NAMES)
@@ -1190,6 +1327,28 @@ def _extract_perspective_rows(
             np.zeros((0,), dtype=np.float32),
             np.zeros((0,), dtype=np.bool_),
         )
+        if schema_version >= 6:
+            return (
+                *base,
+                np.zeros((0, n_res), dtype=np.float32),
+                np.zeros((0,), dtype=np.bool_),
+                np.zeros((0, n_comp), dtype=np.float32),
+                np.zeros((0, n_comp), dtype=np.bool_),
+                np.zeros((0, len(ENDGAME_INTENT_NAMES)), dtype=np.float32),
+                np.zeros((0,), dtype=np.bool_),
+                np.zeros((0,), dtype=np.float32),
+                np.zeros((0, n_intel), dtype=np.float32),
+                np.zeros((0, n_intel), dtype=np.bool_),
+                np.zeros((0, len(ECO_TARGET_NAMES)), dtype=np.float32),
+                np.zeros((0, len(ECO_TARGET_NAMES)), dtype=np.bool_),
+                np.zeros((0, n_res), dtype=np.bool_),
+                np.zeros((0,), dtype=np.int32),
+                np.zeros((0,), dtype=np.int8),
+                np.zeros((0,), dtype=np.int8),
+                np.zeros((0,), dtype=np.int8),
+                np.zeros((0,), dtype=np.uint8),
+                np.zeros((0,), dtype=np.float32),
+            )
         if schema_version >= 5:
             return (
                 *base,
@@ -1271,6 +1430,32 @@ def _extract_perspective_rows(
         if NAT_OUTSIDE_MAIN_DIST <= d_nat <= 45.0:
             opp_nat_xy = (hx, hy)
             break
+
+    # Pre-index opponent causal posture timelines for v6 per-tick 60s-lookahead posture
+    opp_hall_borns_v6 = sorted(b for b, _, _ in opp_halls0)
+    opp_static_borns_v6 = sorted(
+        born
+        for _, o, born, _, ut, _, _, _ in units
+        if o == opp_side and ut in STATIC_DEF_TYPES
+    )
+    opp_harass_borns_v6 = sorted(
+        born
+        for _, o, born, _, ut, _, _, _ in units
+        if o == opp_side and ut in EARLY_HARASS_UNIT_TYPES_V6
+    )
+    opp_c_pairs_v6 = sorted(
+        (born, COMBAT_UNIT_VALUE.get(ut, 0.0))
+        for _, o, born, _, ut, _, _, _ in units
+        if o == opp_side
+        and ut not in STATIC_DEF_TYPES
+        and COMBAT_UNIT_VALUE.get(ut, 0.0) > 0.0
+    )
+    opp_combat_borns_v6 = [p[0] for p in opp_c_pairs_v6]
+    opp_combat_prefix_v6: list[float] = [0.0]
+    _run_cv = 0.0
+    for _, cv in opp_c_pairs_v6:
+        _run_cv += cv
+        opp_combat_prefix_v6.append(_run_cv)
 
     # Pre-index economy stats ticks if available (from SPlayerStatsEvent on SC2Replays)
     econ_rows = econ_by_side.get(our_side) or []
@@ -1389,6 +1574,7 @@ def _extract_perspective_rows(
     hist_opp_workers: list[int] = []
 
     feats_list: list[list[float]] = []
+    postures_list: list[int] = []
     threats_list: list[tuple[float, float]] = []
     intents_list: list[int] = []
     rewards_list: list[float] = []
@@ -1774,6 +1960,7 @@ def _extract_perspective_rows(
         built_tech = False
         built_det = False
         built_aa = 0
+        built_workers_30s = 0
         for _, o, born, _, ut, _, _, morphs in units:
             if o != our_side:
                 continue
@@ -1789,6 +1976,8 @@ def _extract_perspective_rows(
                     built_det = True
                 if tn in AA_COMBAT_UNIT_TYPES:
                     built_aa += 1
+                if tn in WORKER_TYPES:
+                    built_workers_30s += 1
 
         # Did player push across enemy half in next 30s?
         mid_x, mid_y = 0.5 * (home_x + opp_x), 0.5 * (home_y + opp_y)
@@ -1802,8 +1991,15 @@ def _extract_perspective_rows(
             and math.hypot(_pos_at(tag, died, ux, uy)[0] - opp_x, _pos_at(tag, died, ux, uy)[1] - opp_y)
             < math.hypot(mid_x - opp_x, mid_y - opp_y) * 0.95
         )
-        if is_rush_profile and tick >= 7500 and (built_tech or built_hall):
-            intent = 6  # TRANSITION_FROM_RUSH
+        pro_post_pressure_transition = (
+            schema_version >= 6
+            and tick >= 5376
+            and (own_w_lost_30s >= 3 or own_army_lost_30s >= 600.0)
+            and home_threat_val <= 200.0
+            and (built_hall or built_tech or built_workers_30s >= 4)
+        )
+        if (is_rush_profile and tick >= 7500 and (built_tech or built_hall)) or pro_post_pressure_transition:
+            intent = 6  # TRANSITION_FROM_RUSH (and v6 pro post-pressure recovery transition)
         elif built_det and (seen_cloak_ever > 0.0 or true_cloak > 0.0):
             intent = 3  # DETECTION_PREP
         elif built_aa >= 2 and (seen_e_air_val >= 200.0 or true_air > 0.0):
@@ -2182,6 +2378,40 @@ def _extract_perspective_rows(
                         phase_norm_main_staleness,
                     ])
 
+                    if schema_version >= 6:
+                        own_rem_gas_patches = min(
+                            1.5, act_gas_now / max(2.0, 2.0 * max(1, act_bases_now))
+                        )
+                        active_prod_bldgs = min(2.0, own_prod_sites / 12.0)
+                        own_completed_tech = min(
+                            1.0, (0.25 * own_tech_tier + 0.05 * min(10, upgs_done)) / 1.25
+                        )
+                        enemy_air_ratio = (
+                            min(1.0, seen_e_air_val / max(1.0, seen_e_army_val))
+                            if seen_e_army_val > 1e-6
+                            else 0.0
+                        )
+                        worker_per_active_base = min(
+                            2.0, own_workers / max(16.0, 16.0 * max(1, act_bases_now))
+                        )
+                        mined_out_bases = min(
+                            1.5, max(0, own_bases_ready - act_bases_now) / 4.0
+                        )
+                        recent_trade_30s = math.tanh(
+                            (opp_army_lost_30s - own_army_lost_30s) / 1000.0
+                        )
+                        gas_bank_ratio = gas / max(200.0, mins + gas)
+                        row.extend([
+                            own_rem_gas_patches,
+                            active_prod_bldgs,
+                            own_completed_tech,
+                            enemy_air_ratio,
+                            worker_per_active_base,
+                            mined_out_bases,
+                            recent_trade_30s,
+                            gas_bank_ratio,
+                        ])
+
                     m_bits = 0
                     if own_bases_ready == 2:
                         m_bits |= 1
@@ -2306,6 +2536,17 @@ def _extract_perspective_rows(
             weight_list.append(2.5 if (s_used >= 185.0 or tick >= ENDGAME_TICK_15M) else 1.0)
 
         feats_list.append(row)
+        if schema_version >= 6:
+            postures_list.append(
+                _infer_posture_v6_at_tick(
+                    tick,
+                    opp_hall_borns_v6,
+                    opp_static_borns_v6,
+                    opp_harass_borns_v6,
+                    opp_combat_borns_v6,
+                    opp_combat_prefix_v6,
+                )
+            )
         threats_list.append((true_cloak, true_air))
         intents_list.append(intent)
         rewards_list.append(r_val)
@@ -2319,9 +2560,14 @@ def _extract_perspective_rows(
     n = len(feats_list)
     done = np.zeros((n,), dtype=np.bool_)
     done[-1] = True
+    y_post_arr = (
+        np.asarray(postures_list, dtype=np.int64)
+        if schema_version >= 6
+        else np.full((n,), opp_posture_idx, dtype=np.int64)
+    )
     base_out = (
         np.asarray(feats_list, dtype=np.float32),
-        np.full((n,), opp_posture_idx, dtype=np.int64),
+        y_post_arr,
         np.asarray(threats_list, dtype=np.float32),
         np.asarray(intents_list, dtype=np.int64),
         np.asarray(rewards_list, dtype=np.float32),
@@ -2334,7 +2580,7 @@ def _extract_perspective_rows(
         res_valid_arr = np.asarray(research_valid_list, dtype=np.bool_)
         res_race_row = np.asarray(RESEARCH_RACE_MASKS_V5[own_r], dtype=np.bool_)
         res_mask_arr = res_valid_arr[:, None] & res_race_row[None, :]
-        return (
+        v5_out = (
             *base_out,
             np.asarray(research_list, dtype=np.float32),
             res_valid_arr,
@@ -2354,6 +2600,10 @@ def _extract_perspective_rows(
             np.full((n,), opp_strat_id, dtype=np.int8),
             np.asarray(milestone_list, dtype=np.uint8),
         )
+        if schema_version >= 6:
+            harass_val = _infer_harass_opener(units, opp_side)
+            return (*v5_out, np.full((n,), harass_val, dtype=np.float32))
+        return v5_out
     if schema_version >= 4:
         comp_mask_arr = np.tile(np.asarray(race_comp_mask, dtype=np.bool_), (n, 1))
         intel_mask_row = INTEL_RACE_MASKS[own_r] if is_pro_source else (False,) * len(INTEL_NAMES)
@@ -2423,7 +2673,11 @@ def _extract_pro_game_worker(
     for s in sides:
         side_i = int(s[0])
         mu = str(s[1])
-        opp_post = _infer_posture(units, 3 - side_i)
+        opp_post = (
+            _infer_posture_v6(units, 3 - side_i, mu[2])
+            if (schema_version >= 6 and len(mu) == 3)
+            else _infer_posture(units, 3 - side_i)
+        )
         ext = _extract_perspective_rows(
             units=units,
             pos_ticks_by_tag=pos_ticks,
@@ -2637,6 +2891,21 @@ def _pack_perspective_result(
     if len(X) == 0:
         return None
     sp_arr = np.full((len(X),), sp_id, dtype=np.int8)
+    if schema_version >= 6:
+        (
+            X, yp, yt, yi, rv, dv,
+            y_res, y_res_v, y_comp, y_comp_m, y_eg, y_eg_m, sw,
+            y_int, y_int_m, y_eco, y_eco_m,
+            y_res_m, tick_arr, mu_arr, own_st_arr, opp_st_arr, ms_arr,
+            y_harass,
+        ) = extracted
+        return (
+            X, yp, yt, yi, rv, dv, sp_arr,
+            y_res, y_res_v, y_comp, y_comp_m, y_eg, y_eg_m, sw,
+            y_int, y_int_m, y_eco, y_eco_m,
+            y_res_m, tick_arr, mu_arr, own_st_arr, opp_st_arr, ms_arr,
+            y_harass,
+        )
     if schema_version >= 5:
         (
             X, yp, yt, yi, rv, dv,
@@ -2684,7 +2953,11 @@ def _parse_single_pro_replay(
     for side_i, mu, outcome in sides_info:
         if len(mu) != 3 or mu[0] not in ("P", "T", "Z") or mu[2] not in ("P", "T", "Z"):
             continue
-        opp_post = _infer_posture(parsed["units"], 3 - side_i)
+        opp_post = (
+            _infer_posture_v6(parsed["units"], 3 - side_i, mu[2])
+            if schema_version >= 6
+            else _infer_posture(parsed["units"], 3 - side_i)
+        )
         ext = _extract_perspective_rows(
             units=parsed["units"],
             pos_ticks_by_tag=parsed["pos_ticks"],
@@ -2808,18 +3081,23 @@ def _collect_macro_parts(
     source_id: int,
 ) -> dict[str, Any]:
     feat_dim = (
-        len(MACRO_FEATURE_NAMES_V5)
-        if schema_version >= 5
+        len(MACRO_FEATURE_NAMES_V6)
+        if schema_version >= 6
         else (
-            len(MACRO_FEATURE_NAMES_V4)
-            if schema_version >= 4
-            else (len(MACRO_FEATURE_NAMES_V3) if schema_version >= 3 else len(MACRO_FEATURE_NAMES))
+            len(MACRO_FEATURE_NAMES_V5)
+            if schema_version >= 5
+            else (
+                len(MACRO_FEATURE_NAMES_V4)
+                if schema_version >= 4
+                else (len(MACRO_FEATURE_NAMES_V3) if schema_version >= 3 else len(MACRO_FEATURE_NAMES))
+            )
         )
     )
     X_parts, yp_parts, yt_parts, yi_parts, r_parts, d_parts, sp_parts = [], [], [], [], [], [], []
     yr_parts, yrv_parts, yc_parts, ycm_parts, ye_parts, yem_parts, sw_parts = [], [], [], [], [], [], []
     yint_parts, yintm_parts, yeco_parts, yecom_parts = [], [], [], []
     yrm_parts, tk_parts, mu_parts, ost_parts, epst_parts, ms_parts = [], [], [], [], [], []
+    yhar_parts = []
     used_shas: dict[str, str] = {}
     games_parsed = 0
 
@@ -2856,6 +3134,8 @@ def _collect_macro_parts(
                 ost_parts.append(item[21])
                 epst_parts.append(item[22])
                 ms_parts.append(item[23])
+            if schema_version >= 6:
+                yhar_parts.append(item[24])
         used_shas[sha_r] = sp_r
         games_parsed += 1
 
@@ -2907,6 +3187,8 @@ def _collect_macro_parts(
             "opp_strat_id": np.concatenate(epst_parts, axis=0),
             "milestone_flags": np.concatenate(ms_parts, axis=0),
         })
+    if schema_version >= 6:
+        out_dict["y_harass_opener"] = np.concatenate(yhar_parts, axis=0)
     return out_dict
 
 
@@ -2959,12 +3241,16 @@ def extract_aiarena_macro(
 ) -> dict[str, Any]:
     """Extract 5s macro transitions from labeled external AI Arena replays."""
     feat_dim = (
-        len(MACRO_FEATURE_NAMES_V5)
-        if schema_version >= 5
+        len(MACRO_FEATURE_NAMES_V6)
+        if schema_version >= 6
         else (
-            len(MACRO_FEATURE_NAMES_V4)
-            if schema_version >= 4
-            else (len(MACRO_FEATURE_NAMES_V3) if schema_version >= 3 else len(MACRO_FEATURE_NAMES))
+            len(MACRO_FEATURE_NAMES_V5)
+            if schema_version >= 5
+            else (
+                len(MACRO_FEATURE_NAMES_V4)
+                if schema_version >= 4
+                else (len(MACRO_FEATURE_NAMES_V3) if schema_version >= 3 else len(MACRO_FEATURE_NAMES))
+            )
         )
     )
     if not archetypes_path.is_file():
@@ -3079,6 +3365,8 @@ def extract_aiarena_macro(
             "opp_strat_id": np.concatenate([r[22] for r in results], axis=0),
             "milestone_flags": np.concatenate([r[23] for r in results], axis=0),
         })
+    if schema_version >= 6:
+        out_dict["y_harass_opener"] = np.concatenate([r[24] for r in results], axis=0)
     return out_dict
 
 
@@ -3162,12 +3450,16 @@ def build_macro_dataset(
             raise ValueError(f"Split leakage detected on pro origin {sha}: {sp}")
 
     feat_names = (
-        MACRO_FEATURE_NAMES_V5
-        if schema_version >= 5
+        MACRO_FEATURE_NAMES_V6
+        if schema_version >= 6
         else (
-            MACRO_FEATURE_NAMES_V4
-            if schema_version >= 4
-            else (MACRO_FEATURE_NAMES_V3 if schema_version >= 3 else MACRO_FEATURE_NAMES)
+            MACRO_FEATURE_NAMES_V5
+            if schema_version >= 5
+            else (
+                MACRO_FEATURE_NAMES_V4
+                if schema_version >= 4
+                else (MACRO_FEATURE_NAMES_V3 if schema_version >= 3 else MACRO_FEATURE_NAMES)
+            )
         )
     )
     res_names = RESEARCH_NAMES_V5 if schema_version >= 5 else RESEARCH_NAMES
@@ -3236,6 +3528,8 @@ def build_macro_dataset(
             "strategy_names": np.asarray(STRATEGY_ARCHETYPE_NAMES),
             "matchup_names": np.asarray(MATCHUP_NAMES),
         })
+    if schema_version >= 6:
+        save_kwargs["y_harass_opener"] = np.concatenate([p["y_harass_opener"] for p in parts], axis=0)
 
     out_npz.parent.mkdir(parents=True, exist_ok=True)
     np.savez_compressed(out_npz, **save_kwargs)
@@ -3356,6 +3650,13 @@ def build_macro_dataset(
                 if int((ost_a == i).sum()) > 0
             },
         }
+    if schema_version >= 6:
+        yh_a = save_kwargs["y_harass_opener"]
+        summary["v6_fixes"] = {
+            "harass_opener_pos_rate": round(float(yh_a.mean()), 4) if len(yh_a) > 0 else 0.0,
+            "pro_post_pressure_intent_rows": int(((y_intent == 6) & (source == 0)).sum()),
+        }
+        summary["finite_check"] = bool(summary["finite_check"] and np.isfinite(yh_a).all())
     if summary_out is not None:
         summary_out.parent.mkdir(parents=True, exist_ok=True)
         summary_out.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
@@ -3365,8 +3666,8 @@ def build_macro_dataset(
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--orders", type=Path, default=None, help="Path to verified orders.gz (fallback if no --pro-manifest)")
-    ap.add_argument("--pro-manifest", type=Path, default=None, help="Path to professional.jsonl (preferred for schema v3/v4/v5)")
-    ap.add_argument("--schema-version", type=int, choices=(2, 3, 4, 5), default=2, help="Dataset feature/head schema version")
+    ap.add_argument("--pro-manifest", type=Path, default=None, help="Path to professional.jsonl (preferred for schema v3/v4/v5/v6)")
+    ap.add_argument("--schema-version", type=int, choices=(2, 3, 4, 5, 6), default=2, help="Dataset feature/head schema version")
     ap.add_argument("--battles", type=Path, required=True, help="Path to battles.json")
     ap.add_argument("--splits", type=Path, required=True, help="Path to splits.json")
     ap.add_argument("--expansion-contacts", type=Path, required=True, help="Path to expansion_contacts.json")
