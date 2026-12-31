@@ -480,7 +480,8 @@ impl Operations {
                     // HOME_RADIUS yet (#605 Target #5 / #5257861).
                     let supported = if air {
                         (assigned.iter().any(|a| local(a))
-                            || ((world.tick >= 6720
+                            || ((self.post_opening
+                                || world.tick >= 6720
                                 || raid.iter().any(|e| matches!(e.cloak, 2 | 3)))
                                 && base.assigned_harvesters > 0
                                 && strength >= threat))

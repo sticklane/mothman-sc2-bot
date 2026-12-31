@@ -116,6 +116,7 @@ pub struct Operations {
     ops_directives: squads::OpsDirectives,
     observed_enemy_supply: f32,
     disengage_until: BTreeMap<u64, u32>,
+    pub post_opening: bool,
     pub timing_attack: bool,
     pub timing_upgrade_ready: bool,
     pub terran_rush_batch: bool,
@@ -387,11 +388,23 @@ impl Operations {
 
     /// Supply post-5:00 `OpsPointer` strategic directives (`main_push`, `rally_hub`,
     /// `defend_anchor`, `reinforce_mode`) and observed enemy army supply to `Operations`.
+    #[cfg(test)]
     pub fn set_ops_context(
         &mut self,
         directives: squads::OpsDirectives,
         observed_enemy_supply: f32,
     ) {
+        self.ops_directives = directives;
+        self.observed_enemy_supply = observed_enemy_supply;
+    }
+
+    pub fn set_ops_context_with_handoff(
+        &mut self,
+        post_opening: bool,
+        directives: squads::OpsDirectives,
+        observed_enemy_supply: f32,
+    ) {
+        self.post_opening = post_opening;
         self.ops_directives = directives;
         self.observed_enemy_supply = observed_enemy_supply;
     }
@@ -559,7 +572,7 @@ impl Operations {
         if force.is_empty() {
             return groups;
         }
-        let post_opening_ops = world.tick >= 6720
+        let post_opening_ops = (self.post_opening || world.tick >= 6720)
             && self.wave.is_none()
             && !self.stage_only
             && self.cohesion.is_none();

@@ -11,8 +11,13 @@ use crate::{
     economy::{Escrow, Resources, select_best_patch_candidate},
     ids::{AbilityId, FiniteCamera, FinitePoint, UnitTag, ValidatedAction, ValidatedTarget},
     local::{
-        macro_meta::{phase_norm_main_staleness, soft_spend_utility},
-        map_graph::{canonical_node_type_onehot, canonical_runby_exposure},
+        macro_meta::{
+            NUM_PHASE_BUCKETS, phase_bucket_from_tick, phase_norm_main_staleness,
+            soft_spend_utility,
+        },
+        map_graph::{
+            canonical_node_type_onehot, canonical_runby_exposure, clamp_edge_feats_canonical,
+        },
     },
     world::{Order, OrderTarget},
 };
@@ -448,4 +453,34 @@ fn verify_retreat_hysteresis_and_wave_muster_bounds() {
     } else if mode == 2 {
         assert!(muster >= 24.0);
     }
+}
+
+#[kani::proof]
+fn verify_w21_phase_bucket_and_edge_feat_bounds() {
+    let tick: i64 = kani::any();
+    let pb = phase_bucket_from_tick(tick);
+    assert!(pb < NUM_PHASE_BUCKETS);
+    if tick < 6720 {
+        assert_eq!(pb, 0);
+    } else if tick < 13440 {
+        assert_eq!(pb, 1);
+    } else if tick < 20160 {
+        assert_eq!(pb, 2);
+    } else {
+        assert_eq!(pb, 3);
+    }
+
+    let d: f32 = kani::any();
+    let f: f32 = kani::any();
+    let l: f32 = kani::any();
+    let sh: bool = kani::any();
+    let nr: bool = kani::any();
+    let fa: f32 = kani::any();
+    let e = clamp_edge_feats_canonical(d, f, l, sh, nr, fa);
+    assert!(e[0].is_finite() && (0.0..=1.5).contains(&e[0]));
+    assert!(e[1].is_finite() && (-1.5..=1.5).contains(&e[1]));
+    assert!(e[2].is_finite() && (0.0..=1.5).contains(&e[2]));
+    assert!(e[3] == 0.0 || e[3] == 1.0);
+    assert!(e[4] == 0.0 || e[4] == 1.0);
+    assert!(e[5].is_finite() && (0.0..=1.0).contains(&e[5]));
 }

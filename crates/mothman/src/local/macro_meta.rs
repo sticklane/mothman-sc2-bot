@@ -22,14 +22,18 @@ pub const MACRO_META_SCHEMA: u32 = 1;
 pub const MACRO_META_SCHEMA_V3: u32 = 3;
 pub const MACRO_META_SCHEMA_V4: u32 = 4;
 pub const MACRO_META_SCHEMA_V5: u32 = 5;
+pub const MACRO_META_SCHEMA_V6: u32 = 6;
 pub const MACRO_META_NAME: &str = "pro-macro-meta-v1";
 pub const MACRO_META_NAME_V3: &str = "pro-macro-meta-v3";
 pub const MACRO_META_NAME_V4: &str = "pro-macro-meta-v4";
 pub const MACRO_META_NAME_V5: &str = "pro-macro-meta-v5";
+pub const MACRO_META_NAME_V6: &str = "pro-macro-meta-v6";
 pub const MACRO_META_FEAT_DIM: usize = 48;
 pub const MACRO_META_V3_FEAT_DIM: usize = 60;
 pub const MACRO_META_V4_FEAT_DIM: usize = 74;
 pub const MACRO_META_V5_FEAT_DIM: usize = 90;
+pub const MACRO_META_V6_FEAT_DIM: usize = 98;
+pub const NUM_PHASE_BUCKETS: usize = 4;
 pub const MACRO_META_STEP_LOOPS: u32 = 112;
 pub const MACRO_META_HYSTERESIS_LOOPS: u32 = 224;
 pub const MACRO_META_MIN_TICK: u32 = 6720; // 5:00 - strict zero-drift opening guard.
@@ -119,6 +123,16 @@ pub const MM_SEEN_OPP_TWILIGHT_OR_BANE_COMMIT: usize = 86;
 pub const MM_SEEN_OPP_SIEGE_LURKER_SH_COMMIT: usize = 87;
 pub const MM_ENEMY_RACE_KNOWN_FLAG: usize = 88;
 pub const MM_PHASE_NORM_MAIN_STALENESS: usize = 89;
+
+// W21 v6 appended feature slot indices (`90..97`) matching `pro_macro_extract.py` 1:1.
+pub const MM_OWN_REM_GAS_PATCHES_NORM: usize = 90;
+pub const MM_ACTIVE_PROD_BUILDINGS_NORM: usize = 91;
+pub const MM_OWN_COMPLETED_TECH_TIER_NORM: usize = 92;
+pub const MM_ENEMY_AIR_TO_GROUND_SUPPLY_RATIO: usize = 93;
+pub const MM_OWN_WORKER_TO_ACTIVE_BASE_RATIO: usize = 94;
+pub const MM_MINED_OUT_BASES_COUNT_NORM: usize = 95;
+pub const MM_RECENT_ARMY_TRADE_30S: usize = 96;
+pub const MM_GAS_BANK_TO_MIN_RATIO: usize = 97;
 
 pub const MACRO_FEATURE_NAMES_V5: [&str; MACRO_META_V5_FEAT_DIM] = [
     "own_protoss",
@@ -212,6 +226,135 @@ pub const MACRO_FEATURE_NAMES_V5: [&str; MACRO_META_V5_FEAT_DIM] = [
     "enemy_race_known_flag",
     "phase_norm_main_staleness",
 ];
+
+pub const MACRO_FEATURE_NAMES_V6: [&str; MACRO_META_V6_FEAT_DIM] = [
+    "own_protoss",
+    "own_terran",
+    "own_zerg",
+    "enemy_protoss",
+    "enemy_terran",
+    "enemy_zerg",
+    "is_rush_profile",
+    "log_tick",
+    "bases_ready",
+    "bases_pending",
+    "workers",
+    "minerals_k",
+    "gas_k",
+    "supply_used_frac",
+    "supply_free_frac",
+    "income_rate_m",
+    "income_rate_g",
+    "prod_sites_total",
+    "tech_tier",
+    "army_val_k",
+    "aa_frac",
+    "detectors_cnt",
+    "upgrades_cnt",
+    "active_front_val_adv",
+    "home_threat_val_k",
+    "recent_worker_losses_30s",
+    "recent_army_net_30s",
+    "seen_enemy_bases",
+    "seen_enemy_army_val_k",
+    "seen_enemy_workers",
+    "seen_air_val_k",
+    "seen_cloak_burrow_flag",
+    "seen_static_def_val_k",
+    "enemy_closest_dist_to_home",
+    "time_since_last_scout_norm",
+    "seen_nat_by_3m_flag",
+    "seen_third_by_6m_flag",
+    "seen_tech_tier_1",
+    "seen_tech_tier_2",
+    "seen_tech_tier_3",
+    "delta_army_val_30s",
+    "delta_bases_30s",
+    "delta_seen_enemy_val_30s",
+    "past_6m_rush_flag",
+    "floating_minerals_flag",
+    "supply_block_sec_30s",
+    "idle_prod_frac",
+    "enemy_harass_at_home_flag",
+    "map_remaining_res_ratio",
+    "worker_supply_share",
+    "army_val_per_supply",
+    "log_minerals_bank",
+    "log_gas_bank",
+    "own_static_def_cnt_norm",
+    "prod_cap_vs_supply",
+    "is_maxed_or_late_flag",
+    "own_ground_sustain_static",
+    "own_aa_radar_static",
+    "seen_enemy_static_fort",
+    "seen_enemy_transit_tech",
+    "enemy_main_freshness",
+    "enemy_nat_freshness",
+    "mean_enemy_exp_freshness",
+    "own_map_vision_norm",
+    "active_mining_bases_norm",
+    "depleted_bases_frac",
+    "active_gas_geysers_norm",
+    "own_orbitals_or_pf_norm",
+    "seen_enemy_melee_swarm_frac",
+    "seen_enemy_ranged_bio_gate_frac",
+    "seen_enemy_mech_robo_armored_frac",
+    "seen_enemy_siege_splash_caster_frac",
+    "seen_enemy_light_harass_air_frac",
+    "seen_enemy_capital_air_frac",
+    "own_bio_rax_frac",
+    "own_mech_fac_frac",
+    "own_starport_frac",
+    "own_stargate_commit",
+    "own_robo_commit",
+    "own_twilight_commit",
+    "own_roach_commit",
+    "own_ling_bane_commit",
+    "own_hydra_lurker_commit",
+    "own_spire_commit",
+    "seen_opp_air_or_sg_commit",
+    "seen_opp_mech_or_robo_commit",
+    "seen_opp_twilight_or_bane_commit",
+    "seen_opp_siege_lurker_sh_commit",
+    "enemy_race_known_flag",
+    "phase_norm_main_staleness",
+    "own_rem_gas_patches_norm",
+    "active_prod_buildings_norm",
+    "own_completed_tech_tier_norm",
+    "enemy_air_to_ground_supply_ratio",
+    "own_worker_to_active_base_ratio",
+    "mined_out_bases_count_norm",
+    "recent_army_trade_30s",
+    "gas_bank_to_min_ratio",
+];
+
+/// Map a game tick into the 4 canonical W21 phase calibration buckets
+/// (`0-5m`, `5-10m`, `10-15m`, `15m+`).
+#[inline]
+pub const fn phase_bucket_from_tick(tick: i64) -> usize {
+    if tick < 6720 {
+        0
+    } else if tick < 13440 {
+        1
+    } else if tick < 20160 {
+        2
+    } else {
+        3
+    }
+}
+
+/// Map `log_tick` (`log1p(tick / 1344.0) / 3.0`) to phase bucket `0..3`,
+/// matching `train_pro_macro_meta.py` and `train_pro_ops_pointer.py` 1:1.
+pub fn phase_bucket_from_log_tick(log_tick: f32) -> usize {
+    if !log_tick.is_finite() || log_tick <= 0.0 {
+        return 0;
+    }
+    if log_tick >= 2.0 {
+        return NUM_PHASE_BUCKETS - 1;
+    }
+    let tick_est = (1344.0_f64 * (3.0_f64 * f64::from(log_tick)).exp_m1()).round() as i64;
+    phase_bucket_from_tick(tick_est)
+}
 
 /// Phase-normalized enemy-main staleness shared by `MacroMeta v5` (slot 89) and `OpsPointer v3`
 /// (`GF_PHASE_NORM_MAIN_STALENESS`): `(1.0 - enemy_main_freshness) * min(1.0, tick / 4032.0)`.
@@ -362,7 +505,7 @@ struct MacroMetaWeights {
     v_head: LinearLayer,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize)]
 pub struct MacroMetaCalibration {
     pub posture_temp: f32,
     pub threat_temps: [f32; NUM_THREATS],
@@ -375,6 +518,34 @@ pub struct MacroMetaCalibration {
     pub endgame_temps: Option<[f32; NUM_ENDGAME]>,
     #[serde(default)]
     pub intel_temps: Option<Vec<f32>>,
+    #[serde(default)]
+    pub phase_posture_temps: Option<Vec<f32>>,
+    #[serde(default)]
+    pub phase_intent_temps: Option<Vec<f32>>,
+    #[serde(default)]
+    pub phase_threat_temps: Option<Vec<Vec<f32>>>,
+    #[serde(default)]
+    pub phase_research_temps: Option<Vec<Vec<f32>>>,
+    #[serde(default)]
+    pub phase_research_biases: Option<Vec<Vec<f32>>>,
+    #[serde(default)]
+    pub phase_comp_temps: Option<Vec<Vec<f32>>>,
+    #[serde(default)]
+    pub phase_comp_biases: Option<Vec<Vec<f32>>>,
+    #[serde(default)]
+    pub phase_endgame_temps: Option<Vec<Vec<f32>>>,
+    #[serde(default)]
+    pub phase_endgame_biases: Option<Vec<Vec<f32>>>,
+    #[serde(default)]
+    pub phase_intel_temps: Option<Vec<Vec<f32>>>,
+    #[serde(default)]
+    pub phase_intel_biases: Option<Vec<Vec<f32>>>,
+    #[serde(default)]
+    pub comp_base_rates: Option<Vec<f32>>,
+    #[serde(default)]
+    pub comp_calibrated_thresholds: Option<Vec<f32>>,
+    #[serde(default)]
+    pub threat_base_rates: Option<Vec<f32>>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize)]
@@ -454,7 +625,8 @@ impl MacroMetaBundle {
         let valid_header = (self.schema == MACRO_META_SCHEMA && self.name == MACRO_META_NAME)
             || (self.schema == MACRO_META_SCHEMA_V3 && self.name == MACRO_META_NAME_V3)
             || (self.schema == MACRO_META_SCHEMA_V4 && self.name == MACRO_META_NAME_V4)
-            || (self.schema == MACRO_META_SCHEMA_V5 && self.name == MACRO_META_NAME_V5);
+            || (self.schema == MACRO_META_SCHEMA_V5 && self.name == MACRO_META_NAME_V5)
+            || (self.schema == MACRO_META_SCHEMA_V6 && self.name == MACRO_META_NAME_V6);
         if !valid_header {
             return Err(format!(
                 "unsupported macro_meta schema={} name={}",
@@ -462,8 +634,13 @@ impl MacroMetaBundle {
             ));
         }
         let fdim = self.feature_dim;
-        if fdim == 0 || fdim > MACRO_META_V5_FEAT_DIM {
+        if fdim == 0 || fdim > MACRO_META_V6_FEAT_DIM {
             return Err(format!("unsupported macro_meta feature_dim={fdim}"));
+        }
+        if self.schema == MACRO_META_SCHEMA_V6 && fdim != MACRO_META_V6_FEAT_DIM {
+            return Err(format!(
+                "macro_meta v6 requires feature_dim={MACRO_META_V6_FEAT_DIM}, got {fdim}"
+            ));
         }
         if self.norm.mean.len() != fdim || self.norm.inv_std.len() != fdim {
             return Err("macro_meta norm length mismatch".into());
@@ -505,12 +682,15 @@ impl MacroMetaBundle {
         }
         if matches!(
             self.schema,
-            MACRO_META_SCHEMA_V3 | MACRO_META_SCHEMA_V4 | MACRO_META_SCHEMA_V5
+            MACRO_META_SCHEMA_V3
+                | MACRO_META_SCHEMA_V4
+                | MACRO_META_SCHEMA_V5
+                | MACRO_META_SCHEMA_V6
         ) {
             let sh = self
                 .dims
                 .strat_h
-                .ok_or_else(|| "macro_meta v3/v4/v5 missing dims.strat_h".to_owned())?;
+                .ok_or_else(|| "macro_meta v3/v4/v5/v6 missing dims.strat_h".to_owned())?;
             let num_research =
                 self.dims
                     .num_research
@@ -537,7 +717,7 @@ impl MacroMetaBundle {
                 &w.endgame_head,
             ) else {
                 return Err(
-                    "macro_meta v3/v4/v5 missing strat_fc/strat_ln/research/comp/endgame weights"
+                    "macro_meta v3/v4/v5/v6 missing strat_fc/strat_ln/research/comp/endgame weights"
                         .into(),
                 );
             };
@@ -552,7 +732,7 @@ impl MacroMetaBundle {
                 || !ok_lin(chd, num_comp, sh)
                 || !ok_lin(eh, NUM_ENDGAME, sh)
             {
-                return Err("macro_meta v3/v4/v5 strategic head shape mismatch".into());
+                return Err("macro_meta v3/v4/v5/v6 strategic head shape mismatch".into());
             }
             if let Some(rt) = &self.calibration.research_temps
                 && rt.len() != num_research
@@ -564,7 +744,10 @@ impl MacroMetaBundle {
             {
                 return Err("macro_meta comp_temps length mismatch".into());
             }
-            if matches!(self.schema, MACRO_META_SCHEMA_V4 | MACRO_META_SCHEMA_V5) {
+            if matches!(
+                self.schema,
+                MACRO_META_SCHEMA_V4 | MACRO_META_SCHEMA_V5 | MACRO_META_SCHEMA_V6
+            ) {
                 let num_intel =
                     self.dims
                         .num_intel
@@ -575,7 +758,7 @@ impl MacroMetaBundle {
                         });
                 let num_eco = self.dims.num_eco_targets.unwrap_or(NUM_ECO_TARGETS);
                 let (Some(ih), Some(ech)) = (&w.intel_head, &w.eco_head) else {
-                    return Err("macro_meta v4/v5 missing intel_head/eco_head weights".into());
+                    return Err("macro_meta v4/v5/v6 missing intel_head/eco_head weights".into());
                 };
                 if num_intel == 0
                     || num_intel > NUM_INTEL_V5
@@ -583,12 +766,60 @@ impl MacroMetaBundle {
                     || !ok_lin(ih, num_intel, sh)
                     || !ok_lin(ech, NUM_ECO_TARGETS, sh)
                 {
-                    return Err("macro_meta v4/v5 intel/eco head shape mismatch".into());
+                    return Err("macro_meta v4/v5/v6 intel/eco head shape mismatch".into());
                 }
                 if let Some(it) = &self.calibration.intel_temps
                     && it.len() != num_intel
                 {
-                    return Err("macro_meta v4/v5 intel_temps length mismatch".into());
+                    return Err("macro_meta v4/v5/v6 intel_temps length mismatch".into());
+                }
+                if self.schema == MACRO_META_SCHEMA_V6 {
+                    let cal = &self.calibration;
+                    let ok_pos_1d = |opt: &Option<Vec<f32>>, n: usize| {
+                        opt.as_ref().is_some_and(|v| {
+                            v.len() == n && v.iter().all(|&t| t.is_finite() && t > 0.0)
+                        })
+                    };
+                    let ok_pos_2d = |opt: &Option<Vec<Vec<f32>>>, cols: usize| {
+                        opt.as_ref().is_some_and(|m| {
+                            m.len() == NUM_PHASE_BUCKETS
+                                && m.iter().all(|r| {
+                                    r.len() == cols && r.iter().all(|&t| t.is_finite() && t > 0.0)
+                                })
+                        })
+                    };
+                    let ok_fin_2d = |opt: &Option<Vec<Vec<f32>>>, cols: usize| {
+                        opt.as_ref().is_some_and(|m| {
+                            m.len() == NUM_PHASE_BUCKETS
+                                && m.iter()
+                                    .all(|r| r.len() == cols && r.iter().all(|&b| b.is_finite()))
+                        })
+                    };
+                    let ok_unit_1d = |opt: &Option<Vec<f32>>, n: usize| {
+                        opt.as_ref().is_some_and(|v| {
+                            v.len() == n
+                                && v.iter().all(|&x| x.is_finite() && (0.0..=1.0).contains(&x))
+                        })
+                    };
+                    if !ok_pos_1d(&cal.phase_posture_temps, NUM_PHASE_BUCKETS)
+                        || !ok_pos_1d(&cal.phase_intent_temps, NUM_PHASE_BUCKETS)
+                        || !ok_pos_2d(&cal.phase_threat_temps, NUM_THREATS)
+                        || !ok_pos_2d(&cal.phase_research_temps, num_research)
+                        || !ok_fin_2d(&cal.phase_research_biases, num_research)
+                        || !ok_pos_2d(&cal.phase_comp_temps, num_comp)
+                        || !ok_fin_2d(&cal.phase_comp_biases, num_comp)
+                        || !ok_pos_2d(&cal.phase_endgame_temps, NUM_ENDGAME)
+                        || !ok_fin_2d(&cal.phase_endgame_biases, NUM_ENDGAME)
+                        || !ok_pos_2d(&cal.phase_intel_temps, num_intel)
+                        || !ok_fin_2d(&cal.phase_intel_biases, num_intel)
+                        || !ok_unit_1d(&cal.comp_base_rates, num_comp)
+                        || !ok_unit_1d(&cal.comp_calibrated_thresholds, num_comp)
+                        || !ok_unit_1d(&cal.threat_base_rates, NUM_THREATS)
+                    {
+                        return Err(
+                            "macro_meta v6 phase calibration or base-rate metadata invalid".into(),
+                        );
+                    }
                 }
             }
         }
@@ -597,6 +828,11 @@ impl MacroMetaBundle {
 
     /// Exact pure-Rust forward pass matching Contract B (`v1`, 48-dim).
     pub fn forward(&self, x: &[f32; MACRO_META_FEAT_DIM], adaptive: bool) -> MacroMetaOutput {
+        self.forward_slice(x, adaptive)
+    }
+
+    /// Exact pure-Rust forward pass matching W21 (`v6`, 98-dim; backward-compatible with `v1..v5`).
+    pub fn forward_v6(&self, x: &[f32; MACRO_META_V6_FEAT_DIM], adaptive: bool) -> MacroMetaOutput {
         self.forward_slice(x, adaptive)
     }
 
@@ -697,7 +933,10 @@ impl MacroMetaBundle {
             prev_int_raw = int_raw;
         }
 
-        // Optional v3/v4 strategic coda runs ONCE on final belief state z.
+        // Phase bucket from feature col 7 (`log_tick`) for optional W21 v6 phase calibration.
+        let pb = phase_bucket_from_log_tick(x.get(7).copied().unwrap_or(0.0));
+
+        // Optional v3/v4/v5/v6 strategic coda runs ONCE on final belief state z.
         let (
             research_logits,
             research_probs,
@@ -725,33 +964,84 @@ impl MacroMetaBundle {
             let el_v = eh.apply(&hs);
             let mut rp = Vec::with_capacity(rl_v.len());
             for (i, &logit) in rl_v.iter().enumerate() {
-                let t = self
-                    .calibration
-                    .research_temps
-                    .as_ref()
-                    .and_then(|v| v.get(i).copied())
-                    .unwrap_or(1.0)
-                    .max(1e-4);
-                rp.push(sigmoid(logit / t));
+                let (t, bias) = if let Some(pt) = &self.calibration.phase_research_temps {
+                    let temp = pt
+                        .get(pb)
+                        .and_then(|r| r.get(i).copied())
+                        .unwrap_or(1.0)
+                        .max(1e-4);
+                    let b = self
+                        .calibration
+                        .phase_research_biases
+                        .as_ref()
+                        .and_then(|m| m.get(pb))
+                        .and_then(|r| r.get(i).copied())
+                        .unwrap_or(0.0);
+                    (temp, b)
+                } else {
+                    let temp = self
+                        .calibration
+                        .research_temps
+                        .as_ref()
+                        .and_then(|v| v.get(i).copied())
+                        .unwrap_or(1.0)
+                        .max(1e-4);
+                    (temp, 0.0)
+                };
+                rp.push(sigmoid(logit / t + bias));
             }
             let n_comp = cl_v.len();
             let mut cp = Vec::with_capacity(n_comp);
             for (i, &logit) in cl_v.iter().enumerate() {
-                let t = self
-                    .calibration
-                    .comp_temps
-                    .as_ref()
-                    .and_then(|v| v.get(i).copied())
-                    .unwrap_or(1.0)
-                    .max(1e-4);
-                cp.push(sigmoid(logit / t));
+                let (t, bias) = if let Some(pt) = &self.calibration.phase_comp_temps {
+                    let temp = pt
+                        .get(pb)
+                        .and_then(|r| r.get(i).copied())
+                        .unwrap_or(1.0)
+                        .max(1e-4);
+                    let b = self
+                        .calibration
+                        .phase_comp_biases
+                        .as_ref()
+                        .and_then(|m| m.get(pb))
+                        .and_then(|r| r.get(i).copied())
+                        .unwrap_or(0.0);
+                    (temp, b)
+                } else {
+                    let temp = self
+                        .calibration
+                        .comp_temps
+                        .as_ref()
+                        .and_then(|v| v.get(i).copied())
+                        .unwrap_or(1.0)
+                        .max(1e-4);
+                    (temp, 0.0)
+                };
+                cp.push(sigmoid(logit / t + bias));
             }
             let mut el = [0.0_f32; NUM_ENDGAME];
             let mut ep = [0.0_f32; NUM_ENDGAME];
             let e_temps = self.calibration.endgame_temps.unwrap_or([1.0; NUM_ENDGAME]);
             for i in 0..NUM_ENDGAME {
                 el[i] = el_v[i];
-                ep[i] = sigmoid(el[i] / e_temps[i].max(1e-4));
+                let (t, bias) = if let Some(pt) = &self.calibration.phase_endgame_temps {
+                    let temp = pt
+                        .get(pb)
+                        .and_then(|r| r.get(i).copied())
+                        .unwrap_or(1.0)
+                        .max(1e-4);
+                    let b = self
+                        .calibration
+                        .phase_endgame_biases
+                        .as_ref()
+                        .and_then(|m| m.get(pb))
+                        .and_then(|r| r.get(i).copied())
+                        .unwrap_or(0.0);
+                    (temp, b)
+                } else {
+                    (e_temps[i].max(1e-4), 0.0)
+                };
+                ep[i] = sigmoid(el[i] / t + bias);
             }
             let (il_opt, ip_opt, eco_opt) =
                 if let (Some(ih), Some(ech)) = (&w.intel_head, &w.eco_head) {
@@ -759,14 +1049,31 @@ impl MacroMetaBundle {
                     let eco_v = ech.apply(&hs);
                     let mut ip = Vec::with_capacity(il_v.len());
                     for (i, &logit) in il_v.iter().enumerate() {
-                        let t = self
-                            .calibration
-                            .intel_temps
-                            .as_ref()
-                            .and_then(|v| v.get(i).copied())
-                            .unwrap_or(1.0)
-                            .max(1e-4);
-                        ip.push(sigmoid(logit / t));
+                        let (t, bias) = if let Some(pt) = &self.calibration.phase_intel_temps {
+                            let temp = pt
+                                .get(pb)
+                                .and_then(|r| r.get(i).copied())
+                                .unwrap_or(1.0)
+                                .max(1e-4);
+                            let b = self
+                                .calibration
+                                .phase_intel_biases
+                                .as_ref()
+                                .and_then(|m| m.get(pb))
+                                .and_then(|r| r.get(i).copied())
+                                .unwrap_or(0.0);
+                            (temp, b)
+                        } else {
+                            let temp = self
+                                .calibration
+                                .intel_temps
+                                .as_ref()
+                                .and_then(|v| v.get(i).copied())
+                                .unwrap_or(1.0)
+                                .max(1e-4);
+                            (temp, 0.0)
+                        };
+                        ip.push(sigmoid(logit / t + bias));
                     }
                     let mut eco = [0.0_f32; NUM_ECO_TARGETS];
                     for i in 0..NUM_ECO_TARGETS {
@@ -803,19 +1110,47 @@ impl MacroMetaBundle {
         let v_value = w.v_head.apply(&hc)[0];
 
         // Calibration and Q-reranking once after loop exit.
-        let post_temp = self.calibration.posture_temp.max(1e-4);
+        let post_temp = self
+            .calibration
+            .phase_posture_temps
+            .as_ref()
+            .and_then(|v| v.get(pb).copied())
+            .unwrap_or(self.calibration.posture_temp)
+            .max(1e-4);
         let mut post_scaled = [0.0_f32; NUM_POSTURES];
         for i in 0..NUM_POSTURES {
             post_scaled[i] = post_logits[i] / post_temp;
         }
         let posture_probs = softmax_5(&post_scaled);
 
+        let thr_t0 = self
+            .calibration
+            .phase_threat_temps
+            .as_ref()
+            .and_then(|m| m.get(pb))
+            .and_then(|r| r.first().copied())
+            .unwrap_or(self.calibration.threat_temps[0])
+            .max(1e-4);
+        let thr_t1 = self
+            .calibration
+            .phase_threat_temps
+            .as_ref()
+            .and_then(|m| m.get(pb))
+            .and_then(|r| r.get(1).copied())
+            .unwrap_or(self.calibration.threat_temps[1])
+            .max(1e-4);
         let threat_probs = [
-            sigmoid(thr_logits[0] / self.calibration.threat_temps[0].max(1e-4)),
-            sigmoid(thr_logits[1] / self.calibration.threat_temps[1].max(1e-4)),
+            sigmoid(thr_logits[0] / thr_t0),
+            sigmoid(thr_logits[1] / thr_t1),
         ];
 
-        let int_temp = self.calibration.intent_temp.max(1e-4);
+        let int_temp = self
+            .calibration
+            .phase_intent_temps
+            .as_ref()
+            .and_then(|v| v.get(pb).copied())
+            .unwrap_or(self.calibration.intent_temp)
+            .max(1e-4);
         let mut int_logits_cal = [0.0_f32; NUM_INTENTS];
         for i in 0..NUM_INTENTS {
             int_logits_cal[i] = int_logits[i] / int_temp;
@@ -986,6 +1321,16 @@ impl MacroMetaController {
         self.model.is_some()
     }
 
+    pub fn schema(&self) -> Option<u32> {
+        self.model.as_ref().map(|m| m.schema)
+    }
+
+    pub fn comp_calibrated_thresholds(&self) -> Option<&[f32]> {
+        self.model
+            .as_ref()
+            .and_then(|m| m.calibration.comp_calibrated_thresholds.as_deref())
+    }
+
     pub fn weights_sha256(&self) -> Option<&str> {
         self.weights_sha256.as_deref()
     }
@@ -1049,6 +1394,26 @@ impl MacroMetaController {
         tick: u32,
         home_threat: bool,
         features: &[f32; MACRO_META_V5_FEAT_DIM],
+    ) -> MacroMetaAdvice {
+        self.observe_slice_from(tick, MACRO_META_EARLY_MIN_TICK, home_threat, features)
+    }
+
+    /// Evaluate `MacroMeta v6` (`98d` phase-calibrated; backward-compatible with `v1..v5`).
+    pub fn observe_v6(
+        &mut self,
+        tick: u32,
+        home_threat: bool,
+        features: &[f32; MACRO_META_V6_FEAT_DIM],
+    ) -> MacroMetaAdvice {
+        self.observe_slice(tick, home_threat, features)
+    }
+
+    /// Evaluate `MacroMeta v6` (`98d`) from `1:00` (`MACRO_META_EARLY_MIN_TICK`) onward.
+    pub fn observe_v6_early(
+        &mut self,
+        tick: u32,
+        home_threat: bool,
+        features: &[f32; MACRO_META_V6_FEAT_DIM],
     ) -> MacroMetaAdvice {
         self.observe_slice_from(tick, MACRO_META_EARLY_MIN_TICK, home_threat, features)
     }
@@ -1216,6 +1581,7 @@ pub struct MacroMetaTracker {
     own_workers_lost_cum: u32,
     own_army_lost_cum: f32,
     opp_army_lost_cum: f32,
+    last_army_trade_diff_30s: f32,
     history: VecDeque<Snapshot30s>,
 }
 
@@ -1261,6 +1627,7 @@ impl MacroMetaTracker {
             own_workers_lost_cum: 0,
             own_army_lost_cum: 0.0,
             opp_army_lost_cum: 0.0,
+            last_army_trade_diff_30s: 0.0,
             history: VecDeque::with_capacity(16),
         }
     }
@@ -1665,6 +2032,7 @@ impl MacroMetaTracker {
         let opp_army_lost_30s = prev_30s.map_or(self.opp_army_lost_cum, |s| {
             (self.opp_army_lost_cum - s.opp_army_lost_val).max(0.0)
         });
+        self.last_army_trade_diff_30s = opp_army_lost_30s - own_army_lost_30s;
 
         // 19..26: own military & flow
         x[19] = (own_army_val / 5000.0).min(3.0);
@@ -2119,6 +2487,114 @@ impl MacroMetaTracker {
         x[MM_PHASE_NORM_MAIN_STALENESS] = phase_norm_main_staleness(x[60], world.tick);
         x
     }
+
+    /// Compute the exact 98-dim `macro_meta_v6` feature vector (`0..97`, W21),
+    /// matching `pro_macro_extract.py` slot-for-slot on `90..97`.
+    pub fn extract_features_v6(
+        &mut self,
+        world: &World,
+        data: &UnitData,
+        structures: &EnemyStructureHistory,
+        map_remaining_res_ratio: f32,
+    ) -> [f32; MACRO_META_V6_FEAT_DIM] {
+        let base90 = self.extract_features_v5(world, data, structures, map_remaining_res_ratio);
+        let mut x = [0.0_f32; MACRO_META_V6_FEAT_DIM];
+        x[..MACRO_META_V5_FEAT_DIM].copy_from_slice(&base90);
+
+        let mut own_halls: Vec<(f32, f32)> = Vec::new();
+        let mut own_workers = 0u32;
+        let mut own_prod_sites = 0u32;
+        let mut own_tech_tier = 1u8;
+        let mut reports_gas = false;
+        for (&tag, u) in &world.allies {
+            if u.health <= 0.0 || u.hallucination || world.dead_units.contains(&tag) {
+                continue;
+            }
+            if is_gas_struct_kind(u.kind) && u.progress >= 0.999 && u.vespene_contents > 0 {
+                reports_gas = true;
+            }
+            let tier = tech_tier_of_kind(u.kind);
+            if tier > own_tech_tier {
+                own_tech_tier = tier;
+            }
+            if u.progress < 1.0 {
+                continue;
+            }
+            if is_townhall_kind(u.kind) {
+                own_halls.push((u.x, u.y));
+            }
+            if is_worker_kind(u.kind) {
+                own_workers += 1;
+            }
+            if is_prod_struct_kind(u.kind) {
+                own_prod_sites += 1;
+            }
+        }
+        let mut act_gas_now = 0u32;
+        for (&tag, u) in &world.allies {
+            if u.health <= 0.0
+                || u.hallucination
+                || u.progress < 1.0
+                || world.dead_units.contains(&tag)
+            {
+                continue;
+            }
+            if is_gas_struct_kind(u.kind)
+                && (u.vespene_contents > 0 || (!reports_gas && u.ideal_harvesters > 0))
+            {
+                act_gas_now += 1;
+            }
+        }
+        let own_bases_ready = own_halls.len() as u32;
+        let has_neutral_minerals = world.neutral.values().any(|u| u.mineral_contents > 0);
+        let act_bases_now = if has_neutral_minerals {
+            own_halls
+                .iter()
+                .filter(|&&(hx, hy)| {
+                    world.neutral.values().any(|p| {
+                        p.mineral_contents > 0
+                            && !world.dead_units.contains(&p.tag)
+                            && (p.x - hx).hypot(p.y - hy) <= 12.0
+                    })
+                })
+                .count() as u32
+        } else {
+            own_bases_ready
+        };
+
+        let mut seen_e_army_val = 0.0_f32;
+        let mut seen_e_air_val = 0.0_f32;
+        for eu in self.seen_enemy_mobile.values() {
+            if eu.is_worker || eu.is_static_def {
+                continue;
+            }
+            seen_e_army_val += eu.value;
+            if eu.is_air {
+                seen_e_air_val += eu.value;
+            }
+        }
+        let upgs_done = world.upgrades.len() as u32;
+        let mins = world.minerals as f32;
+        let gas = world.vespene as f32;
+
+        x[MM_OWN_REM_GAS_PATCHES_NORM] =
+            (act_gas_now as f32 / (2.0 * act_bases_now.max(1) as f32).max(2.0)).min(1.5);
+        x[MM_ACTIVE_PROD_BUILDINGS_NORM] = (own_prod_sites as f32 / 12.0).min(2.0);
+        x[MM_OWN_COMPLETED_TECH_TIER_NORM] =
+            ((0.25 * own_tech_tier as f32 + 0.05 * upgs_done.min(10) as f32) / 1.25).min(1.0);
+        x[MM_ENEMY_AIR_TO_GROUND_SUPPLY_RATIO] = if seen_e_army_val > 1e-6 {
+            (seen_e_air_val / seen_e_army_val.max(1.0)).min(1.0)
+        } else {
+            0.0
+        };
+        x[MM_OWN_WORKER_TO_ACTIVE_BASE_RATIO] =
+            (own_workers as f32 / (16.0 * act_bases_now.max(1) as f32).max(16.0)).min(2.0);
+        x[MM_MINED_OUT_BASES_COUNT_NORM] =
+            (own_bases_ready.saturating_sub(act_bases_now) as f32 / 4.0).min(1.5);
+        x[MM_RECENT_ARMY_TRADE_30S] = (self.last_army_trade_diff_30s / 1000.0).tanh();
+        x[MM_GAS_BANK_TO_MIN_RATIO] = gas / (mins + gas).max(200.0);
+        x
+    }
 }
 
 fn enemy_comp_bucket(kind: u32) -> Option<usize> {
@@ -2461,10 +2937,7 @@ mod tests {
                 posture_temp: 1.0,
                 threat_temps: [1.0, 1.0],
                 intent_temp: 1.0,
-                research_temps: None,
-                comp_temps: None,
-                endgame_temps: None,
-                intel_temps: None,
+                ..Default::default()
             },
             q_rerank: MacroMetaQRerank {
                 beta: 0.5,
@@ -2600,7 +3073,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires MOTHMAN_MACRO_META_GOLDEN_DIR pointing to macro_meta_v1|v3|v4|v5.json + golden_vectors.json"]
+    #[ignore = "requires MOTHMAN_MACRO_META_GOLDEN_DIR pointing to macro_meta_v1|v3|v4|v5|v6.json + golden_vectors.json"]
     fn macro_meta_v1_golden_vectors_match_python_when_exported() {
         #[derive(Deserialize)]
         struct ExpectedFixed {
@@ -2672,7 +3145,9 @@ mod tests {
             env::var_os("MOTHMAN_MACRO_META_GOLDEN_DIR")
                 .expect("MOTHMAN_MACRO_META_GOLDEN_DIR must be set"),
         );
-        let model_path = if dir.join("macro_meta_v5.json").exists() {
+        let model_path = if dir.join("macro_meta_v6.json").exists() {
+            dir.join("macro_meta_v6.json")
+        } else if dir.join("macro_meta_v5.json").exists() {
             dir.join("macro_meta_v5.json")
         } else if dir.join("macro_meta_v4.json").exists() {
             dir.join("macro_meta_v4.json")
@@ -2682,7 +3157,16 @@ mod tests {
             dir.join("macro_meta_v1.json")
         };
         let (bundle, sha) = MacroMetaBundle::from_file(&model_path).expect("load macro_meta json");
-        if bundle.schema == MACRO_META_SCHEMA_V5 {
+        if bundle.schema == MACRO_META_SCHEMA_V6 {
+            let expected_names: Vec<String> = MACRO_FEATURE_NAMES_V6
+                .iter()
+                .map(|&s| s.to_owned())
+                .collect();
+            assert_eq!(
+                bundle.feature_names, expected_names,
+                "Rust MACRO_FEATURE_NAMES_V6 must match macro_meta_v6.json slot-for-slot"
+            );
+        } else if bundle.schema == MACRO_META_SCHEMA_V5 {
             let expected_names: Vec<String> = MACRO_FEATURE_NAMES_V5
                 .iter()
                 .map(|&s| s.to_owned())
@@ -3409,6 +3893,7 @@ mod tests {
                 comp_temps: Some(vec![1.0; NUM_COMP_V5]),
                 endgame_temps: Some([1.0; NUM_ENDGAME]),
                 intel_temps: Some(vec![1.0; NUM_INTEL_V5]),
+                ..Default::default()
             },
             q_rerank: MacroMetaQRerank {
                 beta: 0.5,
@@ -3430,6 +3915,322 @@ mod tests {
         assert!(adv.research_probs[RES_OVERLORD_SPEED] > 0.5);
         assert!(adv.comp_probs[COMP_HYDRALISK] > 0.5);
         assert!(adv.intel_probs[INTEL_TERRAN_SPOTTER_DEPOT] > 0.5);
+    }
+
+    #[test]
+    fn w21_macro_meta_v6_extracts_late_eco_tech_and_trade_and_phase_calibrates() {
+        // 1. Verify phase_bucket_from_log_tick matches Python boundaries 0/6720/13440/20160.
+        let lt = |t: u32| (1.0_f32 + (t as f32) / 1344.0).ln() / 3.0;
+        assert_eq!(phase_bucket_from_log_tick(lt(0)), 0);
+        assert_eq!(phase_bucket_from_log_tick(lt(6716)), 0);
+        assert_eq!(phase_bucket_from_log_tick(lt(6720)), 1);
+        assert_eq!(phase_bucket_from_log_tick(lt(13436)), 1);
+        assert_eq!(phase_bucket_from_log_tick(lt(13440)), 2);
+        assert_eq!(phase_bucket_from_log_tick(lt(20156)), 2);
+        assert_eq!(phase_bucket_from_log_tick(lt(20160)), 3);
+        assert_eq!(phase_bucket_from_log_tick(f32::NAN), 0);
+        assert_eq!(phase_bucket_from_log_tick(f32::INFINITY), 0);
+
+        // 2. Verify extract_features_v6 slots 90..97.
+        let mut raw = vec![
+            0x4a, 46, 0x22, 44, 0x12, 42, 0x08, 1, 0x12, 4, 0x08, 16, 0x10, 16, 0x1a, 32,
+        ];
+        raw.extend([0xff_u8; 32]);
+        let mut map = MapInfo::decode(&raw).unwrap();
+        map.start_locations = vec![(10.0, 10.0), (140.0, 140.0)];
+        let mut data = UnitData::default();
+        for (k, m, g, structure) in [
+            (59, 400, 0, true),
+            (61, 75, 0, true),
+            (62, 150, 0, true),
+            (70, 150, 150, true),
+            (84, 50, 0, false),
+            (108, 100, 100, false),
+            (110, 75, 25, false),
+        ] {
+            data.units.insert(
+                k,
+                crate::world::UnitType {
+                    mineral_cost: m,
+                    vespene_cost: g,
+                    structure,
+                    ground_range: if structure { 0.0 } else { 4.0 },
+                    air_range: if k == 108 { 3.0 } else { 0.0 },
+                    ..Default::default()
+                },
+            );
+        }
+        let mut w = World {
+            tick: 14000,
+            minerals: 200,
+            vespene: 600,
+            upgrades: [1, 2, 3, 4].into_iter().collect(),
+            ..Default::default()
+        };
+        // 2 completed Nexuses: main (10,10) mined out, nat (40,40) has live mineral patch.
+        w.allies.insert(
+            1,
+            Unit {
+                tag: 1,
+                kind: 59,
+                x: 10.0,
+                y: 10.0,
+                health: 1000.0,
+                progress: 1.0,
+                ..Default::default()
+            },
+        );
+        w.allies.insert(
+            2,
+            Unit {
+                tag: 2,
+                kind: 59,
+                x: 40.0,
+                y: 40.0,
+                health: 1000.0,
+                progress: 1.0,
+                ..Default::default()
+            },
+        );
+        w.neutral.insert(
+            100,
+            Unit {
+                tag: 100,
+                kind: 341,
+                x: 44.0,
+                y: 40.0,
+                mineral_contents: 900,
+                health: 100.0,
+                progress: 1.0,
+                ..Default::default()
+            },
+        );
+        // 2 active Assimilators, 6 Gateways, 1 Robotics Bay (tier 3), 24 Probes.
+        for i in 0..2u64 {
+            w.allies.insert(
+                10 + i,
+                Unit {
+                    tag: 10 + i,
+                    kind: 61,
+                    x: 40.0,
+                    y: 45.0,
+                    vespene_contents: 1500,
+                    health: 300.0,
+                    progress: 1.0,
+                    ..Default::default()
+                },
+            );
+        }
+        for i in 0..6u64 {
+            w.allies.insert(
+                20 + i,
+                Unit {
+                    tag: 20 + i,
+                    kind: 62,
+                    x: 15.0,
+                    y: 15.0,
+                    health: 500.0,
+                    progress: 1.0,
+                    ..Default::default()
+                },
+            );
+        }
+        w.allies.insert(
+            30,
+            Unit {
+                tag: 30,
+                kind: 70,
+                x: 15.0,
+                y: 18.0,
+                health: 500.0,
+                progress: 1.0,
+                ..Default::default()
+            },
+        );
+        for i in 0..24u64 {
+            w.allies.insert(
+                40 + i,
+                Unit {
+                    tag: 40 + i,
+                    kind: 84,
+                    x: 40.0,
+                    y: 41.0,
+                    health: 20.0,
+                    progress: 1.0,
+                    ..Default::default()
+                },
+            );
+        }
+        // Enemy: 1 Mutalisk (200v, air) + 2 Roaches (200v, ground) -> air ratio = 0.5.
+        w.enemies.insert(
+            200,
+            Unit {
+                tag: 200,
+                kind: 108,
+                x: 80.0,
+                y: 80.0,
+                flying: true,
+                health: 120.0,
+                progress: 1.0,
+                ..Default::default()
+            },
+        );
+        for i in 0..2u64 {
+            w.enemies.insert(
+                201 + i,
+                Unit {
+                    tag: 201 + i,
+                    kind: 110,
+                    x: 80.0,
+                    y: 80.0,
+                    health: 145.0,
+                    progress: 1.0,
+                    ..Default::default()
+                },
+            );
+        }
+        let mut tracker = MacroMetaTracker::new(
+            WorkerRace::Protoss,
+            Some(Sc2Race::Zerg),
+            false,
+            Some((10.0, 10.0)),
+            &map,
+        );
+        let structures = EnemyStructureHistory::default();
+        tracker.observe(&w, &data, &structures);
+        let x6 = tracker.extract_features_v6(&w, &data, &structures, 0.5);
+        assert!((x6[MM_OWN_REM_GAS_PATCHES_NORM] - 1.0).abs() < 1e-5);
+        assert!((x6[MM_ACTIVE_PROD_BUILDINGS_NORM] - 0.5).abs() < 1e-5);
+        assert!((x6[MM_OWN_COMPLETED_TECH_TIER_NORM] - (0.75 + 0.20) / 1.25).abs() < 1e-5);
+        assert!((x6[MM_ENEMY_AIR_TO_GROUND_SUPPLY_RATIO] - 0.5).abs() < 1e-5);
+        assert!((x6[MM_OWN_WORKER_TO_ACTIVE_BASE_RATIO] - 1.5).abs() < 1e-5);
+        assert!((x6[MM_MINED_OUT_BASES_COUNT_NORM] - 0.25).abs() < 1e-5);
+        assert!((x6[MM_RECENT_ARMY_TRADE_30S] - 0.0).abs() < 1e-5);
+        assert!((x6[MM_GAS_BANK_TO_MIN_RATIO] - 0.75).abs() < 1e-5);
+
+        // 3. Verify schema=6 bundle validation, phase-stratified temp+bias calibration, and observe_v6.
+        let d = 8;
+        let sh = 6;
+        let z_dim = d + NUM_POSTURES + NUM_THREATS;
+        let lin = |out: usize, inp: usize, val: f32, b: f32| LinearLayer {
+            w: vec![vec![val; inp]; out],
+            b: vec![b; out],
+        };
+        let ln = |dim: usize| LayerNormParams {
+            w: vec![1.0; dim],
+            b: vec![0.0; dim],
+        };
+        let mut phase_comp_biases = vec![vec![0.0_f32; NUM_COMP_V5]; NUM_PHASE_BUCKETS];
+        phase_comp_biases[0][COMP_COLOSSUS] = -3.0;
+        phase_comp_biases[2][COMP_COLOSSUS] = 3.0;
+        let bundle = MacroMetaBundle {
+            schema: MACRO_META_SCHEMA_V6,
+            name: MACRO_META_NAME_V6.into(),
+            step_loops: MACRO_META_STEP_LOOPS,
+            feature_dim: MACRO_META_V6_FEAT_DIM,
+            feature_names: MACRO_FEATURE_NAMES_V6
+                .iter()
+                .map(|&s| s.to_owned())
+                .collect(),
+            posture_names: vec![],
+            threat_names: vec![],
+            intent_names: vec![],
+            intel_names: vec![],
+            eco_target_names: vec![],
+            dims: MacroMetaDims {
+                d,
+                loop_mid_dim: 12,
+                max_loops: 3,
+                pol_h: 4,
+                strat_h: Some(sh),
+                crit_h: 4,
+                num_research: Some(NUM_RESEARCH_V5),
+                num_comp: Some(NUM_COMP_V5),
+                num_intel: Some(NUM_INTEL_V5),
+                num_eco_targets: Some(NUM_ECO_TARGETS),
+            },
+            adaptive_exit: AdaptiveExitConfig {
+                kl_thresh: 0.0,
+                min_loops: 2,
+                fixedpt_eps: 0.01,
+            },
+            norm: NormParams {
+                mean: vec![0.0; MACRO_META_V6_FEAT_DIM],
+                inv_std: vec![1.0; MACRO_META_V6_FEAT_DIM],
+            },
+            weights: MacroMetaWeights {
+                pre_fc: lin(d, MACRO_META_V6_FEAT_DIM, 0.02, 0.0),
+                pre_ln: ln(d),
+                core_ln: ln(d),
+                core_fc1: lin(12, d, 0.02, 0.0),
+                core_fc2: lin(d, 12, 0.02, 0.0),
+                step_emb: Some(vec![vec![0.01; d]; 3]),
+                posture_head: lin(NUM_POSTURES, d, 0.05, 0.0),
+                threat_head: lin(NUM_THREATS, d, 0.05, 0.0),
+                policy_fc: lin(4, z_dim, 0.05, 0.0),
+                policy_ln: ln(4),
+                intent_head: lin(NUM_INTENTS, 4, 0.05, 0.0),
+                strat_fc: Some(lin(sh, z_dim, 0.05, 0.0)),
+                strat_ln: Some(ln(sh)),
+                research_head: Some(lin(NUM_RESEARCH_V5, sh, 0.05, 0.0)),
+                comp_head: Some(lin(NUM_COMP_V5, sh, 0.0, 0.0)),
+                endgame_head: Some(lin(NUM_ENDGAME, sh, 0.05, 0.0)),
+                intel_head: Some(lin(NUM_INTEL_V5, sh, 0.05, 0.0)),
+                eco_head: Some(lin(NUM_ECO_TARGETS, sh, 0.05, 0.5)),
+                critic_fc: lin(4, z_dim, 0.05, 0.0),
+                critic_ln: ln(4),
+                q_head: lin(NUM_INTENTS, 4, 0.05, 0.0),
+                v_head: lin(1, 4, 0.05, 0.0),
+            },
+            calibration: MacroMetaCalibration {
+                posture_temp: 1.0,
+                threat_temps: [1.0, 1.0],
+                intent_temp: 1.0,
+                research_temps: Some(vec![1.0; NUM_RESEARCH_V5]),
+                comp_temps: Some(vec![1.0; NUM_COMP_V5]),
+                endgame_temps: Some([1.0; NUM_ENDGAME]),
+                intel_temps: Some(vec![1.0; NUM_INTEL_V5]),
+                phase_posture_temps: Some(vec![1.0; NUM_PHASE_BUCKETS]),
+                phase_intent_temps: Some(vec![1.0; NUM_PHASE_BUCKETS]),
+                phase_threat_temps: Some(vec![vec![1.0; NUM_THREATS]; NUM_PHASE_BUCKETS]),
+                phase_research_temps: Some(vec![vec![1.0; NUM_RESEARCH_V5]; NUM_PHASE_BUCKETS]),
+                phase_research_biases: Some(vec![vec![0.0; NUM_RESEARCH_V5]; NUM_PHASE_BUCKETS]),
+                phase_comp_temps: Some(vec![vec![1.0; NUM_COMP_V5]; NUM_PHASE_BUCKETS]),
+                phase_comp_biases: Some(phase_comp_biases),
+                phase_endgame_temps: Some(vec![vec![1.0; NUM_ENDGAME]; NUM_PHASE_BUCKETS]),
+                phase_endgame_biases: Some(vec![vec![0.0; NUM_ENDGAME]; NUM_PHASE_BUCKETS]),
+                phase_intel_temps: Some(vec![vec![1.0; NUM_INTEL_V5]; NUM_PHASE_BUCKETS]),
+                phase_intel_biases: Some(vec![vec![0.0; NUM_INTEL_V5]; NUM_PHASE_BUCKETS]),
+                comp_base_rates: Some(vec![0.1; NUM_COMP_V5]),
+                comp_calibrated_thresholds: Some(vec![0.35; NUM_COMP_V5]),
+                threat_base_rates: Some(vec![0.15; NUM_THREATS]),
+            },
+            q_rerank: MacroMetaQRerank {
+                beta: 0.5,
+                min_pro_prob: 0.03,
+                q_clip: 1.0,
+            },
+        };
+        bundle.validate().expect("v6 bundle valid");
+        let mut x_early = [0.0_f32; MACRO_META_V6_FEAT_DIM];
+        x_early[7] = lt(2000); // bucket 0 -> Colossus bias -3.0
+        let mut x_late = [0.0_f32; MACRO_META_V6_FEAT_DIM];
+        x_late[7] = lt(15000); // bucket 2 -> Colossus bias +3.0
+        let out_early = bundle.forward_v6(&x_early, false);
+        let out_late = bundle.forward_v6(&x_late, false);
+        assert!(out_early.comp_probs.as_ref().unwrap()[COMP_COLOSSUS] < 0.1);
+        assert!(out_late.comp_probs.as_ref().unwrap()[COMP_COLOSSUS] > 0.9);
+
+        let mut ctrl = MacroMetaController::from_bundle(Arc::new(bundle), "v6sha".into());
+        assert_eq!(ctrl.schema(), Some(MACRO_META_SCHEMA_V6));
+        assert_eq!(
+            ctrl.comp_calibrated_thresholds().unwrap().len(),
+            NUM_COMP_V5
+        );
+        assert!(!ctrl.observe_v6_early(1340, false, &x_early).active);
+        let adv = ctrl.observe_v6_early(15000, false, &x_late);
+        assert!(adv.active);
+        assert!(adv.comp_probs[COMP_COLOSSUS] > 0.9);
     }
 
     #[test]

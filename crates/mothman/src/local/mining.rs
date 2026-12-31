@@ -674,4 +674,85 @@ mod gas_tests {
             "clearing pull_off_gas to 0 must resume gas saturation: {orders:?}"
         );
     }
+
+    #[test]
+    fn w21_protoss_pull_off_gas_pulls_excess_probes_to_minerals() {
+        let mut world = World {
+            tick: 2_800,
+            ..Default::default()
+        };
+        world.neutral.insert(
+            40,
+            Unit {
+                tag: 40,
+                kind: 341,
+                x: 4.0,
+                y: 0.0,
+                mineral_contents: 900,
+                health: 100.0,
+                progress: 1.0,
+                ..Default::default()
+            },
+        );
+        let probe = |tag, x, target: Option<u64>| Unit {
+            tag,
+            kind: 84,
+            x,
+            y: 0.0,
+            health: 20.0,
+            progress: 1.0,
+            orders: target
+                .into_iter()
+                .map(|t| Order::unit(gas::GATHER, t))
+                .collect(),
+            ..Default::default()
+        };
+        world.allies.extend([
+            (
+                10,
+                Unit {
+                    tag: 10,
+                    kind: 59,
+                    health: 1000.0,
+                    progress: 1.0,
+                    ..Default::default()
+                },
+            ),
+            (
+                21,
+                Unit {
+                    tag: 21,
+                    kind: 61,
+                    x: 5.0,
+                    vespene_contents: 2000,
+                    health: 300.0,
+                    progress: 1.0,
+                    ..Default::default()
+                },
+            ),
+            (1, probe(1, 5.1, Some(21))),
+            (2, probe(2, 5.2, Some(21))),
+            (3, probe(3, 5.3, Some(21))),
+        ]);
+        let mut mining = Mining::default();
+        let mut orders = Vec::new();
+        mining.propose_with_gas_pull(
+            &world,
+            &UnitData::default(),
+            WorkerRace::Protoss,
+            &[],
+            &mut orders,
+            3,
+        );
+        let pulled: Vec<u64> = orders
+            .iter()
+            .filter(|c| c.target == Target::Unit(40))
+            .flat_map(|c| c.tags.iter().copied())
+            .collect();
+        assert_eq!(
+            pulled.len(),
+            3,
+            "Protoss gas_pull_count=3 must pull all 3 Probes off Gas #2 onto minerals: {orders:?}"
+        );
+    }
 }

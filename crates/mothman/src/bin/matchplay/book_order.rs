@@ -266,15 +266,32 @@ impl Opening {
             if danger && !self.defensive {
                 self.release = Some((world.tick, "pressure"));
             } else if self.defensive {
+                let has_cyber_core = world
+                    .allies
+                    .values()
+                    .any(|u| u.kind == 72 && u.health > 0.0 && !world.dead_units.contains(&u.tag));
+                let has_shield_battery = world.allies.values().any(|u| {
+                    u.kind == 1910 && u.health > 0.0 && !world.dead_units.contains(&u.tag)
+                });
+                let awaiting_anti_battery = has_cyber_core
+                    && !has_shield_battery
+                    && job.is_some_and(|j| {
+                        symbols::command("shield-battery").is_some_and(|ab| j.schedules(ab))
+                    });
                 let elapsed_anti = self
                     .defensive_since
                     .is_some_and(|s| world.tick.saturating_sub(s) >= 2240);
+                // Waiting for an in-progress/ready Cybernetics Core (~806L) to unlock Shield
+                // Battery #1 under `PvT-ANTI-1BASE-PROXY` must not prematurely exit at 2:02 (#668).
+                let stall_limit = if awaiting_anti_battery { 960 } else { 448 };
                 let step_stalled = self
                     .last_step
-                    .is_some_and(|(_, since)| world.tick.saturating_sub(since) >= 448)
+                    .is_some_and(|(_, since)| world.tick.saturating_sub(since) >= stall_limit)
                     && world.minerals >= 250;
-                let banked_under_fire =
-                    danger && job.is_some_and(|j| !j.triggered) && world.minerals >= 300;
+                let banked_under_fire = !awaiting_anti_battery
+                    && danger
+                    && job.is_some_and(|j| !j.triggered)
+                    && world.minerals >= 300;
                 if world.tick >= 4480 || elapsed_anti || step_stalled || banked_under_fire {
                     self.release = Some((world.tick, "anti_handoff"));
                 } else if f64::from(world.food_used) > self.through {
@@ -656,8 +673,7 @@ impl Frame {
                 .chain(&mut self.book_product)
                 .chain(&mut self.continuation),
         )?;
-        self.warp_pylon_needed =
-            starved && world.tick >= mothman::local::macro_meta::MACRO_META_MIN_TICK;
+        self.warp_pylon_needed = starved && self.early_midgame;
         Ok(())
     }
 
@@ -1084,5 +1100,64 @@ mod tests {
         let released = opening.observe(&stalled_world, Some(job), true);
         assert!(released.is_none());
         assert_eq!(opening.release, Some((2192 + 452, "anti_handoff")));
+    }
+
+    #[test]
+    fn w21_pvt_anti_proxy_holds_past_448l_until_cyber_core_places_shield_battery() {
+        use mothman::world::Unit;
+        let macro_book = mothman::books::catalog()
+            .lookup("PvT-19-NEXUS-BLINK-COLOSSUS")
+            .unwrap();
+        let anti_book = mothman::books::catalog()
+            .lookup("PvT-ANTI-1BASE-PROXY")
+            .unwrap();
+        let mut opening = Opening::new(Some(macro_book));
+        opening.check_branch(&anti_book.id);
+        let job = Job {
+            step: &anti_book.steps[7], // shield-battery (milestone-ready: cybernetics-core)
+            following: &anti_book.steps[8..],
+            triggered: false,
+            ready: false,
+        };
+        let mut world = World {
+            tick: 2116,
+            food_used: 21,
+            minerals: 320,
+            ..World::default()
+        };
+        // In-progress Cybernetics Core (72), zero Shield Batteries (1910).
+        world.allies.insert(
+            5,
+            Unit {
+                tag: 5,
+                kind: 72,
+                health: 550.0,
+                progress: 0.5,
+                ..Default::default()
+            },
+        );
+        assert!(opening.observe(&world, Some(job), true).is_some());
+
+        // At 2116 + 616 = 2732L (2:02, > 448L), book MUST stay active awaiting Shield Battery #1!
+        world.tick = 2732;
+        assert!(
+            opening.observe(&world, Some(job), true).is_some() && opening.release.is_none(),
+            "PvT-ANTI-1BASE-PROXY must NOT exit anti_handoff before placing Shield Battery #1"
+        );
+
+        // Once Shield Battery #1 (1910) is placed, normal stall/banked handoff resumes cleanly.
+        world.allies.insert(
+            6,
+            Unit {
+                tag: 6,
+                kind: 1910,
+                health: 150.0,
+                progress: 0.1,
+                ..Default::default()
+            },
+        );
+        world.tick = 2740;
+        assert!(opening.observe(&world, Some(job), true).is_none());
+        assert_eq!(opening.release, Some((2740, "anti_handoff")));
     }
 }

@@ -172,6 +172,11 @@ pub fn may_extend(
     defended && !threatened && !opening && workers >= needed
 }
 
+// Cap `Action::Save` stall duration for base >= 3 so continuous mid-game pressure
+// never permanently starves upgrades or extra Gateways while waiting for 400m (#668).
+const SAVE_THIRD_PLUS_MAX_LOOPS: u32 = 1008; // 45s at Faster
+const SAVE_THIRD_PLUS_COOLDOWN_LOOPS: u32 = 448; // 20s recovery window
+
 #[derive(Default)]
 pub struct Planner {
     last_damage: std::collections::BTreeMap<u64, u32>,
@@ -179,6 +184,8 @@ pub struct Planner {
     retry_after: u32,
     consecutive_failures: u32,
     exposed: bool,
+    save_started: Option<(u32, u32)>,
+    save_cooldown_until: u32,
     pub last: Option<Advice>,
 }
 
@@ -438,7 +445,7 @@ impl Planner {
         let sat_ok = inc.active_mining_bases < 3
             || c.workers >= inc.active_mining_bases.saturating_mul(14)
             || bank.minerals >= 550;
-        let need_fresh_base = world.tick >= mothman::local::macro_meta::MACRO_META_MIN_TICK
+        let need_fresh_base = frame.early_midgame
             && c.bases >= 2
             && rush_ok
             && sat_ok
@@ -535,6 +542,30 @@ impl Planner {
             ) {
                 action = Action::DeferBasic;
             }
+        }
+        // Cap `Action::Save` stall duration on base >= 3 (~45s = 1008L) so continuous
+        // mid-game pressure never permanently blocks upgrades/Gateways (`end#02`/`lad#15`, #668).
+        if action == Action::Save && c.bases >= 2 {
+            if world.tick < self.save_cooldown_until {
+                action = Action::Wait;
+                self.save_started = None;
+            } else {
+                let started = match self.save_started {
+                    Some((bases, tick)) if bases == c.bases => tick,
+                    _ => {
+                        self.save_started = Some((c.bases, world.tick));
+                        world.tick
+                    }
+                };
+                if world.tick.saturating_sub(started) >= SAVE_THIRD_PLUS_MAX_LOOPS {
+                    self.save_started = None;
+                    self.save_cooldown_until =
+                        world.tick.saturating_add(SAVE_THIRD_PLUS_COOLDOWN_LOOPS);
+                    action = Action::Wait;
+                }
+            }
+        } else {
+            self.save_started = None;
         }
         Ok(action)
     }
@@ -1003,5 +1034,131 @@ mod tests {
         // DOES relax ext_needed to hire_target - 4 so mined-out mains expand proactively.
         let late_ext = expansion_staff(68).min(60u32.saturating_sub(4));
         assert!(may_extend(true, false, false, 58, late_ext));
+    }
+
+    #[test]
+    fn w21_planner_caps_third_plus_save_stall_duration_with_recovery_cooldown() {
+        use mothman::economy::WorkerRace;
+        use mothman::world::UnitType;
+        let mut data = UnitData::default();
+        for (kind, ab, m, g, food_req, food_prov, structure) in [
+            (59, 880, 400, 0, 0.0, 15.0, true),
+            (60, 881, 100, 0, 0.0, 8.0, true),
+            (62, 883, 150, 0, 0.0, 0.0, true),
+            (84, 1006, 50, 0, 1.0, 0.0, false),
+            (73, 916, 100, 0, 2.0, 0.0, false),
+        ] {
+            data.units.insert(
+                kind,
+                UnitType {
+                    ability: ab,
+                    mineral_cost: m,
+                    vespene_cost: g,
+                    food_required: food_req,
+                    food_provided: food_prov,
+                    structure,
+                    ..Default::default()
+                },
+            );
+        }
+        let mut world = World {
+            tick: 10_000,
+            minerals: 250,
+            food_used: 60,
+            food_cap: 90,
+            ..Default::default()
+        };
+        for (tag, kind, x) in [
+            (1, 59, 10.0),
+            (2, 59, 35.0),
+            (3, 59, 60.0),
+            (4, 62, 14.0),
+            (5, 62, 18.0),
+            (6, 62, 22.0),
+            (7, 62, 26.0),
+        ] {
+            world.allies.insert(
+                tag,
+                Unit {
+                    tag,
+                    kind,
+                    x,
+                    y: 10.0,
+                    health: 1000.0,
+                    progress: 1.0,
+                    assigned_harvesters: if kind == 59 { 16 } else { 0 },
+                    ..Default::default()
+                },
+            );
+        }
+        world.allies.insert(
+            20,
+            Unit {
+                tag: 20,
+                kind: 84,
+                x: 11.0,
+                y: 10.0,
+                health: 40.0,
+                progress: 1.0,
+                ..Default::default()
+            },
+        );
+        world.neutral.insert(
+            90,
+            Unit {
+                tag: 90,
+                kind: 341,
+                x: 8.0,
+                y: 10.0,
+                mineral_contents: 1500,
+                ..Default::default()
+            },
+        );
+        let structures = mothman::owm::EnemyStructureHistory::default();
+        let frame = super::super::macro_plan::Frame::observe(
+            &world,
+            &data,
+            WorkerRace::Protoss,
+            false,
+            true,
+            0,
+            &structures,
+        )
+        .unwrap();
+        let c = Census {
+            bases: 3,
+            workers: 48,
+            friendly_supply: 20.0,
+            friendly_value: 1500.0,
+            ..Default::default()
+        };
+        let bank = Resources {
+            minerals: 250,
+            ..Default::default()
+        };
+        let mut planner = Planner::default();
+        // Initially requests Action::Save for Nexus #4.
+        assert_eq!(
+            planner.observe(&world, c, &frame, bank, 0, None).unwrap(),
+            Action::Save
+        );
+        // After SAVE_THIRD_PLUS_MAX_LOOPS (1008L = 45s) without reaching 400m, drops to Wait
+        // so upgrades/Gateways spend freely during the 448L recovery cooldown.
+        world.tick = 10_000 + SAVE_THIRD_PLUS_MAX_LOOPS;
+        assert_eq!(
+            planner.observe(&world, c, &frame, bank, 0, None).unwrap(),
+            Action::Wait
+        );
+        world.tick += 200;
+        assert_eq!(
+            planner.observe(&world, c, &frame, bank, 0, None).unwrap(),
+            Action::Wait
+        );
+        // Once the 448L cooldown expires, saving can resume cleanly.
+        world.tick = 10_000 + SAVE_THIRD_PLUS_MAX_LOOPS + SAVE_THIRD_PLUS_COOLDOWN_LOOPS;
+        assert_eq!(
+            planner.observe(&world, c, &frame, bank, 0, None).unwrap(),
+            Action::Save
+        );
     }
 }

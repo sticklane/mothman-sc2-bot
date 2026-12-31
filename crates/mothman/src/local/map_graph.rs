@@ -8,7 +8,7 @@ use crate::{
     transport::game::Sc2Race,
     world::{MapInfo, Unit, UnitData, World},
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 pub const MAX_MAP_NODES: usize = 16;
 pub const OPS_NODE_FEAT_DIM: usize = 26;
@@ -17,6 +17,8 @@ pub const OPS_NODE_FEAT_DIM_V2: usize = 27;
 pub const OPS_GLOBAL_FEAT_DIM_V2: usize = 14;
 pub const OPS_NODE_FEAT_DIM_V3: usize = 28;
 pub const OPS_GLOBAL_FEAT_DIM_V3: usize = 22;
+pub const OPS_NODE_FEAT_DIM_V4: usize = 32;
+pub const OPS_EDGE_FEAT_DIM_V4: usize = 6;
 
 // Canonical `pro_ops_extract.py` node feature layout (`0..27`).
 // Always index node feature arrays through these constants to make slot scrambling impossible.
@@ -48,6 +50,26 @@ pub const NF_OWN_TRANSIT_HERE: usize = 24;
 pub const NF_SEEN_ENEMY_TRANSIT_HERE: usize = 25;
 pub const NF_REMAINING_GAS_FRAC: usize = 26;
 pub const NF_NODE_LOCAL_VAL_ADV: usize = 27;
+pub const NF_CREEP_OR_VISION_COVERAGE_FRAC: usize = 28;
+pub const NF_OWN_PRODUCTION_NEAR_NODE_NORM: usize = 29;
+pub const NF_ISOLATED_ENEMY_STRUCT_FLAG: usize = 30;
+pub const NF_PREV_10S_OWN_ARMY_CENTROID_DIST_NORM: usize = 31;
+
+pub const EF_DIST_IJ_NORM: usize = 0;
+pub const EF_FORWARD_DELTA_IJ: usize = 1;
+pub const EF_LATERAL_DELTA_IJ: usize = 2;
+pub const EF_SAME_HALF_FLAG: usize = 3;
+pub const EF_NEIGHBOR_RING_FLAG: usize = 4;
+pub const EF_FLANK_ARC_SCORE_IJ: usize = 5;
+
+pub const EDGE_FEATURE_NAMES_V4: [&str; OPS_EDGE_FEAT_DIM_V4] = [
+    "dist_ij_norm",
+    "forward_delta_ij",
+    "lateral_delta_ij",
+    "same_half_flag",
+    "neighbor_ring_flag",
+    "flank_arc_score_ij",
+];
 
 pub const NODE_FEATURE_NAMES_V3: [&str; OPS_NODE_FEAT_DIM_V3] = [
     "node_type_own_base",
@@ -78,6 +100,41 @@ pub const NODE_FEATURE_NAMES_V3: [&str; OPS_NODE_FEAT_DIM_V3] = [
     "seen_enemy_transit_here_flag",
     "remaining_gas_frac",
     "node_local_val_adv",
+];
+
+pub const NODE_FEATURE_NAMES_V4: [&str; OPS_NODE_FEAT_DIM_V4] = [
+    "node_type_own_base",
+    "node_type_enemy_base",
+    "node_type_neutral_exp",
+    "node_type_watchtower_choke",
+    "dist_to_own_main_norm",
+    "dist_to_enemy_main_norm",
+    "own_army_val_near",
+    "own_worker_cnt_near",
+    "own_static_def_val",
+    "seen_enemy_army_val_near",
+    "seen_enemy_worker_cnt_near",
+    "seen_enemy_static_def_val",
+    "min_dist_own_army_to_node",
+    "min_dist_seen_enemy_army_to_node",
+    "time_since_scouted_norm",
+    "recently_attacked_flag",
+    "is_forward_rally_cand",
+    "remaining_minerals_frac",
+    "runby_exposure_score",
+    "flank_angle_score",
+    "own_ground_sustain_val",
+    "own_aa_radar_val",
+    "seen_enemy_ground_sustain_val",
+    "seen_enemy_aa_radar_val",
+    "own_transit_here_flag",
+    "seen_enemy_transit_here_flag",
+    "remaining_gas_frac",
+    "node_local_val_adv",
+    "creep_or_vision_coverage_frac",
+    "own_production_near_node_norm",
+    "isolated_enemy_struct_flag",
+    "prev_10s_own_army_centroid_dist_norm",
 ];
 
 // Canonical `pro_ops_extract.py` global feature layout (`0..21`).
@@ -188,6 +245,7 @@ pub struct MapGraph {
     counted_dead: HashSet<u64>,
     own_unit_last: HashMap<u64, (f32, f32)>,
     recent_own_deaths: Vec<(u32, (f32, f32))>,
+    army_centroid_hist: VecDeque<(u32, (f32, f32))>,
 }
 
 fn dist(a: (f32, f32), b: (f32, f32)) -> f32 {
@@ -297,6 +355,147 @@ fn is_static_def(kind: u32) -> bool {
 
 fn is_transit_unit_or_struct(kind: u32) -> bool {
     matches!(kind, 54 | 81 | 95 | 136 | 142 | 491 | 893)
+}
+
+fn is_creep_source_kind(kind: u32) -> bool {
+    matches!(kind, 86 | 87 | 100 | 101 | 137 | 138)
+}
+
+fn is_non_zerg_vision_or_spotter_kind(kind: u32) -> bool {
+    matches!(
+        kind,
+        12..=17
+            | 19
+            | 25
+            | 45
+            | 47
+            | 48
+            | 49
+            | 53
+            | 56
+            | 60
+            | 73
+            | 74
+            | 78
+            | 82
+            | 84
+            | 105
+            | 106
+            | 119
+            | 129
+            | 311
+            | 495
+            | 498
+            | 500
+            | 732
+            | 801
+            | 1911
+            | 1912
+    )
+}
+
+fn is_prod_struct_kind(kind: u32) -> bool {
+    matches!(kind, 21 | 27 | 28 | 43 | 44 | 46 | 62 | 67 | 71 | 133)
+}
+
+/// Compute exact rotation/reflection-invariant `[16, 16, 6]` pairwise spatial edge features
+/// matching `pro_ops_extract.py::compute_pairwise_edge_feats` 1:1 (W21 OpsPointer v4).
+pub fn compute_pairwise_edge_feats(
+    node_xy: &[(f32, f32)],
+    home_xy: (f32, f32),
+    opp_xy: (f32, f32),
+) -> [[[f32; OPS_EDGE_FEAT_DIM_V4]; MAX_MAP_NODES]; MAX_MAP_NODES] {
+    let mut edges = [[[0.0_f32; OPS_EDGE_FEAT_DIM_V4]; MAX_MAP_NODES]; MAX_MAP_NODES];
+    let n_act = node_xy.len().min(MAX_MAP_NODES);
+    if n_act == 0 {
+        return edges;
+    }
+    let (hx, hy) = home_xy;
+    let (ox, oy) = opp_xy;
+    let ax_dx = f64::from(ox) - f64::from(hx);
+    let ax_dy = f64::from(oy) - f64::from(hy);
+    let ax_len = ax_dx.hypot(ax_dy).max(1e-6);
+    let ux = ax_dx / ax_len;
+    let uy = ax_dy / ax_len;
+    let vx = -uy;
+    let vy = ux;
+
+    let mut is_own_half = [false; MAX_MAP_NODES];
+    for (slot, &(nx, ny)) in is_own_half.iter_mut().zip(node_xy.iter().take(n_act)) {
+        let dh = (f64::from(nx) - f64::from(hx)).hypot(f64::from(ny) - f64::from(hy));
+        let do_ = (f64::from(nx) - f64::from(ox)).hypot(f64::from(ny) - f64::from(oy));
+        *slot = dh <= do_;
+    }
+
+    for i in 0..n_act {
+        let (xi, yi) = (f64::from(node_xy[i].0), f64::from(node_xy[i].1));
+        for j in 0..n_act {
+            let (xj, yj) = (f64::from(node_xy[j].0), f64::from(node_xy[j].1));
+            let dx = xj - xi;
+            let dy = yj - yi;
+            let d = dx.hypot(dy);
+            let fwd = (dx * ux + dy * uy) / 140.0;
+            let lat = (dx * vx + dy * vy).abs() / 140.0;
+
+            let mut flank_arc = 0.0_f32;
+            if (18.0..=55.0).contains(&d) {
+                let hj_x = f64::from(hx) - xj;
+                let hj_y = f64::from(hy) - yj;
+                let hj_len = hj_x.hypot(hj_y);
+                if hj_len > 1e-6 {
+                    let cos_th = ((-dx) * hj_x + (-dy) * hj_y) / (d * hj_len);
+                    if cos_th < 0.5 {
+                        flank_arc = (((0.5 - cos_th) * (2.0 / 3.0) * 1.5).min(1.0)) as f32;
+                    }
+                }
+            }
+
+            edges[i][j] = clamp_edge_feats_canonical(
+                (d / 140.0) as f32,
+                fwd as f32,
+                lat as f32,
+                is_own_half[i] == is_own_half[j],
+                d > 0.0 && d <= 42.0,
+                flank_arc,
+            );
+        }
+    }
+    edges
+}
+
+/// Clamp single pairwise edge feature tuple into canonical W21 bounds (pure helper for Kani).
+pub(crate) fn clamp_edge_feats_canonical(
+    dist_norm: f32,
+    fwd_delta: f32,
+    lat_delta: f32,
+    same_half: bool,
+    nbr_ring: bool,
+    flank_arc: f32,
+) -> [f32; OPS_EDGE_FEAT_DIM_V4] {
+    [
+        if dist_norm.is_finite() {
+            dist_norm.clamp(0.0, 1.5)
+        } else {
+            0.0
+        },
+        if fwd_delta.is_finite() {
+            fwd_delta.clamp(-1.5, 1.5)
+        } else {
+            0.0
+        },
+        if lat_delta.is_finite() {
+            lat_delta.clamp(0.0, 1.5)
+        } else {
+            0.0
+        },
+        if same_half { 1.0 } else { 0.0 },
+        if nbr_ring { 1.0 } else { 0.0 },
+        if flank_arc.is_finite() {
+            flank_arc.clamp(0.0, 1.0)
+        } else {
+            0.0
+        },
+    ]
 }
 
 fn unit_val(kind: u32, data: &UnitData) -> f32 {
@@ -545,6 +744,7 @@ impl MapGraph {
             counted_dead: HashSet::new(),
             own_unit_last: HashMap::new(),
             recent_own_deaths: Vec::new(),
+            army_centroid_hist: VecDeque::with_capacity(8),
         }
     }
 
@@ -655,9 +855,33 @@ impl MapGraph {
         }
 
         // Update own unit positions for causal death attribution (matches `pro_ops_extract.py`).
+        let mut tot_cv = 0.0_f32;
+        let mut sum_cx = 0.0_f32;
+        let mut sum_cy = 0.0_f32;
         for (&tag, u) in &world.allies {
             if u.health > 0.0 && !u.hallucination && !world.dead_units.contains(&tag) {
                 self.own_unit_last.insert(tag, (u.x, u.y));
+                if is_combat_mobile(u, data) && !is_static_def(u.kind) {
+                    let v = unit_val(u.kind, data);
+                    tot_cv += v;
+                    sum_cx += u.x * v;
+                    sum_cy += u.y * v;
+                }
+            }
+        }
+        let centroid_due = self
+            .army_centroid_hist
+            .back()
+            .is_none_or(|&(t, _)| now.saturating_sub(t) >= 56);
+        if centroid_due {
+            let cur_centroid = if tot_cv > 0.0 {
+                (sum_cx / tot_cv.max(1.0), sum_cy / tot_cv.max(1.0))
+            } else {
+                self.own_main
+            };
+            self.army_centroid_hist.push_back((now, cur_centroid));
+            while self.army_centroid_hist.len() > 8 {
+                self.army_centroid_hist.pop_front();
             }
         }
 
@@ -1068,6 +1292,125 @@ impl MapGraph {
         };
 
         (nf, gf, mask)
+    }
+
+    /// Emit exact canonical `pro_ops_extract.py` `OpsPointer v4` tensors (W21):
+    /// `node_feats [16, 32]`, `global_feats [22]`, `node_mask [16]`, `edge_feats [16, 16, 6]`.
+    #[allow(clippy::type_complexity)]
+    pub fn extract_ops_features_v4(
+        &self,
+        world: &World,
+        data: &UnitData,
+        structures: &EnemyStructureHistory,
+    ) -> (
+        [[f32; OPS_NODE_FEAT_DIM_V4]; MAX_MAP_NODES],
+        [f32; OPS_GLOBAL_FEAT_DIM_V3],
+        [f32; MAX_MAP_NODES],
+        [[[f32; OPS_EDGE_FEAT_DIM_V4]; MAX_MAP_NODES]; MAX_MAP_NODES],
+    ) {
+        let (nf3, gf, mask) = self.extract_ops_features_v3(world, data, structures);
+        let mut nf = [[0.0_f32; OPS_NODE_FEAT_DIM_V4]; MAX_MAP_NODES];
+        for i in 0..MAX_MAP_NODES {
+            nf[i][..OPS_NODE_FEAT_DIM_V3].copy_from_slice(&nf3[i]);
+        }
+
+        let now = world.tick;
+        let mut cur_tot_cv = 0.0_f32;
+        let mut cur_sx = 0.0_f32;
+        let mut cur_sy = 0.0_f32;
+        for u in world.allies.values() {
+            if u.health > 0.0
+                && !u.hallucination
+                && !world.dead_units.contains(&u.tag)
+                && is_combat_mobile(u, data)
+                && !is_static_def(u.kind)
+            {
+                let v = unit_val(u.kind, data);
+                cur_tot_cv += v;
+                cur_sx += u.x * v;
+                cur_sy += u.y * v;
+            }
+        }
+        let cur_centroid = if cur_tot_cv > 0.0 {
+            (cur_sx / cur_tot_cv.max(1.0), cur_sy / cur_tot_cv.max(1.0))
+        } else {
+            self.own_main
+        };
+        let prev_10s = self
+            .army_centroid_hist
+            .iter()
+            .rev()
+            .find(|&&(t, _)| now.saturating_sub(t) >= 224)
+            .or_else(|| self.army_centroid_hist.front())
+            .map_or(cur_centroid, |&(_, pt)| pt);
+
+        let mut struct_tags: HashSet<u64> = HashSet::new();
+        for rec in structures.records() {
+            struct_tags.insert(rec.tag);
+        }
+
+        for (i, node) in self.nodes.iter().enumerate() {
+            let p = node.pos;
+            let mut own_creep_or_vis_cnt = 0u32;
+            let mut own_prod_near = 0u32;
+            for u in world.allies.values() {
+                if u.health <= 0.0 || world.dead_units.contains(&u.tag) {
+                    continue;
+                }
+                if dist((u.x, u.y), p) > TRANSIT_RADIUS {
+                    continue;
+                }
+                if self.own_race == WorkerRace::Zerg {
+                    if !u.hallucination && is_creep_source_kind(u.kind) {
+                        own_creep_or_vis_cnt += 1;
+                    }
+                } else if is_non_zerg_vision_or_spotter_kind(u.kind)
+                    && (!u.hallucination || u.kind == 78)
+                {
+                    own_creep_or_vis_cnt += 1;
+                }
+                if !u.hallucination
+                    && (is_prod_struct_kind(u.kind)
+                        || (self.own_race == WorkerRace::Zerg && is_townhall(u.kind)))
+                {
+                    own_prod_near += 1;
+                }
+            }
+
+            let mut seen_e_struct_cnt = 0u32;
+            for rec in structures.records() {
+                if dist((rec.x, rec.y), p) <= TRANSIT_RADIUS {
+                    seen_e_struct_cnt += 1;
+                }
+            }
+            for e in world.enemies.values() {
+                if e.health > 0.0
+                    && !e.hallucination
+                    && !world.dead_units.contains(&e.tag)
+                    && !struct_tags.contains(&e.tag)
+                    && data.units.get(&e.kind).is_some_and(|k| k.structure)
+                    && dist((e.x, e.y), p) <= TRANSIT_RADIUS
+                {
+                    seen_e_struct_cnt += 1;
+                }
+            }
+            let seen_e_val_near = nf[i][NF_SEEN_ENEMY_ARMY_VAL] * 2500.0;
+            let seen_e_stat_val = nf[i][NF_SEEN_ENEMY_STATIC_DEF_VAL] * 800.0;
+
+            nf[i][NF_CREEP_OR_VISION_COVERAGE_FRAC] = (own_creep_or_vis_cnt as f32 / 3.0).min(1.0);
+            nf[i][NF_OWN_PRODUCTION_NEAR_NODE_NORM] = (own_prod_near as f32 / 4.0).min(1.5);
+            nf[i][NF_ISOLATED_ENEMY_STRUCT_FLAG] =
+                if seen_e_struct_cnt > 0 && seen_e_val_near <= 300.0 && seen_e_stat_val <= 200.0 {
+                    1.0
+                } else {
+                    0.0
+                };
+            nf[i][NF_PREV_10S_OWN_ARMY_CENTROID_DIST_NORM] = (dist(p, prev_10s) / 140.0).min(1.5);
+        }
+
+        let node_xy: Vec<(f32, f32)> = self.nodes.iter().map(|n| n.pos).collect();
+        let edges = compute_pairwise_edge_feats(&node_xy, self.own_main, self.enemy_main);
+        (nf, gf, mask, edges)
     }
 
     /// Emit exact canonical `pro_ops_extract.py` `OpsPointer v1` tensors (`[16, 26]`, `[12]`).
@@ -2116,5 +2459,133 @@ mod tests {
                 .any(|&(x, y)| (x - 80.0).hypot(y - 80.0) < 1.0),
             "Creep Tumor must not become a cleanup target"
         );
+    }
+
+    #[test]
+    fn w21_ops_v4_node_and_rotation_reflection_invariant_edge_features() {
+        // 1. Verify exact rotation & reflection invariance of compute_pairwise_edge_feats.
+        let home = (20.0_f32, 30.0);
+        let opp = (140.0_f32, 110.0);
+        let nodes = vec![
+            home,
+            (40.0, 45.0),
+            opp,
+            (120.0, 95.0),
+            (95.0, 40.0), // wide off-axis flank staging node
+        ];
+        let base = compute_pairwise_edge_feats(&nodes, home, opp);
+        // Rotate every point by 90 degrees CCW: (x, y) -> (-y, x) + shift.
+        let rot = |(x, y): (f32, f32)| (200.0 - y, x + 15.0);
+        let nodes_rot: Vec<(f32, f32)> = nodes.iter().copied().map(rot).collect();
+        let e_rot = compute_pairwise_edge_feats(&nodes_rot, rot(home), rot(opp));
+        // Mirror across X axis: (x, y) -> (x, 200 - y).
+        let mir = |(x, y): (f32, f32)| (x, 200.0 - y);
+        let nodes_mir: Vec<(f32, f32)> = nodes.iter().copied().map(mir).collect();
+        let e_mir = compute_pairwise_edge_feats(&nodes_mir, mir(home), mir(opp));
+        for i in 0..nodes.len() {
+            for j in 0..nodes.len() {
+                for c in 0..OPS_EDGE_FEAT_DIM_V4 {
+                    assert!(
+                        (base[i][j][c] - e_rot[i][j][c]).abs() < 1e-4,
+                        "rotation drift at ({i},{j},{c}): {} vs {}",
+                        base[i][j][c],
+                        e_rot[i][j][c]
+                    );
+                    assert!(
+                        (base[i][j][c] - e_mir[i][j][c]).abs() < 1e-4,
+                        "reflection drift at ({i},{j},{c}): {} vs {}",
+                        base[i][j][c],
+                        e_mir[i][j][c]
+                    );
+                }
+            }
+        }
+        // Check diagonal & off-axis flank arc score.
+        assert_eq!(base[0][0][EF_DIST_IJ_NORM], 0.0);
+        assert_eq!(base[0][0][EF_NEIGHBOR_RING_FLAG], 0.0);
+        assert_eq!(base[0][1][EF_SAME_HALF_FLAG], 1.0);
+        assert_eq!(base[0][2][EF_SAME_HALF_FLAG], 0.0);
+        assert_eq!(base[0][1][EF_NEIGHBOR_RING_FLAG], 1.0);
+
+        // 2. Verify extract_ops_features_v4 populates slots 28..31 cleanly.
+        let mut w = World {
+            tick: 4000,
+            ..Default::default()
+        };
+        let mut data = UnitData::default();
+        for (k, structure) in [(59, true), (60, true), (62, true), (74, false)] {
+            data.units.insert(
+                k,
+                crate::world::UnitType {
+                    mineral_cost: 125,
+                    vespene_cost: 50,
+                    structure,
+                    ground_range: if structure { 0.0 } else { 6.0 },
+                    ..Default::default()
+                },
+            );
+        }
+        w.allies.insert(
+            1,
+            Unit {
+                tag: 1,
+                kind: 59,
+                x: 20.0,
+                y: 20.0,
+                health: 1000.0,
+                progress: 1.0,
+                ..Default::default()
+            },
+        );
+        w.allies.insert(
+            2,
+            Unit {
+                tag: 2,
+                kind: 60,
+                x: 23.0,
+                y: 20.0,
+                health: 200.0,
+                progress: 1.0,
+                ..Default::default()
+            },
+        );
+        w.allies.insert(
+            3,
+            Unit {
+                tag: 3,
+                kind: 62,
+                x: 24.0,
+                y: 21.0,
+                health: 500.0,
+                progress: 1.0,
+                ..Default::default()
+            },
+        );
+        w.enemies.insert(
+            10,
+            Unit {
+                tag: 10,
+                kind: 62,
+                x: 140.0,
+                y: 140.0,
+                health: 500.0,
+                progress: 1.0,
+                ..Default::default()
+            },
+        );
+        let mut map = open_map();
+        map.start_locations = vec![(20.0, 20.0), (140.0, 140.0)];
+        let mut history = EnemyStructureHistory::default();
+        history.observe(&w, &data);
+        let mut mg =
+            MapGraph::from_initial_world(WorkerRace::Protoss, Some(Sc2Race::Protoss), &w, &map);
+        mg.observe(&w, &data, &history);
+        let (nf, _, mask, edges) = mg.extract_ops_features_v4(&w, &data, &history);
+        assert!(mask[0] > 0.5);
+        assert!((nf[0][NF_CREEP_OR_VISION_COVERAGE_FRAC] - 1.0 / 3.0).abs() < 1e-5);
+        assert!((nf[0][NF_OWN_PRODUCTION_NEAR_NODE_NORM] - 0.25).abs() < 1e-5);
+        assert_eq!(nf[2][NF_ISOLATED_ENEMY_STRUCT_FLAG], 1.0);
+        assert!(nf[0][NF_PREV_10S_OWN_ARMY_CENTROID_DIST_NORM].is_finite());
+        assert!(edges[0][2][EF_DIST_IJ_NORM] > 0.5);
     }
 }

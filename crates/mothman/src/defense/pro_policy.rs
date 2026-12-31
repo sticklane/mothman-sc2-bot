@@ -2311,6 +2311,7 @@ struct UnitTrack {
     last_blink_tick: Option<u32>,
     last_stim_tick: Option<u32>,
     last_cast_tick: Option<u32>,
+    unload_cooldown_until: u32,
     last_worker_tick: Option<u32>,
     last_worker_cls: Option<usize>,
     last_worker_v2_cls: Option<usize>,
@@ -2721,6 +2722,18 @@ impl ProPolicyState {
             }
             if worker_v2_cls.is_some() {
                 entry.last_worker_v2_cls = worker_v2_cls;
+            }
+        }
+    }
+
+    /// Back off transport unload casts (`396` / `913` / `1408` / `3664` / `3669`) after SC2
+    /// `ActionResult(68) CantUnloadUnitsThere` so a transport over blocked terrain never spams (#679).
+    pub fn rejected(&mut self, tick: u32, ability: u32, code: i32, tags: &[u64]) {
+        if matches!(ability, 396 | 913 | 1408 | 3664 | 3669) && code == 68 {
+            let until = tick.saturating_add(64);
+            for &tag in tags {
+                let entry = self.tracks.entry(tag).or_default();
+                entry.unload_cooldown_until = entry.unload_cooldown_until.max(until);
             }
         }
     }
@@ -5261,6 +5274,15 @@ impl ProPolicyState {
                 && let Some(raider) = local_enemies.iter().copied().find(|e| {
                     targetable(e)
                         && in_reach(unit, kind, e)
+                        && sieged_tank_in_range(unit, e)
+                        && !sieged_tank_friendly_splash_unsafe(
+                            world,
+                            data,
+                            unit,
+                            e,
+                            &local_allies,
+                            &local_enemies,
+                        )
                         && local_allies
                             .iter()
                             .any(|a| worker(a) && distance_sq(xy(a), xy(e)) <= 64.0)
@@ -7175,6 +7197,49 @@ fn sieged_tank_in_range(unit: &Unit, enemy: &Unit) -> bool {
     edge >= 2.25 && dist <= 13.0
 }
 
+/// Guard transport `UNLOADALLAT` (`396` / `913` / `1408`) and `UNLOADALL` (`3664`) landing points
+/// against unpathable tiles, cliff edges, buildings, mineral patches, geysers, rocks, and Force
+/// Fields (`ActionResult(68) CantUnloadUnitsThere`, #679).
+fn transport_unload_site_clear(world: &World, data: &UnitData, map: &MapInfo, pt: Point) -> bool {
+    let x = pt.0 as f32;
+    let y = pt.1 as f32;
+    for (dx, dy) in [
+        (0.0_f32, 0.0_f32),
+        (0.85, 0.0),
+        (-0.85, 0.0),
+        (0.0, 0.85),
+        (0.0, -0.85),
+    ] {
+        if !map.pathable(x + dx, y + dy) {
+            return false;
+        }
+    }
+    for (is_neutral, u) in world
+        .allies
+        .values()
+        .map(|u| (false, u))
+        .chain(world.enemies.values().map(|u| (false, u)))
+        .chain(world.neutral.values().map(|u| (true, u)))
+    {
+        if u.flying || world.dead_units.contains(&u.tag) {
+            continue;
+        }
+        if matches!(u.kind, 47 | 87 | 137 | 138) {
+            continue;
+        }
+        let is_obstacle =
+            is_neutral || u.kind == 135 || data.units.get(&u.kind).is_some_and(|k| k.structure);
+        if !is_obstacle {
+            continue;
+        }
+        let min_sep = u.radius.max(0.75) + 0.65;
+        if (u.x - x).hypot(u.y - y) < min_sep {
+            return false;
+        }
+    }
+    true
+}
+
 fn sieged_tank_friendly_splash_unsafe(
     world: &World,
     data: &UnitData,
@@ -8850,6 +8915,7 @@ fn try_trigger_calibrated_spell(
             && matches!(unit.kind, 54 | 81 | 893)
             && unit.cargo_space_taken > 0
             && !in_hazard
+            && track.is_none_or(|t| world.tick >= t.unload_cooldown_until)
             && (local_enemies
                 .iter()
                 .any(|e| !e.flying && distance_sq(xy(unit), xy(e)) <= 121.0)
@@ -8923,6 +8989,60 @@ fn snipe_target_valid(e: &Unit, data: &UnitData) -> bool {
     data.units
         .get(&e.kind)
         .is_some_and(|k| !k.structure && k.attributes.contains(&ATTR_BIOLOGICAL))
+}
+
+/// Guard `SiegeMode (388)` against unpathable/cliff/ramp-edge tiles and overlapping solid
+/// structures, minerals, destructible rocks, or Force Fields (`ActionResult(208)`, #670).
+pub fn siege_tank_terrain_clear(
+    world: &World,
+    data: &UnitData,
+    map: &MapInfo,
+    tank: &Unit,
+) -> bool {
+    if !tank.x.is_finite() || !tank.y.is_finite() {
+        return false;
+    }
+    let offsets = [
+        (0.0_f32, 0.0_f32),
+        (0.65, 0.0),
+        (-0.65, 0.0),
+        (0.0, 0.65),
+        (0.0, -0.65),
+        (0.5, 0.5),
+        (0.5, -0.5),
+        (-0.5, 0.5),
+        (-0.5, -0.5),
+    ];
+    for (dx, dy) in offsets {
+        if !map.pathable(tank.x + dx, tank.y + dy) {
+            return false;
+        }
+    }
+    let tank_r = tank.radius.max(0.875);
+    let blocks = |other: &Unit| -> bool {
+        if other.tag == tank.tag
+            || other.flying
+            || other.lifted()
+            || other.health <= 0.0
+            || world.dead_units.contains(&other.tag)
+        {
+            return false;
+        }
+        let is_solid_obstacle = other.kind == 135 // ForceField
+            || other.mineral_contents > 0
+            || other.vespene_contents > 0
+            || data.units.get(&other.kind).is_some_and(|k| {
+                k.structure && !matches!(other.kind, 47 | 58 | 87 | 137 | 138 | 1911)
+            });
+        if !is_solid_obstacle {
+            return false;
+        }
+        let min_sep = tank_r + other.radius.max(0.75) + 0.10;
+        (other.x - tank.x).hypot(other.y - tank.y) < min_sep
+    };
+    !world.allies.values().any(blocks)
+        && !world.enemies.values().any(blocks)
+        && !world.neutral.values().any(blocks)
 }
 
 fn auto_turret_placement_valid(world: &World, map: &MapInfo, pt: Point) -> bool {
@@ -9645,12 +9765,26 @@ fn execute_action(
                 return None;
             }
             let meta = best_self?;
-            // Guard flying landing/unload self-casts over unpathable chasms.
-            if matches!(
-                meta.base75689_api_id,
-                VIKING_ASSAULT_ABILITY | TRANSPORT_UNLOAD_SELF_ABILITY
-            ) && unit.flying
+            if meta.base75689_api_id == TRANSPORT_UNLOAD_SELF_ABILITY
+                && track.is_some_and(|t| world.tick < t.unload_cooldown_until)
+            {
+                return None;
+            }
+            // Guard flying landing/unload self-casts over unpathable chasms or ground obstacles.
+            if meta.base75689_api_id == VIKING_ASSAULT_ABILITY
+                && unit.flying
                 && !map.pathable(unit.x, unit.y)
+            {
+                return None;
+            }
+            if meta.base75689_api_id == TRANSPORT_UNLOAD_SELF_ABILITY
+                && unit.flying
+                && !transport_unload_site_clear(
+                    world,
+                    data,
+                    map,
+                    (f64::from(unit.x), f64::from(unit.y)),
+                )
             {
                 return None;
             }
@@ -9665,6 +9799,9 @@ fn execute_action(
             } else {
                 meta.base75689_api_id
             };
+            if ability == 388 && !siege_tank_terrain_clear(world, data, map, unit) {
+                return None;
+            }
             Some(UnitDecision {
                 tag: unit.tag,
                 kind: unit.kind,
@@ -9770,6 +9907,9 @@ fn execute_action(
                     Some((world, map)),
                 )?,
                 TRANSPORT_UNLOAD_AT_ABILITY => {
+                    if track.is_some_and(|t| world.tick < t.unload_cooldown_until) {
+                        return None;
+                    }
                     // Prefer dropping behind enemy workers in a mineral line (offset away from
                     // nearby enemy combat defenders) rather than unloading straight onto front
                     // Marines/Queens (`harass30-05`), else nearest ground enemy or underneath ship.
@@ -9815,7 +9955,7 @@ fn execute_action(
                     let len = dist_g.clamp(0.0, range);
                     let mut chosen_pt = None;
                     if dist_g <= 2.0
-                        && map.pathable(start.0 as f32, start.1 as f32)
+                        && transport_unload_site_clear(world, data, map, start)
                         && !point_in_hazards(start, 0.75, hazards)
                     {
                         chosen_pt = Some(start);
@@ -9826,7 +9966,26 @@ fn execute_action(
                                 (len * l_scale).max(if l_scale == 0.0 { 0.0 } else { 1.0 });
                             for off in [0, 1, -1, 2, -2, 3, -3, 4] {
                                 let cand = step(start, dir + f64::from(off) * FRAC_PI_8, step_l);
-                                if map.pathable(cand.0 as f32, cand.1 as f32)
+                                if transport_unload_site_clear(world, data, map, cand)
+                                    && !point_in_hazards(cand, 0.75, hazards)
+                                {
+                                    chosen_pt = Some(cand);
+                                    break;
+                                }
+                            }
+                            if chosen_pt.is_some() {
+                                break;
+                            }
+                        }
+                    }
+                    if chosen_pt.is_none() {
+                        for ring_r in [1.5_f64, 2.5, 3.5] {
+                            if ring_r > range.max(3.5) {
+                                break;
+                            }
+                            for off in [0, 1, -1, 2, -2, 3, -3, 4] {
+                                let cand = step(start, dir + f64::from(off) * FRAC_PI_8, ring_r);
+                                if transport_unload_site_clear(world, data, map, cand)
                                     && !point_in_hazards(cand, 0.75, hazards)
                                 {
                                     chosen_pt = Some(cand);
@@ -17233,5 +17392,189 @@ mod tests {
         assert!(!snipe_target_valid(&unit(12, 74, 15.0, 10.0), &data));
         assert!(!snipe_target_valid(&unit(13, 489, 15.0, 10.0), &data));
         assert!(!snipe_target_valid(&unit(14, 137, 15.0, 10.0), &data));
+    }
+
+    #[test]
+    fn w21_siege_tank_terrain_clear_blocks_unpathable_and_overlapping_obstacles() {
+        let map = test_map([0xff; 32]);
+        let unpathable = test_map([0x00; 32]);
+        let mut data = UnitData::default();
+        data.units.insert(
+            19,
+            UnitType {
+                structure: true,
+                ..Default::default()
+            },
+        );
+        data.units.insert(
+            47,
+            UnitType {
+                structure: true,
+                ..Default::default()
+            },
+        );
+        let mut w = World::default();
+        let mut tank = unit(1, 33, 8.0, 8.0);
+        tank.radius = 0.875;
+        assert!(siege_tank_terrain_clear(&w, &data, &map, &tank));
+        assert!(!siege_tank_terrain_clear(&w, &data, &unpathable, &tank));
+
+        // Raised Supply Depot (19) overlapping siege footprint blocks 388.
+        let mut depot = unit(2, 19, 9.2, 8.0);
+        depot.radius = 1.0;
+        w.allies.insert(2, depot);
+        assert!(!siege_tank_terrain_clear(&w, &data, &map, &tank));
+
+        // Lowered Supply Depot (47) does NOT block SiegeMode.
+        w.allies.get_mut(&2).unwrap().kind = 47;
+        assert!(siege_tank_terrain_clear(&w, &data, &map, &tank));
+
+        // Force Field (135) overlapping Tank blocks SiegeMode.
+        let mut ff = unit(3, 135, 9.0, 8.0);
+        ff.radius = 1.5;
+        w.neutral.insert(3, ff);
+        assert!(!siege_tank_terrain_clear(&w, &data, &map, &tank));
+    }
+
+    #[test]
+    fn w21_raider_worker_defense_respects_sieged_tank_range_and_friendly_splash() {
+        let mut data = UnitData::default();
+        data.units.insert(
+            32,
+            UnitType {
+                ground_range: 13.0,
+                movement_speed: 0.0,
+                mineral_cost: 150,
+                vespene_cost: 125,
+                ..Default::default()
+            },
+        );
+        data.units.insert(
+            48,
+            UnitType {
+                ground_range: 5.0,
+                air_range: 5.0,
+                movement_speed: 3.15,
+                mineral_cost: 50,
+                ..Default::default()
+            },
+        );
+        data.units.insert(
+            45,
+            UnitType {
+                ground_range: 0.1,
+                movement_speed: 3.94,
+                mineral_cost: 50,
+                ..Default::default()
+            },
+        );
+        let map = test_map([0xff; 32]);
+        let mut bias = [0.0_f32; NUM_ACTIONS];
+        bias[3] = 6.0; // DirectTarget: falls through execute_action when out of sieged_tank_in_range
+        let mut st = state_with_synthetic_bundle(CombatPolicy::ProHybrid, 0, None, bias, None);
+
+        // 1. Exact #677 edge case: Sieged Tank (32, r=0.875) vs raiding Marine (48, r=0.375)
+        //    at dist = 14.20t (<= 14.25 in_reach, > 13.0 sieged_tank_in_range) near allied SCV:
+        //    must NOT emit ATTACK (23) -> prevents 23/209 TargetOutOfRange.
+        let mut w = World {
+            tick: 6_448,
+            ..World::default()
+        };
+        let mut tank = unit(1, 32, 8.0, 1.0);
+        tank.radius = 0.875;
+        let mut marine = unit(10, 48, 8.33, 15.20);
+        marine.radius = 0.375;
+        let mut scv1 = unit(2, 45, 5.0, 14.0);
+        scv1.radius = 0.375;
+        w.allies.insert(1, tank.clone());
+        w.allies.insert(2, scv1);
+        w.enemies.insert(10, marine);
+        st.observe(&w);
+        let far_props = st.plan_front(&FramePerception::new(&w), &data, &map, &[1], &[], true);
+        assert!(
+            !far_props.iter().any(|p| p.order.ability == ATTACK),
+            "Sieged Tank must NOT attack raider at dist=14.20t (> 13.0t): {far_props:?}"
+        );
+
+        // 2. Raider within 13.0t (dist=11.0t) but surrounded by 3 allied SCVs inside splash:
+        //    friendly splash guard must suppress Tank ATTACK (23).
+        w.tick = 6_460;
+        w.enemies.get_mut(&10).unwrap().x = 8.0;
+        w.enemies.get_mut(&10).unwrap().y = 12.0;
+        for (idx, (sx, sy)) in [(8.4, 12.0), (7.6, 12.0), (8.0, 12.4)]
+            .into_iter()
+            .enumerate()
+        {
+            let mut scv = unit(20 + idx as u64, 45, sx, sy);
+            scv.radius = 0.375;
+            w.allies.insert(20 + idx as u64, scv);
+        }
+        st.observe(&w);
+        let splash_props = st.plan_front(&FramePerception::new(&w), &data, &map, &[1], &[], true);
+        assert!(
+            !splash_props.iter().any(|p| p.order.ability == ATTACK),
+            "Sieged Tank must NOT shell raider surrounded by allied SCVs: {splash_props:?}"
+        );
+
+        // 3. Raider within 13.0t (dist=11.0t) with SCV 4.5t away (worker-defense radius, outside
+        //    1.25t splash): Sieged Tank cleanly fires ATTACK (23) at the raider.
+        w.tick = 6_472;
+        w.allies.remove(&20);
+        w.allies.remove(&21);
+        w.allies.remove(&22);
+        w.allies.get_mut(&2).unwrap().x = 3.5;
+        w.allies.get_mut(&2).unwrap().y = 12.0;
+        st.observe(&w);
+        let ok_props = st.plan_front(&FramePerception::new(&w), &data, &map, &[1], &[], true);
+        assert!(
+            ok_props
+                .iter()
+                .any(|p| p.tags.contains(&1) && p.order.ability == ATTACK),
+            "Sieged Tank must cleanly fire ATTACK on clear raider at dist=11.0t: {ok_props:?}"
+        );
+    }
+
+    #[test]
+    fn w21_transport_unload_guards_unpathable_obstacles_and_code68_backoff() {
+        let map = test_map([0xff; 32]);
+        let unpathable = test_map([0x00; 32]);
+        let mut data = UnitData::default();
+        data.units.insert(
+            86,
+            UnitType {
+                structure: true,
+                ..Default::default()
+            },
+        );
+        let mut w = World {
+            tick: 24_956,
+            ..World::default()
+        };
+        // Open interior tile is clear; unpathable map and map-edge tile are rejected.
+        assert!(transport_unload_site_clear(&w, &data, &map, (8.0, 8.0)));
+        assert!(!transport_unload_site_clear(
+            &w,
+            &data,
+            &unpathable,
+            (8.0, 8.0)
+        ));
+        assert!(!transport_unload_site_clear(&w, &data, &map, (0.2, 8.0)));
+
+        // Ground structure (Hatchery) and neutral mineral/rock block unload at that coordinate.
+        let mut hatch = unit(10, 86, 8.0, 8.0);
+        hatch.radius = 2.5;
+        w.enemies.insert(10, hatch);
+        assert!(!transport_unload_site_clear(&w, &data, &map, (8.0, 8.0)));
+        w.enemies.remove(&10);
+
+        let mut mineral = unit(11, 341, 8.0, 8.0);
+        mineral.radius = 0.75;
+        w.neutral.insert(11, mineral);
+        assert!(!transport_unload_site_clear(&w, &data, &map, (8.0, 8.0)));
+
+        // ActionResult(68) reject sets 64L unload backoff on that transport tag.
+        let mut st = ProPolicyState::default();
+        st.rejected(24_956, 396, 68, &[700]);
+        assert_eq!(st.tracks.get(&700).unwrap().unload_cooldown_until, 25_020);
     }
 }

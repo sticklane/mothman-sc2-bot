@@ -4,7 +4,7 @@ use mothman::{
     arbitration::Intent,
     perception::enemy_visible,
     scheduler::Candidate,
-    world::{Unit, UnitData, World},
+    world::{MapInfo, Unit, UnitData, World},
 };
 use std::{collections::BTreeMap, num::NonZeroU32};
 
@@ -23,6 +23,7 @@ const AIM_MARGIN: f32 = 0.25;
 const CONTACT_GRACE_LOOPS: u32 = 56;
 const CONFIRM_LOOPS: u32 = 56;
 const RETRY_LOOPS: u32 = 16;
+const REJECT_BACKOFF_LOOPS: u32 = 64;
 
 #[derive(Default)]
 pub(super) struct SiegeMode {
@@ -38,10 +39,23 @@ struct TankState {
 
 impl SiegeMode {
     /// Reserve only tanks with a proposed or observed transition, or already sieged.
+    #[cfg(test)]
     pub(super) fn propose(
         &mut self,
         world: &World,
         data: &UnitData,
+        external: &mut Vec<Candidate>,
+    ) -> Vec<u64> {
+        self.propose_with_map(world, data, None, external)
+    }
+
+    /// Reserve tanks with a proposed or observed transition, guarding `SiegeMode (388)`
+    /// against unpathable or obstructed footprints when `MapInfo` is available (#670).
+    pub(super) fn propose_with_map(
+        &mut self,
+        world: &World,
+        data: &UnitData,
+        map: Option<&MapInfo>,
         external: &mut Vec<Candidate>,
     ) -> Vec<u64> {
         let mut tanks: Vec<_> = world
@@ -185,7 +199,14 @@ impl SiegeMode {
                     events: NonZeroU32::MIN,
                 });
             }
-            if tank.kind == TANK && (in_range || pre_siege) && !exposed && !closing {
+            if tank.kind == TANK
+                && (in_range || pre_siege)
+                && !exposed
+                && !closing
+                && map.is_none_or(|m| {
+                    mothman::defense::pro_policy::siege_tank_terrain_clear(world, data, m, tank)
+                })
+            {
                 excluded.push(tank.tag);
                 siege.push(tank.tag);
             } else if tank.kind == SIEGED_TANK
@@ -243,6 +264,23 @@ impl SiegeMode {
                 if let Some(state) = self.tanks.get_mut(tag) {
                     state.pending = Some((*ability, tick));
                 }
+            }
+        }
+    }
+
+    /// Back off a tank whose `SiegeMode (388)` order was immediately rejected by SC2
+    /// (e.g. `388/208` blocked/unplaceable ground) so it does not spam retries (#670).
+    pub(super) fn rejected(&mut self, tick: u32, action: &Action) {
+        if let Action::UnitCommand {
+            ability: SIEGE,
+            tags,
+            ..
+        } = action
+        {
+            for tag in tags {
+                let state = self.tanks.entry(*tag).or_default();
+                state.pending = None;
+                state.retry_at = tick.saturating_add(REJECT_BACKOFF_LOOPS);
             }
         }
     }
@@ -712,5 +750,61 @@ mod tests {
         world.allies.insert(22, unit(22, 48, 4.0));
         assert_eq!(controller.propose(&world, &data, &mut external), [1]);
         assert_eq!(external[0].ability, SIEGE);
+    }
+
+    #[test]
+    fn w21_siege_reject_backoff_and_map_guard_prevent_388_208_spam() {
+        let make_map = |pathing: [u8; 32]| {
+            let mut raw = vec![
+                0x4a, 46, 0x22, 44, 0x12, 42, 0x08, 1, 0x12, 4, 0x08, 16, 0x10, 16, 0x1a, 32,
+            ];
+            raw.extend(pathing);
+            MapInfo::decode(&raw).unwrap()
+        };
+        let (mut world, data) = fixture();
+        world.enemies.insert(10, unit(10, 48, 10.0));
+        let mut controller = SiegeMode::default();
+        let mut external = Vec::new();
+        // Unpathable map prevents emitting 388 entirely.
+        let unpathable = make_map([0x00; 32]);
+        assert!(
+            controller
+                .propose_with_map(&world, &data, Some(&unpathable), &mut external)
+                .is_empty()
+        );
+        assert!(external.is_empty());
+
+        // Pathable map emits 388; after a 388 reject, tank backs off for REJECT_BACKOFF_LOOPS.
+        let pathable = make_map([0xff; 32]);
+        world.allies.get_mut(&1).unwrap().x = 5.0;
+        world.allies.get_mut(&1).unwrap().y = 5.0;
+        world.enemies.get_mut(&10).unwrap().x = 12.0;
+        world.enemies.get_mut(&10).unwrap().y = 5.0;
+        assert_eq!(
+            controller.propose_with_map(&world, &data, Some(&pathable), &mut external),
+            [1]
+        );
+        assert_eq!(external[0].ability, SIEGE);
+        controller.rejected(
+            world.tick,
+            &Action::UnitCommand {
+                ability: SIEGE,
+                target: Target::None,
+                tags: vec![1],
+                queue: false,
+            },
+        );
+        external.clear();
+        world.tick += 16;
+        assert!(
+            controller
+                .propose_with_map(&world, &data, Some(&pathable), &mut external)
+                .is_empty()
+        );
+        world.tick += REJECT_BACKOFF_LOOPS;
+        assert_eq!(
+            controller.propose_with_map(&world, &data, Some(&pathable), &mut external),
+            [1]
+        );
     }
 }

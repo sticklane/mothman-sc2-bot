@@ -16366,7 +16366,7 @@
             "gas_cost": 0,
             "mineral_cost": 100,
             "spawn_count": 1,
-            "supply_cost": 0.0,
+            "supply_cost": 0,
             "supply_provided": 8,
             "unique": false
           },
@@ -16400,8 +16400,8 @@
             "gas_cost": 0,
             "mineral_cost": 150,
             "spawn_count": 1,
-            "supply_cost": 0.0,
-            "supply_provided": 0.0,
+            "supply_cost": 0,
+            "supply_provided": 0,
             "unique": false
           },
           "trigger": {
@@ -16432,8 +16432,8 @@
             "gas_cost": 0,
             "mineral_cost": 75,
             "spawn_count": 1,
-            "supply_cost": 0.0,
-            "supply_provided": 0.0,
+            "supply_cost": 0,
+            "supply_provided": 0,
             "unique": false
           },
           "trigger": {
@@ -16455,17 +16455,19 @@
           },
           "index": 3,
           "kind": "build",
-          "prereqs": [],
+          "prereqs": [
+            "pylon"
+          ],
           "producer_slot": "worker",
           "target_count": 2,
-          "target_sym": "assimilator",
+          "target_sym": "gateway",
           "tech": {
-            "build_frames": 480,
+            "build_frames": 1040,
             "gas_cost": 0,
-            "mineral_cost": 75,
+            "mineral_cost": 150,
             "spawn_count": 1,
-            "supply_cost": 0.0,
-            "supply_provided": 0.0,
+            "supply_cost": 0,
+            "supply_provided": 0,
             "unique": false
           },
           "trigger": {
@@ -16488,18 +16490,19 @@
           "index": 4,
           "kind": "build",
           "prereqs": [
-            "pylon"
+            "pylon",
+            "gateway"
           ],
           "producer_slot": "worker",
-          "target_count": 2,
-          "target_sym": "gateway",
+          "target_count": 1,
+          "target_sym": "cybernetics-core",
           "tech": {
-            "build_frames": 1040,
+            "build_frames": 800,
             "gas_cost": 0,
             "mineral_cost": 150,
             "spawn_count": 1,
-            "supply_cost": 0.0,
-            "supply_provided": 0.0,
+            "supply_cost": 0,
+            "supply_provided": 0,
             "unique": false
           },
           "trigger": {
@@ -16520,21 +16523,18 @@
             "swap_addon": null
           },
           "index": 5,
-          "kind": "build",
-          "prereqs": [
-            "pylon",
-            "gateway"
-          ],
+          "kind": "expand",
+          "prereqs": [],
           "producer_slot": "worker",
-          "target_count": 1,
-          "target_sym": "cybernetics-core",
+          "target_count": 2,
+          "target_sym": "nexus",
           "tech": {
-            "build_frames": 800,
+            "build_frames": 1600,
             "gas_cost": 0,
-            "mineral_cost": 150,
+            "mineral_cost": 400,
             "spawn_count": 1,
-            "supply_cost": 0.0,
-            "supply_provided": 0.0,
+            "supply_cost": 0,
+            "supply_provided": 15,
             "unique": false
           },
           "trigger": {
@@ -16559,14 +16559,14 @@
           "prereqs": [],
           "producer_slot": "worker",
           "target_count": 2,
-          "target_sym": "pylon",
+          "target_sym": "assimilator",
           "tech": {
-            "build_frames": 400,
+            "build_frames": 480,
             "gas_cost": 0,
-            "mineral_cost": 100,
+            "mineral_cost": 75,
             "spawn_count": 1,
-            "supply_cost": 0.0,
-            "supply_provided": 8,
+            "supply_cost": 0,
+            "supply_provided": 0,
             "unique": false
           },
           "trigger": {
@@ -16574,6 +16574,38 @@
             "kind": "supply",
             "milestone_sym": null,
             "threshold": 20
+          }
+        },
+        {
+          "count_basis": "live-or-in-progress",
+          "directives": {
+            "chrono": false,
+            "parallel": false,
+            "placement": "auto",
+            "pull_off_gas": 0,
+            "resaturate_gas": false,
+            "swap_addon": null
+          },
+          "index": 7,
+          "kind": "build",
+          "prereqs": [],
+          "producer_slot": "worker",
+          "target_count": 2,
+          "target_sym": "pylon",
+          "tech": {
+            "build_frames": 400,
+            "gas_cost": 0,
+            "mineral_cost": 100,
+            "spawn_count": 1,
+            "supply_cost": 0,
+            "supply_provided": 8,
+            "unique": false
+          },
+          "trigger": {
+            "guard_sexp": null,
+            "kind": "supply",
+            "milestone_sym": null,
+            "threshold": 21
           }
         },
         {
@@ -16586,7 +16618,7 @@
             "resaturate_gas": false,
             "swap_addon": null
           },
-          "index": 7,
+          "index": 8,
           "kind": "train",
           "prereqs": [
             "gateway",
@@ -16621,7 +16653,7 @@
             "resaturate_gas": false,
             "swap_addon": null
           },
-          "index": 8,
+          "index": 9,
           "kind": "research",
           "prereqs": [
             "cybernetics-core"
@@ -16643,38 +16675,6 @@
             "kind": "milestone-ready",
             "milestone_sym": "cybernetics-core",
             "threshold": 0.0
-          }
-        },
-        {
-          "count_basis": "live-or-in-progress",
-          "directives": {
-            "chrono": false,
-            "parallel": false,
-            "placement": "auto",
-            "pull_off_gas": 0,
-            "resaturate_gas": false,
-            "swap_addon": null
-          },
-          "index": 9,
-          "kind": "expand",
-          "prereqs": [],
-          "producer_slot": "worker",
-          "target_count": 2,
-          "target_sym": "nexus",
-          "tech": {
-            "build_frames": 1600,
-            "gas_cost": 0,
-            "mineral_cost": 400,
-            "spawn_count": 1,
-            "supply_cost": 0.0,
-            "supply_provided": 15,
-            "unique": false
-          },
-          "trigger": {
-            "guard_sexp": null,
-            "kind": "supply",
-            "milestone_sym": null,
-            "threshold": 24
           }
         },
         {

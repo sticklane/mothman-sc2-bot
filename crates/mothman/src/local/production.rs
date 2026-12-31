@@ -208,6 +208,44 @@ impl FirstSupply {
         Ok(None)
     }
 
+    /// Place a safe main-base backup Pylon without natural-wall preference so an exposed
+    /// natural wall collapse (e.g. `PvZ-ANTI-EARLY-POOL`, #670) never unpowers Gateway #1
+    /// or supply-blocks Protoss on 23/23.
+    pub fn main_backup_target(
+        &mut self,
+        game: &mut LocalGame,
+        world: &World,
+        data: &UnitData,
+        supply: &SupplyProduction,
+    ) -> Result<Option<SupplyTarget>, Box<dyn Error>> {
+        let Some(hall) = super::building::home_hall(world) else {
+            return Ok(None);
+        };
+        let Some(builder) =
+            super::building::nearby_builder(world, (hall.x, hall.y), supply.producer_tags())
+        else {
+            return Ok(None);
+        };
+        let mut points = home_sites(hall, world, data);
+        world
+            .placement_failures
+            .exclude(supply.ability(), &mut points);
+        for candidates in points.chunks(96) {
+            let answers = game.placements(supply.ability(), builder.0, candidates)?;
+            self.placements_checked += candidates.len();
+            if let Some(BuildingPlacement { builder, x, y }) = super::building::ranked_placement(
+                game,
+                &world.allies[&builder.0],
+                candidates,
+                answers,
+            )? {
+                self.placement = Some((x, y));
+                return Ok(Some(SupplyTarget::Placement { builder, x, y }));
+            }
+        }
+        Ok(None)
+    }
+
     /// Spread post-opening Protoss Pylons across underpowered outer Nexuses and open warp-field
     /// tiles (`>= 4.5t` from existing Pylons) instead of packing all Pylons into one tight
     /// main-base box that silently starves WarpGates (#605 Target #3 / #5257870).

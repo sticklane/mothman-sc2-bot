@@ -239,6 +239,34 @@ impl TransportController {
         active_front_tags: &BTreeSet<u64>,
         external: &mut Vec<Candidate>,
     ) -> BTreeSet<u64> {
+        self.plan_with_handoff(
+            world,
+            data,
+            map,
+            home,
+            push_anchor,
+            drop_target,
+            p_drop,
+            active_front_tags,
+            world.tick >= 6720,
+            external,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn plan_with_handoff(
+        &mut self,
+        world: &World,
+        data: &UnitData,
+        map: &MapInfo,
+        home: Option<Point>,
+        push_anchor: Option<Point>,
+        drop_target: Option<Point>,
+        p_drop: f32,
+        active_front_tags: &BTreeSet<u64>,
+        post_opening: bool,
+        external: &mut Vec<Candidate>,
+    ) -> BTreeSet<u64> {
         let mut owned = BTreeSet::new();
         let now = world.tick;
 
@@ -470,7 +498,8 @@ impl TransportController {
         let spare_army_val = (own_mobile_val - baseline_enemy * 0.85).max(0.0);
         let effective_p_drop = p_drop.clamp(0.0, 1.0);
 
-        if now >= 6720
+        if (post_opening || now >= 6720)
+            && (now >= 6720 || spare_army_val >= 600.0)
             && self.drops.is_empty()
             && effective_p_drop > 0.0
             && let Some(raw_target) = drop_target

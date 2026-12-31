@@ -442,6 +442,13 @@ impl Runtime {
                     }
                 } else if decision == Decision::Append && result.accepted() {
                     self.queued.extend(tags);
+                } else if !result.accepted() {
+                    self.tactical.pro_policy.rejected(
+                        primary.tick,
+                        primary.ability,
+                        result.0,
+                        &tags,
+                    );
                 }
             }
         }

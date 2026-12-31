@@ -157,7 +157,7 @@ impl GasMining {
         let mut field_tags: Vec<u64> = fields.keys().copied().collect();
         field_tags.sort_unstable();
         let mut field_caps: HashMap<u64, u32> = HashMap::with_capacity(field_tags.len());
-        let mut remaining_pull = if race == WorkerRace::Zerg {
+        let mut remaining_pull = if matches!(race, WorkerRace::Zerg | WorkerRace::Protoss) {
             gas_pull_count
         } else {
             0
@@ -202,10 +202,10 @@ impl GasMining {
         if fields.is_empty() {
             return Vec::new();
         }
-        // Active Zerg pull-off-gas (`books/transitions.rs` `active_gas_pull_count`):
-        // pull excess non-carrying Drones off gas back to the nearest safe mineral patch
-        // until the opening's `resaturate_gas` trigger clears the pull (#648).
-        if race == WorkerRace::Zerg && gas_pull_count > 0 {
+        // Active pull-off-gas (`books/transitions.rs` `active_gas_pull_count` for Zerg or
+        // `PvZ-ANTI-EARLY-POOL` post-expand emergency hold for Protoss): pull excess
+        // non-carrying workers off gas back to the nearest safe mineral patch (#648, #670).
+        if matches!(race, WorkerRace::Zerg | WorkerRace::Protoss) && gas_pull_count > 0 {
             let mut pulled_tags = Vec::new();
             for &field in &field_tags {
                 let cap = field_caps.get(&field).copied().unwrap_or(GAS_WORKERS);

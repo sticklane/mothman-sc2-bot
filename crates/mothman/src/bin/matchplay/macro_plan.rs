@@ -470,6 +470,7 @@ pub struct Frame {
     pub(super) air_site: Option<super::air_site::Plan>,
     pub(super) anchor_site: Option<super::air_site::Plan>,
     pub(super) warp_pylon_needed: bool,
+    pub(super) backup_main_pylon: bool,
     pub(super) shelter: bool,
     pub(super) prefer_army: bool,
     pub(super) mobility: Option<Step>,
@@ -512,7 +513,7 @@ pub struct Frame {
     pub(super) blocked_producers: std::collections::BTreeSet<u64>,
     reaper_capped: bool,
     midgame: bool,
-    early_midgame: bool,
+    pub(super) early_midgame: bool,
     world_tick: u32,
     ready_geysers: u32,
     builder_en_route: bool,
@@ -569,12 +570,12 @@ fn gas_goal(income: Income) -> u32 {
     }
 }
 
-/// Post-5:00 (`MACRO_META_MIN_TICK`) symmetric gas ramp for all three races.
+/// Post-opening symmetric gas ramp for all three races.
 /// Unlocks 2nd gas once 2 bases have saturated main minerals + 1st gas, 3rd gas once
 /// 2 bases reach 28 mineral workers + 2 saturated gases, and 3rd/4th gas on 3+ bases.
-/// Strictly returns `base_target` unchanged for `< 5:00` to preserve certified openings.
-fn midgame_gas_target(base_target: u32, tick: u32, inc: Income) -> u32 {
-    if tick < mothman::local::macro_meta::MACRO_META_MIN_TICK {
+/// Strictly returns `base_target` unchanged while `!post_opening` to preserve certified openings.
+fn midgame_gas_target_enabled(base_target: u32, post_opening: bool, inc: Income) -> u32 {
+    if !post_opening {
         return base_target;
     }
     let mut target = base_target;
@@ -596,6 +597,14 @@ fn midgame_gas_target(base_target: u32, tick: u32, inc: Income) -> u32 {
         target = target.max(inc.ready_bases.min(4));
     }
     target
+}
+
+fn midgame_gas_target(base_target: u32, tick: u32, inc: Income) -> u32 {
+    midgame_gas_target_enabled(
+        base_target,
+        tick >= mothman::local::macro_meta::MACRO_META_MIN_TICK,
+        inc,
+    )
 }
 
 fn first_gas_status(
@@ -920,6 +929,7 @@ impl Frame {
         )
     }
 
+    #[cfg(test)]
     pub fn observe(
         world: &World,
         data: &UnitData,
@@ -929,6 +939,31 @@ impl Frame {
         hidden: u32,
         structures: &mothman::owm::EnemyStructureHistory,
     ) -> Result<Self, &'static str> {
+        Self::observe_with_handoff(
+            world,
+            data,
+            race,
+            use_gas,
+            expand,
+            hidden,
+            structures,
+            world.tick >= mothman::local::macro_meta::MACRO_META_MIN_TICK,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn observe_with_handoff(
+        world: &World,
+        data: &UnitData,
+        race: WorkerRace,
+        use_gas: bool,
+        expand: bool,
+        hidden: u32,
+        structures: &mothman::owm::EnemyStructureHistory,
+        post_opening: bool,
+    ) -> Result<Self, &'static str> {
+        let early_midgame =
+            post_opening || world.tick >= mothman::local::macro_meta::MACRO_META_MIN_TICK;
         let mut workers =
             WorkerProduction::observe(world, data, race, WorkerObservation::default(), |_| 0)
                 .ok_or("missing worker data")?;
@@ -954,11 +989,9 @@ impl Frame {
             1
         } else if expand {
             // Grow beyond the opening roughly once per half mineral line plus mineral-bank overflow.
-            // Past 5:00 when banked or high supply, unlock full pro remax infrastructure (up to 18
-            // Gateways for Protoss, 14 Barracks for Terran) while preserving 0-5m openings verbatim.
-            let max_sites = if world.tick >= mothman::local::macro_meta::MACRO_META_MIN_TICK
-                && (world.minerals >= 1500 || world.food_used >= 175)
-            {
+            // Once post-opening and banked or high supply, unlock full pro remax infrastructure
+            // (up to 18 Gateways for Protoss, 14 Barracks for Terran) while preserving openings.
+            let max_sites = if early_midgame && (world.minerals >= 1500 || world.food_used >= 175) {
                 if race == WorkerRace::Protoss { 18 } else { 14 }
             } else {
                 10
@@ -1146,7 +1179,7 @@ impl Frame {
             blocked_producers: std::collections::BTreeSet::new(),
             reaper_capped,
             midgame: world.tick >= super::rush::TRANSITION_TICK,
-            early_midgame: world.tick >= mothman::local::macro_meta::MACRO_META_MIN_TICK,
+            early_midgame,
             world_tick: world.tick,
             ready_geysers,
             builder_en_route,
@@ -1165,6 +1198,7 @@ impl Frame {
             air_site: None,
             anchor_site: None,
             warp_pylon_needed: false,
+            backup_main_pylon: false,
             shelter: mothman::local::building::exposed_home(world, data),
             prefer_army: false,
             opening: None,
@@ -2671,6 +2705,22 @@ impl Frame {
                 .reserve(ledger, target)
                 .map(PurchasePlan::Supply));
         }
+        // Emergency main-base backup Pylon (`PvZ-ANTI-EARLY-POOL` post-expand wall collapse, #670):
+        // when only an exposed natural-wall Pylon exists and zero Pylons stand inside the main,
+        // drop a safe main-base backup Pylon immediately before gas/tech/unit spending.
+        if has_home
+            && self.race == WorkerRace::Protoss
+            && self.backup_main_pylon
+            && !self.supply.observed_pending()
+            && bank.minerals >= self.supply.price().minerals
+            && let Some(target) = FirstSupply::new(self.race, world.food_cap, &self.supply)
+                .main_backup_target(game, world, data, &self.supply)?
+        {
+            return Ok(self
+                .supply
+                .reserve(ledger, target)
+                .map(PurchasePlan::Supply));
+        }
         let trigger = self.rush.map_or_else(
             || {
                 if self.race == WorkerRace::Zerg {
@@ -3117,7 +3167,14 @@ impl Frame {
         } else {
             self.building.price().minerals + next_unit.price().minerals
         };
-        let expand = build_natural != super::natural::Action::Save
+        // Never let `saving_third_plus` cap Protoss Gateways below 6 on 3+ bases (`end#02`/`lad#15`, #668).
+        let protoss_third_base_gate_floor = saving_third_plus
+            && self.race == WorkerRace::Protoss
+            && completed_bases >= 3
+            && self.sites < 6
+            && self.incomplete_sites == 0;
+        let expand = (build_natural != super::natural::Action::Save
+            || protoss_third_base_gate_floor)
             && !self.building_placement_blocked
             && !(self.pair_due && can_train_pair)
             && self.race != WorkerRace::Zerg
@@ -3304,7 +3361,8 @@ impl Frame {
         }
         if let Some((step, preserve)) = &self.blink
             && !counter_air
-            && build_natural == super::natural::Action::Wait
+            && (build_natural == super::natural::Action::Wait
+                || (saving_third_plus && matches!(step, Step::Study(_, _))))
             && super::research::surplus(ledger.available(), *preserve)
                 .is_some_and(|available| step.funded(available))
         {
@@ -3337,7 +3395,7 @@ impl Frame {
         // Post-5:00 placement-failure fast path: once any non-urgent building site search fails
         // on a crowded late-game base, skip remaining site searches for this tick and arm the
         // 64L placement cooldown instead of firing 4-8 cascaded SC2 RPCs per tick (e02 latency).
-        let mut site_blocked = world.tick >= 6720 && self.building_placement_blocked;
+        let mut site_blocked = self.early_midgame && self.building_placement_blocked;
         if !counter_air
             && (build_natural == super::natural::Action::Wait || saving_third_plus)
             && !self.soft_candidates.is_empty()
@@ -3346,10 +3404,13 @@ impl Frame {
             let mut ranked: Vec<usize> = (0..self.soft_candidates.len())
                 .filter(|&i| {
                     let c = &self.soft_candidates[i];
+                    // Never let `saving_third_plus` block core upgrades (e.g. ExtendedThermalLance,
+                    // Stim, Blink, Storm, +1/+2/+3) on completed tech buildings (#668).
                     let allowed_while_saving = !saving_third_plus
                         || match &c.action {
                             SoftMacroAction::Unit(_) => true,
                             SoftMacroAction::Support(p) => p.building.goal_already_complete(),
+                            SoftMacroAction::Upgrade(Step::Study(_, _)) => true,
                             SoftMacroAction::Upgrade(_)
                             | SoftMacroAction::Anchor(_)
                             | SoftMacroAction::Morph(_) => false,
@@ -3546,7 +3607,7 @@ impl Frame {
                                     .reserve(ledger, site)
                                     .map(|r| PurchasePlan::Building(plan.kind(), r)));
                             }
-                            if world.tick >= 6720 {
+                            if self.early_midgame {
                                 decision.placement = Some(false);
                                 site_blocked = true;
                             }
@@ -3563,7 +3624,7 @@ impl Frame {
                                         .reserve(ledger, site)
                                         .map(|r| PurchasePlan::Building(*kind, r)));
                                 }
-                                if world.tick >= 6720 {
+                                if self.early_midgame {
                                     decision.placement = Some(false);
                                     site_blocked = true;
                                 }
@@ -3646,7 +3707,7 @@ impl Frame {
                         .reserve(ledger, site)
                         .map(|r| PurchasePlan::Building(OpeningBuilding::Starport, r)));
                 }
-                if world.tick >= 6720 {
+                if self.early_midgame {
                     decision.placement = Some(false);
                     site_blocked = true;
                 }
@@ -3691,7 +3752,7 @@ impl Frame {
                         .reserve(ledger, site)
                         .map(|r| PurchasePlan::Building(OpeningBuilding::HydraliskDen, r)));
                 }
-                if world.tick >= 6720 {
+                if self.early_midgame {
                     decision.placement = Some(false);
                     site_blocked = true;
                 }
@@ -3699,7 +3760,7 @@ impl Frame {
         }
         if !counter_air
             && (!self.threatened || midgame_tech_ready)
-            && build_natural == super::natural::Action::Wait
+            && (build_natural == super::natural::Action::Wait || saving_third_plus)
             && let Some(step) = &self.extra_upgrade
         {
             let mut upg_bank = ledger.available();
@@ -3716,7 +3777,7 @@ impl Frame {
             if step.funded(upg_bank) {
                 match step {
                     Step::Study(goal, slot) => return Ok(goal.reserve(*slot, ledger)),
-                    Step::Build(kind, bld) => {
+                    Step::Build(kind, bld) if !saving_third_plus => {
                         if !site_blocked {
                             if let Some(site) =
                                 production_site(game, world, data, bld, self.shelter)?
@@ -3725,27 +3786,27 @@ impl Frame {
                                     .reserve(ledger, site)
                                     .map(|r| PurchasePlan::Building(*kind, r)));
                             }
-                            if world.tick >= 6720 {
+                            if self.early_midgame {
                                 decision.placement = Some(false);
                                 site_blocked = true;
                             }
                         }
                     }
-                    Step::Attach(_) => {}
+                    Step::Build(_, _) | Step::Attach(_) => {}
                 }
             }
         }
         // Independent +1/+2/+3 weapons/armor & Armory/Forge/Ebay/Hydra/Lance research slot.
         if !counter_air
             && (!self.threatened || midgame_tech_ready || self.macro_tech_priority)
-            && build_natural == super::natural::Action::Wait
+            && (build_natural == super::natural::Action::Wait || saving_third_plus)
             && let Some(step) = &self.tech_upgrade
         {
             let upg_bank = ledger.available();
             if step.funded(upg_bank) {
                 match step {
                     Step::Study(goal, slot) => return Ok(goal.reserve(*slot, ledger)),
-                    Step::Build(kind, bld) => {
+                    Step::Build(kind, bld) if !saving_third_plus => {
                         if !site_blocked {
                             if let Some(site) =
                                 production_site(game, world, data, bld, self.shelter)?
@@ -3754,13 +3815,13 @@ impl Frame {
                                     .reserve(ledger, site)
                                     .map(|r| PurchasePlan::Building(*kind, r)));
                             }
-                            if world.tick >= 6720 {
+                            if self.early_midgame {
                                 decision.placement = Some(false);
                                 site_blocked = true;
                             }
                         }
                     }
-                    Step::Attach(_) => {}
+                    Step::Build(_, _) | Step::Attach(_) => {}
                 }
             }
         }
@@ -3794,7 +3855,7 @@ impl Frame {
                         .reserve(ledger, site)
                         .map(|r| PurchasePlan::Building(plan.kind(), r)));
                 }
-                if world.tick >= 6720 {
+                if self.early_midgame {
                     decision.placement = Some(false);
                     site_blocked = true;
                 }
@@ -3831,7 +3892,7 @@ impl Frame {
                         .reserve(ledger, site)
                         .map(|r| PurchasePlan::Building(plan.kind(), r)));
                 }
-                if world.tick >= 6720 {
+                if self.early_midgame {
                     decision.placement = Some(false);
                 }
             }
@@ -3923,37 +3984,43 @@ impl Frame {
         {
             ledger.protect(site.price());
         }
-        // Protoss ranged/AA Stalker vs Zealot balance (#605 Target #3):
+        // Protoss ranged/AA Stalker vs Zealot balance (#605 Target #3, #670 WarpGate fix):
         // A Zealot (100m/0g) otherwise snipes minerals at 100..124m every cycle before a
         // Stalker (125m/50g) can reach 125m, producing 70-85% Zealot armies with 0 AA.
-        // Post-opening, when gas >= 50 is ready and a Stalker slot is open, briefly wait
-        // ~0.8s for the missing 1..25m whenever Stalkers are under-represented or gas is high.
+        // Because `warp::prepare_with_map_status` skips `WARP_IN_STALKER` while minerals < 125,
+        // treat `self.combat.open_slots()` (Zealot) with `stalker.prerequisites_ready()` as
+        // proving an open Gateway/WarpGate charge so WarpGates never bypass this wait!
+        let combat_slot_ready = self.combat.open_slots().next().is_some();
         if self.race == WorkerRace::Protoss
             && self.early_midgame
             && income::observe(world, self.race).minerals > 0.0
             && let Some(stalker) = &self.advanced
-            && stalker.kind() == 74
-            && stalker.prerequisites_ready()
-            && stalker.open_slots().next().is_some()
-            && bank.supply_halves >= stalker.price().supply_halves
-            && ledger.available().gas >= stalker.price().gas
-            && ledger.available().minerals < stalker.price().minerals
-            && (stalker.completed_units() < 4
-                || self.combat.completed_units() > stalker.completed_units()
-                || self.air_warning
-                || ledger.available().gas >= 250)
+            && protoss_should_wait_for_stalker(
+                stalker.kind(),
+                stalker.prerequisites_ready(),
+                stalker.open_slots().next().is_some(),
+                combat_slot_ready,
+                bank.supply_halves,
+                stalker.price(),
+                ledger.available(),
+                stalker.completed_units(),
+                self.combat.completed_units(),
+                self.air_warning,
+            )
         {
             return Ok(None);
         }
-        // Protoss gas-heavy army preference: when floating gas (>= 350g) with low minerals
-        // (< 300m) and a gas-spending line (Stalker/Immortal/Colossus/HT) has an idle slot,
-        // briefly defer pure-mineral Zealots so minerals fund Stalkers/Immortals/Colossi/HTs.
+        // Protoss gas-heavy army preference (#670): when floating gas (>= 350g) with low
+        // minerals (< 300m) and active mineral income, briefly defer pure-mineral Zealots so
+        // minerals fund Stalkers/Immortals/Colossi/HTs (including WarpGate charges and even
+        // under active threat so Zealots never snipe every 100m tick while gas explodes).
         if self.race == WorkerRace::Protoss
             && self.early_midgame
-            && !self.threatened
+            && income::observe(world, self.race).minerals > 0.0
             && ledger.available().gas >= 350
             && ledger.available().minerals < 300
         {
+            let cur = ledger.available();
             let has_gas_line_ready = self
                 .advanced
                 .iter()
@@ -3966,10 +4033,15 @@ impl Frame {
                     _ => None,
                 }))
                 .any(|p| {
-                    p.prerequisites_ready()
-                        && p.price().gas > 0
-                        && p.open_slots().next().is_some()
-                        && bank.supply_halves >= p.price().supply_halves
+                    protoss_gas_line_waits_for_minerals(
+                        p.kind(),
+                        p.prerequisites_ready(),
+                        p.open_slots().next().is_some(),
+                        combat_slot_ready,
+                        p.price(),
+                        cur,
+                        bank.supply_halves,
+                    )
                 });
             if has_gas_line_ready {
                 return Ok(None);
@@ -3989,7 +4061,11 @@ impl Frame {
             let has_gas_spender_waiting = self
                 .soft_candidates
                 .iter()
-                .filter(|c| !matches!(c.label, "z_recon_overseer" | "z_overlord_transport"))
+                .filter(|c| {
+                    c.utility > 0.0
+                        && c.is_physically_available()
+                        && !matches!(c.label, "z_recon_overseer" | "z_overlord_transport")
+                })
                 .any(|c| {
                     let pr = c.price();
                     if pr.gas < 50
@@ -4007,6 +4083,7 @@ impl Frame {
                         SoftMacroAction::Unit(u) => {
                             u.prerequisites_ready() && u.open_slots().next().is_some()
                         }
+                        SoftMacroAction::Upgrade(Step::Build(_, _)) => !site_blocked,
                         SoftMacroAction::Upgrade(_) | SoftMacroAction::Morph(_) => true,
                         SoftMacroAction::Anchor(_) => false,
                     }
@@ -4051,6 +4128,56 @@ impl Frame {
         }
         Ok(self.combat.reserve_idle(ledger).map(PurchasePlan::Army))
     }
+}
+
+/// Returns `true` when Protoss should wait 1..25m for a Stalker (`74`) instead of letting a
+/// Zealot (`73`, 100m/0g) snipe the WarpGate/Gateway charge (#670).
+#[allow(clippy::too_many_arguments)]
+fn protoss_should_wait_for_stalker(
+    stalker_kind: u32,
+    prereqs_ready: bool,
+    stalker_slot_ready: bool,
+    combat_slot_ready: bool,
+    supply_halves: u32,
+    stalker_price: Resources,
+    available: Resources,
+    stalkers_done: u32,
+    zealots_done: u32,
+    air_warning: bool,
+) -> bool {
+    stalker_kind == 74
+        && prereqs_ready
+        && (stalker_slot_ready || combat_slot_ready)
+        && supply_halves >= stalker_price.supply_halves
+        && available.gas >= stalker_price.gas
+        && available.minerals < stalker_price.minerals
+        && (stalkers_done < 4
+            || zealots_done > stalkers_done
+            || air_warning
+            || available.gas >= 250)
+}
+
+/// Returns `true` when a Protoss gas-spending unit line (including WarpGate units whose
+/// `open_slots()` is empty below `price.minerals` because `warp.rs` checks mineral affordability)
+/// is ready to train/warp as soon as minerals reach `price.minerals` (#670).
+fn protoss_gas_line_waits_for_minerals(
+    kind: u32,
+    prereqs_ready: bool,
+    own_slot_ready: bool,
+    combat_slot_ready: bool,
+    price: Resources,
+    available: Resources,
+    supply_halves: u32,
+) -> bool {
+    let warp_gate_unit = matches!(kind, 74 | 75 | 76 | 77 | 311);
+    let slot_ready = own_slot_ready || (warp_gate_unit && combat_slot_ready);
+    prereqs_ready
+        && price.gas > 0
+        && price.minerals <= 300
+        && available.minerals < price.minerals
+        && available.gas >= price.gas
+        && slot_ready
+        && supply_halves >= price.supply_halves
 }
 
 #[cfg(test)]
@@ -6043,6 +6170,115 @@ mod tests {
             Action::Wait,
             2,
             false
+        ));
+    }
+
+    #[test]
+    fn w21_protoss_warpgate_stalker_and_gas_army_wait_trigger_when_only_zealot_slot_is_populated() {
+        let stalker_price = Resources {
+            minerals: 125,
+            gas: 50,
+            supply_halves: 4,
+        };
+        let ht_price = Resources {
+            minerals: 50,
+            gas: 150,
+            supply_halves: 4,
+        };
+        let immortal_price = Resources {
+            minerals: 275,
+            gas: 100,
+            supply_halves: 8,
+        };
+        // At 105m/500g, warp.rs skips WARP_IN_STALKER (stalker_slot_ready=false) while
+        // populating Zealot (combat_slot_ready=true). Wait must trigger so Zealot never snipes!
+        assert!(protoss_should_wait_for_stalker(
+            74,
+            true,
+            false,
+            true,
+            10,
+            stalker_price,
+            Resources {
+                minerals: 105,
+                gas: 500,
+                supply_halves: 10,
+            },
+            8,
+            24,
+            false,
+        ));
+        // Once minerals reach 125m, wait releases cleanly (no deadlock even if warp tile fails).
+        assert!(!protoss_should_wait_for_stalker(
+            74,
+            true,
+            false,
+            true,
+            10,
+            stalker_price,
+            Resources {
+                minerals: 125,
+                gas: 500,
+                supply_halves: 10,
+            },
+            8,
+            24,
+            false,
+        ));
+        // At 110m/500g, gas-heavy wait recognizes WarpGate Stalker via combat_slot_ready,
+        // ignores non-WarpGate Robo Immortal when Robo has no open slot, and recognizes idle Robo.
+        assert!(protoss_gas_line_waits_for_minerals(
+            74,
+            true,
+            false,
+            true,
+            stalker_price,
+            Resources {
+                minerals: 110,
+                gas: 500,
+                supply_halves: 10,
+            },
+            10,
+        ));
+        assert!(!protoss_gas_line_waits_for_minerals(
+            83,
+            true,
+            false,
+            true,
+            immortal_price,
+            Resources {
+                minerals: 200,
+                gas: 500,
+                supply_halves: 10,
+            },
+            10,
+        ));
+        assert!(protoss_gas_line_waits_for_minerals(
+            83,
+            true,
+            true,
+            false,
+            immortal_price,
+            Resources {
+                minerals: 200,
+                gas: 500,
+                supply_halves: 10,
+            },
+            10,
+        ));
+        // Already affordable HT (110m >= 50m) does not spuriously hold Zealots.
+        assert!(!protoss_gas_line_waits_for_minerals(
+            75,
+            true,
+            false,
+            true,
+            ht_price,
+            Resources {
+                minerals: 110,
+                gas: 500,
+                supply_halves: 10,
+            },
+            10,
         ));
     }
 }

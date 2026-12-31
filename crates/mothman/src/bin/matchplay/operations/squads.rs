@@ -32,6 +32,8 @@ const VIPER_CONSUME: u32 = 2073;
 const ORACLE_REVELATION: u32 = 2146;
 const STASIS_WARD: u32 = 2503;
 const ADEPT_PHASE_SHIFT: u32 = 2544;
+const ADEPT_SHADE_COOLDOWN_LOOPS: u32 = 264; // 11.79s > SC2 11.0s (247L) Psionic Transfer cooldown (#675)
+const ORACLE_REVELATION_COOLDOWN_LOOPS: u32 = 232; // 10.36s > SC2 10.0s (224L) Revelation cooldown
 const BURROW_DOWN: u32 = 3661;
 const BATTERY_OVERCHARGE: u32 = 4107;
 const MIN_DYNAMIC_SQUAD_TICK: u32 = 6720; // 5:00 - strict opening neutrality (< 5:00 untouched)
@@ -109,6 +111,21 @@ pub struct SquadManager {
     last_changeling_tick: u32,
     last_oracle_recon_tick: u32,
     last_shade_recon_tick: u32,
+    adept_shade_ready_at: BTreeMap<u64, u32>,
+}
+
+impl SquadManager {
+    /// Record that the given Adept(s) just cast (or hit NotReady on) `ADEPT_PHASE_SHIFT (2544)`
+    /// from any source (`SQUAD_SOURCE`, `shade::SOURCE`, or `pro_policy`) so recon shading
+    /// never re-fires during SC2's 11.0s (247L) Psionic Transfer cooldown (#675).
+    pub fn note_adept_shade_cast(&mut self, tick: u32, tags: &[u64]) {
+        self.last_shade_recon_tick = self.last_shade_recon_tick.max(tick);
+        let ready_at = tick.saturating_add(ADEPT_SHADE_COOLDOWN_LOOPS);
+        for &tag in tags {
+            let entry = self.adept_shade_ready_at.entry(tag).or_insert(0);
+            *entry = (*entry).max(ready_at);
+        }
+    }
 }
 
 fn dist(a: Point, b: Point) -> f32 {
@@ -181,6 +198,7 @@ impl SquadManager {
     /// Plan dynamic 0..N operational squads and out-of-combat pro utility abilities.
     /// Strict no-op before `MIN_DYNAMIC_SQUAD_TICK` (5:00) to guarantee 24/24 opening pairs.
     /// Returns the set of unit tags exclusively commanded by `SquadManager` this tick.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub fn plan(
         &mut self,
@@ -194,9 +212,38 @@ impl SquadManager {
         directives: OpsDirectives,
         external: &mut Vec<Candidate>,
     ) -> BTreeSet<u64> {
+        self.plan_with_handoff(
+            world,
+            data,
+            map,
+            home,
+            all_combat_tags,
+            active_front_tags,
+            transport_owned,
+            directives,
+            world.tick >= MIN_DYNAMIC_SQUAD_TICK,
+            external,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn plan_with_handoff(
+        &mut self,
+        world: &World,
+        data: &UnitData,
+        map: &MapInfo,
+        home: Option<Point>,
+        all_combat_tags: &[u64],
+        active_front_tags: &BTreeSet<u64>,
+        transport_owned: &BTreeSet<u64>,
+        directives: OpsDirectives,
+        post_opening: bool,
+        external: &mut Vec<Candidate>,
+    ) -> BTreeSet<u64> {
         let mut owned = BTreeSet::new();
         let now = world.tick;
-        if now < MIN_DYNAMIC_SQUAD_TICK {
+        let dynamic_active = post_opening || now >= MIN_DYNAMIC_SQUAD_TICK;
+        if !dynamic_active {
             return owned;
         }
 
@@ -528,10 +575,8 @@ impl SquadManager {
 
         // 2c. Zerg Burrow expansion-blocking Zergling (macro armies only: never steal units
         //     from small fights or short arena drills, #484/#485).
-        let has_macro_army = now >= MIN_DYNAMIC_SQUAD_TICK
-            && !bases.is_empty()
-            && spare_val >= 1400.0
-            && own_mobile_val >= 1800.0;
+        let has_macro_army =
+            dynamic_active && !bases.is_empty() && spare_val >= 1400.0 && own_mobile_val >= 1800.0;
         if has_macro_army
             && world.upgrades.contains(&64)
             && !self.squads.iter().any(|s| s.role == SquadRole::BurrowBlock)
@@ -912,7 +957,7 @@ impl SquadManager {
         // 6. Reinforce batch_hold for slow/fragile units near home when OpsPointer signals
         //    batch_hold (mode == 1) and a safe rally_hub exists (macro armies only; never hold
         //    units out of short tactical fights or within 22t of visible enemies, #484/#485).
-        if now >= MIN_DYNAMIC_SQUAD_TICK
+        if dynamic_active
             && !bases.is_empty()
             && own_mobile_val >= 1400.0
             && directives.reinforce_mode == 1
@@ -1708,9 +1753,15 @@ impl SquadManager {
 
         // (i) Protoss Adept Shade (`2544` / `801`) & Oracle (`495`) Revelation (`2146`) /
         //     Stasis Ward (`2503`) periodic recon driven by MacroMeta v4 `intel_shade_oracle`.
+        self.adept_shade_ready_at
+            .retain(|tag, _| world.allies.contains_key(tag) && !world.dead_units.contains(tag));
         if directives.intel_shade_oracle >= 0.35
             && let Some(rgoal) = recon_goal
         {
+            let any_live_shade = world
+                .allies
+                .values()
+                .any(|u| u.kind == 801 && u.health > 0.0 && !world.dead_units.contains(&u.tag));
             // Steer any active non-front AdeptPhaseShift (801) toward `active_recon_target`.
             let shade_tags: Vec<u64> = world
                 .allies
@@ -1740,8 +1791,10 @@ impl SquadManager {
                     value: 1,
                     events: NonZeroU32::MIN,
                 });
-            } else if recon_dark
-                && now.saturating_sub(self.last_shade_recon_tick) >= 64
+            } else if !any_live_shade
+                && recon_dark
+                && (self.last_shade_recon_tick == 0
+                    || now.saturating_sub(self.last_shade_recon_tick) >= ADEPT_SHADE_COOLDOWN_LOOPS)
                 && let Some(adept) = world
                     .allies
                     .values()
@@ -1751,6 +1804,11 @@ impl SquadManager {
                             && !active_front_tags.contains(&u.tag)
                             && !transport_owned.contains(&u.tag)
                             && !owned.contains(&u.tag)
+                            && self
+                                .adept_shade_ready_at
+                                .get(&u.tag)
+                                .is_none_or(|&ready_at| now >= ready_at)
+                            && !u.orders.iter().any(|o| o.ability == ADEPT_PHASE_SHIFT)
                             && dist((u.x, u.y), rgoal) <= 26.0
                     })
                     .min_by(|a, b| {
@@ -1759,7 +1817,7 @@ impl SquadManager {
                             .then(a.tag.cmp(&b.tag))
                     })
             {
-                self.last_shade_recon_tick = now;
+                self.note_adept_shade_cast(now, &[adept.tag]);
                 external.push(Candidate {
                     source: SQUAD_SOURCE,
                     intent: Intent::Routine,
@@ -1776,7 +1834,9 @@ impl SquadManager {
 
             // Idle non-front Oracle (495): cast Revelation (2146) on visible enemy army cluster
             // or place Stasis Ward (2503) at unguarded `spot_target` chokepoint/expansion.
-            if now.saturating_sub(self.last_oracle_recon_tick) >= 64
+            if (self.last_oracle_recon_tick == 0
+                || now.saturating_sub(self.last_oracle_recon_tick)
+                    >= ORACLE_REVELATION_COOLDOWN_LOOPS)
                 && let Some(oracle) = world
                     .allies
                     .values()
@@ -2720,6 +2780,127 @@ mod tests {
             ext.iter()
                 .any(|c| c.ability == SPAWN_CHANGELING && c.tags == vec![1]),
             "Overseer over open pathable ground must cast SpawnChangeling (181): {ext:?}"
+        );
+    }
+
+    #[test]
+    fn w21_adept_recon_shade_respects_live_shade_and_264l_cooldown() {
+        let map = open_map();
+        let data = UnitData::default();
+        let mut world = World {
+            tick: 7_496,
+            ..Default::default()
+        };
+        world.allies.insert(1, unit(1, 311, 8.0, 8.0));
+        let dirs = OpsDirectives {
+            active_recon_target: Some((20.0, 8.0)),
+            p_active_recon: 0.65,
+            intel_shade_oracle: 0.55,
+            ..Default::default()
+        };
+        let mut mgr = SquadManager::default();
+        let mut ext = Vec::new();
+
+        // 1. First dark recon cast succeeds immediately.
+        mgr.plan(
+            &world,
+            &data,
+            &map,
+            Some((4.0, 4.0)),
+            &[1],
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            dirs,
+            &mut ext,
+        );
+        assert!(
+            ext.iter()
+                .any(|c| c.ability == ADEPT_PHASE_SHIFT && c.tags == vec![1]),
+            "first recon cast must emit ADEPT_PHASE_SHIFT (2544): {ext:?}"
+        );
+
+        // 2. +64L later while live Shade (801) is already near rgoal (so shade_tags is empty):
+        //    must NOT re-cast 2544 (previously triggered 2544/6 NotReady at L7560, #675).
+        world.tick = 7_560;
+        world.allies.insert(2, unit(2, 801, 18.0, 8.0));
+        ext.clear();
+        mgr.plan(
+            &world,
+            &data,
+            &map,
+            Some((4.0, 4.0)),
+            &[1],
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            dirs,
+            &mut ext,
+        );
+        assert!(
+            !ext.iter().any(|c| c.ability == ADEPT_PHASE_SHIFT),
+            "must not cast 2544 while a live Shade (801) exists: {ext:?}"
+        );
+
+        // 3. Even after Shade expires at +160L (tick 7700 < 7496 + 264 = 7760), cooldown blocks 2544.
+        world.allies.remove(&2);
+        world.tick = 7_700;
+        ext.clear();
+        mgr.plan(
+            &world,
+            &data,
+            &map,
+            Some((4.0, 4.0)),
+            &[1],
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            dirs,
+            &mut ext,
+        );
+        assert!(
+            !ext.iter().any(|c| c.ability == ADEPT_PHASE_SHIFT),
+            "must not cast 2544 before 264L cooldown expires: {ext:?}"
+        );
+
+        // 4. Cross-source cast on Adept 1 via note_adept_shade_cast resets per-unit cooldown;
+        //    once tick reaches 7760 without cross-source refresh, Adept 1 casts cleanly again.
+        world.tick = 7_760;
+        ext.clear();
+        mgr.plan(
+            &world,
+            &data,
+            &map,
+            Some((4.0, 4.0)),
+            &[1],
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            dirs,
+            &mut ext,
+        );
+        assert!(
+            ext.iter()
+                .any(|c| c.ability == ADEPT_PHASE_SHIFT && c.tags == vec![1]),
+            "after 264L cooldown with no live Shade, recon 2544 must resume: {ext:?}"
+        );
+
+        // 5. Cross-source notification (e.g. shade.rs / pro_policy cast at tick 7900) blocks recon
+        //    on a second Adept (tag 3) if another Shade (801) exists, and blocks tag 1 until 8164.
+        let mut mgr2 = SquadManager::default();
+        mgr2.note_adept_shade_cast(7_900, &[1]);
+        world.tick = 8_050;
+        ext.clear();
+        mgr2.plan(
+            &world,
+            &data,
+            &map,
+            Some((4.0, 4.0)),
+            &[1],
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            dirs,
+            &mut ext,
+        );
+        assert!(
+            !ext.iter().any(|c| c.ability == ADEPT_PHASE_SHIFT),
+            "cross-source note_adept_shade_cast must block 2544 during 264L cooldown: {ext:?}"
         );
     }
 }

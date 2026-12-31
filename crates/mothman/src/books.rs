@@ -613,4 +613,59 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn w21_pvp_2gate_expand_places_natural_before_second_gas() {
+        let book = catalog()
+            .lookup("PvP-2GATE-EXPAND-BLINK-IMMORTAL")
+            .expect("PvP-2GATE-EXPAND-BLINK-IMMORTAL");
+        let gate2 = book
+            .steps
+            .iter()
+            .position(|s| s.target_sym == "gateway" && s.target_count == 2)
+            .expect("gateway #2");
+        let cyber = book
+            .steps
+            .iter()
+            .position(|s| s.target_sym == "cybernetics-core")
+            .expect("cybernetics-core");
+        let nat = book
+            .steps
+            .iter()
+            .position(|s| s.target_sym == "nexus" && s.target_count == 2)
+            .expect("natural nexus");
+        let gas2 = book
+            .steps
+            .iter()
+            .position(|s| s.target_sym == "assimilator" && s.target_count == 2)
+            .expect("assimilator #2");
+        assert!(
+            gate2 < cyber && cyber < nat && nat < gas2,
+            "PvP-2GATE-EXPAND-BLINK-IMMORTAL must build Gate #2 ({gate2}) -> Cyber ({cyber}) -> Natural Nexus ({nat}) BEFORE Assimilator #2 ({gas2})"
+        );
+        assert_eq!(book.steps[nat].trigger.threshold, 19.0);
+        assert!(
+            book.steps.iter().any(|s| s.kind == StepKind::Train
+                && s.target_sym == "stalker"
+                && s.target_count == 2
+                && s.trigger.milestone_sym.as_deref() == Some("cybernetics-core")),
+            "PvP-2GATE-EXPAND-BLINK-IMMORTAL must train Stalker x2 @ cybernetics-core (#679)"
+        );
+        assert!(
+            !book.steps.iter().any(|s| s.target_sym == "sentry"),
+            "PvP-2GATE-EXPAND-BLINK-IMMORTAL must not swap Stalker x2 for Sentry x2 (#679)"
+        );
+        assert!(
+            book.steps
+                .iter()
+                .any(|s| s.kind == StepKind::Build && s.target_sym == "shield-battery"),
+            "PvP-2GATE-EXPAND-BLINK-IMMORTAL must keep natural Shield Battery (#679)"
+        );
+        assert!(
+            book.steps.iter().any(|s| s.kind == StepKind::Research
+                && s.target_sym == "blink"
+                && s.trigger.milestone_sym.as_deref() == Some("twilight-council")),
+            "PvP-2GATE-EXPAND-BLINK-IMMORTAL must research Blink @ twilight-council (#679)"
+        );
+    }
 }

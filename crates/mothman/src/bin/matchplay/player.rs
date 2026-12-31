@@ -529,6 +529,8 @@ pub fn play(
     let mut siege = siege_mode::SiegeMode::default();
     let mut advanced_orders = 0_u32;
     let mut battery_order = None;
+    let mut battery_order_ticks: Vec<u32> = Vec::new();
+    let mut seen_own_hellions: std::collections::HashSet<u64> = std::collections::HashSet::new();
     let mut first_supply_at_expansion = None;
     let mut chrono = chrono::Chrono::default();
     let mut rallies = rally::Rallies::default();
@@ -1069,7 +1071,12 @@ pub fn play(
             if recorded && expansion_error {
                 refused_pad = point;
                 if let Some(pad) = point
-                    && world.tick >= mothman::local::macro_meta::MACRO_META_MIN_TICK
+                    && is_post_opening(
+                        world.tick,
+                        auto_pro_book,
+                        resolved_opponent.is_some(),
+                        script.release,
+                    )
                 {
                     if let Some(existing) = blocked_expansion_pads
                         .iter_mut()
@@ -1115,7 +1122,13 @@ pub fn play(
             food_ceiling = None;
         }
         larva_reject_cooldown.retain(|_, &mut until| world.tick < until);
-        let mut frame = macro_plan::Frame::observe(
+        let early_post_opening = is_post_opening(
+            world.tick,
+            auto_pro_book,
+            resolved_opponent.is_some(),
+            script.release,
+        );
+        let mut frame = macro_plan::Frame::observe_with_handoff(
             &world,
             &data,
             race,
@@ -1123,6 +1136,7 @@ pub fn play(
             expand,
             occupancy.hidden,
             &structures,
+            early_post_opening,
         )?;
         if let Some((used_at_cap, cap_at_cap, max_halves)) = food_ceiling
             && world.food_used == used_at_cap
@@ -1229,17 +1243,34 @@ pub fn play(
                     && macro_meta.has_model()
                     && (threatened || !world.hidden_enemies.is_empty()))
             {
-                let feats = tracker.extract_features_v5(&world, &data, &structures, rem_res_ratio);
-                if past_min {
-                    meta_adv = if early_meta_eligible {
-                        macro_meta.observe_v5_early(
-                            world.tick,
-                            threatened || feats[47] > 0.5,
-                            &feats,
-                        )
-                    } else {
-                        macro_meta.observe_v5(world.tick, threatened || feats[47] > 0.5, &feats)
-                    };
+                if macro_meta.schema() == Some(mothman::local::macro_meta::MACRO_META_SCHEMA_V6) {
+                    let feats =
+                        tracker.extract_features_v6(&world, &data, &structures, rem_res_ratio);
+                    if past_min {
+                        meta_adv = if early_meta_eligible {
+                            macro_meta.observe_v6_early(
+                                world.tick,
+                                threatened || feats[47] > 0.5,
+                                &feats,
+                            )
+                        } else {
+                            macro_meta.observe_v6(world.tick, threatened || feats[47] > 0.5, &feats)
+                        };
+                    }
+                } else {
+                    let feats =
+                        tracker.extract_features_v5(&world, &data, &structures, rem_res_ratio);
+                    if past_min {
+                        meta_adv = if early_meta_eligible {
+                            macro_meta.observe_v5_early(
+                                world.tick,
+                                threatened || feats[47] > 0.5,
+                                &feats,
+                            )
+                        } else {
+                            macro_meta.observe_v5(world.tick, threatened || feats[47] > 0.5, &feats)
+                        };
+                    }
                 }
             }
         }
@@ -1258,11 +1289,32 @@ pub fn play(
         {
             let ops_due = world.tick % mothman::local::ops_pointer::OPS_POINTER_STEP_LOOPS == 0;
             if ops_due || threatened {
-                let (nf, gf, mask) = mg.extract_ops_features_v3(&world, &data, &structures);
-                let ops_adv = if early_meta_eligible {
-                    ops_pointer.observe_v3_early(world.tick, threatened, &nf, &gf, &mask)
+                let (nf, ops_adv) = if ops_pointer.schema()
+                    == Some(mothman::local::ops_pointer::OPS_POINTER_SCHEMA_V4)
+                {
+                    let (nf4, gf, mask, ef) =
+                        mg.extract_ops_features_v4(&world, &data, &structures);
+                    let adv = if early_meta_eligible {
+                        ops_pointer.observe_v4_early(world.tick, threatened, &nf4, &gf, &mask, &ef)
+                    } else {
+                        ops_pointer.observe_v4(world.tick, threatened, &nf4, &gf, &mask, &ef)
+                    };
+                    let mut nf3 = [[0.0_f32; mothman::local::map_graph::OPS_NODE_FEAT_DIM_V3];
+                        mothman::local::map_graph::MAX_MAP_NODES];
+                    for i in 0..mothman::local::map_graph::MAX_MAP_NODES {
+                        nf3[i].copy_from_slice(
+                            &nf4[i][..mothman::local::map_graph::OPS_NODE_FEAT_DIM_V3],
+                        );
+                    }
+                    (nf3, adv)
                 } else {
-                    ops_pointer.observe_v3(world.tick, threatened, &nf, &gf, &mask)
+                    let (nf3, gf, mask) = mg.extract_ops_features_v3(&world, &data, &structures);
+                    let adv = if early_meta_eligible {
+                        ops_pointer.observe_v3_early(world.tick, threatened, &nf3, &gf, &mask)
+                    } else {
+                        ops_pointer.observe_v3(world.tick, threatened, &nf3, &gf, &mask)
+                    };
+                    (nf3, adv)
                 };
                 let node_pos =
                     |opt: Option<usize>| opt.and_then(|i| mg.nodes().get(i)).map(|n| n.pos);
@@ -1345,9 +1397,16 @@ pub fn play(
                 });
             }
         }
+        let past_opening = is_post_opening(
+            world.tick,
+            auto_pro_book,
+            resolved_opponent.is_some(),
+            script.release,
+        );
         let detect_alert = seen_cloak_burrow || meta_adv.need_mobile_detector;
         apply_playstyle_tilt(
             world.tick,
+            past_opening,
             race,
             threatened,
             macro_greed,
@@ -1381,9 +1440,6 @@ pub fn play(
         if meta_adv.tech_priority {
             frame.macro_tech_priority = true;
         }
-        let clean_book_release = matches!(script.release, Some((_, "past_opening" | "handoff")));
-        let past_opening = (auto_pro_book && clean_book_release && resolved_opponent.is_some())
-            || world.tick >= mothman::local::macro_meta::MACRO_META_MIN_TICK;
         frame.set_early_midgame(past_opening);
         if race == WorkerRace::Terran
             && let Some(mg) = map_graph.as_ref()
@@ -1428,9 +1484,7 @@ pub fn play(
             }
         }
         let support_tech = support_tech
-            || (meta_adv.allow_rush_transition
-                && rush_commit.is_none()
-                && world.tick >= mothman::local::macro_meta::MACRO_META_MIN_TICK);
+            || (meta_adv.allow_rush_transition && rush_commit.is_none() && past_opening);
         let research = mobility.as_mut().map(|s| s.observe(&world, &mut stats));
         if let Some(state) = pool.as_mut() {
             frame.opening = state.update(
@@ -1612,7 +1666,7 @@ pub fn play(
             };
         // Throttled Ghost Academy silo check (every 112L, only when unarmed & Ghost alive & funded)
         // so SC2 explicitly confirms 710 (ArmSiloWithNuke) is ready before entering soft_candidates (#430).
-        if world.tick >= mothman::local::macro_meta::MACRO_META_MIN_TICK
+        if past_opening
             && world.tick < limit
             && race == WorkerRace::Terran
             && world.minerals >= 100
@@ -1995,6 +2049,15 @@ pub fn play(
                         );
                     }
                     if let Some(hel) = support_tech::Plan::observe_hellion(&world, &data) {
+                        for u in world.allies.values() {
+                            if matches!(u.kind, 53 | 484)
+                                && u.health > 0.
+                                && !u.hallucination
+                                && !world.dead_units.contains(&u.tag)
+                            {
+                                seen_own_hellions.insert(u.tag);
+                            }
+                        }
                         let hellbat_cnt = world
                             .allies
                             .values()
@@ -2006,9 +2069,26 @@ pub fn play(
                             })
                             .count() as u32;
                         let existing_hellions = hel.unit.total_units().saturating_add(hellbat_cnt);
+                        let cumulative_hellions = (seen_own_hellions.len() as u32)
+                            .saturating_add(hel.unit.pending_count())
+                            .max(existing_hellions)
+                            .max(
+                                stats.army_by_kind.get(&53).copied().unwrap_or(0)
+                                    + stats.army_by_kind.get(&484).copied().unwrap_or(0),
+                            );
+                        let has_siege_tank = world.allies.values().any(|u| {
+                            u.health > 0.
+                                && !u.hallucination
+                                && !world.dead_units.contains(&u.tag)
+                                && (matches!(u.kind, 32 | 33)
+                                    || (u.kind == 27 && u.orders.iter().any(|o| o.ability == 591)))
+                        });
                         if let Some((p, hel_scale, allow_threat)) = terran_hellion_comp_params(
                             world.tick,
+                            resolved_opponent,
                             existing_hellions,
+                            cumulative_hellions,
+                            has_siege_tank,
                             bio_count,
                             eff_enemy_roaches,
                             eff_enemy_armored,
@@ -2123,10 +2203,23 @@ pub fn play(
                         && rav.unit.total_units() < 2
                     {
                         let existing = rav.unit.total_units() as f32;
+                        let enemy_zerg_lurker_tech = structures
+                            .records()
+                            .any(|r| matches!(r.kind, 91 | 101 | 504))
+                            || world.enemies.values().any(|e| {
+                                !e.hallucination
+                                    && !world.dead_units.contains(&e.tag)
+                                    && matches!(
+                                        e.kind,
+                                        91 | 101 | 107 | 117 | 501 | 502 | 503 | 504
+                                    )
+                            });
                         let (p, scale, allow_threat) = terran_raven_comp_params(
                             world.tick,
                             resolved_opponent,
                             detect_alert,
+                            enemy_zerg_lurker_tech,
+                            rav.unit.total_units(),
                             meta_adv.active,
                             meta_adv.comp_probs[mm::COMP_RAVEN],
                             meta_adv.intel_probs[mm::INTEL_SENSOR_TOWER_OR_RAVEN_VISION],
@@ -3138,17 +3231,21 @@ pub fn play(
                             u.kind == 1910 && u.health > 0. && !world.dead_units.contains(&u.tag)
                         })
                         .count() as f32;
-                    if let Some((bat_per_base, bat_cap, bat_scale)) =
-                        protoss_shield_battery_plan(threatened, base_count, gate_count, bat_cnt)
-                        && let Some(bat) = air_site::Plan::observe_anchor(
-                            &world,
-                            &data,
-                            OpeningBuilding::ShieldBattery,
-                            bat_per_base,
-                            bat_cap,
-                            !threatened,
-                        )
-                    {
+                    if let Some((bat_per_base, bat_cap, bat_scale)) = protoss_shield_battery_plan(
+                        world.tick,
+                        threatened,
+                        base_count,
+                        gate_count,
+                        bat_cnt,
+                        &battery_order_ticks,
+                    ) && let Some(bat) = air_site::Plan::observe_anchor(
+                        &world,
+                        &data,
+                        OpeningBuilding::ShieldBattery,
+                        bat_per_base,
+                        bat_cap,
+                        !threatened,
+                    ) {
                         let p = protoss_shield_battery_prob(
                             threatened,
                             meta_adv.active,
@@ -4103,6 +4200,45 @@ pub fn play(
             frame.book_order = script.observe(&world, job, threatened);
             frame.prepare_book_sites(&mut script, &mut game, &world, &data, &structures)?;
         }
+        let post_opening = is_post_opening(
+            world.tick,
+            auto_pro_book,
+            resolved_opponent.is_some(),
+            script.release,
+        );
+        frame.set_early_midgame(post_opening);
+        // Post-expand `PvZ-ANTI-EARLY-POOL` emergency survival (#670 / #5260172):
+        // when switching after expanding with only an exposed natural-wall Pylon, drop a safe
+        // main-base backup Pylon immediately and hold Gas #2 while < 3 combat units exist.
+        let pvz_anti_early_pool = race == WorkerRace::Protoss
+            && books
+                .as_ref()
+                .is_some_and(|trace| trace.active_id() == "PvZ-ANTI-EARLY-POOL")
+            && world.tick < 4480;
+        if pvz_anti_early_pool {
+            if let Some(home) = mothman::local::building::home_hall(&world) {
+                let has_main_pylon = world.allies.values().any(|u| {
+                    u.kind == 60
+                        && u.health > 0.
+                        && !u.hallucination
+                        && !world.dead_units.contains(&u.tag)
+                        && (u.x - home.x).hypot(u.y - home.y) <= 14.0
+                });
+                if !has_main_pylon {
+                    frame.backup_main_pylon = true;
+                }
+            }
+            if army.len() < 3
+                && world.allies.values().any(|u| {
+                    u.kind == 61
+                        && u.health > 0.
+                        && !u.hallucination
+                        && !world.dead_units.contains(&u.tag)
+                })
+            {
+                frame.gas = None;
+            }
+        }
         if rush_commit.is_none() && (rush.is_some() || !threatened) {
             natural::prepare_workers(&world, &data, &mut frame, rush.is_some());
         }
@@ -4355,7 +4491,7 @@ pub fn play(
             }
         });
         frame.building_placement_blocked = world.tick < building_placement_cooldown_until;
-        if world.tick >= mothman::local::macro_meta::MACRO_META_MIN_TICK {
+        if post_opening {
             frame.addon_blocked_producers = addon_attempt_cooldown
                 .iter()
                 .filter_map(|(&tag, &until)| (world.tick < until).then_some(tag))
@@ -4533,14 +4669,24 @@ pub fn play(
             )?;
         }
         if macro_gas {
-            mining.propose_with_gas_pull(
-                &world,
-                &data,
-                race,
-                &slots,
-                &mut external,
-                books.as_ref().map_or(0, |b| b.active_gas_pull),
-            );
+            let mut gas_pull = books.as_ref().map_or(0, |b| b.active_gas_pull);
+            if pvz_anti_early_pool && army.len() < 3 {
+                let assimilators = world
+                    .allies
+                    .values()
+                    .filter(|u| {
+                        u.kind == 61
+                            && u.health > 0.
+                            && u.progress >= 1.
+                            && !u.hallucination
+                            && !world.dead_units.contains(&u.tag)
+                    })
+                    .count();
+                if assimilators >= 2 || world.vespene >= 150 {
+                    gas_pull = gas_pull.max(3);
+                }
+            }
+            mining.propose_with_gas_pull(&world, &data, race, &slots, &mut external, gas_pull);
         } else {
             mining.propose(&world, race, &slots, &mut external);
         }
@@ -4550,12 +4696,28 @@ pub fn play(
             && race == WorkerRace::Protoss
             && !guard_expansion
             && supply_opening.forecast_from.is_some();
-        if boost_pair || macro_boost {
-            chrono.propose(
-                &world,
-                macro_boost && (frame.threatened || frame.worker_raid || frame.shelter),
-                &mut external,
-            );
+        if pvz_anti_early_pool && army.len() < 2 {
+            for gate in world.allies.values() {
+                if gate.kind == 62
+                    && gate.health > 0.
+                    && gate.progress >= 1.
+                    && gate.powered
+                    && !world.dead_units.contains(&gate.tag)
+                    && let Some(order) = gate
+                        .orders
+                        .first()
+                        .filter(|o| matches!(o.ability, 916 | 917 | 922))
+                {
+                    chrono.request(gate.tag, order.ability);
+                }
+            }
+        }
+        if boost_pair || macro_boost || (pvz_anti_early_pool && army.len() < 2) {
+            let reserve_recall = macro_boost
+                && !army.is_empty()
+                && !(pvz_anti_early_pool && army.len() < 2)
+                && (frame.threatened || frame.worker_raid || frame.shelter);
+            chrono.propose(&world, reserve_recall, &mut external);
         }
         let constrained_rallies =
             rallies.propose(&world, &data, &map, Some(&routes), &mut external);
@@ -4616,7 +4778,7 @@ pub fn play(
                 );
             }
             let start_ext = external.len();
-            let excluded = siege.propose(&world, &data, &mut external);
+            let excluded = siege.propose_with_map(&world, &data, Some(&map), &mut external);
             if pro_policy.policy.is_active() && !active_front_tags.is_empty() {
                 for order in &mut external[start_ext..] {
                     if order.source == siege_mode::SOURCE && order.ability == 390 {
@@ -4663,54 +4825,55 @@ pub fn play(
             .first()
             .map(|c| c.center)
             .or(ops_directives.main_push);
-        let transport_owned =
-            if active && world.tick >= mothman::local::ops_pointer::OPS_POINTER_MIN_TICK {
-                let p_drop = ops_directives.p_runby.max(ops_directives.p_flank);
-                transport_ctrl.plan(
-                    &world,
-                    &data,
-                    &map,
-                    home_pt,
-                    push_anchor,
-                    ops_directives.runby_target,
-                    p_drop,
-                    &active_front_tags,
-                    &mut external,
-                )
+        let midgame_ops_ready = world.tick >= mothman::local::macro_meta::MACRO_META_MIN_TICK;
+        let transport_owned = if active && midgame_ops_ready {
+            let p_drop = ops_directives.p_runby.max(ops_directives.p_flank);
+            transport_ctrl.plan_with_handoff(
+                &world,
+                &data,
+                &map,
+                home_pt,
+                push_anchor,
+                ops_directives.runby_target,
+                p_drop,
+                &active_front_tags,
+                midgame_ops_ready,
+                &mut external,
+            )
+        } else {
+            std::collections::BTreeSet::new()
+        };
+        let mut squad_owned = if active && midgame_ops_ready {
+            let squad_combat = if !all_combat_tags.is_empty() {
+                all_combat_tags.clone()
             } else {
-                std::collections::BTreeSet::new()
+                mothman::perception::combat_units(&world, &data)
             };
-        let mut squad_owned =
-            if active && world.tick >= mothman::local::ops_pointer::OPS_POINTER_MIN_TICK {
-                let squad_combat = if !all_combat_tags.is_empty() {
-                    all_combat_tags.clone()
-                } else {
-                    mothman::perception::combat_units(&world, &data)
-                };
-                squad_mgr.plan(
-                    &world,
-                    &data,
-                    &map,
-                    home_pt,
-                    &squad_combat,
-                    &active_front_tags,
-                    &transport_owned,
-                    ops_directives,
-                    &mut external,
-                )
-            } else if active && auto_pro_book && resolved_opponent.is_some() {
-                squad_mgr.propose_early_recon(
-                    &world,
-                    &data,
-                    &map,
-                    &active_front_tags,
-                    &transport_owned,
-                    ops_directives,
-                    &mut external,
-                )
-            } else {
-                std::collections::BTreeSet::new()
-            };
+            squad_mgr.plan_with_handoff(
+                &world,
+                &data,
+                &map,
+                home_pt,
+                &squad_combat,
+                &active_front_tags,
+                &transport_owned,
+                ops_directives,
+                midgame_ops_ready,
+                &mut external,
+            )
+        } else if active && auto_pro_book && resolved_opponent.is_some() {
+            squad_mgr.propose_early_recon(
+                &world,
+                &data,
+                &map,
+                &active_front_tags,
+                &transport_owned,
+                ops_directives,
+                &mut external,
+            )
+        } else {
+            std::collections::BTreeSet::new()
+        };
         if active
             && !is_tactical_drill
             && race == WorkerRace::Terran
@@ -4738,7 +4901,7 @@ pub fn play(
         let mut excluded_from_legacy = active_front_tags.clone();
         excluded_from_legacy.extend(&transport_owned);
         excluded_from_legacy.extend(&squad_owned);
-        if world.tick >= mothman::local::ops_pointer::OPS_POINTER_MIN_TICK {
+        if midgame_ops_ready {
             let observed_enemy_supply: f32 = world
                 .enemies
                 .values()
@@ -4754,9 +4917,17 @@ pub fn play(
                 })
                 .map(|e| data.units.get(&e.kind).map_or(0.0, |k| k.food_required))
                 .sum();
-            operations.set_ops_context(ops_directives, observed_enemy_supply);
+            operations.set_ops_context_with_handoff(
+                midgame_ops_ready,
+                ops_directives,
+                observed_enemy_supply,
+            );
         } else {
-            operations.set_ops_context(operations::squads::OpsDirectives::default(), 0.0);
+            operations.set_ops_context_with_handoff(
+                false,
+                operations::squads::OpsDirectives::default(),
+                0.0,
+            );
         }
         let mut groups = if excluded_from_legacy.is_empty() {
             operations.plan(&world, &data, &map, &army, &mut external)
@@ -4905,13 +5076,13 @@ pub fn play(
                 // If an expansion pad is persistently blocked (e.g. burrowed Ling / hidden Creep
                 // Tumor), dispatch the nearest detector directly to illuminate the blocked pad (#459)!
                 if let Some(pad) = active_blocked_pad
-                    && world.tick >= mothman::local::macro_meta::MACRO_META_MIN_TICK
+                    && post_opening
                 {
                     hidden_threats.push(pad);
                 }
                 let mut detectors = detectors;
                 detectors.sort_unstable_by_key(|u| u.tag);
-                let want_det_recon = world.tick >= mothman::local::macro_meta::MACRO_META_MIN_TICK
+                let want_det_recon = post_opening
                     && meta_adv.intel_probs
                         [mothman::local::macro_meta::INTEL_OBSERVER_OR_OVERSEER_RECON]
                         >= 0.22
@@ -5056,7 +5227,7 @@ pub fn play(
             .as_ref()
             .filter(|s| s.tick == world.tick)
             .and_then(|s| s.refused_pad)
-            && world.tick >= mothman::local::macro_meta::MACRO_META_MIN_TICK
+            && post_opening
             && !blocked_expansion_pads
                 .iter()
                 .any(|&((bx, by), _)| (bx - pad.0).hypot(by - pad.1) <= 6.0)
@@ -5455,7 +5626,7 @@ pub fn play(
                     let army = origin.is_some_and(|o| o.source == operations::ARMY);
                     routes.accepted(&world, action, army);
                     operations.record(action, army);
-                    if world.tick >= mothman::local::ops_pointer::OPS_POINTER_MIN_TICK
+                    if post_opening
                         && origin.is_some_and(|o| {
                             o.source >= mothman::defense::pro_policy::FRONT_GROUP_BASE
                         })
@@ -5509,6 +5680,8 @@ pub fn play(
                             nuke_armed_academies.extend(tags.iter().copied());
                         } else if *ability == 1622 {
                             nuke_armed_academies.clear();
+                        } else if *ability == 2544 {
+                            squad_mgr.note_adept_shade_cast(world.tick, tags);
                         }
                     }
                 }
@@ -5527,6 +5700,11 @@ pub fn play(
                             tags,
                             result.0,
                         );
+                        if *ability == 388 {
+                            siege.rejected(world.tick, action);
+                        } else if *ability == 2544 && result.0 == 6 {
+                            squad_mgr.note_adept_shade_cast(world.tick, tags);
+                        }
                         if result.0 == 2 {
                             rejected_ability_cooldown
                                 .insert(*ability, world.tick.saturating_add(160));
@@ -5655,6 +5833,7 @@ pub fn play(
                 Admission::Building(OpeningBuilding::ShieldBattery)
             ) {
                 battery_order = Some(world.tick);
+                battery_order_ticks.push(world.tick);
             }
             // The treatment moves at most one scheduled supply order. Subsequent
             // replacements must never be sent back to a contested site.
@@ -6029,12 +6208,30 @@ fn propose_early_bunker_garrison(
     loaded
 }
 
-/// Opt-in post-5:00 playstyle tilts for the 16-bot Rust AI Arena fleet (`--macro-greed` and
-/// `--timing-attack`). Strictly a zero-drift NO-OP when both flags are false or before 5:00
-/// (`MACRO_META_MIN_TICK`), preserving bit-exact `Standard` and `Cheese (--rush-goal)` play
-/// and all 24/24 certified openings.
+/// Single source of truth for opening-to-midgame handoff across macro, ops, squads, and
+/// transports (replaces duplicated `tick >= 6720` clock walls while keeping `openings48`
+/// 48/48 zero-drift on Cheese, explicit books, drills, unresolved Random, and `"pressure"`
+/// early-skirmish releases, #660).
+fn is_post_opening(
+    tick: u32,
+    auto_pro_book: bool,
+    resolved_opponent: bool,
+    book_release: Option<(u32, &'static str)>,
+) -> bool {
+    let clean_handoff = auto_pro_book
+        && resolved_opponent
+        && matches!(book_release, Some((_, "past_opening" | "handoff")));
+    clean_handoff || tick >= mothman::local::macro_meta::MACRO_META_MIN_TICK
+}
+
+/// Opt-in post-opening playstyle tilts for the 16-bot Rust AI Arena fleet (`--macro-greed` and
+/// `--timing-attack`). Strictly a zero-drift NO-OP when both flags are false or before
+/// `post_opening` (book handoff or 5:00 backstop), preserving bit-exact `Standard` and
+/// `Cheese (--rush-goal)` play and certified openings (#660).
+#[allow(clippy::too_many_arguments)]
 fn apply_playstyle_tilt(
     tick: u32,
+    post_opening: bool,
     race: WorkerRace,
     threatened: bool,
     macro_greed: bool,
@@ -6043,7 +6240,7 @@ fn apply_playstyle_tilt(
     ops_directives: &mut operations::squads::OpsDirectives,
 ) {
     use mothman::local::macro_meta as mm;
-    if (!macro_greed && !timing_attack) || tick < mm::MACRO_META_MIN_TICK {
+    if (!macro_greed && !timing_attack) || !post_opening {
         return;
     }
     if macro_greed {
@@ -6306,11 +6503,15 @@ fn terran_liberator_comp_params(
     }
 }
 
-/// Raven utility/detection probability & scale (1-2 Ravens for Interference Matrix & vision).
+/// Raven utility/detection probability & scale (1-2 Ravens for Interference Matrix & vision,
+/// plus 1 proactive TvZ Raven by 8:00 or upon scouting Hydra Den/Lurker Den/Hive, #670).
+#[allow(clippy::too_many_arguments)]
 fn terran_raven_comp_params(
     tick: u32,
     opponent: Option<mothman::transport::game::Sc2Race>,
     detect_alert: bool,
+    enemy_zerg_lurker_tech: bool,
+    existing_ravens: u32,
     meta_active: bool,
     comp_raven: f32,
     intel_raven: f32,
@@ -6324,6 +6525,11 @@ fn terran_raven_comp_params(
         (base.max(0.95), 1.0, true)
     } else if opponent == Some(mothman::transport::game::Sc2Race::Terran) && tick >= 7392 {
         (base.max(0.72), 1.0, true)
+    } else if opponent == Some(mothman::transport::game::Sc2Race::Zerg)
+        && existing_ravens == 0
+        && (tick >= 10752 || enemy_zerg_lurker_tech)
+    {
+        (base.max(0.78), 1.0, true)
     } else if base >= 0.25 {
         (base.max(0.60), 1.0, false)
     } else {
@@ -6349,17 +6555,38 @@ fn protoss_shield_battery_prob(
 }
 
 /// Cap Protoss Shield Batteries to 1/base (total cap 3; 2/base only under active threat on <= 2
-/// bases) and skip extra calm Batteries before 4 Gateways so midgame production ramps (#628).
+/// bases), skip extra calm Batteries before 4 Gateways (#628), and cap under-threat rebuilds
+/// in a 90s rolling window so Protoss never burns 600m rebuilding 6 Batteries on 3 Gates (#670).
 fn protoss_shield_battery_plan(
+    tick: u32,
     threatened: bool,
     base_count: usize,
     gate_count: usize,
     bat_cnt: f32,
+    battery_order_ticks: &[u32],
 ) -> Option<(u32, u32, f32)> {
     if !threatened && bat_cnt >= 1.0 && gate_count < 4 {
         return None;
     }
-    let per_base = if threatened && base_count <= 2 { 2 } else { 1 };
+    let recent_90s = battery_order_ticks
+        .iter()
+        .filter(|&&t| tick.saturating_sub(t) <= 2016)
+        .count();
+    let since_last = battery_order_ticks
+        .last()
+        .map_or(u32::MAX, |&t| tick.saturating_sub(t));
+    if gate_count < 4 {
+        if recent_90s >= 2 || (bat_cnt >= 1.0 && since_last < 672) {
+            return None;
+        }
+    } else if recent_90s >= 3 || (bat_cnt >= 1.0 && since_last < 336) {
+        return None;
+    }
+    let per_base = if threatened && base_count <= 2 && !(gate_count < 4 && recent_90s >= 1) {
+        2
+    } else {
+        1
+    };
     Some((per_base, 3, 1.5))
 }
 
@@ -6414,11 +6641,16 @@ fn zerg_hydralisk_comp_prob(
     }
 }
 
-/// Cap post-opening Terran Hellion production at 6 units, disallow threatened overrides past 5:00,
-/// and suppress Hellions past 6:00 or against enemy Roach/armored ground commitments (#628).
+/// Cap post-opening Terran Hellion production at 6 cumulative units, stop Hellions in TvZ
+/// once Siege Tank #1 starts (#670), disallow threatened overrides past 5:00, and suppress
+/// Hellions past 6:00 or against enemy Roach/armored ground commitments (#628).
+#[allow(clippy::too_many_arguments)]
 fn terran_hellion_comp_params(
     tick: u32,
+    opponent: Option<mothman::transport::game::Sc2Race>,
     existing_hellions: u32,
+    cumulative_hellions: u32,
+    has_siege_tank: bool,
     bio_count: f32,
     eff_enemy_roaches: usize,
     eff_enemy_armored: usize,
@@ -6428,6 +6660,8 @@ fn terran_hellion_comp_params(
     if !meta_active
         || comp_hellion < 0.35
         || existing_hellions >= 6
+        || cumulative_hellions >= 6
+        || (opponent == Some(mothman::transport::game::Sc2Race::Zerg) && has_siege_tank)
         || tick >= 8064
         || eff_enemy_roaches >= 4
         || eff_enemy_armored >= 6
@@ -7055,11 +7289,12 @@ mod rejection_tests {
             ..Default::default()
         };
 
-        // 1. Default (both false) AND pre-5:00 (< 6720) are bit-exact no-ops.
+        // 1. Default (both false) AND pre-handoff (`post_opening == false`) are bit-exact no-ops.
         let mut m0 = base;
         let mut o0 = base_ops;
         apply_playstyle_tilt(
             8000,
+            true,
             WorkerRace::Protoss,
             false,
             false,
@@ -7075,6 +7310,7 @@ mod rejection_tests {
         let mut o_early = base_ops;
         apply_playstyle_tilt(
             6716,
+            false,
             WorkerRace::Terran,
             false,
             true,
@@ -7087,7 +7323,16 @@ mod rejection_tests {
         // 2. --macro-greed tilts +12% eco headroom & +0.10 EXPAND/TECH/REMAX while keeping defense.
         let mut mg = base;
         let mut og = base_ops;
-        apply_playstyle_tilt(8000, WorkerRace::Zerg, false, true, false, &mut mg, &mut og);
+        apply_playstyle_tilt(
+            8000,
+            true,
+            WorkerRace::Zerg,
+            false,
+            true,
+            false,
+            &mut mg,
+            &mut og,
+        );
         assert!((mg.intent_probs[mm::INTENT_EXPAND] - 0.40).abs() < 1e-5);
         assert!((mg.intent_probs[mm::INTENT_TECH_UPG] - 0.35).abs() < 1e-5);
         assert!((mg.endgame_probs[mm::EG_REMAX_INFRA] - 0.45).abs() < 1e-5);
@@ -7097,11 +7342,13 @@ mod rejection_tests {
         assert!((mg.eco_targets[mm::ECO_WORKERS] - 0.784).abs() < 1e-5);
         assert!((mg.eco_targets[mm::ECO_ACTIVE_GAS] - 0.56).abs() < 1e-5);
 
-        // 3. --timing-attack boosts +0.15 TIMING_PUSH & SquadManager push pressure across all 3 races.
+        // 3. --timing-attack boosts +0.15 TIMING_PUSH & SquadManager push pressure across all 3 races,
+        //    including immediately on clean book handoff (< 5:00) once `post_opening == true`.
         let mut mt = base;
         let mut ot = base_ops;
         apply_playstyle_tilt(
-            8000,
+            6000,
+            true,
             WorkerRace::Terran,
             false,
             false,
@@ -7121,7 +7368,16 @@ mod rejection_tests {
         // Zerg 2-base timing: boosts RES_CORE_UNIT + COMP_BANELING and tightens < 8:00 eco.
         let mut mz = base;
         let mut oz = base_ops;
-        apply_playstyle_tilt(8000, WorkerRace::Zerg, false, false, true, &mut mz, &mut oz);
+        apply_playstyle_tilt(
+            8000,
+            true,
+            WorkerRace::Zerg,
+            false,
+            false,
+            true,
+            &mut mz,
+            &mut oz,
+        );
         assert!((mz.intent_probs[mm::INTENT_TIMING_PUSH] - 0.55).abs() < 1e-5);
         assert!(mz.research_probs[mm::RES_CORE_UNIT] > 0.10);
         assert!(mz.comp_probs[mm::COMP_BANELING] > 0.08);
@@ -7182,9 +7438,39 @@ mod rejection_tests {
         // Deliverable #3B: Vikings scale cleanly past 3 against Liberator swarms & Ravens unlock in TvT.
         let (vp, vs) = terran_viking_comp_params(9000, Some(Sc2Race::Terran), 10, 0.50);
         assert!(vp >= 0.90 && vs >= 7.5);
-        let (rp, _, allow_threat) =
-            terran_raven_comp_params(8000, Some(Sc2Race::Terran), false, true, 0.15, 0.10);
+        let (rp, _, allow_threat) = terran_raven_comp_params(
+            8000,
+            Some(Sc2Race::Terran),
+            false,
+            false,
+            0,
+            true,
+            0.15,
+            0.10,
+        );
         assert!(rp >= 0.70 && allow_threat);
+        // W21 (#670): proactive TvZ Raven unlocks at 8:00 (10752L) OR on scouted Hydra/Lurker/Hive,
+        // and stops forcing a 2nd proactive Raven once 1 Raven already exists without detect_alert.
+        let (tvz_early, _, _) =
+            terran_raven_comp_params(8000, Some(Sc2Race::Zerg), false, false, 0, true, 0.10, 0.10);
+        assert_eq!(tvz_early, 0.0);
+        let (tvz_lurker, _, allow_lurker) =
+            terran_raven_comp_params(8000, Some(Sc2Race::Zerg), false, true, 0, true, 0.10, 0.10);
+        assert!(tvz_lurker >= 0.75 && allow_lurker);
+        let (tvz_8m, _, allow_8m) = terran_raven_comp_params(
+            10752,
+            Some(Sc2Race::Zerg),
+            false,
+            false,
+            0,
+            true,
+            0.10,
+            0.10,
+        );
+        assert!(tvz_8m >= 0.75 && allow_8m);
+        let (tvz_second, _, _) =
+            terran_raven_comp_params(10752, Some(Sc2Race::Zerg), false, true, 1, true, 0.10, 0.10);
+        assert_eq!(tvz_second, 0.0);
         let (lp, ls) =
             terran_liberator_comp_params(9000, Some(Sc2Race::Terran), true, 0.25, 0.20, 0.10);
         assert!(lp >= 0.60 && ls >= 2.0);
@@ -7572,22 +7858,43 @@ mod rejection_tests {
     fn protoss_battery_caps_and_blink_storm_require_units() {
         // Calm 1st battery allowed with 1/base cap 3; 2nd battery suppressed before 4 Gateways.
         assert_eq!(
-            protoss_shield_battery_plan(false, 2, 2, 0.0),
+            protoss_shield_battery_plan(8000, false, 2, 2, 0.0, &[]),
             Some((1, 3, 1.5))
         );
-        assert_eq!(protoss_shield_battery_plan(false, 2, 2, 1.0), None);
         assert_eq!(
-            protoss_shield_battery_plan(false, 2, 4, 1.0),
+            protoss_shield_battery_plan(8000, false, 2, 2, 1.0, &[]),
+            None
+        );
+        assert_eq!(
+            protoss_shield_battery_plan(8000, false, 2, 4, 1.0, &[]),
             Some((1, 3, 1.5))
         );
         // Threatened on <= 2 bases allows 2/base (still capped at 3 total); 3+ bases returns to 1/base.
         assert_eq!(
-            protoss_shield_battery_plan(true, 2, 2, 1.0),
+            protoss_shield_battery_plan(8000, true, 2, 2, 1.0, &[]),
             Some((2, 3, 1.5))
         );
         assert_eq!(
-            protoss_shield_battery_plan(true, 3, 4, 1.0),
+            protoss_shield_battery_plan(8000, true, 3, 4, 1.0, &[]),
             Some((1, 3, 1.5))
+        );
+        // W21 (#670): under-threat Battery rebuilds on < 4 Gateways cap at 2 in 90s and enforce
+        // 30s (672L) cooldown while a Battery is alive so Protoss never burns 600m on 6 rebuilds.
+        assert_eq!(
+            protoss_shield_battery_plan(8500, true, 2, 3, 1.0, &[8200]),
+            None
+        );
+        assert_eq!(
+            protoss_shield_battery_plan(8900, true, 2, 3, 1.0, &[8200]),
+            Some((1, 3, 1.5))
+        );
+        assert_eq!(
+            protoss_shield_battery_plan(9000, true, 2, 3, 0.0, &[8200, 8800]),
+            None
+        );
+        assert_eq!(
+            protoss_shield_battery_plan(9000, true, 2, 5, 0.0, &[8000, 8400, 8800]),
+            None
         );
 
         let mut data = UnitData::default();
@@ -7662,21 +7969,131 @@ mod rejection_tests {
 
     #[test]
     fn terran_hellion_caps_at_six_and_stops_vs_roaches_or_post_6m() {
+        use mothman::transport::game::Sc2Race;
         // Under 5:00 with < 6 Hellions and no Roaches -> allowed, threatened ok.
-        let early = terran_hellion_comp_params(6000, 2, 18.0, 0, 0, true, 0.55);
+        let early = terran_hellion_comp_params(
+            6000,
+            Some(Sc2Race::Zerg),
+            2,
+            2,
+            false,
+            18.0,
+            0,
+            0,
+            true,
+            0.55,
+        );
         assert!(early.is_some());
         assert!(early.unwrap().2);
 
         // Past 5:00 (6720L) -> still allowed below 6:00, but allow_when_threatened == false.
-        let mid = terran_hellion_comp_params(7000, 4, 18.0, 0, 0, true, 0.55);
+        let mid = terran_hellion_comp_params(
+            7000,
+            Some(Sc2Race::Zerg),
+            4,
+            4,
+            false,
+            18.0,
+            0,
+            0,
+            true,
+            0.55,
+        );
         assert!(mid.is_some());
         assert!(!mid.unwrap().2);
 
-        // Hard cap at 6 Hellions/Hellbats, past 6:00 (8064L), >= 4 Roaches, or >= 6 armored.
-        assert!(terran_hellion_comp_params(7000, 6, 18.0, 0, 0, true, 0.80).is_none());
-        assert!(terran_hellion_comp_params(8064, 2, 18.0, 0, 0, true, 0.80).is_none());
-        assert!(terran_hellion_comp_params(7000, 2, 18.0, 4, 4, true, 0.80).is_none());
-        assert!(terran_hellion_comp_params(7000, 2, 18.0, 0, 6, true, 0.80).is_none());
+        // Hard cap at 6 live OR 6 cumulative Hellions/Hellbats, TvZ Tank #1 started,
+        // past 6:00 (8064L), >= 4 Roaches, or >= 6 armored (#628, #670).
+        assert!(
+            terran_hellion_comp_params(
+                7000,
+                Some(Sc2Race::Zerg),
+                6,
+                6,
+                false,
+                18.0,
+                0,
+                0,
+                true,
+                0.80
+            )
+            .is_none()
+        );
+        assert!(
+            terran_hellion_comp_params(
+                7000,
+                Some(Sc2Race::Zerg),
+                2,
+                6,
+                false,
+                18.0,
+                0,
+                0,
+                true,
+                0.80
+            )
+            .is_none()
+        );
+        assert!(
+            terran_hellion_comp_params(
+                7000,
+                Some(Sc2Race::Zerg),
+                2,
+                2,
+                true,
+                18.0,
+                0,
+                0,
+                true,
+                0.80
+            )
+            .is_none()
+        );
+        assert!(
+            terran_hellion_comp_params(
+                8064,
+                Some(Sc2Race::Zerg),
+                2,
+                2,
+                false,
+                18.0,
+                0,
+                0,
+                true,
+                0.80
+            )
+            .is_none()
+        );
+        assert!(
+            terran_hellion_comp_params(
+                7000,
+                Some(Sc2Race::Zerg),
+                2,
+                2,
+                false,
+                18.0,
+                4,
+                4,
+                true,
+                0.80
+            )
+            .is_none()
+        );
+        assert!(
+            terran_hellion_comp_params(
+                7000,
+                Some(Sc2Race::Zerg),
+                2,
+                2,
+                false,
+                18.0,
+                0,
+                6,
+                true,
+                0.80
+            )
+            .is_none()
+        );
     }
 
     #[test]
@@ -7802,5 +8219,54 @@ mod rejection_tests {
         assert!(terran_tech_building_bio_ready(16.0, 6_000, 100));
         assert!(terran_tech_building_bio_ready(8.0, 8_064, 100));
         assert!(terran_tech_building_bio_ready(8.0, 6_000, 450));
+    }
+
+    #[test]
+    fn w21_is_post_opening_hands_off_cleanly_without_breaking_pressure_or_cheese() {
+        // Active book (release = None) stays false before 5:00.
+        assert!(!is_post_opening(5_500, true, true, None));
+        // Clean book handoffs unlock immediately at 3:45-4:45.
+        assert!(is_post_opening(5_500, true, true, Some((5_400, "handoff"))));
+        assert!(is_post_opening(
+            5_500,
+            true,
+            true,
+            Some((5_400, "past_opening"))
+        ));
+        // Anti-cheese "anti_handoff" (3:20) and early-skirmish "pressure" releases must NOT
+        // trigger premature mid-game before 5:00 (#679).
+        assert!(!is_post_opening(
+            4_500,
+            true,
+            true,
+            Some((4_480, "anti_handoff"))
+        ));
+        assert!(!is_post_opening(
+            3_000,
+            true,
+            true,
+            Some((2_900, "pressure"))
+        ));
+        // Unresolved Random opponent or non-auto-book (Cheese/explicit study/drills) stay at 6720.
+        assert!(!is_post_opening(
+            5_500,
+            true,
+            false,
+            Some((5_400, "handoff"))
+        ));
+        assert!(!is_post_opening(
+            5_500,
+            false,
+            true,
+            Some((5_400, "handoff"))
+        ));
+        // 5:00 backstop (6720L) always activates cleanly.
+        assert!(is_post_opening(6_720, false, false, None));
+        assert!(is_post_opening(
+            6_720,
+            true,
+            true,
+            Some((2_900, "pressure"))
+        ));
     }
 }
