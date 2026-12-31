@@ -213,6 +213,61 @@ impl Operations {
                 })
         };
         let mut raiders: Vec<_> = visible.iter().copied().filter(|e| raider(e)).collect();
+        // Also recall nearby AA / ground defenders when an unrevealed cloaked raider
+        // (`world.hidden_enemies`, e.g. cloaked Banshee or Dark Templar) is raiding a
+        // working mineral line so defenders are already positioned when detection arrives
+        // (#605 Target #5 / #5257861).
+        if !world.hidden_enemies.is_empty() {
+            let working_halls: Vec<&Unit> = world
+                .allies
+                .values()
+                .filter(|b| town_hall(b, world) && b.progress >= 1. && b.assigned_harvesters > 0)
+                .collect();
+            for hidden in world.hidden_enemies.values() {
+                if hidden.hallucination || world.dead_units.contains(&hidden.tag) {
+                    continue;
+                }
+                let Some(&base) = working_halls
+                    .iter()
+                    .find(|b| distance(xy(b), xy(hidden)) <= HOME_RADIUS)
+                else {
+                    continue;
+                };
+                let Some(goal) = approach(map, xy(hidden), true) else {
+                    continue;
+                };
+                let want_air = hidden.flying;
+                let mut recall = Vec::new();
+                for &u in force.iter() {
+                    let k = &data.units[&u.kind];
+                    let capable = if want_air {
+                        k.air_range > 0.
+                    } else {
+                        k.ground_range > 0. || k.air_range > 0.
+                    };
+                    if !capable
+                        || u.lifted()
+                        || distance(xy(u), xy(base)) > 45.0
+                        || in_local_combat(u, data, visible)
+                    {
+                        continue;
+                    }
+                    if can_recall(
+                        u.orders.is_empty(),
+                        self.outbound.contains_key(&u.tag),
+                        false,
+                        true,
+                    ) && distance(xy(u), goal) > ARRIVAL_RADIUS
+                    {
+                        recall.push(u.tag);
+                    }
+                }
+                if !recall.is_empty() {
+                    force.retain(|u| !recall.contains(&u.tag));
+                    group_route(external, ARMY, Intent::Reinforce, goal, recall);
+                }
+            }
+        }
         if raiders.is_empty() {
             return covered;
         }
@@ -420,8 +475,15 @@ impl Operations {
                     }
                     // Keep the close intercept for nearby skirmishes and
                     // mines. A transfer must be able to save the base.
+                    // For flying raiders over a working mineral line (Banshee/Oracle/Muta),
+                    // allow nearby outbound AA units to recall even if none is standing inside
+                    // HOME_RADIUS yet (#605 Target #5 / #5257861).
                     let supported = if air {
-                        assigned.iter().any(|a| local(a))
+                        (assigned.iter().any(|a| local(a))
+                            || ((world.tick >= 6720
+                                || raid.iter().any(|e| matches!(e.cloak, 2 | 3)))
+                                && base.assigned_harvesters > 0
+                                && strength >= threat))
                             && (send.is_empty() || can_intercept(&assigned, &send, &raid, data))
                     } else {
                         mine || strength >= threat

@@ -208,6 +208,81 @@ impl FirstSupply {
         Ok(None)
     }
 
+    /// Spread post-opening Protoss Pylons across underpowered outer Nexuses and open warp-field
+    /// tiles (`>= 4.5t` from existing Pylons) instead of packing all Pylons into one tight
+    /// main-base box that silently starves WarpGates (#605 Target #3 / #5257870).
+    pub fn spread_pylon_target(
+        &mut self,
+        game: &mut LocalGame,
+        world: &World,
+        data: &UnitData,
+        supply: &SupplyProduction,
+    ) -> Result<Option<SupplyTarget>, Box<dyn Error>> {
+        let mut halls: Vec<&Unit> = world
+            .allies
+            .values()
+            .filter(|u| {
+                u.kind == 59
+                    && u.health > 0.
+                    && u.progress >= 1.
+                    && !u.flying
+                    && !u.hallucination
+                    && !world.dead_units.contains(&u.tag)
+            })
+            .collect();
+        if halls.is_empty() {
+            return Ok(None);
+        }
+        let pylons: Vec<(f32, f32)> = world
+            .allies
+            .values()
+            .filter(|u| {
+                u.kind == 60
+                    && u.health > 0.
+                    && !u.hallucination
+                    && !world.dead_units.contains(&u.tag)
+            })
+            .map(|u| (u.x, u.y))
+            .collect();
+        let nearby_pylons = |hall: &Unit| -> usize {
+            pylons
+                .iter()
+                .filter(|&&(px, py)| (px - hall.x).hypot(py - hall.y) <= 14.0)
+                .count()
+        };
+        // Order Nexuses by fewest nearby Pylons first (outer bases with 0 Pylons get powered
+        // before stacking more Pylons into an already-crowded main base).
+        halls.sort_by_key(|h| (nearby_pylons(h), h.tag));
+
+        for hall in halls {
+            let Some(builder) =
+                super::building::nearby_builder(world, (hall.x, hall.y), supply.producer_tags())
+            else {
+                continue;
+            };
+            let mut points = spread_pylon_sites_for_hall(hall, world, data, &pylons);
+            world
+                .placement_failures
+                .exclude(supply.ability(), &mut points);
+            for candidates in points.chunks(96) {
+                let answers = game.placements(supply.ability(), builder.0, candidates)?;
+                self.placements_checked += candidates.len();
+                if let Some(BuildingPlacement { builder, x, y }) =
+                    super::building::ranked_placement(
+                        game,
+                        &world.allies[&builder.0],
+                        candidates,
+                        answers,
+                    )?
+                {
+                    self.placement = Some((x, y));
+                    return Ok(Some(SupplyTarget::Placement { builder, x, y }));
+                }
+            }
+        }
+        Ok(None)
+    }
+
     /// Route a routine needed Terran Supply Depot to a safe outer perimeter spotter point
     /// (> 18t from own town halls, <= 42t from home) when fewer than 3 perimeter Depots exist.
     /// Returns `Ok(None)` immediately when satisfied or unavailable so callers fall back cleanly.
@@ -415,6 +490,38 @@ impl FirstSupply {
 fn home_sites(hall: &Unit, world: &World, data: &UnitData) -> Vec<(f32, f32)> {
     use super::building::{Footprint, home_grid};
     home_grid(hall, world, data, Footprint::Supply)
+}
+
+/// Prefer open-field Pylon sites around a Nexus (`>= 4.5t` from existing Pylons and `>= 3.5t`
+/// from non-Nexus structures so each Pylon projects a wide warp-in field), falling back to
+/// remaining legal grid points if the base is tight.
+fn spread_pylon_sites_for_hall(
+    hall: &Unit,
+    world: &World,
+    data: &UnitData,
+    pylons: &[(f32, f32)],
+) -> Vec<(f32, f32)> {
+    let base_sites = home_sites(hall, world, data);
+    let structures: Vec<(f32, f32)> = world
+        .allies
+        .values()
+        .filter(|u| {
+            u.health > 0.
+                && u.kind != 59
+                && !u.hallucination
+                && !world.dead_units.contains(&u.tag)
+                && data.units.get(&u.kind).is_some_and(|k| k.structure)
+        })
+        .map(|u| (u.x, u.y))
+        .collect();
+    let (mut open, mut fallback): (Vec<_>, Vec<_>) = base_sites.into_iter().partition(|&(x, y)| {
+        pylons.iter().all(|&(px, py)| (x - px).hypot(y - py) >= 4.5)
+            && structures
+                .iter()
+                .all(|&(sx, sy)| (x - sx).hypot(y - sy) >= 3.5)
+    });
+    open.append(&mut fallback);
+    open
 }
 
 /// One producer per reservation slot. Production shares the command
@@ -721,6 +828,30 @@ mod tests {
             sites.iter().all(|&(x, y)| x.fract() == 0.
                 && y.fract() == 0.
                 && (x - 15.5).hypot(y - 10.5) > 5.)
+        );
+    }
+
+    #[test]
+    fn spread_pylon_sites_prioritize_open_warp_spacing_away_from_existing_pylons() {
+        let hall = Unit {
+            tag: 1,
+            kind: 59,
+            x: 30.5,
+            y: 30.5,
+            health: 1000.0,
+            progress: 1.0,
+            ..Default::default()
+        };
+        let mut world = World::default();
+        world.allies.insert(1, hall.clone());
+        let existing_pylon = (35.0_f32, 30.0_f32);
+        let sites =
+            spread_pylon_sites_for_hall(&hall, &world, &UnitData::default(), &[existing_pylon]);
+        assert!(!sites.is_empty());
+        let first = sites[0];
+        assert!(
+            (first.0 - existing_pylon.0).hypot(first.1 - existing_pylon.1) >= 4.5,
+            "first spread Pylon candidate {first:?} must stay >= 4.5t from existing Pylon {existing_pylon:?}"
         );
     }
     #[test]

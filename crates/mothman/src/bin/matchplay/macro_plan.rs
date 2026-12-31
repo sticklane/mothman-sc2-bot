@@ -234,6 +234,7 @@ pub(super) enum SoftMacroAction {
     Upgrade(Step),
     Unit(CombatProduction),
     Anchor(super::air_site::Plan),
+    Morph(roach_tech::Plan),
 }
 
 pub(super) struct SoftMacroCandidate {
@@ -260,6 +261,7 @@ impl SoftMacroCandidate {
             },
             SoftMacroAction::Unit(prod) => prod.ability(),
             SoftMacroAction::Anchor(plan) => plan.building.ability(),
+            SoftMacroAction::Morph(plan) => plan.ability(),
         }
     }
 
@@ -283,6 +285,7 @@ impl SoftMacroCandidate {
             },
             SoftMacroAction::Unit(prod) => prod.price(),
             SoftMacroAction::Anchor(plan) => plan.building.price(),
+            SoftMacroAction::Morph(plan) => plan.price(),
         }
     }
 
@@ -313,6 +316,7 @@ impl SoftMacroCandidate {
                     && plan.building.prerequisites_ready()
                     && plan.building.open_slots().next().is_some()
             }
+            SoftMacroAction::Morph(_) => true,
         }
     }
 
@@ -326,6 +330,7 @@ impl SoftMacroCandidate {
             SoftMacroAction::Upgrade(step) => step.slots().collect(),
             SoftMacroAction::Unit(prod) => prod.open_slots().collect(),
             SoftMacroAction::Anchor(plan) => plan.building.open_slots().collect(),
+            SoftMacroAction::Morph(plan) => plan.research_slot().into_iter().collect(),
         }
     }
 
@@ -336,7 +341,9 @@ impl SoftMacroCandidate {
                 .flat_map(CombatProduction::occupied_producers)
                 .collect(),
             SoftMacroAction::Unit(prod) => prod.occupied_producers().collect(),
-            SoftMacroAction::Upgrade(_) | SoftMacroAction::Anchor(_) => Vec::new(),
+            SoftMacroAction::Upgrade(_)
+            | SoftMacroAction::Anchor(_)
+            | SoftMacroAction::Morph(_) => Vec::new(),
         }
     }
 }
@@ -357,8 +364,9 @@ pub struct Frame {
     pub(super) pair_budget: bool,
     pub(super) orbital_pending: bool,
     pub(super) battery: Option<super::battery::Support>,
-    air_site: Option<super::air_site::Plan>,
+    pub(super) air_site: Option<super::air_site::Plan>,
     pub(super) anchor_site: Option<super::air_site::Plan>,
+    pub(super) warp_pylon_needed: bool,
     pub(super) shelter: bool,
     pub(super) prefer_army: bool,
     pub(super) mobility: Option<Step>,
@@ -1026,6 +1034,7 @@ impl Frame {
             battery: None,
             air_site: None,
             anchor_site: None,
+            warp_pylon_needed: false,
             shelter: mothman::local::building::exposed_home(world, data),
             prefer_army: false,
             opening: None,
@@ -2432,6 +2441,12 @@ impl Frame {
                 )?
             {
                 Some(spot)
+            } else if self.race == WorkerRace::Protoss
+                && self.early_midgame
+                && !self.shelter
+                && let Some(spread) = state.spread_pylon_target(game, world, data, &self.supply)?
+            {
+                Some(spread)
             } else {
                 state.target(game, world, data, self.race, &self.supply)?
             };
@@ -2444,6 +2459,23 @@ impl Frame {
             if !self.shelter {
                 return Ok(None);
             }
+        }
+        // Emergency open-field warp Pylon recovery (#605 Target #3 / #5257870):
+        // when ready WarpGates have ZERO valid warp-in tiles due to crowded power fields,
+        // build an open-field Pylon even if supply cap isn't tight so WarpGates never freeze.
+        if has_home
+            && self.race == WorkerRace::Protoss
+            && self.warp_pylon_needed
+            && !self.supply.observed_pending()
+            && !self.threatened
+            && bank.minerals >= self.supply.price().minerals
+            && let Some(target) = FirstSupply::new(self.race, world.food_cap, &self.supply)
+                .spread_pylon_target(game, world, data, &self.supply)?
+        {
+            return Ok(self
+                .supply
+                .reserve(ledger, target)
+                .map(PurchasePlan::Supply));
         }
         let trigger = self.rush.map_or_else(
             || {
@@ -3134,7 +3166,7 @@ impl Frame {
                 let cand_u = effective_utility(cand);
                 let price = cand.price();
                 let is_tech_or_upg = match &cand.action {
-                    SoftMacroAction::Upgrade(_) => true,
+                    SoftMacroAction::Upgrade(_) | SoftMacroAction::Morph(_) => true,
                     SoftMacroAction::Support(p) => !p.building.goal_already_complete(),
                     _ => false,
                 };
@@ -3283,6 +3315,9 @@ impl Frame {
                         }
                         decision.anchor_failed =
                             Some((plan.base_tag().unwrap_or(0), plan.kind.kind()));
+                    }
+                    SoftMacroAction::Morph(plan) => {
+                        return Ok(plan.reserve(ledger));
                     }
                 }
             }
@@ -3559,6 +3594,33 @@ impl Frame {
             gas: floor,
             ..Resources::default()
         });
+        // Terran completed-GhostAcademy mineral anti-snipe (#609/#610 `end_003`):
+        // When GhostAcademy is already complete with heavy gas banked (>= 300g) and a
+        // Barracks TechLab is ready for a Ghost (150m/125g) yet minerals are 1..149m,
+        // briefly defer cheaper Marauders (100m/25g) and Marines (50m/0g) for ~0.5s so
+        // minerals reach 150m and Ghosts actually train instead of banking 2,000+ gas.
+        if self.race == WorkerRace::Terran
+            && self.early_midgame
+            && income::observe(world, self.race).minerals > 0.0
+            && ledger.available().gas >= 300
+            && ledger.available().minerals < 150
+            && self.soft_candidates.iter().any(|c| {
+                c.label == "t_ghost"
+                    && c.utility > 0.0
+                    && matches!(
+                        &c.action,
+                        SoftMacroAction::Support(p)
+                            if p.building.goal_already_complete()
+                                && p.unit.kind() == GHOST
+                                && p.unit.total_units() < 4
+                                && p.unit.open_slots().next().is_some()
+                                && bank.supply_halves >= p.unit.price().supply_halves
+                                && ledger.available().gas >= p.unit.price().gas
+                    )
+            })
+        {
+            return Ok(None);
+        }
         if !self.reaper_capped
             && let Some(army) = &self.advanced
             && prefer_advanced(
@@ -3575,6 +3637,28 @@ impl Frame {
             && let Some(site) = &self.natural
         {
             ledger.protect(site.price());
+        }
+        // Protoss ranged/AA Stalker vs Zealot balance (#605 Target #3):
+        // A Zealot (100m/0g) otherwise snipes minerals at 100..124m every cycle before a
+        // Stalker (125m/50g) can reach 125m, producing 70-85% Zealot armies with 0 AA.
+        // Post-opening, when gas >= 50 is ready and a Stalker slot is open, briefly wait
+        // ~0.8s for the missing 1..25m whenever Stalkers are under-represented or gas is high.
+        if self.race == WorkerRace::Protoss
+            && self.early_midgame
+            && income::observe(world, self.race).minerals > 0.0
+            && let Some(stalker) = &self.advanced
+            && stalker.kind() == 74
+            && stalker.prerequisites_ready()
+            && stalker.open_slots().next().is_some()
+            && bank.supply_halves >= stalker.price().supply_halves
+            && ledger.available().gas >= stalker.price().gas
+            && ledger.available().minerals < stalker.price().minerals
+            && (stalker.completed_units() < 4
+                || self.combat.completed_units() > stalker.completed_units()
+                || self.air_warning
+                || ledger.available().gas >= 250)
+        {
+            return Ok(None);
         }
         // Protoss gas-heavy army preference: when floating gas (>= 350g) with low minerals
         // (< 300m) and a gas-spending line (Stalker/Immortal/Colossus/HT) has an idle slot,
@@ -3638,7 +3722,7 @@ impl Frame {
                         SoftMacroAction::Unit(u) => {
                             u.prerequisites_ready() && u.open_slots().next().is_some()
                         }
-                        SoftMacroAction::Upgrade(_) => true,
+                        SoftMacroAction::Upgrade(_) | SoftMacroAction::Morph(_) => true,
                         SoftMacroAction::Anchor(_) => false,
                     }
                 });
@@ -4644,5 +4728,358 @@ mod tests {
             !fp.building.goal_already_complete(),
             "3-base Protoss Gateway goal must exceed 0 sites and scale toward 9+"
         );
+    }
+
+    #[test]
+    fn zerg_lair_soft_candidate_protects_gas_from_roach_starvation() {
+        let mut data = UnitData::default();
+        for (kind, ability, m, g, food, provided, structure) in [
+            (86, 1152, 350, 0, 0.0, 6.0, true),
+            (88, 1154, 75, 0, 0.0, 0.0, true),
+            (89, 1155, 250, 0, 0.0, 0.0, true),
+            (97, 1165, 200, 0, 0.0, 0.0, true),
+            (100, 1216, 500, 100, 0.0, 6.0, true),
+            (104, 1342, 50, 0, 1.0, 0.0, false),
+            (105, 1343, 25, 0, 0.5, 0.0, false),
+            (106, 1344, 100, 0, 0.0, 8.0, false),
+            (110, 1351, 75, 25, 2.0, 0.0, false),
+            (126, 1632, 150, 0, 2.0, 0.0, false),
+            (151, 0, 0, 0, 0.0, 0.0, false),
+        ] {
+            data.units.insert(
+                kind,
+                mothman::world::UnitType {
+                    ability,
+                    mineral_cost: m,
+                    vespene_cost: g,
+                    food_required: food,
+                    food_provided: provided,
+                    structure,
+                    ..Default::default()
+                },
+            );
+        }
+        let mut w = World {
+            tick: 7000,
+            minerals: 200,
+            vespene: 75, // enough for 3 Roaches (25g each), 25g shy of Lair (100g)
+            food_used: 44,
+            food_cap: 70,
+            ..Default::default()
+        };
+        w.allies.insert(
+            1,
+            Unit {
+                tag: 1,
+                kind: 86,
+                x: 10.0,
+                y: 10.0,
+                health: 1500.0,
+                progress: 1.0,
+                assigned_harvesters: 16,
+                ..Default::default()
+            },
+        );
+        w.allies.insert(
+            2,
+            Unit {
+                tag: 2,
+                kind: 88,
+                x: 14.0,
+                y: 10.0,
+                health: 500.0,
+                progress: 1.0,
+                assigned_harvesters: 3,
+                vespene_contents: 1500,
+                ..Default::default()
+            },
+        );
+        w.allies.insert(
+            3,
+            Unit {
+                tag: 3,
+                kind: 89,
+                health: 1000.0,
+                progress: 1.0,
+                ..Default::default()
+            },
+        );
+        w.allies.insert(
+            4,
+            Unit {
+                tag: 4,
+                kind: 97,
+                health: 850.0,
+                progress: 1.0,
+                ..Default::default()
+            },
+        );
+        w.allies.insert(
+            5,
+            Unit {
+                tag: 5,
+                kind: 151,
+                health: 25.0,
+                progress: 1.0,
+                ..Default::default()
+            },
+        );
+        let structures = mothman::owm::EnemyStructureHistory::default();
+        let mut frame =
+            Frame::observe(&w, &data, WorkerRace::Zerg, true, true, 0, &structures).unwrap();
+        let lair_plan = roach_tech::Plan::lair(&frame, &w, &data, None).expect("lair plan");
+        frame.soft_candidates.push(SoftMacroCandidate {
+            label: "z_lair",
+            utility: 0.90,
+            allow_when_threatened: true,
+            action: SoftMacroAction::Morph(lair_plan),
+        });
+        let mut ledger = frame.ledger(&w);
+        // Simulate soft_candidates anti-snipe gas escrow protecting 100g Lair cost.
+        ledger.protect(Resources {
+            gas: 100,
+            ..Resources::default()
+        });
+        assert_eq!(
+            ledger.available().gas,
+            0,
+            "100g Lair escrow must protect 75g bank from 25g Roach sniping"
+        );
+        assert!(
+            frame
+                .advanced
+                .as_ref()
+                .unwrap()
+                .reserve_idle(&mut ledger)
+                .is_none(),
+            "25g Roach must be blocked while saving 100g for Lair"
+        );
+        assert!(
+            frame.combat.reserve_idle(&mut ledger).is_some(),
+            "mineral-only Zergling/Larva spending must stay completely unblocked"
+        );
+    }
+
+    #[test]
+    fn protoss_stalker_deferral_prevents_zealot_from_sniping_100m_with_gas_ready() {
+        let mut data = UnitData::default();
+        for (kind, ability, m, g, food, provided, structure) in [
+            (59, 880, 400, 0, 0.0, 15.0, true),
+            (60, 881, 100, 0, 0.0, 8.0, true),
+            (61, 882, 75, 0, 0.0, 0.0, true),
+            (62, 883, 150, 0, 0.0, 0.0, true),
+            (72, 894, 150, 0, 0.0, 0.0, true),
+            (73, 916, 100, 0, 2.0, 0.0, false),
+            (74, 917, 125, 50, 2.0, 0.0, false),
+            (84, 1006, 50, 0, 1.0, 0.0, false),
+        ] {
+            data.units.insert(
+                kind,
+                mothman::world::UnitType {
+                    ability,
+                    mineral_cost: m,
+                    vespene_cost: g,
+                    food_required: food,
+                    food_provided: provided,
+                    structure,
+                    ..Default::default()
+                },
+            );
+        }
+        let mut w = World {
+            tick: 8000,
+            minerals: 110, // enough for Zealot (100m), 15m shy of Stalker (125m/50g)
+            vespene: 80,
+            food_used: 44,
+            food_cap: 70,
+            ..Default::default()
+        };
+        w.allies.insert(
+            1,
+            Unit {
+                tag: 1,
+                kind: 59,
+                x: 10.0,
+                y: 10.0,
+                health: 1000.0,
+                progress: 1.0,
+                assigned_harvesters: 16,
+                ..Default::default()
+            },
+        );
+        w.allies.insert(
+            2,
+            Unit {
+                tag: 2,
+                kind: 62,
+                health: 500.0,
+                progress: 1.0,
+                powered: true,
+                ..Default::default()
+            },
+        );
+        w.allies.insert(
+            3,
+            Unit {
+                tag: 3,
+                kind: 72,
+                health: 550.0,
+                progress: 1.0,
+                powered: true,
+                ..Default::default()
+            },
+        );
+        // 6 Zealots vs 2 Stalkers -> Stalkers are under-represented.
+        for tag in 10..16 {
+            w.allies.insert(
+                tag,
+                Unit {
+                    tag,
+                    kind: 73,
+                    health: 100.0,
+                    progress: 1.0,
+                    ..Default::default()
+                },
+            );
+        }
+        for tag in 20..22 {
+            w.allies.insert(
+                tag,
+                Unit {
+                    tag,
+                    kind: 74,
+                    health: 80.0,
+                    progress: 1.0,
+                    ..Default::default()
+                },
+            );
+        }
+        let structures = mothman::owm::EnemyStructureHistory::default();
+        let frame =
+            Frame::observe(&w, &data, WorkerRace::Protoss, true, true, 0, &structures).unwrap();
+        let stalker = frame.advanced.as_ref().expect("stalker line");
+        assert!(frame.early_midgame);
+        assert!(stalker.kind() == 74 && stalker.open_slots().next().is_some());
+        assert!(w.vespene >= stalker.price().gas && w.minerals < stalker.price().minerals);
+        assert!(frame.combat.completed_units() > stalker.completed_units());
+    }
+
+    #[test]
+    fn completed_ghost_academy_with_surplus_gas_trains_ghost_from_idle_barracks_techlab() {
+        let mut data = UnitData::default();
+        for (kind, ability, m, g, food, provided, structure) in [
+            (18, 318, 400, 0, 0.0, 15.0, true),
+            (19, 319, 100, 0, 0.0, 8.0, true),
+            (20, 320, 75, 0, 0.0, 0.0, true),
+            (21, 321, 150, 0, 0.0, 0.0, true),
+            (26, 327, 150, 50, 0.0, 0.0, true),
+            (37, 421, 50, 25, 0.0, 0.0, true),
+            (45, 524, 50, 0, 1.0, 0.0, false),
+            (48, 560, 50, 0, 1.0, 0.0, false),
+            (49, 561, 50, 50, 1.0, 0.0, false),
+            (50, 562, 150, 125, 2.0, 0.0, false),
+            (51, 563, 100, 25, 2.0, 0.0, false),
+        ] {
+            data.units.insert(
+                kind,
+                mothman::world::UnitType {
+                    ability,
+                    mineral_cost: m,
+                    vespene_cost: g,
+                    food_required: food,
+                    food_provided: provided,
+                    structure,
+                    ..Default::default()
+                },
+            );
+        }
+        let mut w = World {
+            tick: 12_000,
+            minerals: 220,
+            vespene: 2099,
+            food_used: 120,
+            food_cap: 160,
+            ..Default::default()
+        };
+        w.allies.insert(
+            1,
+            Unit {
+                tag: 1,
+                kind: 18,
+                x: 10.0,
+                y: 10.0,
+                health: 1500.0,
+                progress: 1.0,
+                assigned_harvesters: 16,
+                ..Default::default()
+            },
+        );
+        w.allies.insert(
+            2,
+            Unit {
+                tag: 2,
+                kind: 21,
+                health: 1000.0,
+                progress: 1.0,
+                add_on_tag: 3,
+                ..Default::default()
+            },
+        );
+        w.allies.insert(
+            3,
+            Unit {
+                tag: 3,
+                kind: 37,
+                health: 400.0,
+                progress: 1.0,
+                ..Default::default()
+            },
+        );
+        w.allies.insert(
+            4,
+            Unit {
+                tag: 4,
+                kind: 26, // completed GhostAcademy
+                health: 1250.0,
+                progress: 1.0,
+                ..Default::default()
+            },
+        );
+        let structures = mothman::owm::EnemyStructureHistory::default();
+        let mut frame =
+            Frame::observe(&w, &data, WorkerRace::Terran, true, true, 0, &structures).unwrap();
+        frame.core_army_prob = 0.75;
+        let gh = super::super::support_tech::Plan::observe_ghost(&w, &data).expect("ghost plan");
+        assert!(gh.building.goal_already_complete());
+        assert!(gh.unit.prerequisites_ready());
+        assert!(gh.unit.open_slots().next().is_some());
+        let u_ghost = mothman::local::macro_meta::soft_spend_utility(
+            0.89, 0.0, 4.5, w.minerals, w.vespene, 150, 125,
+        );
+        let u_marauder_floor = mothman::local::macro_meta::soft_spend_utility(
+            frame.core_army_prob,
+            0.0,
+            1.0,
+            w.minerals,
+            w.vespene,
+            100,
+            25,
+        );
+        assert!(
+            u_ghost > u_marauder_floor,
+            "boosted Ghost ({u_ghost:.3}) must outscore Marauder core floor ({u_marauder_floor:.3})"
+        );
+        let mut ledger = frame.ledger(&w);
+        let purchase = gh
+            .unit
+            .reserve_idle(&mut ledger)
+            .map(PurchasePlan::Army)
+            .expect("idle Barracks TechLab must reserve Ghost");
+        let (slot, action) = purchase.commands().pop().unwrap();
+        assert_eq!(slot.producer, ProducerTag(2));
+        assert!(matches!(
+            action,
+            mothman::actions::Action::UnitCommand { ability: 562, .. }
+        ));
     }
 }

@@ -242,10 +242,47 @@ impl Plan {
     pub fn observe_raven(world: &World, data: &UnitData) -> Option<Self> {
         let starport_lab = CombatProduction::observe_starport_lab(world, data)
             .filter(|lab| lab.completed_units() == 0 && !lab.observed_pending());
+        // If Terran's sole Starport carries a Reactor (Medivac production) and no
+        // StarportTechLab exists or is building, expand to 2 Starports so Ravens are
+        // never permanently locked out by Starport #1's Reactor (#605 Target #5).
+        let starport_blocked_by_reactor = {
+            let mut starports = 0usize;
+            let mut starports_with_other_addon = 0usize;
+            let mut has_or_building_starport_techlab = false;
+            for u in world.allies.values() {
+                if u.health <= 0. || u.hallucination || world.dead_units.contains(&u.tag) {
+                    continue;
+                }
+                if u.kind == STARPORT_TECH_LAB {
+                    has_or_building_starport_techlab = true;
+                } else if u.kind == 28 {
+                    starports += 1;
+                    if u.orders.iter().any(|o| o.ability == 487) {
+                        has_or_building_starport_techlab = true;
+                    } else if (u.add_on_tag != 0
+                        && world
+                            .allies
+                            .get(&u.add_on_tag)
+                            .is_some_and(|a| a.kind != STARPORT_TECH_LAB))
+                        || u.orders.iter().any(|o| o.ability == 488)
+                    {
+                        starports_with_other_addon += 1;
+                    }
+                }
+            }
+            starports >= 1
+                && starports == starports_with_other_addon
+                && !has_or_building_starport_techlab
+        };
+        let building = if starport_blocked_by_reactor {
+            ProductionBuilding::observe_goal(world, data, OpeningBuilding::Starport, 2)?
+        } else {
+            ProductionBuilding::observe(world, data, OpeningBuilding::Starport)?
+        };
         Some(Self {
             kind: OpeningBuilding::Starport,
             lab: starport_lab,
-            building: ProductionBuilding::observe(world, data, OpeningBuilding::Starport)?,
+            building,
             unit: CombatProduction::observe_raven(world, data)?,
         })
     }
@@ -616,6 +653,37 @@ mod tests {
         assert!(
             !plan.building.goal_already_complete(),
             "Factory #1 with a Reactor must expand Factory goal to 2 so TechLab/Tanks are never deadlocked"
+        );
+    }
+
+    #[test]
+    fn observe_raven_expands_to_second_starport_when_first_carries_reactor() {
+        let mut data = terran_starport_data();
+        data.units.insert(
+            42,
+            UnitType {
+                ability: 488,
+                mineral_cost: 50,
+                vespene_cost: 50,
+                structure: true,
+                ..Default::default()
+            },
+        );
+        let mut w = World {
+            minerals: 250,
+            vespene: 150,
+            ..World::default()
+        };
+        w.allies.insert(1, unit(1, 27)); // Factory prereq for Starport
+        let mut sp = unit(2, 28);
+        sp.add_on_tag = 3;
+        w.allies.insert(2, sp);
+        w.allies.insert(3, unit(3, 42)); // StarportReactor blocks Starport #1
+
+        let plan = Plan::observe_raven(&w, &data).expect("raven plan");
+        assert!(
+            !plan.building.goal_already_complete(),
+            "Starport #1 with Reactor must expand Starport goal to 2 so Ravens can build TechLab"
         );
     }
 }

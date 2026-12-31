@@ -161,6 +161,19 @@ EXPECTED_CASTER_ARCHETYPES = (
     ("oracle_spells", "Oracle (Pulsar / Rev / Ward)", frozenset({"oracle"}), frozenset({"Pulsar Beam On", "Revelation", "Stasis Ward"}), None, None),
     ("scv_repair", "SCV (Repair on repair-hold)", frozenset({"scv"}), frozenset({"Repair"}), None, "repair-hold"),
 )
+QUEEN_UNIT_TYPE_ID = 126
+TRANSFUSE_ABILITY_ID = 1664
+# SC2 creep-generating structures (Hatchery/Lair/Hive ~12t, CreepTumor ~10t, NydusCanal ~5t).
+CREEP_SOURCE_TYPES = frozenset({
+    "hatchery",
+    "lair",
+    "hive",
+    "creeptumor",
+    "creeptumorburrowed",
+    "creeptumorqueen",
+    "nyduscanal",
+})
+QUEEN_CREEP_RADIUS = 14.0
 DEFAULT_ARENA_ROOT = Path("/home/sjaconette/sc2-local-arena")
 DEFAULT_PRO_FILES = (
     DEFAULT_ARENA_ROOT / "eval-loop/runtime/checks/unlock-1514/micro/clean-old.gz",
@@ -1373,6 +1386,17 @@ def analyze_case(task: tuple[Path, dict, dict, Path, dict[str, float]]) -> dict:
             if req_upgrade is not None and req_upgrade not in upgrades_by_side[side_id]:
                 continue
             casts = sum(ability_counts[side_id].get(ab, 0) for ab in abil_set)
+            if key == "queen_transfuse" and not queen_transfuse_eligible(
+                side_id=side_id,
+                row=row,
+                units=units,
+                start_loop=start_loop,
+                end_loop=end_loop,
+                snap_start=snap_start,
+                pos_state=pos_state,
+                casts=casts,
+            ):
+                continue
             expected_casters[side_id].append(
                 {
                     "key": key,
@@ -2253,6 +2277,66 @@ def _collect_anomalies(cases: list[dict]) -> dict:
         "visual_signoff_required": sorted(visual_signoff),
         "flagged_cases": flagged_cases,
     }
+
+
+def queen_transfuse_eligible(
+    side_id: int,
+    row: dict,
+    units: dict[int, list],
+    start_loop: int,
+    end_loop: int,
+    snap_start: dict | None = None,
+    pos_state: dict[int, list] | None = None,
+    casts: int = 0,
+) -> bool:
+    """Return True when Queen Transfuse (1664) is legally castable in SC2 4.10 (base75689).
+
+    SC2 4.10 never exposes Transfuse (1664) in available_abilities off creep, while Zerg
+    arena maps always have a distant corner-spawn Hatchery (50-95t away). A side's Queens
+    are eligible iff Transfuse was actually cast, 1664 appeared in the side's Queen
+    available_abilities windows, or a Queen was within creep radius (14t) of a live creep
+    source (Hatchery/Lair/Hive/CreepTumor/NydusCanal) during the fight.
+    """
+    if casts > 0:
+        return True
+    ability_windows = row.get(f"p{side_id}_ability_windows") or ()
+    for win in ability_windows:
+        for grp in win.get("groups") or ():
+            if int(grp.get("type") or 0) == QUEEN_UNIT_TYPE_ID:
+                if TRANSFUSE_ABILITY_ID in (grp.get("available") or ()):
+                    return True
+
+    queen_pts: list[tuple[float, float]] = []
+    creep_pts: list[tuple[float, float]] = []
+    side_key = "p1" if side_id == 1 else "p2"
+    snap = snap_start or {}
+    for u in snap.get(side_key) or ():
+        if normalize_unit(u.get("type", "")) == "queen" and "x" in u and "y" in u:
+            queen_pts.append((float(u["x"]), float(u["y"])))
+    for sk in ("p1", "p2"):
+        for u in snap.get(sk) or ():
+            if normalize_unit(u.get("type", "")) in CREEP_SOURCE_TYPES and "x" in u and "y" in u:
+                creep_pts.append((float(u["x"]), float(u["y"])))
+
+    for tag, rec in units.items():
+        born = rec[1]
+        died = rec[5]
+        if born > end_loop or (died is not None and died < start_loop):
+            continue
+        check_loop = max(start_loop, born)
+        norm = normalize_unit(unit_form(rec, check_loop))
+        if rec[0] == side_id and norm == "queen":
+            queen_pts.append((float(rec[3]), float(rec[4])))
+            if pos_state and tag in pos_state:
+                queen_pts.append((float(pos_state[tag][1]), float(pos_state[tag][2])))
+        if norm in CREEP_SOURCE_TYPES or normalize_unit(unit_form(rec, end_loop)) in CREEP_SOURCE_TYPES:
+            creep_pts.append((float(rec[3]), float(rec[4])))
+
+    for qx, qy in queen_pts:
+        for cx, cy in creep_pts:
+            if math.hypot(qx - cx, qy - cy) <= QUEEN_CREEP_RADIUS:
+                return True
+    return False
 
 
 def is_thrash_reversal(prev_dir: str, label: str, dt: int) -> bool:

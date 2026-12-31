@@ -4859,7 +4859,11 @@ impl ProPolicyState {
                     // (3a-ii) Away-from-home severely-outnumbered disengage: when a small vanguard
                     // is crushed far from home (< -0.45 val_adv vs enemy army + static defenses)
                     // while >= 8 supply of reinforcements exist back at home, pull back toward
-                    // home instead of feeding piecemeal.
+                    // home instead of feeding piecemeal. Keep `crushed_disengaging` active even
+                    // when an equivalent MOVE is already running or on escape cooldown so (4a)/(4b)
+                    // melee/short-range commitment rules never snap retreating Zealots/Roaches
+                    // back into enemy fire 0.2s later (#605 Target #1 / #5257866 / #5259333).
+                    let mut crushed_disengaging = false;
                     if let Some((hx, hy)) = front_crushed_home
                         && !defending_workers
                         && !just_blinked
@@ -4879,10 +4883,11 @@ impl ProPolicyState {
                                 x: rx as f32,
                                 y: ry as f32,
                             };
+                            crushed_disengaging = true;
+                            chosen = 6;
                             if !has_equivalent_active_order(unit, MOVE, target)
                                 && !escape_cooldown_blocks(world, unit, track)
                             {
-                                chosen = 6;
                                 maybe_decision = Some(UnitDecision {
                                     tag,
                                     kind: unit.kind,
@@ -4891,6 +4896,10 @@ impl ProPolicyState {
                                     intent: Intent::Escape,
                                     move_dir: Some((retreat_angle.cos(), retreat_angle.sin())),
                                 });
+                            } else {
+                                // Already executing the outnumbered disengage MOVE: preserve it
+                                // instead of issuing a contradictory ATTACK order below.
+                                continue;
                             }
                         }
                     }
@@ -4906,7 +4915,8 @@ impl ProPolicyState {
                     }
                     // (4a) Weapon-ready shot protection: healthy armed unit in reach at cd == 0
                     // should take its shot first, then kite during weapon reload.
-                    if unit.cooldown <= 0.5
+                    if !crushed_disengaging
+                        && unit.cooldown <= 0.5
                         && hp_frac >= 0.45
                         && any_in_reach
                         && matches!(chosen, 4..=8)
@@ -4916,7 +4926,8 @@ impl ProPolicyState {
                     // (4b) Healthy near-range & melee commitment: close into weapon range rather
                     // than dancing/sidestepping/running out of range at high HP before ever firing
                     // (fixes ops29-10/11 Stalker dancing, fort Zealot/Stalker RdyMvOrd, #445).
-                    if unit.cooldown <= 0.5
+                    if !crushed_disengaging
+                        && unit.cooldown <= 0.5
                         && hp_frac >= 0.45
                         && max_reach > 0.0
                         && nearest_dist <= max_reach + 3.0
@@ -4927,7 +4938,8 @@ impl ProPolicyState {
                     // (4b-i) Late-reload micro-kite guard: do not start a brand-new backward kite
                     // when weapon fires in < 9 loops (prevents immediate back->attack thrash and
                     // wasted turn-rate right before the next shot).
-                    if hp_frac >= 0.35
+                    if !crushed_disengaging
+                        && hp_frac >= 0.35
                         && unit.cooldown > 0.5
                         && unit.cooldown < 9.0
                         && max_reach > 0.0
@@ -4936,7 +4948,8 @@ impl ProPolicyState {
                     {
                         chosen = if currently_attacking { 0 } else { 1 };
                     }
-                    if unit.cooldown <= 0.5
+                    if !crushed_disengaging
+                        && unit.cooldown <= 0.5
                         && hp_frac >= 0.45
                         && max_reach > 0.0
                         && max_reach <= 4.5
@@ -4945,7 +4958,8 @@ impl ProPolicyState {
                     {
                         chosen = 1;
                     }
-                    if !unit.flying
+                    if !crushed_disengaging
+                        && !unit.flying
                         && kind.ground_range > 0.0
                         && kind.ground_range <= 1.5
                         && hp_frac >= 0.45
@@ -8870,12 +8884,21 @@ fn try_trigger_calibrated_spell(
         ) {
             continue;
         }
-        let ratio = p / tau.max(1e-4);
-        if best_slot.is_none_or(|(_, best_r)| ratio > best_r) {
-            best_slot = Some((slot, ratio));
+        // Rank eligible cross-slot spells by margin above threshold (`p - tau`) rather than
+        // ratio (`p / tau`) so low-`tau` secondary spells (Feedback `tau=0.025`, BlindingCloud
+        // `tau=0.025`) never cannibalize primary spells (PsiStorm `tau=0.16`, Abduct `tau=0.12`)
+        // (#613/#614).
+        let margin = spell_slot_margin(p, tau);
+        if best_slot.is_none_or(|(_, best_m)| margin > best_m) {
+            best_slot = Some((slot, margin));
         }
     }
     best_slot.map(|(slot, _)| slot)
+}
+
+#[inline]
+fn spell_slot_margin(p: f32, tau: f32) -> f32 {
+    p - tau
 }
 
 fn kd8_placement_valid(world: &World, data: &UnitData, map: &MapInfo, pt: Point) -> bool {
@@ -16708,6 +16731,234 @@ mod tests {
         assert!(
             (hx - 20.0).hypot(hy - 20.0) >= 7.5 && (hx - 24.5).hypot(hy - 20.0) <= 10.5,
             "Hidden-target Observer peel ({hx:.2}, {hy:.2}) must keep >= 7.5t from Hydra and <= 10.5t from LurkerSpines"
+        );
+    }
+
+    #[test]
+    fn crushed_melee_and_short_range_disengage_does_not_ping_pong_back_to_attack() {
+        let mut data = UnitData::default();
+        data.units.insert(
+            59,
+            UnitType {
+                structure: true,
+                ..Default::default()
+            },
+        );
+        data.units.insert(
+            84,
+            UnitType {
+                movement_speed: 2.8125,
+                food_required: 1.0,
+                ..Default::default()
+            },
+        );
+        data.units.insert(
+            73,
+            UnitType {
+                ground_range: 0.1,
+                movement_speed: 3.15,
+                food_required: 2.0,
+                ..Default::default()
+            },
+        );
+        data.units.insert(
+            48,
+            UnitType {
+                ground_range: 5.0,
+                air_range: 5.0,
+                movement_speed: 3.15,
+                food_required: 1.0,
+                ..Default::default()
+            },
+        );
+        let mut bytes = vec![
+            0x4a, 0xb1, 2, 0x22, 0xae, 2, 0x12, 0xab, 2, 8, 1, 0x12, 4, 8, 48, 16, 48, 0x1a, 0xa0,
+            2,
+        ];
+        bytes.extend(std::iter::repeat_n(0xffu8, 48 * 6));
+        let mut map = MapInfo::decode(&bytes).unwrap();
+        map.start_locations = vec![(4.0, 8.0)];
+        let mut atk_bias = [-10.0_f32; NUM_ACTIONS];
+        atk_bias[1] = 6.0;
+        let st = state_with_synthetic_bundle(CombatPolicy::ProHybrid, 1, None, atk_bias, None);
+
+        let mut w = World {
+            tick: 8000,
+            ..Default::default()
+        };
+        w.allies.insert(1, unit(1, 59, 4.0, 8.0));
+        for t in 10..22 {
+            w.allies
+                .insert(t, unit(t, 84, 5.0 + (t - 10) as f32 * 0.1, 8.0));
+        }
+        // 10 supply of home-rally reinforcements so outnumbered vanguard disengages.
+        for t in 30..35 {
+            w.allies
+                .insert(t, unit(t, 73, 8.0, 8.0 + (t - 30) as f32 * 0.3));
+        }
+        // 1 lonely healthy Zealot far from home at (40, 8) vs 8 enemy Marines at (45, 8).
+        let mut zealot = unit(50, 73, 40.0, 8.0);
+        zealot.health = 100.0;
+        zealot.health_max = 100.0;
+        zealot.cooldown = 0.0;
+        w.allies.insert(50, zealot);
+        for t in 100..108 {
+            w.enemies
+                .insert(t, unit(t, 48, 45.0, 8.0 + (t - 100) as f32 * 0.25));
+        }
+
+        // Tick 1: outnumbered Zealot disengages toward home with MOVE (Intent::Escape).
+        let props1 = st.plan_front(&FramePerception::new(&w), &data, &map, &[50], &[], true);
+        let escape = props1
+            .iter()
+            .find(|p| p.tags.contains(&50) && p.order.ability == MOVE && p.intent == Intent::Escape)
+            .expect("crushed away-from-home Zealot must disengage toward home");
+        let (rx, ry) = escape.order.point_xy().expect("retreat move target");
+
+        // Tick 2: while already executing that disengage MOVE, (4a)/(4b) MUST NOT overwrite it
+        // with ATTACK (eliminates the 0.2-0.6s ATK <-> MOVE ping-pong loop in #5257866).
+        w.allies
+            .get_mut(&50)
+            .unwrap()
+            .orders
+            .push(crate::world::Order::point(MOVE, rx, ry));
+        let props2 = st.plan_front(&FramePerception::new(&w), &data, &map, &[50], &[], true);
+        assert!(
+            !props2
+                .iter()
+                .any(|p| p.tags.contains(&50) && p.order.ability == ATTACK),
+            "retreating outnumbered Zealot must NOT be snapped back to ATTACK by (4a)/(4b), got {props2:?}"
+        );
+    }
+
+    #[test]
+    fn calibrated_spell_slot_margin_prevents_low_tau_feedback_cannibalizing_psistorm() {
+        // Exact #613/#614 numbers: PsiStorm (p=0.24, tau=0.16 -> margin +0.08) MUST beat
+        // Feedback (p=0.04, tau=0.025 -> margin +0.015), whereas p/tau (1.50 vs 1.60) let
+        // Feedback steal 50 energy and lock HT out of 75-energy PsiStorm!
+        assert!(spell_slot_margin(0.24, 0.16) > spell_slot_margin(0.04, 0.025));
+
+        let mut data = UnitData::default();
+        data.units.insert(
+            75,
+            UnitType {
+                movement_speed: 2.625,
+                food_required: 2.0,
+                ..Default::default()
+            },
+        );
+        data.units.insert(
+            54,
+            UnitType {
+                movement_speed: 3.5,
+                food_required: 2.0,
+                ..Default::default()
+            },
+        );
+        data.units.insert(
+            48,
+            UnitType {
+                ground_range: 5.0,
+                air_range: 5.0,
+                movement_speed: 3.15,
+                food_required: 1.0,
+                ..Default::default()
+            },
+        );
+        const FEEDBACK_API: u32 = 140;
+        let mut w = World {
+            tick: 1000,
+            ..Default::default()
+        };
+        w.upgrades.push(52); // Psi Storm researched
+        let mut ht = unit(10, 75, 10.0, 10.0);
+        ht.energy = 100.0;
+        ht.ready = Some(vec![PSI_STORM_ABILITY, FEEDBACK_API]);
+        w.allies.insert(10, ht);
+        // 3 enemy Marines clustered in Storm range + 1 Medivac with 80 energy in Feedback range.
+        for t in 100..103 {
+            w.enemies
+                .insert(t, unit(t, 48, 16.0, 10.0 + (t - 100) as f32 * 0.6));
+        }
+        let mut med = unit(105, 54, 16.0, 10.0);
+        med.flying = true;
+        med.energy = 80.0;
+        w.enemies.insert(105, med);
+
+        let st =
+            state_with_synthetic_bundle(CombatPolicy::ProHybrid, 1, None, [0.0; NUM_ACTIONS], None);
+        let mut bundle = Arc::try_unwrap(st.model.expect("synthetic bundle")).expect("sole owner");
+        // Set exact calibrated thresholds from #613: PsiStorm tau=0.16, Feedback tau=0.025.
+        bundle
+            .spell_thresholds
+            .insert(PSI_STORM_ABILITY.to_string(), 0.16);
+        bundle
+            .spell_thresholds
+            .insert(FEEDBACK_API.to_string(), 0.025);
+
+        // Craft active logits (slots 1..=13) whose softmax yields p_point ~ 0.24, p_unit ~ 0.04.
+        let mut action_logits = [-1e9_f32; NUM_ACTIONS];
+        action_logits[1] = 0.72_f32.ln();
+        action_logits[12] = 0.24_f32.ln(); // CastPoint (PsiStorm)
+        action_logits[13] = 0.04_f32.ln(); // CastUnit (Feedback)
+        let storm_meta = AbilityMeta {
+            index: 0,
+            name: "PsiStorm".to_owned(),
+            target_kind: "point".to_owned(),
+            base75689_api_id: PSI_STORM_ABILITY,
+            actor_unit_ids: vec![75],
+            cast_range: 9.0,
+            energy_cost: 75,
+            upgrade_id: 52,
+        };
+        let feedback_meta = AbilityMeta {
+            index: 1,
+            name: "Feedback".to_owned(),
+            target_kind: "unit".to_owned(),
+            base75689_api_id: FEEDBACK_API,
+            actor_unit_ids: vec![75],
+            cast_range: 10.0,
+            energy_cost: 50,
+            upgrade_id: 0,
+        };
+        let enemies: Vec<&Unit> = [100, 101, 102, 105].iter().map(|t| &w.enemies[t]).collect();
+        let out = ForwardOutput {
+            action_logits,
+            move_params: [0.0; 3],
+            target_logits: [0.0; K_ENEMIES],
+            ability_logits: vec![0.0; 2],
+            q_values: Some([0.0; NUM_ACTIONS]),
+            v_value: Some(0.0),
+            h2: [0.0; HEAD_HIDDEN_DIM],
+            loops_used: 1,
+            step_rels: Vec::new(),
+            move_bin_logits: None,
+            move_off: None,
+            cond_action_used: None,
+        };
+        let winner = try_trigger_calibrated_spell(
+            &bundle,
+            &w,
+            &data,
+            &w.allies[&10],
+            &action_logits,
+            None,
+            Some(&storm_meta),
+            Some(&feedback_meta),
+            &enemies,
+            &[],
+            None,
+            false,
+            6.0,
+            1.0,
+            0.0,
+            &out,
+            (1.0, 0.0),
+        );
+        assert_eq!(
+            winner,
+            Some(12),
+            "CastPoint PsiStorm (p=0.24, tau=0.16, margin=+0.08) MUST beat CastUnit Feedback (p=0.04, tau=0.025, margin=+0.015)"
         );
     }
 

@@ -954,8 +954,12 @@ pub fn play(
             .effects
             .iter()
             .any(|ef| ef.id == 12 && ef.alliance != 1 && !ef.positions.is_empty());
+        let unseen_raid = previous
+            .as_deref()
+            .and_then(|before| threats::unseen_mineral_line_attack(before, &world, &data));
         if !seen_cloak_burrow
             && (enemy_lurker_spines
+                || unseen_raid.is_some()
                 || !world.hidden_enemies.is_empty()
                 || world.enemies.values().any(|e| {
                     !e.hallucination
@@ -1452,6 +1456,99 @@ pub fn play(
                 stats.lair_order,
             );
         }
+        // Reactive early cloaked/burrow static + mobile detection (#605 Target #5 / #5257861):
+        // strictly gated on `seen_cloak_burrow` (actual observed cloak, burrow, or unseen
+        // mineral-line damage) so non-cloak < 5:00 openings stay 100% untouched.
+        if seen_cloak_burrow && rush_commit.is_none() {
+            match race {
+                WorkerRace::Protoss => {
+                    if frame.support.is_none()
+                        && let Some(robo) =
+                            support_tech::Plan::observe(&world, &data, WorkerRace::Protoss)
+                    {
+                        frame.support = Some(robo);
+                    }
+                    if frame.detector.is_none()
+                        && let Some(obs) =
+                            mothman::economy::CombatProduction::observe_observer(&world, &data)
+                        && obs.total_units() < 2
+                        && !obs.observed_pending()
+                    {
+                        frame.detector = Some(obs);
+                    }
+                    let has_observer = world.allies.values().any(|u| {
+                        u.kind == mothman::economy::OBSERVER
+                            && u.health > 0.
+                            && u.progress >= 1.
+                            && !u.hallucination
+                            && !world.dead_units.contains(&u.tag)
+                    });
+                    if !has_observer
+                        && frame.air_site.is_none()
+                        && let Some(can) = air_site::Plan::observe_anchor(
+                            &world,
+                            &data,
+                            OpeningBuilding::PhotonCannon,
+                            1,
+                            2,
+                            false,
+                        )
+                    {
+                        frame.air_site = Some(can);
+                    }
+                }
+                WorkerRace::Terran => {
+                    let has_turret = world.allies.values().any(|u| {
+                        u.kind == 23
+                            && u.health > 0.
+                            && !u.hallucination
+                            && !world.dead_units.contains(&u.tag)
+                    });
+                    if !has_turret
+                        && frame.air_site.is_none()
+                        && let Some(tur) = air_site::Plan::observe_anchor(
+                            &world,
+                            &data,
+                            OpeningBuilding::MissileTurret,
+                            1,
+                            2,
+                            false,
+                        )
+                    {
+                        frame.air_site = Some(tur);
+                    }
+                }
+                WorkerRace::Zerg => {
+                    let has_lair_or_hive = world.allies.values().any(|u| {
+                        matches!(u.kind, 100 | 101)
+                            && u.health > 0.
+                            && u.progress >= 1.
+                            && !u.hallucination
+                            && !world.dead_units.contains(&u.tag)
+                    });
+                    let has_spore = world.allies.values().any(|u| {
+                        u.kind == 99
+                            && u.health > 0.
+                            && !u.hallucination
+                            && !world.dead_units.contains(&u.tag)
+                    });
+                    if !has_lair_or_hive
+                        && !has_spore
+                        && frame.air_site.is_none()
+                        && let Some(sp) = air_site::Plan::observe_anchor(
+                            &world,
+                            &data,
+                            OpeningBuilding::SporeCrawler,
+                            1,
+                            2,
+                            false,
+                        )
+                    {
+                        frame.air_site = Some(sp);
+                    }
+                }
+            }
+        }
         frame.counter_air(&world, &data, stats.lair_order, &structures, &contacts);
         let active = study_start.is_none_or(|start| world.tick >= start);
         let mut army = mothman::perception::field_army(&world, &data);
@@ -1847,26 +1944,27 @@ pub fn play(
                         } else {
                             0.0
                         };
-                        let p = if meta_adv.active && ghost_p >= 0.30 {
-                            (ghost_p * 1.25)
-                                .min(0.95)
-                                .max(meta_adv.endgame_probs[mm::EG_TECH_SWITCH] * 0.75)
-                        } else if meta_adv.active {
-                            ghost_p.max(meta_adv.endgame_probs[mm::EG_TECH_SWITCH] * 0.70)
-                        } else if resolved_opponent
-                            != Some(mothman::transport::game::Sc2Race::Terran)
-                        {
-                            0.22
+                        let eg_tech = if meta_adv.active {
+                            meta_adv.endgame_probs[mm::EG_TECH_SWITCH]
                         } else {
                             0.0
                         };
-                        let allow_threat = existing > 0.0 || ghost_p >= 0.50;
+                        let (p, scale, allow_threat) = terran_ghost_comp_params(
+                            has_ghost_acad,
+                            existing,
+                            world.vespene,
+                            resolved_opponent,
+                            meta_adv.active,
+                            ghost_p,
+                            eg_tech,
+                            frame.core_army_prob,
+                        );
                         push_soft(
                             &mut frame,
                             "t_ghost",
                             p,
                             existing,
-                            2.5,
+                            scale,
                             allow_threat,
                             macro_plan::SoftMacroAction::Support(gh),
                         );
@@ -2836,9 +2934,10 @@ pub fn play(
                         if project.observe(&world, &mut stats) != research::Status::Available {
                             continue;
                         }
+                        let has_colossus_or_pending = colossus_or_pending(&world, &data);
                         let (eligible, label, p) = match project.goal.upgrade.id {
                             research::EXTENDED_THERMAL_LANCE => (
-                                has_robo_bay,
+                                has_robo_bay && has_colossus_or_pending,
                                 "p_lance",
                                 if meta_adv.active {
                                     meta_adv.research_probs[mm::RES_SPLASH_TECH].max(0.55)
@@ -3026,6 +3125,49 @@ pub fn play(
                     frame.roach_tech =
                         macro_plan::roach_tech::Plan::lair(&frame, &world, &data, stats.lair_order);
                 }
+            }
+            // Midgame Zerg Lair escrow promotion (#605 Target #2):
+            // Promote Lair into `soft_candidates` once past opening (or >= 4:30 once the
+            // opening book completes, or immediately on cloak/air threat) so `soft_candidates`'s
+            // anti-snipe gas escrow protects 100g from 25g Roaches without idling mineral Larva,
+            // eliminating 7:38-15:12 Lair starvation while keeping < 4:30/book openings untouched.
+            let lair_window_open = past_opening
+                || detect_alert
+                || (world.tick >= 6048 && frame.book_order.is_none() && rush_commit.is_none());
+            if !has_lair
+                && lair_window_open
+                && !danger.workers
+                && !danger.cannons
+                && !frame.shelter
+                && let Some(lair_plan) =
+                    macro_plan::roach_tech::Plan::lair(&frame, &world, &data, stats.lair_order)
+            {
+                let lair_p = if detect_alert {
+                    0.95
+                } else if meta_adv.active {
+                    meta_adv.research_probs[mm::RES_DETECT_TECH]
+                        .max(meta_adv.intent_probs[mm::INTENT_TECH_UPG])
+                        .max(0.86)
+                } else {
+                    0.86
+                };
+                let cost = lair_plan.price();
+                let u = soft_spend_utility(
+                    lair_p,
+                    0.0,
+                    1.0,
+                    world.minerals,
+                    world.vespene,
+                    cost.minerals,
+                    cost.gas,
+                )
+                .max(0.82);
+                frame.soft_candidates.push(macro_plan::SoftMacroCandidate {
+                    label: "z_lair",
+                    utility: u,
+                    allow_when_threatened: true,
+                    action: macro_plan::SoftMacroAction::Morph(lair_plan),
+                });
             }
             let has_hydra_den = world.allies.values().any(|u| {
                 u.kind == 91
@@ -4163,137 +4305,8 @@ pub fn play(
             // immediately evacuate workers standing inside any active ground hazard circle,
             // preferring a safe mineral patch at the same base (mineral-walk + resume mining)
             // and never re-issuing MOVE to workers already exiting the hazard (fixes cliff29-06).
-            if !world.effects.is_empty()
-                || world.enemies.values().any(|e| matches!(e.kind, 732 | 733))
-            {
-                let mut hz_circles: Vec<((f32, f32), f32)> = Vec::new();
-                for ef in &world.effects {
-                    if let Some(r) = ef.ground_hazard_radius() {
-                        for &(ex, ey) in &ef.positions {
-                            hz_circles.push(((ex, ey), r as f32));
-                        }
-                    }
-                }
-                for e in world.enemies.values() {
-                    if matches!(e.kind, 732 | 733)
-                        && e.health > 0.0
-                        && !world.dead_units.contains(&e.tag)
-                    {
-                        hz_circles.push(((e.x, e.y), 4.5));
-                    }
-                }
-                let pt_in_hz = |px: f32, py: f32, ur: f32| -> bool {
-                    hz_circles
-                        .iter()
-                        .any(|&((hx, hy), hr)| (px - hx).hypot(py - hy) < hr + ur)
-                };
-                let ((lo_x, lo_y), (hi_x, hi_y)) = map.playable;
-                for u in world.allies.values() {
-                    if mothman::perception::worker(u)
-                        && !u.flying
-                        && !mothman::perception::in_stasis(u)
-                        && !world.dead_units.contains(&u.tag)
-                        && !slots.iter().any(|s| s.producer.0 == u.tag)
-                        && pt_in_hz(u.x, u.y, u.radius)
-                    {
-                        // Skip workers already moving to a destination clear of all ground hazards.
-                        let already_exiting = u.orders.first().is_some_and(|o| {
-                            (matches!(o.ability, 16 | 3794)
-                                && o.point_xy()
-                                    .is_some_and(|(px, py)| !pt_in_hz(px, py, u.radius + 0.5)))
-                                || (matches!(o.ability, 1 | 295 | 298 | 1183 | 3666)
-                                    && o.target_tag()
-                                        .and_then(|t| world.neutral.get(&t))
-                                        .is_some_and(|p| !pt_in_hz(p.x, p.y, u.radius + 0.5)))
-                        });
-                        if already_exiting {
-                            continue;
-                        }
-                        // Prefer mineral-walking to a safe patch at the local base so mining continues.
-                        let safe_patch = world
-                            .allies
-                            .values()
-                            .filter(|h| {
-                                mothman::perception::town_hall(h, &world)
-                                    && h.progress >= 1.0
-                                    && (h.x - u.x).hypot(h.y - u.y) <= 14.5
-                            })
-                            .min_by(|a, b| {
-                                (a.x - u.x)
-                                    .hypot(a.y - u.y)
-                                    .total_cmp(&(b.x - u.x).hypot(b.y - u.y))
-                                    .then(a.tag.cmp(&b.tag))
-                            })
-                            .and_then(|hall| {
-                                world
-                                    .neutral
-                                    .values()
-                                    .filter(|p| {
-                                        p.mineral_contents > 0
-                                            && !world.dead_units.contains(&p.tag)
-                                            && (p.x - hall.x).hypot(p.y - hall.y) <= 11.5
-                                            && !pt_in_hz(p.x, p.y, u.radius + 0.75)
-                                            && hz_circles.iter().all(|&((hx, hy), hr)| {
-                                                mothman::perception::clears(
-                                                    (f64::from(p.x), f64::from(p.y)),
-                                                    (f64::from(hall.x), f64::from(hall.y)),
-                                                    (f64::from(hx), f64::from(hy)),
-                                                    f64::from(hr + u.radius),
-                                                )
-                                            })
-                                    })
-                                    .min_by(|a, b| {
-                                        (a.x - u.x)
-                                            .hypot(a.y - u.y)
-                                            .total_cmp(&(b.x - u.x).hypot(b.y - u.y))
-                                            .then(a.tag.cmp(&b.tag))
-                                    })
-                            });
-                        if let Some(patch) = safe_patch {
-                            external.push(Candidate {
-                                source: SUPPORT,
-                                intent: mothman::arbitration::Intent::Escape,
-                                ability: 3666,
-                                tags: vec![u.tag],
-                                target: Target::Unit(patch.tag),
-                                value: 3,
-                                events: std::num::NonZeroU32::MIN,
-                            });
-                            continue;
-                        }
-                        if let Some(&((hx, hy), hr)) = hz_circles
-                            .iter()
-                            .filter(|&&((hx, hy), hr)| (u.x - hx).hypot(u.y - hy) < hr + u.radius)
-                            .min_by(|a, b| {
-                                (u.x - a.0.0)
-                                    .hypot(u.y - a.0.1)
-                                    .total_cmp(&(u.x - b.0.0).hypot(u.y - b.0.1))
-                            })
-                        {
-                            let dx = u.x - hx;
-                            let dy = u.y - hy;
-                            let len = dx.hypot(dy);
-                            let (ux, uy) = if len > 0.05 {
-                                (dx / len, dy / len)
-                            } else {
-                                (1.0, 0.0)
-                            };
-                            let step_r = hr + u.radius + 2.0;
-                            let tx = (hx + ux * step_r).clamp(lo_x as f32 + 1.0, hi_x as f32 - 1.0);
-                            let ty = (hy + uy * step_r).clamp(lo_y as f32 + 1.0, hi_y as f32 - 1.0);
-                            external.push(Candidate {
-                                source: SUPPORT,
-                                intent: mothman::arbitration::Intent::Escape,
-                                ability: 16,
-                                tags: vec![u.tag],
-                                target: Target::Point { x: tx, y: ty },
-                                value: 3,
-                                events: std::num::NonZeroU32::MIN,
-                            });
-                        }
-                    }
-                }
-            }
+            // Strictly tag-sorted so D7 determinism holds 100% across HashMap seeds (#610).
+            propose_ground_hazard_worker_evacuation(&world, &map, &slots, &mut external);
         }
         let scout_enabled = active
             && !is_tactical_drill
@@ -4510,6 +4523,26 @@ pub fn play(
         let mut excluded_from_legacy = active_front_tags.clone();
         excluded_from_legacy.extend(&transport_owned);
         excluded_from_legacy.extend(&squad_owned);
+        if world.tick >= mothman::local::ops_pointer::OPS_POINTER_MIN_TICK {
+            let observed_enemy_supply: f32 = world
+                .enemies
+                .values()
+                .filter(|e| {
+                    e.health > 0.0
+                        && !e.hallucination
+                        && e.cloak != 1
+                        && !world.dead_units.contains(&e.tag)
+                        && !mothman::perception::worker(e)
+                        && data.units.get(&e.kind).is_some_and(|k| {
+                            !k.structure && (k.ground_range > 0.0 || k.air_range > 0.0)
+                        })
+                })
+                .map(|e| data.units.get(&e.kind).map_or(0.0, |k| k.food_required))
+                .sum();
+            operations.set_ops_context(ops_directives, observed_enemy_supply);
+        } else {
+            operations.set_ops_context(operations::squads::OpsDirectives::default(), 0.0);
+        }
         let mut groups = if excluded_from_legacy.is_empty() {
             operations.plan(&world, &data, &map, &army, &mut external)
         } else {
@@ -4555,7 +4588,12 @@ pub fn play(
                 free_queens.clone()
             };
             if !inject_queens.is_empty() {
-                inject::propose(&world, &inject_queens, &mut external);
+                inject::propose_with_drill(
+                    &world,
+                    &inject_queens,
+                    is_tactical_drill,
+                    &mut external,
+                );
             }
             groups.push(mothman::runtime::Group {
                 id: operations::QUEENS,
@@ -5166,6 +5204,55 @@ pub fn play(
                     let army = origin.is_some_and(|o| o.source == operations::ARMY);
                     routes.accepted(&world, action, army);
                     operations.record(action, army);
+                    if world.tick >= mothman::local::ops_pointer::OPS_POINTER_MIN_TICK
+                        && origin.is_some_and(|o| {
+                            o.source >= mothman::defense::pro_policy::FRONT_GROUP_BASE
+                        })
+                        && let Action::UnitCommand {
+                            ability: 16,
+                            tags,
+                            target: Target::Point { x, y },
+                            queue: false,
+                        } = action
+                    {
+                        // Record accepted `ProCombat` retreat MOVEs (moving away from nearby
+                        // visible enemies) so `Operations` smoothly regroups them to `rally_hub`
+                        // instead of clobbering the retreat with `ATTACK opp_home` (#605 Target #1).
+                        let retreating: Vec<u64> = tags
+                            .iter()
+                            .copied()
+                            .filter(|tag| {
+                                let Some(u) = world.allies.get(tag) else {
+                                    return false;
+                                };
+                                let nearest_enemy = world
+                                    .enemies
+                                    .values()
+                                    .filter(|e| {
+                                        e.health > 0.0
+                                            && !e.hallucination
+                                            && !world.dead_units.contains(&e.tag)
+                                            && mothman::perception::enemy_visible(&world, e)
+                                            && data.units.get(&e.kind).is_some_and(|k| {
+                                                k.ground_range > 0.0 || k.air_range > 0.0
+                                            })
+                                    })
+                                    .min_by(|a, b| {
+                                        (a.x - u.x)
+                                            .hypot(a.y - u.y)
+                                            .total_cmp(&(b.x - u.x).hypot(b.y - u.y))
+                                    });
+                                nearest_enemy.is_some_and(|e| {
+                                    let d_now = (u.x - e.x).hypot(u.y - e.y);
+                                    let d_dst = (*x - e.x).hypot(*y - e.y);
+                                    d_now <= 18.0 && d_dst > d_now + 1.5
+                                })
+                            })
+                            .collect();
+                        if !retreating.is_empty() {
+                            operations.note_pro_retreat(world.tick, &retreating);
+                        }
+                    }
                     if let Action::UnitCommand { tags, ability, .. } = action {
                         if *ability == 710 {
                             nuke_armed_academies.extend(tags.iter().copied());
@@ -5828,7 +5915,7 @@ fn terran_raven_comp_params(
         0.0
     };
     if detect_alert {
-        (base.max(0.85), 1.0, true)
+        (base.max(0.95), 1.0, true)
     } else if opponent == Some(mothman::transport::game::Sc2Race::Terran) && tick >= 7392 {
         (base.max(0.72), 1.0, true)
     } else if base >= 0.25 {
@@ -5880,6 +5967,217 @@ fn zerg_gas_glut_adjust(
     } else {
         (prob.max(0.84), scale * 1.8)
     }
+}
+
+/// Deterministic ground-hazard worker evacuation (Nuke, Storm, Liberator AG, Bile, Stasis).
+/// Sorts hazard circles and worker tags deterministically so D7 replay determinism holds 100%
+/// across HashMap seeds (`#609`/`#610` `cliff29-06` tick 628).
+fn propose_ground_hazard_worker_evacuation(
+    world: &World,
+    map: &mothman::world::MapInfo,
+    slots: &[mothman::economy::ProductionSlot],
+    external: &mut Vec<Candidate>,
+) {
+    if world.effects.is_empty() && !world.enemies.values().any(|e| matches!(e.kind, 732 | 733)) {
+        return;
+    }
+    let mut hz_circles: Vec<((f32, f32), f32)> = Vec::new();
+    for ef in &world.effects {
+        if let Some(r) = ef.ground_hazard_radius() {
+            for &(ex, ey) in &ef.positions {
+                hz_circles.push(((ex, ey), r as f32));
+            }
+        }
+    }
+    for e in world.enemies.values() {
+        if matches!(e.kind, 732 | 733) && e.health > 0.0 && !world.dead_units.contains(&e.tag) {
+            hz_circles.push(((e.x, e.y), 4.5));
+        }
+    }
+    if hz_circles.is_empty() {
+        return;
+    }
+    hz_circles.sort_unstable_by(|a, b| {
+        a.0.0
+            .total_cmp(&b.0.0)
+            .then_with(|| a.0.1.total_cmp(&b.0.1))
+            .then_with(|| a.1.total_cmp(&b.1))
+    });
+    let pt_in_hz = |px: f32, py: f32, ur: f32| -> bool {
+        hz_circles
+            .iter()
+            .any(|&((hx, hy), hr)| (px - hx).hypot(py - hy) < hr + ur)
+    };
+    let ((lo_x, lo_y), (hi_x, hi_y)) = map.playable;
+    let mut hz_workers: Vec<&mothman::world::Unit> = world
+        .allies
+        .values()
+        .filter(|u| {
+            mothman::perception::worker(u)
+                && !u.flying
+                && !mothman::perception::in_stasis(u)
+                && !world.dead_units.contains(&u.tag)
+                && !slots.iter().any(|s| s.producer.0 == u.tag)
+                && pt_in_hz(u.x, u.y, u.radius)
+        })
+        .collect();
+    hz_workers.sort_unstable_by_key(|u| u.tag);
+    for u in hz_workers {
+        // Skip workers already moving to a destination clear of all ground hazards.
+        let already_exiting = u.orders.first().is_some_and(|o| {
+            (matches!(o.ability, 16 | 3794)
+                && o.point_xy()
+                    .is_some_and(|(px, py)| !pt_in_hz(px, py, u.radius + 0.5)))
+                || (matches!(o.ability, 1 | 295 | 298 | 1183 | 3666)
+                    && o.target_tag()
+                        .and_then(|t| world.neutral.get(&t))
+                        .is_some_and(|p| !pt_in_hz(p.x, p.y, u.radius + 0.5)))
+        });
+        if already_exiting {
+            continue;
+        }
+        // Prefer mineral-walking to a safe patch at the local base so mining continues.
+        let safe_patch = world
+            .allies
+            .values()
+            .filter(|h| {
+                mothman::perception::town_hall(h, world)
+                    && h.progress >= 1.0
+                    && (h.x - u.x).hypot(h.y - u.y) <= 14.5
+            })
+            .min_by(|a, b| {
+                (a.x - u.x)
+                    .hypot(a.y - u.y)
+                    .total_cmp(&(b.x - u.x).hypot(b.y - u.y))
+                    .then(a.tag.cmp(&b.tag))
+            })
+            .and_then(|hall| {
+                world
+                    .neutral
+                    .values()
+                    .filter(|p| {
+                        p.mineral_contents > 0
+                            && !world.dead_units.contains(&p.tag)
+                            && (p.x - hall.x).hypot(p.y - hall.y) <= 11.5
+                            && !pt_in_hz(p.x, p.y, u.radius + 0.75)
+                            && hz_circles.iter().all(|&((hx, hy), hr)| {
+                                mothman::perception::clears(
+                                    (f64::from(p.x), f64::from(p.y)),
+                                    (f64::from(hall.x), f64::from(hall.y)),
+                                    (f64::from(hx), f64::from(hy)),
+                                    f64::from(hr + u.radius),
+                                )
+                            })
+                    })
+                    .min_by(|a, b| {
+                        (a.x - u.x)
+                            .hypot(a.y - u.y)
+                            .total_cmp(&(b.x - u.x).hypot(b.y - u.y))
+                            .then(a.tag.cmp(&b.tag))
+                    })
+            });
+        if let Some(patch) = safe_patch {
+            external.push(Candidate {
+                source: SUPPORT,
+                intent: mothman::arbitration::Intent::Escape,
+                ability: 3666,
+                tags: vec![u.tag],
+                target: Target::Unit(patch.tag),
+                value: 3,
+                events: std::num::NonZeroU32::MIN,
+            });
+            continue;
+        }
+        if let Some(&((hx, hy), hr)) = hz_circles
+            .iter()
+            .filter(|&&((hx, hy), hr)| (u.x - hx).hypot(u.y - hy) < hr + u.radius)
+            .min_by(|a, b| {
+                (u.x - a.0.0)
+                    .hypot(u.y - a.0.1)
+                    .total_cmp(&(u.x - b.0.0).hypot(u.y - b.0.1))
+                    .then_with(|| a.0.0.total_cmp(&b.0.0))
+                    .then_with(|| a.0.1.total_cmp(&b.0.1))
+            })
+        {
+            let dx = u.x - hx;
+            let dy = u.y - hy;
+            let len = dx.hypot(dy);
+            let (ux, uy) = if len > 0.05 {
+                (dx / len, dy / len)
+            } else {
+                (1.0, 0.0)
+            };
+            let step_r = hr + u.radius + 2.0;
+            let tx = (hx + ux * step_r).clamp(lo_x as f32 + 1.0, hi_x as f32 - 1.0);
+            let ty = (hy + uy * step_r).clamp(lo_y as f32 + 1.0, hi_y as f32 - 1.0);
+            external.push(Candidate {
+                source: SUPPORT,
+                intent: mothman::arbitration::Intent::Escape,
+                ability: 16,
+                tags: vec![u.tag],
+                target: Target::Point { x: tx, y: ty },
+                value: 3,
+                events: std::num::NonZeroU32::MIN,
+            });
+        }
+    }
+}
+
+/// Ghost training probability, scale, and under-threat allowance (`t_ghost`).
+/// Before `GhostAcademy` exists, strictly follows `MacroMeta` `COMP_GHOST_EMP` /
+/// `EG_TECH_SWITCH`. Once `GhostAcademy` is already complete, boosts initial Ghost
+/// training above `core_army_prob` so Barracks TechLabs actually produce Ghosts instead
+/// of letting Marauders monopolize every TechLab slot while gas banks up (`#609`/`#610`).
+#[allow(clippy::too_many_arguments)]
+fn terran_ghost_comp_params(
+    has_ghost_acad: bool,
+    existing: f32,
+    vespene: u32,
+    opponent: Option<mothman::transport::game::Sc2Race>,
+    meta_active: bool,
+    ghost_p: f32,
+    eg_tech_switch: f32,
+    core_army_prob: f32,
+) -> (f32, f32, bool) {
+    let base_p = if meta_active && ghost_p >= 0.30 {
+        (ghost_p * 1.25).min(0.95).max(eg_tech_switch * 0.75)
+    } else if meta_active {
+        ghost_p.max(eg_tech_switch * 0.70)
+    } else if opponent != Some(mothman::transport::game::Sc2Race::Terran) {
+        0.22
+    } else {
+        0.0
+    };
+    let (p, scale) = if has_ghost_acad && vespene >= 125 {
+        let boost_p = if existing < 2.0 {
+            base_p.max(core_army_prob + 0.14).min(0.96)
+        } else if vespene >= 800 {
+            base_p.max(core_army_prob + 0.08).min(0.95)
+        } else {
+            base_p
+        };
+        let scale = if vespene >= 800 { 4.5 } else { 3.0 };
+        (boost_p, scale)
+    } else {
+        (base_p, 2.5)
+    };
+    let allow_threat = has_ghost_acad || existing > 0.0 || ghost_p >= 0.50;
+    (p, scale, allow_threat)
+}
+
+/// Returns true iff Protoss has >= 1 live Colossus or a Robotics Facility currently
+/// training a Colossus (gates ExtendedThermalLance research; #605 Target #3 / #5259102).
+fn colossus_or_pending(world: &World, data: &UnitData) -> bool {
+    world.allies.values().any(|u| {
+        u.health > 0.
+            && !u.hallucination
+            && !world.dead_units.contains(&u.tag)
+            && (u.kind == 4
+                || (u.kind == 71
+                    && data.units.get(&4).is_some_and(|c| {
+                        c.ability != 0 && u.orders.iter().any(|o| o.ability == c.ability)
+                    })))
+    })
 }
 
 #[cfg(test)]
@@ -6288,6 +6586,151 @@ mod rejection_tests {
         assert_eq!(
             zerg_gas_glut_adjust("z_ravager", 0.32, 1.8, 500, 1400, 25, 75),
             (0.32, 1.8)
+        );
+    }
+
+    #[test]
+    fn extended_thermal_lance_requires_live_or_in_progress_colossus() {
+        let mut data = UnitData::default();
+        data.units.insert(
+            4,
+            UnitType {
+                ability: 978,
+                mineral_cost: 300,
+                vespene_cost: 200,
+                ..Default::default()
+            },
+        );
+        let mut w = World::default();
+        // RoboticsBay + idle RoboticsFacility with 0 Colossi -> MUST NOT research ETL.
+        w.allies.insert(
+            1,
+            Unit {
+                tag: 1,
+                kind: 70,
+                health: 500.0,
+                progress: 1.0,
+                ..Default::default()
+            },
+        );
+        w.allies.insert(
+            2,
+            Unit {
+                tag: 2,
+                kind: 71,
+                health: 450.0,
+                progress: 1.0,
+                ..Default::default()
+            },
+        );
+        assert!(!colossus_or_pending(&w, &data));
+
+        // RoboticsFacility actively training Colossus -> unlocks ETL.
+        w.allies
+            .get_mut(&2)
+            .unwrap()
+            .orders
+            .push(mothman::world::Order {
+                ability: 978,
+                ..Default::default()
+            });
+        assert!(colossus_or_pending(&w, &data));
+
+        // Live Colossus without pending order -> unlocks ETL.
+        w.allies.get_mut(&2).unwrap().orders.clear();
+        w.allies.insert(
+            3,
+            Unit {
+                tag: 3,
+                kind: 4,
+                health: 200.0,
+                progress: 1.0,
+                ..Default::default()
+            },
+        );
+        assert!(colossus_or_pending(&w, &data));
+    }
+
+    #[test]
+    fn ground_hazard_worker_evacuation_emits_strictly_tag_sorted_order() {
+        let mut bytes = vec![
+            0x4a, 0xb1, 2, 0x22, 0xae, 2, 0x12, 0xab, 2, 8, 1, 0x12, 4, 8, 48, 16, 48, 0x1a, 0xa0,
+            2,
+        ];
+        bytes.extend(std::iter::repeat_n(0xffu8, 48 * 6));
+        let map = mothman::world::MapInfo::decode(&bytes).unwrap();
+
+        let make_world = |order: &[u64]| {
+            let mut w = World {
+                tick: 628,
+                ..Default::default()
+            };
+            for &tag in order {
+                w.allies.insert(
+                    tag,
+                    Unit {
+                        tag,
+                        kind: 84,
+                        x: 20.0 + (tag % 3) as f32 * 0.4,
+                        y: 20.0,
+                        radius: 0.375,
+                        health: 20.0,
+                        progress: 1.0,
+                        ..Default::default()
+                    },
+                );
+            }
+            w.effects.push(mothman::world::Effect {
+                id: 8,
+                owner: 2,
+                alliance: 4,
+                positions: vec![(20.0, 20.0)],
+                radius: 5.0,
+            });
+            w
+        };
+        let w1 = make_world(&[90, 12, 55, 3, 77]);
+        let w2 = make_world(&[3, 77, 90, 55, 12]);
+        let mut out1 = Vec::new();
+        let mut out2 = Vec::new();
+        propose_ground_hazard_worker_evacuation(&w1, &map, &[], &mut out1);
+        propose_ground_hazard_worker_evacuation(&w2, &map, &[], &mut out2);
+        let tags1: Vec<u64> = out1.iter().flat_map(|c| c.tags.iter().copied()).collect();
+        let tags2: Vec<u64> = out2.iter().flat_map(|c| c.tags.iter().copied()).collect();
+        assert_eq!(tags1, vec![3, 12, 55, 77, 90]);
+        assert_eq!(tags1, tags2);
+    }
+
+    #[test]
+    fn completed_ghost_academy_boosts_ghost_training_above_core_army_floor() {
+        use mothman::transport::game::Sc2Race;
+        // Before GhostAcademy exists: low ghost_p stays strictly below core_army_prob.
+        let (p_before, _, allow_before) = terran_ghost_comp_params(
+            false,
+            0.0,
+            2000,
+            Some(Sc2Race::Protoss),
+            true,
+            0.20,
+            0.50,
+            0.75,
+        );
+        assert!(p_before < 0.75 && !allow_before);
+
+        // After GhostAcademy completes with gas banked (end_003): Ghost outscores core floor.
+        let (p_after, scale_after, allow_after) = terran_ghost_comp_params(
+            true,
+            0.0,
+            2099,
+            Some(Sc2Race::Protoss),
+            true,
+            0.20,
+            0.50,
+            0.75,
+        );
+        assert!(
+            p_after > 0.75 && scale_after >= 4.0 && allow_after,
+            "completed GhostAcademy with 2099g must boost Ghost above 0.75 core floor, got ({p_after}, {scale_after}, {allow_after})"
         );
     }
 }

@@ -632,7 +632,7 @@ impl Frame {
         recent_warps: &[(u32, (f32, f32))],
         cooldown_until: &mut u32,
     ) -> Result<(), Box<dyn Error>> {
-        mothman::local::warp::prepare_with_map(
+        let starved = mothman::local::warp::prepare_with_map_status(
             game,
             world,
             data,
@@ -655,7 +655,10 @@ impl Frame {
                 )
                 .chain(&mut self.book_product)
                 .chain(&mut self.continuation),
-        )
+        )?;
+        self.warp_pylon_needed =
+            starved && world.tick >= mothman::local::macro_meta::MACRO_META_MIN_TICK;
+        Ok(())
     }
 
     pub(super) fn book_purchase(

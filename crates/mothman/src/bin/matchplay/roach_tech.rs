@@ -113,7 +113,7 @@ impl Plan {
         }
     }
 
-    pub(super) fn price(&self) -> Resources {
+    pub(in super::super) fn price(&self) -> Resources {
         match self {
             Self::Lair { price, .. } => *price,
             Self::Speed(goal, _) => Resources {
@@ -121,6 +121,13 @@ impl Plan {
                 gas: goal.upgrade.gas,
                 supply_halves: 0,
             },
+        }
+    }
+
+    pub(super) fn ability(&self) -> u32 {
+        match self {
+            Self::Lair { ability, .. } => *ability,
+            Self::Speed(goal, _) => goal.upgrade.ability,
         }
     }
 

@@ -15,7 +15,9 @@ mod workers;
 pub use combat_production::*;
 pub use escrow::Escrow;
 pub use gas::{GasProduction, GasReservation};
-pub use harvest::{MiningDisruption, idle_mining_orders, mineral_target};
+pub use harvest::{
+    MiningDisruption, idle_mining_orders, mineral_target, select_best_patch_candidate,
+};
 pub use larva::*;
 pub use production_building::*;
 pub use supply::*;

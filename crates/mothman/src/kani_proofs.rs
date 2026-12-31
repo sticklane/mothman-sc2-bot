@@ -3,9 +3,12 @@
 
 use crate::{
     actions::{Action, Target},
-    arbitration::{Decision, Intent, can_append, can_recall, decide},
+    arbitration::{
+        Decision, Intent, can_append, can_recall, decide, retreat_hysteresis_active,
+        wave_muster_supply,
+    },
     defense::pro_policy::{BatchOrder, deterministic_sample},
-    economy::{Escrow, Resources},
+    economy::{Escrow, Resources, select_best_patch_candidate},
     ids::{AbilityId, FiniteCamera, FinitePoint, UnitTag, ValidatedAction, ValidatedTarget},
     local::{
         macro_meta::{phase_norm_main_staleness, soft_spend_utility},
@@ -375,5 +378,74 @@ fn verify_macro_meta_v5_phase_staleness_and_soft_utility_bounds() {
     assert!((0.0..=1.20).contains(&u));
     if !prob.is_finite() || prob <= 0.0 {
         assert_eq!(u, 0.0);
+    }
+}
+
+#[kani::proof]
+#[kani::unwind(4)]
+fn verify_long_distance_patch_selection_safety() {
+    let c0: (u64, u8, f64, f64) = (kani::any(), kani::any(), kani::any(), kani::any());
+    let c1: (u64, u8, f64, f64) = (kani::any(), kani::any(), kani::any(), kani::any());
+    let c2: (u64, u8, f64, f64) = (kani::any(), kani::any(), kani::any(), kani::any());
+    let cands = [c0, c1, c2];
+    let chosen = select_best_patch_candidate(&cands);
+    match chosen {
+        Some(tag) => {
+            assert_ne!(tag, 0);
+            let mut matched = false;
+            for &(ct, load, bd, wd) in &cands {
+                if ct == tag
+                    && load < 3
+                    && bd.is_finite()
+                    && bd >= 0.0
+                    && wd.is_finite()
+                    && wd >= 0.0
+                {
+                    matched = true;
+                }
+            }
+            assert!(matched);
+        }
+        None => {
+            for &(ct, load, bd, wd) in &cands {
+                assert!(
+                    ct == 0
+                        || load >= 3
+                        || !bd.is_finite()
+                        || bd < 0.0
+                        || !wd.is_finite()
+                        || wd < 0.0
+                );
+            }
+        }
+    }
+}
+
+#[kani::proof]
+fn verify_retreat_hysteresis_and_wave_muster_bounds() {
+    let tick: u32 = kani::any();
+    let hold_until: u32 = kani::any();
+    let home_under_attack: bool = kani::any();
+    let at_rally_hub: bool = kani::any();
+    let active = retreat_hysteresis_active(tick, hold_until, home_under_attack, at_rally_hub);
+    if tick >= hold_until || home_under_attack || at_rally_hub {
+        assert!(!active);
+    } else {
+        assert!(active);
+    }
+
+    let enemy_sup: f32 = kani::any();
+    let fwd_sup: f32 = kani::any();
+    let food_used: u32 = u32::from(kani::any::<u8>());
+    let mode: u8 = kani::any();
+    let muster = wave_muster_supply(enemy_sup, fwd_sup, food_used, mode);
+    assert!(muster.is_finite());
+    assert!((0.0..=44.0).contains(&muster));
+    if food_used >= 184 {
+        assert_eq!(muster, 0.0);
+    } else if mode == 1 {
+        assert!(muster >= 20.0);
+    } else if mode == 2 {
+        assert!(muster >= 24.0);
     }
 }

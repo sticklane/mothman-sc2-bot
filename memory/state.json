@@ -1,13 +1,13 @@
 {
   "schema": "mothman-state/v1",
-  "rebuilt_at": "2026-12-31T09:15:10Z",
+  "rebuilt_at": "2026-12-31T12:16:35Z",
   "record_counts": {
-    "decisions": 38,
-    "waves": 130
+    "decisions": 39,
+    "waves": 137
   },
   "head_record_ids": {
-    "decisions": "dec-20261231-0849-02",
-    "waves": "wav-20261231-0915-01"
+    "decisions": "dec-20261231-1216-01",
+    "waves": "film-20261231-1216-01"
   },
   "live_production": {
     "wave_id": "W16-v3.6",
@@ -40,7 +40,24 @@
       "Mothman-ZR": "8d304627f6f1d2e0e36547cceafe5092"
     }
   },
-  "active_wave": null,
+  "active_wave": {
+    "wave_id": "W17-v3.7",
+    "parent_wave_id": "W16-v3.6",
+    "runtime_root": null,
+    "status": "in_progress",
+    "scorecard_version": "v3-d3-d6",
+    "opened_at": "2026-12-31T09:17:00Z",
+    "owners": {},
+    "gates": {
+      "ladder18": "passed",
+      "dev27-v2.5b": "passed",
+      "noncombat-v2.5b": "passed",
+      "blind-v5": "passed",
+      "blind-v6": "passed",
+      "film": "passed"
+    },
+    "summary": "Open W17-v3.7: 5 live-ladder fixes (retreat hysteresis, Lair escrow, WarpGate, long-distance mining, cloak/AA), Ghosts, p-tau spell ranking, 100% D7, 12 Kani proofs."
+  },
   "sealed_budgets": {
     "hsc28_virgin_2026": {
       "initial": 124,
@@ -139,8 +156,8 @@
       "ability_rejects": 0
     },
     "dev27-v2.5b/sc-v3": {
-      "wave_id": "W16-v3.6",
-      "gate_id": "gate-20261231-0849-dev27",
+      "wave_id": "W17-v3.7",
+      "gate_id": "gate-20261231-1216-dev27",
       "status": "passed",
       "scorecard_version": "v3-d3-d6",
       "suite_id": "dev27-v2.5b",
@@ -148,59 +165,54 @@
       "wins": 25,
       "losses": 27,
       "draws": 2,
-      "trade_net": -4512.5,
+      "trade_net": -1362.5,
       "active_engaged_pct": 100.0,
-      "per_ctx_jsd_bits": 0.1652,
-      "action_mix_jsd_bits": 0.0164
+      "per_ctx_jsd_bits": 0.1766,
+      "red_casters": 0
     },
     "noncombat-v2.5b/sc-v3": {
-      "wave_id": "W16-v3.6",
-      "gate_id": "gate-20261231-0849-noncombat",
+      "wave_id": "W17-v3.7",
+      "gate_id": "gate-20261231-1216-noncombat",
       "status": "passed",
       "scorecard_version": "v3-d3-d6",
       "suite_id": "noncombat-v2.5b",
       "split_provenance": "noncombat",
       "nc25_01_score": 76.7,
-      "nc25_02_score": 70.0
+      "nc25_02_score": 68.2
     },
     "blind-v5/sc-v3": {
-      "wave_id": "W16-v3.6",
-      "gate_id": "gate-20261231-0849-blind5",
+      "wave_id": "W17-v3.7",
+      "gate_id": "gate-20261231-1216-blind5",
       "status": "passed",
       "scorecard_version": "v3-d3-d6",
       "suite_id": "blind-v5",
       "split_provenance": "test",
-      "wins": 10,
-      "losses": 11,
-      "draws": 3,
-      "trade_net": -1962.5,
-      "per_ctx_jsd_bits": 0.1495,
-      "action_mix_jsd_bits": 0.0107,
+      "trade_net": -1325.0,
       "red_casters": 0
     },
     "blind-v6/sc-v3": {
-      "wave_id": "W16-v3.6",
-      "gate_id": "gate-20261231-0849-blind6",
+      "wave_id": "W17-v3.7",
+      "gate_id": "gate-20261231-1216-blind6",
       "status": "passed",
       "scorecard_version": "v3-d3-d6",
       "suite_id": "blind-v6",
       "split_provenance": "test",
-      "wins": 6,
-      "losses": 5,
-      "draws": 1,
-      "trade_net": 300.0,
-      "per_ctx_jsd_bits": 0.3428
+      "trade_net": 50.0,
+      "active_engaged_pct": 100.0,
+      "per_ctx_jsd_bits": 0.3293,
+      "action_mix_jsd_bits": 0.0475,
+      "red_casters": 0
     },
     "ladder18/sc-v3": {
-      "wave_id": "W16-v3.6",
-      "gate_id": "gate-20261231-0849-ladder18",
+      "wave_id": "W17-v3.7",
+      "gate_id": "gate-20261231-1216-ladder18",
       "status": "passed",
       "scorecard_version": "v3-d3-d6",
       "suite_id": "ladder18",
       "split_provenance": "ladder",
-      "wins": 7,
+      "wins": 6,
       "losses": 3,
-      "draws": 8
+      "draws": 9
     },
     "fortified-dev-v2.7/sc-v3": {
       "wave_id": "W08B-v2.8b",
@@ -272,7 +284,8 @@
     "dec-20261230-0912-02",
     "dec-20261230-1748-02",
     "dec-20261231-0445-01",
-    "dec-20261231-0849-02"
+    "dec-20261231-0849-02",
+    "dec-20261231-1216-01"
   ],
   "active_directive_ids": [
     "dir-20261227-2000-01",

@@ -82,6 +82,92 @@ pub(super) fn attacking_air<'a>(
     })
 }
 
+/// Detect an untargetable cloaked/burrowed raid hitting our mineral line when a worker near
+/// an owned town hall loses health/shields or dies with ZERO visible enemy attackers nearby
+/// and no active ground hazard covering that worker (#605 Target #5 / #5257861).
+pub(super) fn unseen_mineral_line_attack(
+    before: &World,
+    now: &World,
+    data: &UnitData,
+) -> Option<Point> {
+    let halls: Vec<Point> = now
+        .allies
+        .values()
+        .filter(|u| live(now, u) && town_hall(u.kind) && !u.flying)
+        .map(point)
+        .collect();
+    if halls.is_empty() {
+        return None;
+    }
+    let visible_attackers: Vec<(&Unit, f32)> = now
+        .enemies
+        .values()
+        .filter(|e| {
+            live(now, e)
+                && enemy_visible(now, e)
+                && data
+                    .units
+                    .get(&e.kind)
+                    .is_some_and(|k| k.ground_range > 0.0 || k.air_range > 0.0)
+        })
+        .map(|e| {
+            let r = data
+                .units
+                .get(&e.kind)
+                .map_or(8.0, |k| k.ground_range.max(k.air_range) + e.radius + 4.0)
+                .max(12.0);
+            (e, r)
+        })
+        .collect();
+    for (&tag, prev) in &before.allies {
+        if !matches!(prev.kind, 45 | 84 | 104) || prev.health <= 0.0 || prev.hallucination {
+            continue;
+        }
+        let wp = point(prev);
+        if !halls
+            .iter()
+            .any(|&hp| distance_sq(wp, hp) <= 14.5_f32.powi(2))
+        {
+            continue;
+        }
+        let harmed = if now.dead_units.contains(&tag) {
+            // Confirm it wasn't simply a Drone morphing into a structure.
+            prev.orders.is_empty()
+                || prev.orders.iter().all(|o| {
+                    !data
+                        .units
+                        .values()
+                        .any(|ty| ty.structure && ty.ability == o.ability)
+                })
+        } else if let Some(cur) = now.allies.get(&tag) {
+            cur.health + cur.shield + 0.5 < prev.health + prev.shield
+        } else {
+            false
+        };
+        if !harmed {
+            continue;
+        }
+        let in_hazard = now.effects.iter().any(|ef| {
+            ef.ground_hazard_radius().is_some_and(|r| {
+                let rad = (r as f32) + prev.radius + 1.0;
+                ef.positions
+                    .iter()
+                    .any(|&ep| distance_sq(wp, ep) <= rad * rad)
+            })
+        });
+        if in_hazard {
+            continue;
+        }
+        let explained = visible_attackers
+            .iter()
+            .any(|&(e, r)| distance_sq(wp, point(e)) <= r * r);
+        if !explained {
+            return Some(wp);
+        }
+    }
+    None
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Threats {
     pub workers: bool,
@@ -521,5 +607,51 @@ mod tests {
         );
         world.enemies.get_mut(&3).unwrap().hallucination = true;
         assert_eq!(observe_visible(&world, &data, &starts), Threats::default());
+    }
+
+    #[test]
+    fn unseen_mineral_line_attack_flags_cloaked_hit_and_ignores_visible_or_hazard_hits() {
+        let mut data = UnitData::default();
+        data.units.insert(
+            55,
+            UnitType {
+                ground_range: 6.0,
+                ..UnitType::default()
+            },
+        );
+        let mut before = World {
+            tick: 6600,
+            ..World::default()
+        };
+        before.allies.insert(1, unit(1, 59, 20.0, 20.0));
+        let mut probe = unit(2, 84, 24.0, 20.0);
+        probe.health = 20.0;
+        probe.shield = 20.0;
+        before.allies.insert(2, probe);
+
+        // 1) Cloaked Banshee damages Probe with zero visible attackers -> MUST flag!
+        let mut now = before.clone();
+        now.tick = 6608;
+        now.allies.get_mut(&2).unwrap().shield = 8.0;
+        assert_eq!(
+            unseen_mineral_line_attack(&before, &now, &data),
+            Some((24.0, 20.0))
+        );
+
+        // 2) Once the Banshee is visible in range -> NOT an unseen cloak hit.
+        let mut now_vis = now.clone();
+        now_vis.enemies.insert(9, unit(9, 55, 28.0, 20.0));
+        assert_eq!(unseen_mineral_line_attack(&before, &now_vis, &data), None);
+
+        // 3) If damage came from a visible ground hazard (e.g. Liberator Zone) -> NOT a cloak hit.
+        let mut now_hz = now.clone();
+        now_hz.effects.push(mothman::world::Effect {
+            id: 8,
+            owner: 2,
+            alliance: 4,
+            positions: vec![(24.0, 20.0)],
+            radius: 5.0,
+        });
+        assert_eq!(unseen_mineral_line_attack(&before, &now_hz, &data), None);
     }
 }

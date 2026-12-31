@@ -7,6 +7,56 @@ pub fn can_recall(idle: bool, outbound: bool, engaged: bool, capable: bool) -> b
     (idle || outbound) && capable && !engaged
 }
 
+/// Bounded retreat-regroup hysteresis between `ProCombat` and `Operations`:
+/// once `ProCombat` disengages an outnumbered unit, `Operations` guides it back to
+/// `rally_hub` instead of immediately clobbering it with `ATTACK opp_home`, unless
+/// the hold window expired, home is under attack, or the unit already reached `rally_hub`.
+pub fn retreat_hysteresis_active(
+    tick: u32,
+    hold_until: u32,
+    home_under_attack: bool,
+    at_rally_hub: bool,
+) -> bool {
+    tick < hold_until && !home_under_attack && !at_rally_hub
+}
+
+/// Force-ratio-aware post-5:00 wave staging threshold (in supply): replaces permanent
+/// 4-supply trickle-attacking with waves scaled to observed enemy army and `OpsPointer`
+/// `reinforce_mode` (`0 = STREAM`, `1 = BATCH_HOLD`, `2 = DIVERT_HOME`).
+/// Returns `0.0` at near-max supply (`>= 184`) so maxed armies never stall.
+pub fn wave_muster_supply(
+    observed_enemy_supply: f32,
+    forward_supply: f32,
+    food_used: u32,
+    reinforce_mode: u8,
+) -> f32 {
+    if food_used >= 184 {
+        return 0.0;
+    }
+    let enemy = if observed_enemy_supply.is_finite() {
+        observed_enemy_supply.clamp(0.0, 200.0)
+    } else {
+        0.0
+    };
+    let fwd = if forward_supply.is_finite() {
+        forward_supply.clamp(0.0, 200.0)
+    } else {
+        0.0
+    };
+    let enemy_scaled = (enemy * 0.70).clamp(16.0, 44.0);
+    match reinforce_mode {
+        1 => enemy_scaled.max(20.0),
+        2 => enemy_scaled.max(24.0),
+        _ => {
+            if fwd >= 20.0 {
+                12.0
+            } else {
+                enemy_scaled
+            }
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Intent {
     Routine,

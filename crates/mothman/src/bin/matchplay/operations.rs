@@ -113,6 +113,9 @@ pub struct Operations {
     cover_until: BTreeMap<u64, u32>,
     barrage: barrage::Barrage,
     cohesion: Option<Cohesion>,
+    ops_directives: squads::OpsDirectives,
+    observed_enemy_supply: f32,
+    disengage_until: BTreeMap<u64, u32>,
 }
 
 /// Surviving units can continue their operation below the launch
@@ -364,6 +367,29 @@ impl Operations {
         self.wave_members.clear();
     }
 
+    /// Supply post-5:00 `OpsPointer` strategic directives (`main_push`, `rally_hub`,
+    /// `defend_anchor`, `reinforce_mode`) and observed enemy army supply to `Operations`.
+    pub fn set_ops_context(
+        &mut self,
+        directives: squads::OpsDirectives,
+        observed_enemy_supply: f32,
+    ) {
+        self.ops_directives = directives;
+        self.observed_enemy_supply = observed_enemy_supply;
+    }
+
+    /// Record accepted `ProCombat` disengage `MOVE` orders so exiting `ENGAGEMENT_RADIUS`
+    /// guides the retreating units back to `rally_hub` instead of immediately clobbering
+    /// them with `ATTACK opp_home` 0.2s later (#605 Target #1).
+    pub fn note_pro_retreat(&mut self, tick: u32, tags: &[u64]) {
+        const RETREAT_HOLD_LOOPS: u32 = 168; // ~7.5s bounded disengage hysteresis
+        let until = tick.saturating_add(RETREAT_HOLD_LOOPS);
+        for &tag in tags {
+            self.disengage_until.insert(tag, until);
+            self.outbound.remove(&tag);
+        }
+    }
+
     pub fn plan(
         &mut self,
         world: &World,
@@ -386,6 +412,9 @@ impl Operations {
     ) -> Vec<Group> {
         self.spines.observe(world);
         let lost = self.retreat.observe_deaths(world);
+        self.disengage_until.retain(|tag, until| {
+            world.tick < *until && world.allies.contains_key(tag) && !world.dead_units.contains(tag)
+        });
         self.outbound.retain(|tag, point| {
             let Some(unit) = world.allies.get(tag) else {
                 return false;
@@ -500,6 +529,117 @@ impl Operations {
         contact::hold_line(world, data, &visible, &mut force, &mut self.cover_until);
         if force.is_empty() {
             return groups;
+        }
+        let post_opening_ops = world.tick >= 6720
+            && self.wave.is_none()
+            && !self.stage_only
+            && self.cohesion.is_none();
+        let home_halls: Vec<Point> = world
+            .allies
+            .values()
+            .filter(|u| mothman::perception::town_hall(u, world))
+            .map(xy)
+            .collect();
+        let base_under_attack = visible.iter().any(|e| {
+            data.units
+                .get(&e.kind)
+                .is_some_and(|k| !k.structure && (k.ground_range > 0.0 || k.air_range > 0.0))
+                && home_halls.iter().any(|&h| distance(h, xy(e)) <= 22.0)
+        });
+        // Honor `OpsPointer` `REINFORCE_DIVERT_HOME` + `defend_anchor` when an owned base
+        // is actively under attack post-5:00 so the army recalls to save outer bases instead
+        // of leaving them undefended while marching across the map (#605 Targets #1/#4).
+        if post_opening_ops
+            && self.ops_directives.reinforce_mode
+                == mothman::local::ops_pointer::REINFORCE_DIVERT_HOME
+            && base_under_attack
+        {
+            let defend_pt = self
+                .ops_directives
+                .defend_anchor
+                .filter(|&a| home_halls.iter().any(|&h| distance(h, a) <= 22.0))
+                .or_else(|| {
+                    visible
+                        .iter()
+                        .filter(|e| {
+                            data.units.get(&e.kind).is_some_and(|k| {
+                                !k.structure && (k.ground_range > 0.0 || k.air_range > 0.0)
+                            }) && home_halls.iter().any(|&h| distance(h, xy(e)) <= 22.0)
+                        })
+                        .min_by(|a, b| a.tag.cmp(&b.tag))
+                        .map(|e| xy(e))
+                });
+            if let Some(goal) =
+                defend_pt.and_then(|pt| approach(map, pt, force.iter().any(|u| !u.flying)))
+            {
+                let recall_tags: Vec<u64> = force
+                    .iter()
+                    .filter(|u| {
+                        can_recall(
+                            u.orders.is_empty(),
+                            self.outbound.contains_key(&u.tag),
+                            in_local_combat(u, data, &visible),
+                            true,
+                        ) && distance(xy(u), goal) > ARRIVAL_RADIUS
+                    })
+                    .map(|u| u.tag)
+                    .collect();
+                if !recall_tags.is_empty() {
+                    group_route(external, ARMY, Intent::Reinforce, goal, recall_tags);
+                    return groups;
+                }
+            }
+        }
+        // Bounded `ProCombat` retreat hysteresis: units that just disengaged an outnumbered
+        // fight route back to `rally_hub`/home instead of being immediately clobbered with
+        // `ATTACK opp_home` the tick they leave `ENGAGEMENT_RADIUS` (#605 Target #1).
+        if post_opening_ops && !self.disengage_until.is_empty() {
+            let hub = self
+                .ops_directives
+                .rally_hub
+                .or(self.home)
+                .and_then(|pt| approach(map, pt, force.iter().any(|u| !u.flying)));
+            let mut regroup_move = Vec::new();
+            let mut expired = Vec::new();
+            force.retain(|u| {
+                let Some(&hold_until) = self.disengage_until.get(&u.tag) else {
+                    return true;
+                };
+                let at_hub = hub.is_some_and(|h| distance(xy(u), h) <= ASSEMBLY_RADIUS);
+                if mothman::arbitration::retreat_hysteresis_active(
+                    world.tick,
+                    hold_until,
+                    base_under_attack,
+                    at_hub,
+                ) {
+                    if u.orders.is_empty() && hub.is_some() {
+                        regroup_move.push(u.tag);
+                    }
+                    false
+                } else {
+                    expired.push(u.tag);
+                    true
+                }
+            });
+            for tag in expired {
+                self.disengage_until.remove(&tag);
+            }
+            if let Some((hx, hy)) = hub
+                && !regroup_move.is_empty()
+            {
+                external.push(Candidate {
+                    source: ARMY,
+                    intent: Intent::Routine,
+                    ability: 16,
+                    target: Target::Point { x: hx, y: hy },
+                    tags: regroup_move,
+                    value: 1,
+                    events: NonZeroU32::MIN,
+                });
+            }
+            if force.is_empty() {
+                return groups;
+            }
         }
         // An opening can stop spending on its attack without recalling the
         // whole march. Keep existing orders while local units cover the raid.
@@ -661,14 +801,20 @@ impl Operations {
             && force
                 .iter()
                 .all(|u| !u.flying && data.units[&u.kind].ground_range <= MELEE_RANGE);
+        let main_push_hint = (post_opening_ops && self.ops_directives.p_main_push >= 0.35)
+            .then_some(self.ops_directives.main_push)
+            .flatten();
         let target = self
             .structures
             .iter()
             .filter(|(_, site)| can_engage(site.flying, site.position))
             .min_by(|(atag, a), (btag, b)| {
+                let a_push = main_push_hint.is_some_and(|mp| distance(mp, a.position) <= 18.0);
+                let b_push = main_push_hint.is_some_and(|mp| distance(mp, b.position) <= 18.0);
                 let before = self.objective;
-                (before == Some(b.position))
-                    .cmp(&(before == Some(a.position)))
+                b_push
+                    .cmp(&a_push)
+                    .then_with(|| (before == Some(b.position)).cmp(&(before == Some(a.position))))
                     .then_with(|| {
                         distance(origin, a.position).total_cmp(&distance(origin, b.position))
                     })
@@ -815,11 +961,9 @@ impl Operations {
             if let Some(post) = post {
                 self.escort_column(world, data, post, goal, &mut tags);
             }
-            // Mid/late-game anti-trickle wave assembly (post-opening >= 6500 loops):
-            // when the home bases are unthreatened and the army is below 170 supply, hold
-            // freshly trained idle home reinforcements until a real wave (>= 16 supply when
-            // forward army is small, >= 10 supply otherwise) accumulates instead of streaming
-            // 2-4 units piecemeal across the map every few seconds.
+            // Post-5:00 force-ratio-aware wave staging & `OpsPointer` `reinforce_mode`
+            // (replaces permanent 4-supply trickle-attacking while keeping `< 5:00` openings
+            // and rush waves 100% untouched; #605 Target #1).
             let live_workers = world
                 .allies
                 .values()
@@ -829,42 +973,78 @@ impl Operations {
                         && !world.dead_units.contains(&u.tag)
                 })
                 .count();
-            if self.wave.is_none()
+            if post_opening_ops
                 && self.first_departed
-                && world.tick >= 6500
-                && world.food_used < 170
+                && world.food_used < 184
                 && live_workers >= 12
                 && distance(origin, goal) > 2.5 * HOME_RADIUS
+                && !base_under_attack
                 && !visible
                     .iter()
                     .any(|e| distance(origin, xy(e)) <= 2.0 * HOME_RADIUS)
             {
                 let base_centers: Vec<Point> = watch::working_bases(world).map(xy).collect();
-                let near_home = |u: &Unit| -> bool {
+                let staging_hub = self
+                    .ops_directives
+                    .rally_hub
+                    .filter(|&h| distance(origin, h) <= 3.5 * HOME_RADIUS)
+                    .and_then(|pt| approach(map, pt, ground_force))
+                    .or_else(|| approach(map, origin, ground_force));
+                let near_home_or_hub = |u: &Unit| -> bool {
                     distance(xy(u), origin) <= 2.0 * HOME_RADIUS
+                        || staging_hub.is_some_and(|h| distance(xy(u), h) <= 1.5 * HOME_RADIUS)
                         || base_centers
                             .iter()
                             .any(|&b| distance(xy(u), b) <= 1.5 * HOME_RADIUS)
                 };
                 let forward_supply: f32 = all_force
                     .iter()
-                    .filter(|u| !near_home(u))
+                    .filter(|u| !near_home_or_hub(u))
                     .map(|u| data.units[&u.kind].food_required)
                     .sum();
                 let home_idle_supply: f32 = world
                     .allies
                     .values()
-                    .filter(|u| tags.contains(&u.tag) && u.orders.is_empty() && near_home(u))
+                    .filter(|u| tags.contains(&u.tag) && u.orders.is_empty() && near_home_or_hub(u))
                     .map(|u| data.units.get(&u.kind).map_or(0.0, |k| k.food_required))
                     .sum();
-                let min_wave = if forward_supply < 20.0 { 16.0 } else { 10.0 };
-                if home_idle_supply > 0.0 && home_idle_supply < min_wave {
+                let min_wave = mothman::arbitration::wave_muster_supply(
+                    self.observed_enemy_supply,
+                    forward_supply,
+                    world.food_used,
+                    self.ops_directives.reinforce_mode,
+                );
+                if min_wave > 0.0 && home_idle_supply > 0.0 && home_idle_supply < min_wave {
+                    let mut stage_move = Vec::new();
                     tags.retain(|tag| {
-                        world
-                            .allies
-                            .get(tag)
-                            .is_none_or(|u| !(u.orders.is_empty() && near_home(u)))
+                        let Some(u) = world.allies.get(tag) else {
+                            return true;
+                        };
+                        if u.orders.is_empty() && near_home_or_hub(u) {
+                            if let Some(hub) = staging_hub
+                                && distance(xy(u), hub) > ASSEMBLY_RADIUS
+                            {
+                                stage_move.push(*tag);
+                            }
+                            false
+                        } else {
+                            true
+                        }
                     });
+                    if let Some((hx, hy)) = staging_hub
+                        && self.ops_directives.rally_hub.is_some()
+                        && !stage_move.is_empty()
+                    {
+                        external.push(Candidate {
+                            source: ARMY,
+                            intent: Intent::Routine,
+                            ability: 16,
+                            target: Target::Point { x: hx, y: hy },
+                            tags: stage_move,
+                            value: 1,
+                            events: NonZeroU32::MIN,
+                        });
+                    }
                 }
             }
             self.proposed = Some(goal);
@@ -3710,6 +3890,226 @@ mod tests {
         assert!(
             ops.reserves.is_empty(),
             "reserves should release completely at food_used >= 170"
+        );
+    }
+
+    #[test]
+    fn pro_combat_retreat_hysteresis_routes_to_rally_hub_instead_of_clobbering_with_attack() {
+        let mut bytes = vec![
+            0x4a, 0xb1, 2, 0x22, 0xae, 2, 0x12, 0xab, 2, 8, 1, 0x12, 4, 8, 48, 16, 48, 0x1a, 0xa0,
+            2,
+        ];
+        bytes.extend(std::iter::repeat_n(0xffu8, 48 * 6));
+        let mut map = MapInfo::decode(&bytes).unwrap();
+        map.start_locations = vec![(6.0, 6.0), (42.0, 42.0)];
+
+        let mut data = UnitData::default();
+        data.units.insert(
+            59,
+            UnitType {
+                structure: true,
+                ..Default::default()
+            },
+        );
+        data.units.insert(
+            73,
+            UnitType {
+                ground_range: 0.1,
+                movement_speed: 3.15,
+                food_required: 2.0,
+                ..Default::default()
+            },
+        );
+        let mut world = World {
+            tick: 8000,
+            food_used: 80,
+            ..Default::default()
+        };
+        world.allies.insert(1, unit(1, 59, 6.0, 6.0));
+        // Retreating Zealot at mid-map (30, 30), idle right after exiting ENGAGEMENT_RADIUS.
+        world.allies.insert(2, unit(2, 73, 30.0, 30.0));
+
+        let mut ops = Operations {
+            first_departed: true,
+            departed: true,
+            ..Default::default()
+        };
+        let dirs = squads::OpsDirectives {
+            rally_hub: Some((14.0, 14.0)),
+            ..Default::default()
+        };
+        ops.set_ops_context(dirs, 30.0);
+        ops.note_pro_retreat(7990, &[2]);
+
+        let mut orders = Vec::new();
+        ops.plan(&world, &data, &map, &[2], &mut orders);
+        assert!(
+            orders.iter().any(|c| c.ability == 16
+                && c.tags == vec![2]
+                && matches!(c.target, Target::Point { x, y } if (x - 14.0).hypot(y - 14.0) <= 1.0)),
+            "retreating Zealot inside hysteresis window must MOVE to rally_hub (14, 14), not ATTACK opp_home: {orders:?}"
+        );
+        assert!(
+            !orders.iter().any(|c| c.ability == ATTACK),
+            "Operations must not clobber ProCombat retreat with ATTACK: {orders:?}"
+        );
+    }
+
+    #[test]
+    fn ops_pointer_batch_hold_and_divert_home_govern_post_opening_waves() {
+        let mut bytes = vec![
+            0x4a, 0xb1, 2, 0x22, 0xae, 2, 0x12, 0xab, 2, 8, 1, 0x12, 4, 8, 48, 16, 48, 0x1a, 0xa0,
+            2,
+        ];
+        bytes.extend(std::iter::repeat_n(0xffu8, 48 * 6));
+        let mut map = MapInfo::decode(&bytes).unwrap();
+        map.start_locations = vec![(6.0, 6.0), (42.0, 42.0)];
+
+        let mut data = UnitData::default();
+        data.units.insert(
+            18,
+            UnitType {
+                structure: true,
+                ..Default::default()
+            },
+        );
+        data.units.insert(
+            45,
+            UnitType {
+                food_required: 1.0,
+                ..Default::default()
+            },
+        );
+        data.units.insert(
+            48,
+            UnitType {
+                ground_range: 5.0,
+                air_range: 5.0,
+                movement_speed: 3.15,
+                food_required: 2.0,
+                ..Default::default()
+            },
+        );
+        let mut world = World {
+            tick: 8200,
+            food_used: 90,
+            ..Default::default()
+        };
+        world.allies.insert(1, unit(1, 18, 6.0, 6.0));
+        for w in 100..114 {
+            world.allies.insert(w, unit(w, 45, 7.0, 6.0));
+        }
+        // 16 supply of Marines at home (< 20+ BATCH_HOLD threshold vs 40 observed enemy supply).
+        let mut army = Vec::new();
+        for tag in 2..=9 {
+            world.allies.insert(tag, unit(tag, 48, 8.0, 8.0));
+            army.push(tag);
+        }
+        let mut ops = Operations {
+            first_departed: true,
+            departed: true,
+            ..Default::default()
+        };
+        let mut dirs = squads::OpsDirectives {
+            rally_hub: Some((20.0, 12.0)),
+            reinforce_mode: mothman::local::ops_pointer::REINFORCE_BATCH_HOLD,
+            ..Default::default()
+        };
+        ops.set_ops_context(dirs, 40.0);
+
+        let mut orders = Vec::new();
+        ops.plan(&world, &data, &map, &army, &mut orders);
+        assert!(
+            !orders.iter().any(|c| c.ability == ATTACK),
+            "BATCH_HOLD vs 40 enemy supply must hold 16-supply wave instead of attacking: {orders:?}"
+        );
+        assert!(
+            orders.iter().any(|c| c.ability == 16
+                && matches!(c.target, Target::Point { x, y } if (x - 20.0).hypot(y - 12.0) <= 1.0)),
+            "held reinforcements must stage smoothly at rally_hub: {orders:?}"
+        );
+
+        // Now trigger REINFORCE_DIVERT_HOME with enemy attacking outer expansion (22, 6)
+        // while our army is away at (36, 36) -> must recall to defend_anchor!
+        world.allies.insert(50, unit(50, 18, 22.0, 6.0));
+        world.enemies.insert(200, unit(200, 48, 25.0, 6.0));
+        for &tag in &army {
+            let u = world.allies.get_mut(&tag).unwrap();
+            u.x = 36.0;
+            u.y = 36.0;
+            u.orders.clear();
+        }
+        dirs.reinforce_mode = mothman::local::ops_pointer::REINFORCE_DIVERT_HOME;
+        dirs.defend_anchor = Some((24.0, 6.0));
+        ops.set_ops_context(dirs, 40.0);
+
+        orders.clear();
+        ops.plan(&world, &data, &map, &army, &mut orders);
+        assert!(
+            orders.iter().any(|c| c.ability == ATTACK
+                && c.intent == Intent::Reinforce
+                && matches!(c.target, Target::Point { x, y } if (x - 24.0).hypot(y - 6.0) <= 2.0)),
+            "DIVERT_HOME must recall army to defend_anchor (24, 6), got {orders:?}"
+        );
+    }
+
+    #[test]
+    fn intercept_recalls_aa_defenders_for_cloaked_mineral_line_raider() {
+        let mut bytes = vec![
+            0x4a, 0xb1, 2, 0x22, 0xae, 2, 0x12, 0xab, 2, 8, 1, 0x12, 4, 8, 48, 16, 48, 0x1a, 0xa0,
+            2,
+        ];
+        bytes.extend(std::iter::repeat_n(0xffu8, 48 * 6));
+        let mut map = MapInfo::decode(&bytes).unwrap();
+        map.start_locations = vec![(6.0, 6.0), (42.0, 42.0)];
+
+        let mut data = UnitData::default();
+        data.units.insert(
+            59,
+            UnitType {
+                structure: true,
+                ..Default::default()
+            },
+        );
+        data.units.insert(
+            74,
+            UnitType {
+                ground_range: 6.0,
+                air_range: 6.0,
+                movement_speed: 4.13,
+                food_required: 2.0,
+                ..Default::default()
+            },
+        );
+        let mut world = World {
+            tick: 6700,
+            ..Default::default()
+        };
+        let mut nexus = unit(1, 59, 8.0, 8.0);
+        nexus.assigned_harvesters = 16;
+        world.allies.insert(1, nexus);
+        // 3 Stalkers 28t away from home (within 45t recall window).
+        for tag in 2..=4 {
+            world.allies.insert(tag, unit(tag, 74, 36.0, 8.0));
+        }
+        // Unrevealed cloaked Banshee in `world.hidden_enemies` over the mineral line.
+        let mut banshee = unit(300, 55, 12.0, 8.0);
+        banshee.flying = true;
+        banshee.cloak = 2;
+        world.hidden_enemies.insert(300, banshee);
+
+        let mut ops = Operations {
+            first_departed: true,
+            departed: true,
+            ..Default::default()
+        };
+        let mut orders = Vec::new();
+        ops.plan(&world, &data, &map, &[2, 3, 4], &mut orders);
+        assert!(
+            orders.iter().any(|c| c.intent == Intent::Reinforce
+                && c.tags.len() == 3
+                && matches!(c.target, Target::Point { x, y } if (x - 12.0).hypot(y - 8.0) <= 2.0)),
+            "AA Stalkers within 45t must recall to defend mineral line vs cloaked Banshee: {orders:?}"
         );
     }
 }

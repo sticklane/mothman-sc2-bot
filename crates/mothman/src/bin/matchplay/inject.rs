@@ -46,6 +46,21 @@ pub(super) fn arriving(world: &World, horizon: f32) -> u32 {
     timers.count() as u32 * LARVA_PER_INJECT
 }
 
+/// Suppress `SpawnLarva (251)` inside tactical combat drills so mineral-defense Queens
+/// retain their starting 50 energy for `Transfuse (1664)` during 30-40s skirmishes, while
+/// leaving normal full-game injects 100% unchanged (#613/#614).
+pub fn propose_with_drill(
+    world: &World,
+    queens: &[u64],
+    is_tactical_drill: bool,
+    external: &mut Vec<Candidate>,
+) {
+    if is_tactical_drill {
+        return;
+    }
+    propose(world, queens, external);
+}
+
 pub fn propose(world: &World, queens: &[u64], external: &mut Vec<Candidate>) {
     let claimed: BTreeSet<_> = external
         .iter()
@@ -258,5 +273,30 @@ mod tests {
         assert_eq!(commands.len(), 1);
         assert_eq!(commands[0].tags, [6]);
         assert_eq!(commands[0].target, Target::Unit(5));
+    }
+
+    #[test]
+    fn suppresses_spawn_larva_during_tactical_drills_to_preserve_transfuse_energy() {
+        let mut world = World::default();
+        let mut queen = unit(1, QUEEN, 2.0);
+        queen.energy = 50.0;
+        world.allies.insert(1, queen);
+        world.allies.insert(2, unit(2, 86, 4.0));
+
+        // Tactical drill: MUST suppress SpawnLarva so Queen keeps 50 energy for Transfuse.
+        let mut drill_cmds = Vec::new();
+        propose_with_drill(&world, &[1], true, &mut drill_cmds);
+        assert!(
+            drill_cmds.is_empty(),
+            "Queens must hold starting 50 energy for Transfuse in tactical drills, got {drill_cmds:?}"
+        );
+
+        // Full game: normal SpawnLarva inject runs identically.
+        let mut game_cmds = Vec::new();
+        propose_with_drill(&world, &[1], false, &mut game_cmds);
+        assert_eq!(game_cmds.len(), 1);
+        assert_eq!(game_cmds[0].ability, INJECT);
+        assert_eq!(game_cmds[0].tags, [1]);
+        assert_eq!(game_cmds[0].target, Target::Unit(2));
     }
 }

@@ -93,6 +93,70 @@ pub fn idle_mining_orders(world: &World, race: WorkerRace, excluded: &HashSet<u6
         line.patches.truncate(PATCHES_PER_BASE);
         loads.extend(line.patches.iter().map(|patch| (patch.unit.tag, 0_u8)));
     }
+    let mut long_distance_patches: Vec<Patch<'_>> = Vec::new();
+    let any_mined_out_base = lines.iter().any(|l| l.patches.is_empty());
+    if loads.is_empty() || any_mined_out_base {
+        let enemy_threats: Vec<(f64, f64, f64)> = world
+            .enemies
+            .values()
+            .filter(|e| {
+                e.tag != 0
+                    && e.health > 0.0
+                    && !e.hallucination
+                    && e.cloak != 1
+                    && e.x.is_finite()
+                    && e.y.is_finite()
+                    && !dead.contains(&e.tag)
+                    && !matches!(e.kind, 45 | 84 | 104 | 106 | 129 | 82)
+            })
+            .map(|e| (f64::from(e.x), f64::from(e.y), 10.0 + f64::from(e.radius)))
+            .collect();
+        for (&tag, patch) in &world.neutral {
+            if tag != patch.tag
+                || tag == 0
+                || patch.mineral_contents <= 0
+                || !patch.x.is_finite()
+                || !patch.y.is_finite()
+                || dead.contains(&tag)
+                || loads.contains_key(&tag)
+            {
+                continue;
+            }
+            let px = f64::from(patch.x);
+            let py = f64::from(patch.y);
+            let contested = enemy_threats.iter().any(|&(ex, ey, r)| {
+                let dx = px - ex;
+                let dy = py - ey;
+                dx * dx + dy * dy <= r * r
+            });
+            if contested {
+                continue;
+            }
+            let best_base_dist = lines
+                .iter()
+                .map(|l| distance_to_point(l.base, patch.x, patch.y))
+                .fold(f64::INFINITY, f64::min);
+            if best_base_dist.is_finite() {
+                long_distance_patches.push(Patch {
+                    unit: patch,
+                    base_distance: best_base_dist,
+                });
+            }
+        }
+        long_distance_patches.sort_unstable_by(|a, b| {
+            a.base_distance
+                .total_cmp(&b.base_distance)
+                .then_with(|| a.unit.tag.cmp(&b.unit.tag))
+        });
+        long_distance_patches.truncate(PATCHES_PER_BASE * 2);
+        if loads.is_empty() {
+            loads.extend(
+                long_distance_patches
+                    .iter()
+                    .map(|patch| (patch.unit.tag, 0_u8)),
+            );
+        }
+    }
     if loads.is_empty() {
         return Vec::new();
     }
@@ -140,13 +204,30 @@ pub fn idle_mining_orders(world: &World, race: WorkerRace, excluded: &HashSet<u6
         // A wall builder can finish beyond the mineral line's normal radius.
         // Return an idle blocker to work before the Depot needs to close.
         let local = nearest_line(&lines, (worker.x, worker.y), LOCAL_WORKER_RADIUS);
-        let Some((index, _)) = local.or_else(|| {
+        let assigned_line = local.or_else(|| {
             // The inside end of the passage still needs a nearby live base.
             let inside = *world.wall.as_ref()?.passage.last()?;
             if !doors.iter().any(|&p| worker.overlaps_square(p, 1.)) {
                 return None;
             }
             nearest_line(&lines, inside, LOCAL_WORKER_RADIUS)
+        });
+        // Long-distance fallback when ALL owned bases have mined out (e.g. outer bases lost
+        // and main depleted with < 400m banked) or when the worker's local base is mined out
+        // and no local patches remain anywhere near it.
+        let use_long_distance =
+            !long_distance_patches.is_empty() && lines.iter().all(|l| l.patches.is_empty());
+        let Some((index, _)) = assigned_line.or_else(|| {
+            use_long_distance.then(|| {
+                lines
+                    .iter()
+                    .enumerate()
+                    .map(|(i, l)| (i, distance_squared(worker, l.base)))
+                    .min_by(|&(a, d1), &(b, d2)| {
+                        d1.total_cmp(&d2)
+                            .then_with(|| lines[a].base.tag.cmp(&lines[b].base.tag))
+                    })
+            })?
         }) else {
             continue;
         };
@@ -167,22 +248,28 @@ pub fn idle_mining_orders(world: &World, race: WorkerRace, excluded: &HashSet<u6
                 crate::perception::clears(wp, pp, hp, r) && crate::perception::clears(pp, bp, hp, r)
             })
         };
-        let selected_patch = lines[index]
-            .patches
-            .iter()
-            .filter(|p| loads[&p.unit.tag] < MAX_MINERS_PER_PATCH && safe(p.unit))
-            .min_by(|a, b| {
-                loads[&a.unit.tag]
-                    .cmp(&loads[&b.unit.tag])
-                    .then_with(|| a.base_distance.total_cmp(&b.base_distance))
-                    .then_with(|| {
-                        distance_squared(worker, a.unit)
-                            .total_cmp(&distance_squared(worker, b.unit))
-                    })
-                    .then_with(|| a.unit.tag.cmp(&b.unit.tag))
-            });
-        if let Some(patch) = selected_patch {
-            let target = patch.unit.tag;
+        let pool: &[Patch<'_>] = if !lines[index].patches.is_empty() {
+            &lines[index].patches
+        } else if use_long_distance {
+            &long_distance_patches
+        } else {
+            // Worker sits at a mined-out base while another owned base still has patches:
+            // transfer to the nearest owned base that still has mineral patches.
+            let Some(other) = lines
+                .iter()
+                .filter(|l| !l.patches.is_empty())
+                .min_by(|a, b| {
+                    distance_squared(worker, a.base)
+                        .total_cmp(&distance_squared(worker, b.base))
+                        .then_with(|| a.base.tag.cmp(&b.base.tag))
+                })
+            else {
+                continue;
+            };
+            &other.patches
+        };
+        let selected_patch = select_best_patch(pool, &loads, worker, safe);
+        if let Some(target) = selected_patch {
             loads.entry(target).and_modify(|load| *load += 1);
             actions.push(Action::UnitCommand {
                 ability: HARVEST_GATHER,
@@ -193,6 +280,55 @@ pub fn idle_mining_orders(world: &World, race: WorkerRace, excluded: &HashSet<u6
         }
     }
     actions
+}
+
+/// Pure deterministic patch selector: chooses an unsaturated (`< MAX_MINERS_PER_PATCH`),
+/// valid (`tag != 0`), finite-distance mineral patch with lowest load then shortest distance.
+pub fn select_best_patch_candidate(candidates: &[(u64, u8, f64, f64)]) -> Option<u64> {
+    candidates
+        .iter()
+        .copied()
+        .filter(|&(tag, load, base_d, worker_d)| {
+            tag != 0
+                && load < MAX_MINERS_PER_PATCH
+                && base_d.is_finite()
+                && base_d >= 0.0
+                && worker_d.is_finite()
+                && worker_d >= 0.0
+        })
+        .min_by(|a, b| {
+            a.1.cmp(&b.1)
+                .then_with(|| a.2.total_cmp(&b.2))
+                .then_with(|| a.3.total_cmp(&b.3))
+                .then_with(|| a.0.cmp(&b.0))
+        })
+        .map(|(tag, _, _, _)| tag)
+}
+
+fn select_best_patch(
+    pool: &[Patch<'_>],
+    loads: &HashMap<u64, u8>,
+    worker: &Unit,
+    safe: impl Fn(&Unit) -> bool,
+) -> Option<u64> {
+    let candidates: Vec<(u64, u8, f64, f64)> = pool
+        .iter()
+        .filter_map(|p| {
+            let load = loads
+                .get(&p.unit.tag)
+                .copied()
+                .unwrap_or(MAX_MINERS_PER_PATCH);
+            (load < MAX_MINERS_PER_PATCH && safe(p.unit)).then(|| {
+                (
+                    p.unit.tag,
+                    load,
+                    p.base_distance,
+                    distance_squared(worker, p.unit),
+                )
+            })
+        })
+        .collect();
+    select_best_patch_candidate(&candidates)
 }
 
 fn ready_ground_unit(unit: &Unit) -> bool {
@@ -532,5 +668,105 @@ mod hazard_mining_tests {
             },
             "idle Probe must pick safe patch 11 instead of walking back into Liberator Zone patch 10"
         );
+    }
+
+    #[test]
+    fn idle_mining_falls_back_to_long_distance_patches_when_owned_bases_mine_out() {
+        let mut world = World::default();
+        // Mined-out Terran Orbital Command at (20, 20) with 0 local mineral patches.
+        world.allies.insert(
+            1,
+            Unit {
+                tag: 1,
+                kind: 132,
+                x: 20.0,
+                y: 20.0,
+                health: 1500.0,
+                progress: 1.0,
+                ..Default::default()
+            },
+        );
+        for tag in 2..=5 {
+            world.allies.insert(
+                tag,
+                Unit {
+                    tag,
+                    kind: 45,
+                    x: 21.0 + (tag as f32),
+                    y: 20.0,
+                    radius: 0.375,
+                    health: 45.0,
+                    progress: 1.0,
+                    ..Default::default()
+                },
+            );
+        }
+        // Contested closer expansion at (50, 20) with enemy Roach guarding it.
+        world.neutral.insert(
+            10,
+            Unit {
+                tag: 10,
+                kind: 341,
+                x: 50.0,
+                y: 20.0,
+                mineral_contents: 1200,
+                ..Default::default()
+            },
+        );
+        world.enemies.insert(
+            99,
+            Unit {
+                tag: 99,
+                kind: 110,
+                x: 52.0,
+                y: 20.0,
+                radius: 0.625,
+                health: 145.0,
+                progress: 1.0,
+                ..Default::default()
+            },
+        );
+        // Safe uncontested expansion patches at (65, 20) & (66, 21).
+        world.neutral.insert(
+            11,
+            Unit {
+                tag: 11,
+                kind: 341,
+                x: 65.0,
+                y: 20.0,
+                mineral_contents: 1200,
+                ..Default::default()
+            },
+        );
+        world.neutral.insert(
+            12,
+            Unit {
+                tag: 12,
+                kind: 341,
+                x: 66.0,
+                y: 21.0,
+                mineral_contents: 1200,
+                ..Default::default()
+            },
+        );
+        let actions = idle_mining_orders(&world, WorkerRace::Terran, &HashSet::new());
+        assert_eq!(
+            actions.len(),
+            4,
+            "all 4 idle SCVs must resume long-distance mining instead of freezing at 0 income"
+        );
+        for action in &actions {
+            let Action::UnitCommand {
+                ability, target, ..
+            } = action
+            else {
+                panic!("expected UnitCommand");
+            };
+            assert_eq!(*ability, HARVEST_GATHER);
+            assert!(
+                matches!(target, Target::Unit(11 | 12)),
+                "must skip enemy-contested patch 10 and mine safe patches 11/12, got {target:?}"
+            );
+        }
     }
 }

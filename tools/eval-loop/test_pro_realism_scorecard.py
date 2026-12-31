@@ -26,6 +26,7 @@ from pro_realism_scorecard import (
     js_divergence_bits,
     kl_divergence,
     main,
+    queen_transfuse_eligible,
     render_compare_markdown,
     render_single_markdown,
     required_fronts,
@@ -757,6 +758,49 @@ class TestIteration5UnhackableScorecard(unittest.TestCase):
         md = render_compare_markdown(comp_noisy)
         self.assertIn("Excluded from paired deltas", md)
         self.assertTrue(all(ord(ch) < 128 for ch in md))
+
+    def test_queen_transfuse_eligible_gates_off_creep_false_positives(self):
+        # Corner-spawn Hatchery at (140, 35) while field-skirmish Queens fight at (80, 90) (> 75t away).
+        off_creep_units = {
+            1: [1, 0, "Hatchery", 140.0, 35.0, None, []],
+            2: [1, 160, "Queen", 80.0, 90.0, 400, []],
+            3: [2, 0, "Hatchery", 35.0, 140.0, None, []],
+            4: [2, 160, "Queen", 86.0, 88.0, 400, []],
+        }
+        p1_no_1664 = {
+            "p1_ability_windows": [
+                {"loop": 220, "groups": [{"type": 126, "available": [1, 4, 16, 17, 18, 23, 251, 1694]}]}
+            ]
+        }
+        # 1. Off-creep field skirmish (both P1 with windows lacking 1664 and P2 without windows) -> NOT eligible.
+        self.assertFalse(queen_transfuse_eligible(1, p1_no_1664, off_creep_units, 168, 420))
+        self.assertFalse(queen_transfuse_eligible(2, p1_no_1664, off_creep_units, 168, 420))
+
+        # 2. On-creep mineral-defense (Queen 4.1t from Hatchery): eligible for P1 AND P2 (catches SpawnLarva energy burn).
+        on_creep_units = {
+            1: [1, 0, "Hatchery", 40.0, 40.0, None, []],
+            2: [1, 200, "Queen", 44.0, 41.0, None, []],
+            3: [2, 0, "Hatchery", 140.0, 130.0, None, []],
+            4: [2, 200, "Queen", 137.0, 128.0, None, []],
+        }
+        self.assertTrue(queen_transfuse_eligible(1, p1_no_1664, on_creep_units, 200, 600))
+        self.assertTrue(queen_transfuse_eligible(2, {}, on_creep_units, 200, 600))
+
+        # 3. SC2 explicitly exposed Transfuse (1664) in available_abilities (e.g. Overlord creep) -> eligible even without Hatchery.
+        p1_with_1664 = {
+            "p1_ability_windows": [
+                {"loop": 240, "groups": [{"type": 126, "available": [1, 16, 23, 1664]}]}
+            ]
+        }
+        self.assertTrue(queen_transfuse_eligible(1, p1_with_1664, off_creep_units, 168, 420))
+
+        # 4. Mid-fight CreepTumor spawned within 10t of a Queen -> eligible.
+        tumor_units = dict(off_creep_units)
+        tumor_units[5] = [2, 260, "CreepTumorBurrowed", 84.0, 82.0, None, []]
+        self.assertTrue(queen_transfuse_eligible(2, {}, tumor_units, 168, 420))
+
+        # 5. Actual Transfuse casts > 0 always counts as eligible.
+        self.assertTrue(queen_transfuse_eligible(1, {}, off_creep_units, 168, 420, casts=2))
 
 
 if __name__ == "__main__":

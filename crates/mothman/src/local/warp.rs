@@ -153,35 +153,69 @@ fn sites_with_map(
 
     let mut per_source_pts: Vec<Vec<(f32, f32)>> = Vec::new();
     for (_, _, _, sx, sy, is_prism) in sources {
-        // Sample both inner (r=3.0) and outer (r=4.6) power-field offsets; round-robin up to 2
-        // points per Pylon/Prism first so up to 12 distinct Pylons across ALL bases are covered
-        // while still capping total query points <= 24 to prevent SC2 query storms (#445).
+        // Multi-ring radial coverage across the full power field (Pylon r=6.5 -> rings
+        // 2.6, 4.2, 5.5; Warp Prism r=3.75 -> rings 2.0, 3.1) across ALL powered Pylons
+        // & Phasing Prisms so crowded main-base clusters never silently starve WarpGates
+        // (#605 Target #3 / #5257870).
+        const PRISM_OFFSETS: [(f32, f32); 16] = [
+            (2.0, 0.),
+            (-2.0, 0.),
+            (0., 2.0),
+            (0., -2.0),
+            (1.45, 1.45),
+            (-1.45, 1.45),
+            (1.45, -1.45),
+            (-1.45, -1.45),
+            (3.1, 0.),
+            (-3.1, 0.),
+            (0., 3.1),
+            (0., -3.1),
+            (2.2, 2.2),
+            (-2.2, 2.2),
+            (2.2, -2.2),
+            (-2.2, -2.2),
+        ];
+        const PYLON_OFFSETS: [(f32, f32); 32] = [
+            // Inner ring (r = 2.6, 8 directions)
+            (2.6, 0.),
+            (-2.6, 0.),
+            (0., 2.6),
+            (0., -2.6),
+            (1.85, 1.85),
+            (-1.85, -1.85),
+            (-1.85, 1.85),
+            (1.85, -1.85),
+            // Mid ring (r = 4.2, 12 directions)
+            (4.2, 0.),
+            (-4.2, 0.),
+            (0., 4.2),
+            (0., -4.2),
+            (3.64, 2.1),
+            (-3.64, 2.1),
+            (3.64, -2.1),
+            (-3.64, -2.1),
+            (2.1, 3.64),
+            (-2.1, 3.64),
+            (2.1, -3.64),
+            (-2.1, -3.64),
+            // Outer ring (r = 5.5, 12 directions, strictly inside 6.5t Pylon power field)
+            (5.5, 0.),
+            (-5.5, 0.),
+            (0., 5.5),
+            (0., -5.5),
+            (4.76, 2.75),
+            (-4.76, 2.75),
+            (4.76, -2.75),
+            (-4.76, -2.75),
+            (2.75, 4.76),
+            (-2.75, 4.76),
+            (2.75, -4.76),
+            (-2.75, -4.76),
+        ];
         let offsets: &[(f32, f32)] = if is_prism {
-            &[
-                (2.2, 0.),
-                (-2.2, 0.),
-                (0., 2.2),
-                (0., -2.2),
-                (1.6, 1.6),
-                (-1.6, 1.6),
-                (1.6, -1.6),
-                (-1.6, -1.6),
-            ]
+            &PRISM_OFFSETS
         } else {
-            &[
-                (3., 0.),
-                (0., 4.6),
-                (-3., 0.),
-                (0., -4.6),
-                (0., 3.),
-                (4.6, 0.),
-                (0., -3.),
-                (-4.6, 0.),
-                (2.5, 2.5),
-                (-2.5, -2.5),
-                (-2.5, 2.5),
-                (2.5, -2.5),
-            ]
+            &PYLON_OFFSETS
         };
         let mut src_pts = Vec::new();
         for &(a, b) in offsets {
@@ -216,9 +250,9 @@ fn sites_with_map(
                         || u.vespene_contents > 0
                         || data.units.get(&u.kind).is_some_and(|k| k.structure)
                     {
-                        1.15
+                        0.85
                     } else {
-                        1.35
+                        1.15
                     };
                     (x - u.x).hypot(y - u.y) < u.radius + margin
                 })
@@ -238,12 +272,11 @@ fn sites_with_map(
         if !src_pts.is_empty() {
             per_source_pts.push(src_pts);
         }
-        if per_source_pts.len() >= 12 {
-            break;
-        }
     }
+    // Round-robin across ALL non-empty Pylon/Prism sources (never capping sources at 12)
+    // while keeping total query points <= 24 to prevent SC2 query storms (#445 / #605).
     let mut points = Vec::with_capacity(24);
-    for round in 0..8 {
+    for round in 0..12 {
         let mut progressed = false;
         for src_pts in &per_source_pts {
             if let Some(&pt) = src_pts.get(round) {
@@ -310,11 +343,40 @@ pub fn prepare_with_map<'a>(
     cooldown_until: &mut u32,
     lines: impl Iterator<Item = &'a mut CombatProduction>,
 ) -> Result<(), Box<dyn Error>> {
+    let _ = prepare_with_map_status(
+        game,
+        world,
+        data,
+        history,
+        map,
+        focus,
+        recent_warps,
+        cooldown_until,
+        lines,
+    )?;
+    Ok(())
+}
+
+/// Like `prepare_with_map`, and returns `true` when Warp Gates are ready to warp in an
+/// affordable line yet ZERO valid powered warp-in tiles exist (signaling the macro planner
+/// to construct an open-field warp Pylon to break power-field congestion deadlocks).
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_with_map_status<'a>(
+    game: &mut LocalGame,
+    world: &World,
+    data: &UnitData,
+    history: &EnemyStructureHistory,
+    map: Option<&MapInfo>,
+    focus: Option<(f32, f32)>,
+    recent_warps: &[(u32, (f32, f32))],
+    cooldown_until: &mut u32,
+    lines: impl Iterator<Item = &'a mut CombatProduction>,
+) -> Result<bool, Box<dyn Error>> {
     let post_opening = world.tick >= MACRO_META_MIN_TICK || world.upgrades.contains(&84);
     // Fast-path skip (#425/#430): never query SC2 when on gate-reload throttle, supply-capped
     // (< 2 free supply), or when no Warp-In line is actually affordable right now.
     if world.tick < *cooldown_until {
-        return Ok(());
+        return Ok(false);
     }
     let free_supply_halves = world
         .food_cap
@@ -322,7 +384,7 @@ pub fn prepare_with_map<'a>(
         .saturating_sub(world.food_used)
         .saturating_mul(2);
     if free_supply_halves < 2 {
-        return Ok(());
+        return Ok(false);
     }
     let mut eligible: Vec<(&mut CombatProduction, u32)> = Vec::new();
     for line in lines {
@@ -342,7 +404,7 @@ pub fn prepare_with_map<'a>(
         eligible.push((line, ability));
     }
     if eligible.is_empty() {
-        return Ok(());
+        return Ok(false);
     }
 
     let mut gates: Vec<_> = world
@@ -352,12 +414,13 @@ pub fn prepare_with_map<'a>(
         .map(|u| u.tag)
         .collect();
     if gates.is_empty() {
-        return Ok(());
+        return Ok(false);
     }
     gates.sort_unstable();
     // Ignoring resources also ignores charges on reloading Warp Gates.
     let ready = game.available_abilities(&gates, false)?;
     let mut any_gate_ready = false;
+    let mut any_warp_assigned = false;
     let mut points = None;
     // Share ONE verified warp point across identical-footprint ground warp lines this tick.
     // Past 5:00, validate larger Stalker footprints (1414, r=0.625) separately from smaller
@@ -393,6 +456,7 @@ pub fn prepare_with_map<'a>(
             }
             if !probe.is_empty() {
                 line.use_warp_gates(ability, pt, slots);
+                any_warp_assigned = true;
                 continue;
             }
         }
@@ -413,12 +477,13 @@ pub fn prepare_with_map<'a>(
             }
             shared_valid_point = Some(pts[i]);
             line.use_warp_gates(ability, pts[i], slots);
+            any_warp_assigned = true;
         }
     }
     if !any_gate_ready {
         *cooldown_until = world.tick.saturating_add(16);
     }
-    Ok(())
+    Ok(any_gate_ready && !any_warp_assigned)
 }
 
 #[cfg(test)]
@@ -485,6 +550,55 @@ mod tests {
             (pts[0].0 - 70.0).hypot(pts[0].1 - 70.0) <= 3.5,
             "phased Warp Prism should rank first for forward warp-ins, got {:?}",
             pts[0]
+        );
+    }
+
+    #[test]
+    fn multi_ring_search_escapes_boxed_in_pylon_cluster_and_scans_beyond_twelve_pylons() {
+        let mut w = World {
+            tick: MACRO_META_MIN_TICK + 100,
+            ..Default::default()
+        };
+        let mut data = UnitData::default();
+        data.units.insert(
+            62,
+            UnitType {
+                structure: true,
+                ..Default::default()
+            },
+        );
+        let history = EnemyStructureHistory::default();
+        // Pack 13 congested Pylons in main with surrounding structures blocking r=2.6..4.2,
+        // plus a 14th open Pylon at an outer expansion (80, 80).
+        for i in 0..13_u64 {
+            let mut p = unit(100 + i, 60);
+            p.x = 20.0 + (i % 4) as f32 * 2.0;
+            p.y = 20.0 + (i / 4) as f32 * 2.0;
+            p.radius = 1.0;
+            w.allies.insert(p.tag, p);
+        }
+        // Surround the main Pylon cluster tightly with Gateways so inner/mid rings are blocked.
+        let mut btag = 300_u64;
+        for gx in [15.0_f32, 18.0, 21.0, 24.0, 27.0, 30.0] {
+            for gy in [15.0_f32, 18.0, 21.0, 24.0, 27.0, 30.0] {
+                let mut g = unit(btag, 62);
+                g.x = gx;
+                g.y = gy;
+                g.radius = 1.5;
+                w.allies.insert(btag, g);
+                btag += 1;
+            }
+        }
+        let mut outer = unit(200, 60);
+        outer.x = 80.0;
+        outer.y = 80.0;
+        outer.radius = 1.0;
+        w.allies.insert(outer.tag, outer);
+
+        let pts = sites_with_map(&w, &data, &history, None, Some((22.0, 22.0)), &[]);
+        assert!(
+            pts.iter().any(|&(x, y)| (x - 80.0).hypot(y - 80.0) <= 6.0),
+            "must scan past 12 congested main Pylons and surface outer Pylon warp tiles, got {pts:?}"
         );
     }
 
