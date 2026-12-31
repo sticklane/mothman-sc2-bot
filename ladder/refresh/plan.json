@@ -1,6 +1,72 @@
 {
   "candidate": {
     "Mothman-P": {
+      "md5": "db8ef1d15c194f2f12756f590249296e",
+      "sha256": "ad3ca53965e1cd246b04c4786dd494aa1d9743372afc4c263dd8364c44c59b77"
+    },
+    "Mothman-P2": {
+      "md5": "c576ca466f57d66e758914f2568a1b6b",
+      "sha256": "b81aa4eba20c22d0a22c84b9c8babca93c82fb97b81178e88c68e68d0698cc41"
+    },
+    "Mothman-PC": {
+      "md5": "dd4f47131d69ac7fdbe670d5929caac9",
+      "sha256": "20db693e1de7cc54635959868c415dc8e3ef2eaf593e129bced865caf173ad07"
+    },
+    "Mothman-PR": {
+      "md5": "2f10065f826bdaaff0d7743fc39c4e1c",
+      "sha256": "72702d1ab2460322581d9b2df59a211eb8f0a752b1333edc37c406992919dff7"
+    },
+    "Mothman-T": {
+      "md5": "fb862ded3b5d821a29936a4bd196bc9a",
+      "sha256": "e5ac508c0e5a408e4079bd156ca874b03b7ac58643ed5e3133725aab6f2b890b"
+    },
+    "Mothman-T2": {
+      "md5": "68dad44fae3394a5aaa642470739f70f",
+      "sha256": "5fcc231f47913871ade3980456d96a12cec0e3d3f6b477753aa0732522c7ebca"
+    },
+    "Mothman-TC": {
+      "md5": "1ce21ff76b67e763385722b8d4efe3a2",
+      "sha256": "9399537125ba3c213efe4baa2a98e18560d48ae5a54fddaa7e3233bcf75e69b5"
+    },
+    "Mothman-TR": {
+      "md5": "fa8e477187cd8d21724acf70c596322f",
+      "sha256": "858f00babbd113799e942838bcb352e540cfad0be71a4f1bcbcad25d92c2a250"
+    },
+    "Mothman-X": {
+      "md5": "a697dba72b6a780817ba4b32860ab714",
+      "sha256": "e82d424879b2f00e59a7d9373887568e5e2080180b9583e2b055fcb16abef1f1"
+    },
+    "Mothman-X2": {
+      "md5": "6c0abca49c2a149cac2026d548bf8b57",
+      "sha256": "c2931a1b05368917de88b40095ff0ee1157d575bff828923566ed3844aacd2b3"
+    },
+    "Mothman-XC": {
+      "md5": "4b6765f5f59464c8cb4e4d55571f6bba",
+      "sha256": "e22dc2b5c8eebb42abc02df72035b3bb1cf2a02b62fdf2e3384635be6149b7dd"
+    },
+    "Mothman-XR": {
+      "md5": "9df71a68a8a222d272de27162cacaace",
+      "sha256": "274c97c4475ebe88df008cce43b6051bead8a2ef9b1b541251509bb9180a784f"
+    },
+    "Mothman-Z": {
+      "md5": "c9c29529fcdab37bee91d44d6f6da236",
+      "sha256": "7c23707f89a1d3aa92849052db2f1a2956928484a97d8ec69a6eadc4c45a04d7"
+    },
+    "Mothman-Z2": {
+      "md5": "047a61b21391233adbaa2aa4f1c2d415",
+      "sha256": "e8d07f05943751fea2ee92542d6f5e07b6bf278192a44fbba762b333c11b222c"
+    },
+    "Mothman-ZC": {
+      "md5": "e7ab75a761de3f592ae1a6845474270e",
+      "sha256": "fa39c0f71d1c6515ccd586fb9946f402f6fd64b1a1c8016a40332a034bd8e368"
+    },
+    "Mothman-ZR": {
+      "md5": "8d304627f6f1d2e0e36547cceafe5092",
+      "sha256": "61437113644d2a4532898bf372883d14a80b413eebe590eac2b856087db502cb"
+    }
+  },
+  "previous": {
+    "Mothman-P": {
       "md5": "4e4d9bcd55554be230a30d721d0b41b3",
       "sha256": "f2eed61895a68fa123b4e4c5fb965e2dd2b20c9faeeb869f52a5864fb84ce62f"
     },
@@ -65,71 +131,5 @@
       "sha256": "781820686cc159099267a1aa37c6b0ae7837f0bab19c72ab73d0fa97b29c0078"
     }
   },
-  "previous": {
-    "Mothman-P": {
-      "md5": "488257f481aa2d2b3018637a126f12c8",
-      "sha256": "847426c894f55d25c221150c8ee17c421a6eb5e1448502cb105ea7ff86e70d3d"
-    },
-    "Mothman-P2": {
-      "md5": "c622d5637e2f1b6de3690648acb45156",
-      "sha256": "5b566ef0369a9c2b9a77d670433b4989e689bf7cbad610d0ff80aec0aa813a72"
-    },
-    "Mothman-PC": {
-      "md5": "1f4beb4c75a562c9dab54b20cfbe0a28",
-      "sha256": "04f743998c5ec16227a8ab04cac6011e59ec8d45d88dff2bdd5b464b063d3e15"
-    },
-    "Mothman-PR": {
-      "md5": "55991246da79a52017af8aedcf021e40",
-      "sha256": "e925171e671bc4a25f94920dc858b954a8b56a33b6bd01a29b5c9fc4f4c20ca2"
-    },
-    "Mothman-T": {
-      "md5": "d46bfba40499324935560e38b2cfac80",
-      "sha256": "ecdf62554b0b3a620ba3381aee9982dee558bf0462f41c1a32a773d8f7f6b367"
-    },
-    "Mothman-T2": {
-      "md5": "4eccd72b9868f2a6d4e6412ada4845f2",
-      "sha256": "c37140d6e9088f37a0af6d277b8688bdd02054c25783db796a865362d780d5b7"
-    },
-    "Mothman-TC": {
-      "md5": "a9bfac198948dba13feaf1b8b3ddfa33",
-      "sha256": "3db6988f053354f8e01380cafdc806e93eb1db0ee742f3420068164549c19ce1"
-    },
-    "Mothman-TR": {
-      "md5": "baf7fd887b939136f89831cfac6280eb",
-      "sha256": "7b7fd7c66b2add48b34cec97fed69db33908911ca702cbb5e4727d442d8a88c0"
-    },
-    "Mothman-X": {
-      "md5": "6107484d9d40836329fa4806f3116725",
-      "sha256": "8c7daa94c96988ce2257e6b0e3569a3b17dbbea1d4c4d151834fa81ca4a4d915"
-    },
-    "Mothman-X2": {
-      "md5": "f5bbea1cfcb02cc4d062cde6b06b5ae8",
-      "sha256": "357e76c0292125654d06dfa8e62efa4c7816d5d410e41a0814a5a61d8fe5a261"
-    },
-    "Mothman-XC": {
-      "md5": "36cea2f1d6b09a66def549b953d31808",
-      "sha256": "050fccc45a470f40831ba8b24110cece0650fda4c54586724035e62117f4e59a"
-    },
-    "Mothman-XR": {
-      "md5": "2b04b4447575527094195151c675e5b7",
-      "sha256": "9c8728640a2059aec9bb9613dd247afad6279c578cb3ef77e4d16cbb0d94b04c"
-    },
-    "Mothman-Z": {
-      "md5": "b308b2051c317fd1af866f09d6df7291",
-      "sha256": "3251469269b03ec3189b59b7fd05ade720a25f95a0c99e7021c8be914a145b1b"
-    },
-    "Mothman-Z2": {
-      "md5": "4d3618ae6ba43ff37dd4bf79a5faae7f",
-      "sha256": "d106969320ab98b14bc590a5eb3a68ef6cf170b6ed87b4aca49d76d952dea791"
-    },
-    "Mothman-ZC": {
-      "md5": "c2024be96588e59cad4d95838d80a761",
-      "sha256": "b352ba37b2f3da1c37e45150c864b4a39b920bbf6922171ecbf6d6b97b5cb07e"
-    },
-    "Mothman-ZR": {
-      "md5": "53be05e6ab920c788735f5691166970e",
-      "sha256": "01d88e1be4780d0b306d1518c7f2dc5ed054b00bd55d2839a296adb54186ebd9"
-    }
-  },
-  "source": "0a1dba7fcd7d26c31bfe3b7a5893fb1f3c46958f"
+  "source": "700dfb2f666f081e13bbd76bc3319a474a9e4d26"
 }
