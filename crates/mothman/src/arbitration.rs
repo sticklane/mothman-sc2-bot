@@ -43,12 +43,12 @@ pub fn wave_muster_supply(
     } else {
         0.0
     };
-    let enemy_scaled = (enemy * 0.70).clamp(16.0, 44.0);
+    let enemy_scaled = (enemy * 0.90).clamp(16.0, 72.0);
     match reinforce_mode {
         1 => enemy_scaled.max(20.0),
         2 => enemy_scaled.max(24.0),
         _ => {
-            if fwd >= 20.0 {
+            if fwd >= 20.0 && fwd >= enemy * 0.85 {
                 12.0
             } else {
                 enemy_scaled
@@ -220,5 +220,17 @@ mod tests {
         assert!(!Issue.replaces(false));
         assert!(Issue.replaces(true));
         assert_eq!(f.admit(42, Queue, true, false), Append);
+    }
+
+    #[test]
+    fn w20_wave_muster_supply_scales_to_090x_cap_72_and_checks_forward_parity() {
+        assert!((wave_muster_supply(60.0, 0.0, 100, 0) - 54.0).abs() < 1e-4);
+        assert!((wave_muster_supply(100.0, 0.0, 120, 0) - 72.0).abs() < 1e-4);
+        // Forward force outnumbered (25 < 0.85 * 60 = 51): must NOT drop to 12.0 trickle.
+        assert!((wave_muster_supply(60.0, 25.0, 120, 0) - 54.0).abs() < 1e-4);
+        // Forward force at parity (36 >= 0.85 * 40 = 34): streams 12.0 reinforcement batches.
+        assert!((wave_muster_supply(40.0, 36.0, 120, 0) - 12.0).abs() < 1e-4);
+        // Near-max supply never stalls.
+        assert_eq!(wave_muster_supply(100.0, 0.0, 184, 2), 0.0);
     }
 }

@@ -700,23 +700,30 @@ pub struct VisibilityMap {
 }
 
 impl VisibilityMap {
-    fn from_wire(image: wire::Image) -> Option<Self> {
-        let size = image.size?;
-        let width = usize::try_from(size.width).ok()?;
-        let height = usize::try_from(size.height).ok()?;
-        if image.bits_per_pixel != 8
-            || width == 0
+    /// Construct a validated byte-per-cell visibility map (`0` = hidden, `1` = fogged, `2` = visible).
+    pub fn from_pixels(width: usize, height: usize, pixels: Vec<u8>) -> Option<Self> {
+        if width == 0
             || height == 0
-            || width.checked_mul(height)? != image.pixels.len()
-            || image.pixels.iter().any(|&value| value > 2)
+            || width.checked_mul(height)? != pixels.len()
+            || pixels.iter().any(|&value| value > 2)
         {
             return None;
         }
         Some(Self {
             width,
             height,
-            pixels: image.pixels,
+            pixels,
         })
+    }
+
+    fn from_wire(image: wire::Image) -> Option<Self> {
+        let size = image.size?;
+        let width = usize::try_from(size.width).ok()?;
+        let height = usize::try_from(size.height).ok()?;
+        if image.bits_per_pixel != 8 {
+            return None;
+        }
+        Self::from_pixels(width, height, image.pixels)
     }
 
     fn at(&self, x: f32, y: f32) -> Option<u8> {
@@ -1132,6 +1139,16 @@ impl MapInfo {
                 .placement
                 .as_ref()
                 .is_some_and(|g| g.read(x.floor() as i32, y.floor() as i32))
+    }
+
+    /// True if the static placement grid is present and buildable, or falls back to
+    /// `pathable` when a fixture omits the optional placement grid.
+    pub fn buildable_or_pathable(&self, x: f32, y: f32) -> bool {
+        if self.placement.is_some() {
+            self.buildable(x, y)
+        } else {
+            self.pathable(x, y)
+        }
     }
 
     /// Sample the straight segment every half tile on its longer axis,

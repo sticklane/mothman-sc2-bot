@@ -1446,9 +1446,9 @@ pub fn weapon_range(kind: &UnitType, enemy: &Unit) -> f32 {
 }
 
 fn targetable(enemy: &Unit) -> bool {
-    // Explicit attack orders against Interceptors are rejected. Leave them
-    // to automatic fire and keep them in incoming damage estimates.
-    !matches!(enemy.kind, 85 | 733 | 801 | 824 | 830 | 2588)
+    // Explicit attack orders against Interceptors or Stasis-frozen units are rejected.
+    // Leave Interceptors to automatic fire and keep them in incoming damage estimates.
+    !matches!(enemy.kind, 85 | 733 | 801 | 824 | 830 | 2588) && !crate::perception::in_stasis(enemy)
 }
 
 /// Estimate survival against the current visible ground volley.

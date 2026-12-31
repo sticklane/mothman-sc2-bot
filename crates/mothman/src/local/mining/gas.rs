@@ -150,18 +150,41 @@ impl GasMining {
         data: &crate::world::UnitData,
         race: WorkerRace,
         excluded: &mut HashSet<u64>,
+        gas_pull_count: u32,
     ) -> Vec<(u64, u64)> {
         let dead: HashSet<_> = world.dead_units.iter().copied().collect();
         let fields = extractors(world, &dead);
+        let mut field_tags: Vec<u64> = fields.keys().copied().collect();
+        field_tags.sort_unstable();
+        let mut field_caps: HashMap<u64, u32> = HashMap::with_capacity(field_tags.len());
+        let mut remaining_pull = if race == WorkerRace::Zerg {
+            gas_pull_count
+        } else {
+            0
+        };
+        for &ftag in &field_tags {
+            let reduce = remaining_pull.min(GAS_WORKERS);
+            field_caps.insert(ftag, GAS_WORKERS - reduce);
+            remaining_pull -= reduce;
+        }
+        let mut loads: HashMap<_, _> = fields.keys().map(|&tag| (tag, 0u32)).collect();
+        for field in self.assignments(&fields).values() {
+            if let Some(load) = loads.get_mut(field) {
+                *load += 1;
+            }
+        }
         // A builder can finish with cargo but no return order. It still
-        // occupies its gas slot. Restore only the confirmed job when idle.
+        // occupies its gas slot. Restore only the confirmed job when idle
+        // and not exceeding the active pull-off-gas cap.
         let mut orders: Vec<_> = self
             .jobs
             .iter()
             .filter_map(|(&tag, &field)| {
                 let unit = world.allies.get(&tag)?;
+                let cap = field_caps.get(&field).copied().unwrap_or(GAS_WORKERS);
                 (ready(unit, tag)
                     && unit.kind == worker(race)
+                    && loads.get(&field).copied().unwrap_or(0) <= cap
                     && resume_gas(
                         unit.orders.is_empty(),
                         returning_gas(unit),
@@ -179,10 +202,65 @@ impl GasMining {
         if fields.is_empty() {
             return Vec::new();
         }
-        let mut loads: HashMap<_, _> = fields.keys().map(|&tag| (tag, 0)).collect();
-        for field in self.assignments(&fields).values() {
-            if let Some(load) = loads.get_mut(field) {
-                *load += 1;
+        // Active Zerg pull-off-gas (`books/transitions.rs` `active_gas_pull_count`):
+        // pull excess non-carrying Drones off gas back to the nearest safe mineral patch
+        // until the opening's `resaturate_gas` trigger clears the pull (#648).
+        if race == WorkerRace::Zerg && gas_pull_count > 0 {
+            let mut pulled_tags = Vec::new();
+            for &field in &field_tags {
+                let cap = field_caps.get(&field).copied().unwrap_or(GAS_WORKERS);
+                let cur_load = loads.get(&field).copied().unwrap_or(0);
+                if cur_load <= cap {
+                    continue;
+                }
+                let mut excess = cur_load - cap;
+                let extractor = fields[&field];
+                let mut candidates: Vec<u64> = self
+                    .jobs
+                    .iter()
+                    .filter_map(|(&tag, &f)| {
+                        if f != field || dead.contains(&tag) || self.pending.contains_key(&tag) {
+                            return None;
+                        }
+                        let unit = world.allies.get(&tag)?;
+                        (ready(unit, tag)
+                            && unit.kind == worker(race)
+                            && !unit.lifted()
+                            && !returning_gas(unit))
+                        .then_some(tag)
+                    })
+                    .collect();
+                candidates.sort_unstable();
+                for tag in candidates {
+                    if excess == 0 {
+                        break;
+                    }
+                    let unit = &world.allies[&tag];
+                    let patch = world
+                        .neutral
+                        .iter()
+                        .filter_map(|(&mtag, m)| {
+                            if m.mineral_contents == 0 {
+                                return None;
+                            }
+                            let d = f64::from((extractor.x - m.x).hypot(extractor.y - m.y));
+                            (d <= LOCAL_WORKER_RADIUS && !super::exposed(world, data, unit, m))
+                                .then_some((d, mtag))
+                        })
+                        .min_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)))
+                        .map(|(_, mtag)| mtag);
+                    if let Some(mtag) = patch {
+                        orders.push((tag, mtag));
+                        pulled_tags.push(tag);
+                        if let Some(load) = loads.get_mut(&field) {
+                            *load = load.saturating_sub(1);
+                        }
+                        excess -= 1;
+                    }
+                }
+            }
+            for tag in pulled_tags {
+                self.jobs.remove(&tag);
             }
         }
         let mut options = Vec::new();
@@ -210,8 +288,9 @@ impl GasMining {
             };
             for (&field, extractor) in &fields {
                 let distance = f64::from((unit.x - extractor.x).hypot(unit.y - extractor.y));
+                let cap = field_caps.get(&field).copied().unwrap_or(GAS_WORKERS);
                 if distance <= LOCAL_WORKER_RADIUS
-                    && loads[&field] < GAS_WORKERS
+                    && loads[&field] < cap
                     && !super::exposed(world, data, unit, extractor)
                 {
                     options.push((transfer, distance, tag, field));
@@ -228,8 +307,9 @@ impl GasMining {
             if transfer && self.transfer_tick == Some(world.tick) {
                 break;
             }
+            let cap = field_caps.get(&field).copied().unwrap_or(GAS_WORKERS);
             if let Some(load) = loads.get_mut(&field)
-                && *load < GAS_WORKERS
+                && *load < cap
                 && excluded.insert(tag)
             {
                 orders.push((tag, field));

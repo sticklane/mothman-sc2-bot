@@ -116,6 +116,9 @@ pub struct Operations {
     ops_directives: squads::OpsDirectives,
     observed_enemy_supply: f32,
     disengage_until: BTreeMap<u64, u32>,
+    pub timing_attack: bool,
+    pub timing_upgrade_ready: bool,
+    pub terran_rush_batch: bool,
 }
 
 /// Surviving units can continue their operation below the launch
@@ -147,6 +150,21 @@ pub fn admit_reinforcement(member: bool, enough_fresh: bool) -> bool {
 /// Count waiting units only if the launch can replace their current order.
 pub fn ready_for_wave(idle: bool, assembling: bool, engaged: bool) -> bool {
     (idle || assembling) && !engaged
+}
+
+/// Ignore unarmed scouts, Overlords, Observers, Changelings, Hallucinations, and lone
+/// scouting workers in the `2.0 * HOME_RADIUS` staging-interrupt check so a single
+/// Overlord hovering outside base never breaks wave staging (#648).
+fn is_staging_interrupt_threat(e: &Unit, data: &UnitData) -> bool {
+    if e.hallucination || matches!(e.kind, 12..=17 | 45 | 82 | 84 | 104 | 106 | 129 | 1942) {
+        return false;
+    }
+    if e.kind == mothman::perception::ORACLE || mothman::perception::beam_active(e) {
+        return true;
+    }
+    data.units
+        .get(&e.kind)
+        .is_some_and(|k| !k.structure && (k.ground_range > 0.0 || k.air_range > 0.0))
 }
 
 impl Operations {
@@ -471,6 +489,17 @@ impl Operations {
                 .map(|u| data.units[&u.kind].food_required)
                 .sum::<f32>();
             let mut assembled = supply >= DEPARTURE_SUPPLY;
+            // Unified 2-base timing push window (`--timing-attack`): hold initial departure
+            // until >= 32 army supply or core timing upgrade (Stim/Blink/Roach Speed) is ready (#648).
+            if assembled
+                && self.timing_attack
+                && !self.first_departed
+                && world.tick < 10_752
+                && !self.timing_upgrade_ready
+                && supply < 32.0
+            {
+                assembled = false;
+            }
             if assembled
                 && self.wait_for_support
                 && !self.first_departed
@@ -973,15 +1002,19 @@ impl Operations {
                         && !world.dead_units.contains(&u.tag)
                 })
                 .count();
-            if post_opening_ops
+            let terran_cheese_batch = self.terran_rush_batch
+                && self.wave.is_none()
+                && world.tick < super::rush::TRANSITION_TICK;
+            let staging_enabled = (post_opening_ops && live_workers >= 12) || terran_cheese_batch;
+            if staging_enabled
                 && self.first_departed
                 && world.food_used < 184
-                && live_workers >= 12
                 && distance(origin, goal) > 2.5 * HOME_RADIUS
                 && !base_under_attack
-                && !visible
-                    .iter()
-                    .any(|e| distance(origin, xy(e)) <= 2.0 * HOME_RADIUS)
+                && !visible.iter().any(|e| {
+                    distance(origin, xy(e)) <= 2.0 * HOME_RADIUS
+                        && is_staging_interrupt_threat(e, data)
+                })
             {
                 let base_centers: Vec<Point> = watch::working_bases(world).map(xy).collect();
                 let staging_hub = self
@@ -1002,19 +1035,51 @@ impl Operations {
                     .filter(|u| !near_home_or_hub(u))
                     .map(|u| data.units[&u.kind].food_required)
                     .sum();
+                let home_total_supply: f32 = all_force
+                    .iter()
+                    .filter(|u| near_home_or_hub(u))
+                    .map(|u| data.units[&u.kind].food_required)
+                    .sum();
                 let home_idle_supply: f32 = world
                     .allies
                     .values()
                     .filter(|u| tags.contains(&u.tag) && u.orders.is_empty() && near_home_or_hub(u))
                     .map(|u| data.units.get(&u.kind).map_or(0.0, |k| k.food_required))
                     .sum();
-                let min_wave = mothman::arbitration::wave_muster_supply(
-                    self.observed_enemy_supply,
-                    forward_supply,
-                    world.food_used,
-                    self.ops_directives.reinforce_mode,
-                );
-                if min_wave > 0.0 && home_idle_supply > 0.0 && home_idle_supply < min_wave {
+                let total_army_supply = forward_supply + home_total_supply;
+                let mut min_wave = if terran_cheese_batch && !post_opening_ops {
+                    // 4-Rax Cheese Terran reinforcement waves batch >= 10 Marines before pushing
+                    // into Protoss Shield Batteries / Stalkers (#648).
+                    10.0
+                } else {
+                    let base_wave = mothman::arbitration::wave_muster_supply(
+                        self.observed_enemy_supply,
+                        forward_supply,
+                        world.food_used,
+                        self.ops_directives.reinforce_mode,
+                    );
+                    if terran_cheese_batch {
+                        base_wave.max(10.0)
+                    } else {
+                        base_wave
+                    }
+                };
+                // Unified 2-base timing push window (`--timing-attack`): hold main-army push
+                // until >= 32 supply or Stim/Blink/Roach Speed completes (#648).
+                if self.timing_attack
+                    && world.tick < 10_752
+                    && !self.timing_upgrade_ready
+                    && total_army_supply < 32.0
+                {
+                    min_wave = min_wave.max(32.0);
+                }
+                let batch_floor = if terran_cheese_batch { 10.0 } else { 12.0 };
+                let hold_for_wave = if forward_supply <= 0.5 || terran_cheese_batch {
+                    home_idle_supply < min_wave
+                } else {
+                    total_army_supply < min_wave || home_idle_supply < batch_floor
+                };
+                if min_wave > 0.0 && home_idle_supply > 0.0 && hold_for_wave {
                     let mut stage_move = Vec::new();
                     tags.retain(|tag| {
                         let Some(u) = world.allies.get(tag) else {
@@ -1370,6 +1435,44 @@ mod tests {
         world.dead_units.push(10);
         history.observe(&world, &data);
         assert!(!ops.seek_flight(&history));
+    }
+
+    #[test]
+    fn late_game_hunt_splits_two_idle_air_fighters_to_opposite_corners() {
+        let (mut world, mut data, map) = fixture();
+        world.tick = 15_000;
+        data.units.insert(
+            112,
+            UnitType {
+                air_range: 6.,
+                food_required: 2.,
+                ..Default::default()
+            },
+        );
+        for tag in [2, 3] {
+            let mut fighter = unit(tag, 112, 3., 4.);
+            fighter.flying = true;
+            world.allies.insert(tag, fighter);
+        }
+        let mut orbital = unit(10, 134, 9., 14.);
+        orbital.flying = true;
+        world.enemies.insert(10, orbital);
+        let mut history = mothman::owm::EnemyStructureHistory::default();
+        let mut ops = Operations::default();
+        history.observe(&world, &data);
+        assert!(ops.seek_flight(&history));
+        world.enemies.clear();
+        history.observe(&world, &data);
+        assert!(ops.seek_flight(&history));
+        let mut orders = Vec::new();
+        ops.plan(&world, &data, &map, &[2, 3], &mut orders);
+        assert_eq!(
+            orders.len(),
+            2,
+            "late-game hidden lifted building search must dispatch 2 idle air fighters"
+        );
+        assert_ne!(orders[0].tags, orders[1].tags);
+        assert_ne!(orders[0].target, orders[1].target);
     }
 
     #[test]
@@ -4111,6 +4214,125 @@ mod tests {
                 && c.tags.len() == 3
                 && matches!(c.target, Target::Point { x, y } if (x - 12.0).hypot(y - 8.0) <= 2.0)),
             "AA Stalkers within 45t must recall to defend mineral line vs cloaked Banshee: {orders:?}"
+        );
+    }
+
+    #[test]
+    fn w20_wave_staging_ignores_overlord_batches_4rax_marines_and_gates_timing_push() {
+        let mut data = UnitData::default();
+        for (kind, gr, ar, food, structure) in [
+            (48, 5.0, 5.0, 1.0, false),  // Marine
+            (106, 0.0, 0.0, 0.0, false), // Overlord
+            (82, 0.0, 0.0, 1.0, false),  // Observer
+            (84, 0.1, 0.0, 1.0, false),  // Probe
+            (495, 0.0, 0.0, 4.0, false), // Oracle
+            (18, 0.0, 0.0, 0.0, true),   // CommandCenter
+            (59, 0.0, 0.0, 0.0, true),   // Nexus
+        ] {
+            data.units.insert(
+                kind,
+                UnitType {
+                    ground_range: gr,
+                    air_range: ar,
+                    food_required: food,
+                    structure,
+                    movement_speed: if structure { 0.0 } else { 3.15 },
+                    ..Default::default()
+                },
+            );
+        }
+        // 1. Overlord / Observer / Probe / Hallucination must NOT interrupt wave staging;
+        //    real combat units (Marine) and Oracle MUST interrupt staging.
+        assert!(!is_staging_interrupt_threat(
+            &unit(1, 106, 12.0, 12.0),
+            &data
+        ));
+        assert!(!is_staging_interrupt_threat(
+            &unit(2, 82, 12.0, 12.0),
+            &data
+        ));
+        assert!(!is_staging_interrupt_threat(
+            &unit(3, 84, 12.0, 12.0),
+            &data
+        ));
+        let mut hall = unit(4, 48, 12.0, 12.0);
+        hall.hallucination = true;
+        assert!(!is_staging_interrupt_threat(&hall, &data));
+        assert!(is_staging_interrupt_threat(&unit(5, 48, 12.0, 12.0), &data));
+        assert!(is_staging_interrupt_threat(
+            &unit(6, 495, 12.0, 12.0),
+            &data
+        ));
+
+        // 2. 4-Rax Cheese Terran batches >= 10 Marines even during 3:00-5:00 (< 6720L)
+        //    and ignores a lone enemy Overlord hovering near home.
+        let mut bytes = vec![
+            0x4a, 0xb1, 2, 0x22, 0xae, 2, 0x12, 0xab, 2, 8, 1, 0x12, 4, 8, 48, 16, 48, 0x1a, 0xa0,
+            2,
+        ];
+        bytes.extend(std::iter::repeat_n(0xffu8, 48 * 6));
+        let mut map = MapInfo::decode(&bytes).unwrap();
+        map.start_locations = vec![(8.0, 8.0), (42.0, 42.0)];
+        let mut world = World {
+            tick: 4_800,
+            food_used: 36,
+            ..Default::default()
+        };
+        world.allies.insert(1, unit(1, 18, 8.0, 8.0));
+        for tag in 10..16 {
+            world.allies.insert(tag, unit(tag, 48, 10.0, 10.0));
+        }
+        // Lone enemy Overlord hovering 16t from home (inside 2 * HOME_RADIUS = 24t, outside
+        // Marine local-combat range) + enemy Nexus across the map.
+        let mut ovi = unit(200, 106, 24.0, 10.0);
+        ovi.flying = true;
+        world.enemies.insert(200, ovi);
+        world.enemies.insert(201, unit(201, 59, 42.0, 42.0));
+        let mut ops = Operations {
+            first_departed: true,
+            departed: true,
+            terran_rush_batch: true,
+            ..Default::default()
+        };
+        let tags6: Vec<u64> = (10..16).collect();
+        let mut orders = Vec::new();
+        ops.plan(&world, &data, &map, &tags6, &mut orders);
+        assert!(
+            !orders.iter().any(|c| c.ability == ATTACK),
+            "6 Marines under 4-Rax terran_rush_batch must hold instead of trickling across map: {orders:?}"
+        );
+        for tag in 16..20 {
+            world.allies.insert(tag, unit(tag, 48, 10.5, 10.0));
+        }
+        let tags10: Vec<u64> = (10..20).collect();
+        orders.clear();
+        ops.plan(&world, &data, &map, &tags10, &mut orders);
+        assert!(
+            orders
+                .iter()
+                .any(|c| c.ability == ATTACK && c.tags.len() == 10),
+            "10 Marines under 4-Rax terran_rush_batch must launch together as one wave: {orders:?}"
+        );
+
+        // 3. --timing-attack holds initial departure below 32 supply until Stim/Blink/RoachSpeed ready.
+        let mut timing_ops = Operations {
+            timing_attack: true,
+            timing_upgrade_ready: false,
+            ..Default::default()
+        };
+        world.tick = 6_900;
+        orders.clear();
+        timing_ops.plan(&world, &data, &map, &tags10, &mut orders);
+        assert!(
+            !timing_ops.first_departed,
+            "10 supply without Stim/Blink/RoachSpeed must not depart early under --timing-attack"
+        );
+        timing_ops.timing_upgrade_ready = true;
+        orders.clear();
+        timing_ops.plan(&world, &data, &map, &tags10, &mut orders);
+        assert!(
+            timing_ops.first_departed,
+            "completing Stim/Blink/RoachSpeed must release the --timing-attack main push"
         );
     }
 }

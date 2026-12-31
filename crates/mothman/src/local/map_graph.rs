@@ -1295,6 +1295,130 @@ impl MapGraph {
             })
             .map(|n| (n.index, n.pos))
     }
+
+    /// Ranked list of distinct cleanup targets (up to `max_targets`, separated by >= 12 tiles)
+    /// for late-game scattered structure sweeps:
+    /// 1) Remembered grounded enemy structures from `EnemyStructureHistory` (halls first, then
+    ///    stray Gateways/Pylons/Hatcheries, excluding Creep Tumors),
+    /// 2) Remaining enemy-base `MapGraph` nodes,
+    /// 3) Unscouted / stalest non-owned expansion & enemy-main nodes.
+    pub fn cleanup_sweep_targets<const D: usize>(
+        &self,
+        nf: &[[f32; D]; MAX_MAP_NODES],
+        now: u32,
+        structures: &EnemyStructureHistory,
+        max_targets: usize,
+    ) -> Vec<(f32, f32)> {
+        if max_targets == 0 {
+            return Vec::new();
+        }
+        let mut out: Vec<(f32, f32)> = Vec::with_capacity(max_targets);
+        let push_distinct = |out: &mut Vec<(f32, f32)>, pt: (f32, f32)| -> bool {
+            if out.len() >= max_targets {
+                return false;
+            }
+            if out
+                .iter()
+                .any(|&(ox, oy)| (ox - pt.0).hypot(oy - pt.1) < 12.0)
+            {
+                return false;
+            }
+            out.push(pt);
+            true
+        };
+
+        // 1) Remembered grounded enemy structures (skip Creep Tumors 87/137/138).
+        let mut remembered: Vec<(bool, f32, u64, (f32, f32))> = structures
+            .records()
+            .filter(|r| !r.flying && !matches!(r.kind, 87 | 137 | 138))
+            .map(|r| {
+                let is_non_hall = !matches!(r.kind, 18 | 59 | 86 | 100 | 101 | 130 | 132);
+                let d_own = (r.x - self.own_main.0).hypot(r.y - self.own_main.1);
+                (is_non_hall, d_own, r.tag, (r.x, r.y))
+            })
+            .collect();
+        remembered.sort_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then_with(|| a.1.total_cmp(&b.1))
+                .then(a.2.cmp(&b.2))
+        });
+        for (_, _, _, pt) in remembered {
+            push_distinct(&mut out, pt);
+            if out.len() >= max_targets {
+                return out;
+            }
+        }
+
+        // 2) Enemy-base MapGraph nodes not already covered.
+        let mut enemy_nodes: Vec<&MapNode> = self
+            .nodes
+            .iter()
+            .filter(|n| n.index >= 2 && nf[n.index][NF_NODE_TYPE_ENEMY_BASE] > 0.5)
+            .collect();
+        enemy_nodes.sort_by(|a, b| {
+            a.dist_own_main
+                .total_cmp(&b.dist_own_main)
+                .then(a.index.cmp(&b.index))
+        });
+        for n in enemy_nodes {
+            push_distinct(&mut out, n.pos);
+            if out.len() >= max_targets {
+                return out;
+            }
+        }
+
+        // 3) Unscouted / stalest non-owned expansion and enemy-main nodes.
+        let mut stale_nodes: Vec<&MapNode> = self
+            .nodes
+            .iter()
+            .filter(|n| {
+                matches!(n.kind, NodeKind::EnemyMainNat | NodeKind::Expansion)
+                    && nf[n.index][NF_NODE_TYPE_OWN_BASE] < 0.5
+                    && n.last_scouted_tick
+                        .is_none_or(|t| now.saturating_sub(t) >= 336)
+            })
+            .collect();
+        stale_nodes.sort_by(|a, b| {
+            let ta = a.last_scouted_tick.unwrap_or(0);
+            let tb = b.last_scouted_tick.unwrap_or(0);
+            a.last_scouted_tick
+                .is_some()
+                .cmp(&b.last_scouted_tick.is_some())
+                .then(ta.cmp(&tb))
+                .then_with(|| a.dist_enemy_main.total_cmp(&b.dist_enemy_main))
+                .then(a.index.cmp(&b.index))
+        });
+        for n in stale_nodes {
+            push_distinct(&mut out, n.pos);
+            if out.len() >= max_targets {
+                return out;
+            }
+        }
+
+        // 4) Fallback: cycle oldest remaining non-owned expansion nodes even if recently scouted.
+        let mut recent_nodes: Vec<&MapNode> = self
+            .nodes
+            .iter()
+            .filter(|n| {
+                matches!(n.kind, NodeKind::EnemyMainNat | NodeKind::Expansion)
+                    && nf[n.index][NF_NODE_TYPE_OWN_BASE] < 0.5
+            })
+            .collect();
+        recent_nodes.sort_by(|a, b| {
+            let ta = a.last_scouted_tick.unwrap_or(0);
+            let tb = b.last_scouted_tick.unwrap_or(0);
+            ta.cmp(&tb)
+                .then_with(|| a.dist_enemy_main.total_cmp(&b.dist_enemy_main))
+                .then(a.index.cmp(&b.index))
+        });
+        for n in recent_nodes {
+            push_distinct(&mut out, n.pos);
+            if out.len() >= max_targets {
+                break;
+            }
+        }
+        out
+    }
 }
 
 #[cfg(test)]
@@ -1904,5 +2028,93 @@ mod tests {
         assert!((gf[GF_OWN_SIEGE_HEAVY_FRAC] - 500.0 / 800.0).abs() < 1e-5);
         assert!((gf[GF_SEEN_ENEMY_MOBILE_HARASS_FRAC] - 100.0 / 700.0).abs() < 1e-5);
         assert!((gf[GF_SEEN_ENEMY_SIEGE_HEAVY_FRAC] - 600.0 / 700.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn cleanup_sweep_targets_prioritizes_scattered_remembered_structures_and_expansions() {
+        let map = open_map();
+        let mut data = UnitData::default();
+        for kind in [59, 60, 62, 87] {
+            data.units.insert(
+                kind,
+                UnitType {
+                    structure: true,
+                    ..Default::default()
+                },
+            );
+        }
+        let mut w = World {
+            tick: 20_000,
+            ..Default::default()
+        };
+        w.allies.insert(
+            1,
+            Unit {
+                tag: 1,
+                kind: 18,
+                x: 20.0,
+                y: 20.0,
+                health: 1500.0,
+                progress: 1.0,
+                ..Default::default()
+            },
+        );
+        // Scattered Gateway + far Pylon + ignored Creep Tumor (87).
+        w.enemies.insert(
+            10,
+            Unit {
+                tag: 10,
+                kind: 62,
+                x: 142.0,
+                y: 141.0,
+                health: 500.0,
+                progress: 1.0,
+                ..Default::default()
+            },
+        );
+        w.enemies.insert(
+            11,
+            Unit {
+                tag: 11,
+                kind: 60,
+                x: 145.0,
+                y: 80.0,
+                health: 200.0,
+                progress: 1.0,
+                ..Default::default()
+            },
+        );
+        w.enemies.insert(
+            12,
+            Unit {
+                tag: 12,
+                kind: 87,
+                x: 80.0,
+                y: 80.0,
+                health: 50.0,
+                progress: 1.0,
+                ..Default::default()
+            },
+        );
+        let mut history = EnemyStructureHistory::default();
+        history.observe(&w, &data);
+        let mut mg = MapGraph::from_initial_world(
+            crate::economy::WorkerRace::Terran,
+            Some(crate::transport::game::Sc2Race::Protoss),
+            &w,
+            &map,
+        );
+        mg.observe(&w, &data, &history);
+        let (nf, _, _) = mg.extract_ops_features_v3(&w, &data, &history);
+        let targets = mg.cleanup_sweep_targets(&nf, w.tick, &history, 4);
+        assert!(targets.len() >= 2);
+        assert_eq!(targets[0], (145.0, 80.0));
+        assert_eq!(targets[1], (142.0, 141.0));
+        assert!(
+            !targets
+                .iter()
+                .any(|&(x, y)| (x - 80.0).hypot(y - 80.0) < 1.0),
+            "Creep Tumor must not become a cleanup target"
+        );
     }
 }

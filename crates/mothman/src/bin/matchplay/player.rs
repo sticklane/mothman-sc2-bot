@@ -486,6 +486,7 @@ pub fn play(
     let mut routes = operations::routes::Routes::new(route_recovery);
     let mut operations = operations::Operations::with_cohesion(cohesion);
     operations.batch_waves(batch_waves);
+    operations.timing_attack = timing_attack;
     operations.recall = recall;
     operations.stage_only = maxout;
     if reserve && guard_expansion {
@@ -566,7 +567,10 @@ pub fn play(
     let mut last_enemy_roach_tick: u32 = 0;
     let mut recent_enemy_armored_peak: usize = 0;
     let mut last_enemy_armored_tick: u32 = 0;
-    let mut food_ceiling: Option<(u32, u32)> = None;
+    let mut proxy_memory = threats::ProxyScoutMemory::default();
+    let mut larva_reject_cooldown: std::collections::BTreeMap<u64, u32> =
+        std::collections::BTreeMap::new();
+    let mut food_ceiling: Option<(u32, u32, u32)> = None;
     let mut building_placement_cooldown_until: u32 = 0;
     let mut blocked_expansion_pads: Vec<((f32, f32), u32)> = Vec::new();
     let mut last_ops_directives = operations::squads::OpsDirectives::default();
@@ -827,6 +831,7 @@ pub fn play(
             macro_tracker = Some(tracker);
             map_graph = Some(mg);
             rush = rush_goal.then(|| rush::State::new(own));
+            operations.terran_rush_batch = rush_goal && own == WorkerRace::Terran;
             is_tactical_drill =
                 shadow_book.is_none() && detect_tactical_drill(&world, &data, home_pos);
             if shadow_book.is_none()
@@ -1013,6 +1018,22 @@ pub fn play(
                 .delayed_errors
                 .entry(format!("{:?}/{:?}", err.ability, err.result))
                 .or_default() += 1;
+            if let Some(res) = err.result {
+                if let Some(tag) = err.unit_tag {
+                    record_larva_morph_reject(&mut larva_reject_cooldown, &world, &[tag], res.0);
+                }
+                if matches!(res.0, 13 | 14)
+                    && let Some(ab) = err.ability
+                {
+                    food_ceiling = Some(supply_ceiling_for_reject(
+                        &data,
+                        ab as u32,
+                        food_ceiling,
+                        world.food_used,
+                        world.food_cap,
+                    ));
+                }
+            }
             let expansion_error = data
                 .units
                 .get(&OpeningBuilding::expansion(race).kind())
@@ -1088,11 +1109,12 @@ pub fn play(
             contacts.observe(&world, &data);
         }
         let occupancy = mining.gas_occupancy(&world);
-        if let Some((used_at_cap, _)) = food_ceiling
-            && world.food_used != used_at_cap
+        if let Some((used_at_cap, cap_at_cap, _)) = food_ceiling
+            && (world.food_used != used_at_cap || world.food_cap != cap_at_cap)
         {
             food_ceiling = None;
         }
+        larva_reject_cooldown.retain(|_, &mut until| world.tick < until);
         let mut frame = macro_plan::Frame::observe(
             &world,
             &data,
@@ -1102,11 +1124,13 @@ pub fn play(
             occupancy.hidden,
             &structures,
         )?;
-        if let Some((used_at_cap, max_halves)) = food_ceiling
+        if let Some((used_at_cap, cap_at_cap, max_halves)) = food_ceiling
             && world.food_used == used_at_cap
+            && world.food_cap == cap_at_cap
         {
             frame.food_ceiling_halves = Some(max_halves);
         }
+        frame.blocked_producers = larva_reject_cooldown.keys().copied().collect();
         frame.cap_reapers(
             stats.army_by_kind.get(&49).copied().unwrap_or(0),
             world.tick,
@@ -1115,6 +1139,9 @@ pub fn play(
         if let Some(goal) = rush_commit {
             frame.commit_rush(&world, &data, goal)?;
         }
+        operations.timing_upgrade_ready = world.upgrades.contains(&research::STIM)
+            || world.upgrades.contains(&research::BLINK)
+            || world.upgrades.contains(&research::GLIAL);
         if rush.is_some() {
             operations.set_wave(rush_commit.map(|goal| goal.wave(&frame.combat)));
         }
@@ -1127,7 +1154,7 @@ pub fn play(
         frame.pair_due = early_pair && first_pair.len() < 2;
         let danger = if let Some(trace) = &mut books {
             let (danger, scouts) =
-                threats::signals_with_history(&world, &data, &map.start_locations, &structures);
+                threats::signals_with_map(&world, &data, &map, &structures, &mut proxy_memory);
             if world.tick < limit && script.release.is_none() {
                 trace.observe(
                     &world,
@@ -1145,7 +1172,7 @@ pub fn play(
             }
             danger
         } else {
-            threats::observe_with_history(&world, &data, &map, &structures)
+            threats::signals_with_map(&world, &data, &map, &structures, &mut proxy_memory).0
         };
         frame.worker_raid = danger.workers;
         frame.observe_pull(&world, &mut pull_income);
@@ -1241,6 +1268,11 @@ pub fn play(
                     |opt: Option<usize>| opt.and_then(|i| mg.nodes().get(i)).map(|n| n.pos);
                 let next_expand_pt = node_pos(ops_adv.next_expand_node);
                 expansion.set_preferred_expansion(next_expand_pt);
+                let sweep_pts = mg.cleanup_sweep_targets(&nf, world.tick, &structures, 4);
+                let mut cleanup_targets = [None; 4];
+                for (slot, pt) in cleanup_targets.iter_mut().zip(sweep_pts.iter().copied()) {
+                    *slot = Some(pt);
+                }
                 ops_directives = operations::squads::OpsDirectives {
                     main_push: node_pos(ops_adv.main_push_node),
                     p_main_push: ops_adv.main_push_prob,
@@ -1271,7 +1303,8 @@ pub fn play(
                     active_recon_target: node_pos(ops_adv.active_recon_node)
                         .or_else(|| mg.stalest_recon_node(&nf, world.tick).map(|(_, p)| p)),
                     p_active_recon: ops_adv.active_recon_prob,
-                    cleanup_target: mg.cleanup_sweep_target(&nf, world.tick).map(|(_, p)| p),
+                    cleanup_target: cleanup_targets[0],
+                    cleanup_targets,
                     intel_changeling: meta_adv.intel_probs
                         [mothman::local::macro_meta::INTEL_CHANGELING_DROP],
                     intel_halluc: meta_adv.intel_probs
@@ -2011,7 +2044,10 @@ pub fn play(
                             macro_plan::SoftMacroAction::Unit(mar),
                         );
                     }
-                    if let Some(gh) = support_tech::Plan::observe_ghost(&world, &data) {
+                    if (has_ghost_acad
+                        || terran_tech_building_bio_ready(bio_count, world.tick, world.vespene))
+                        && let Some(gh) = support_tech::Plan::observe_ghost(&world, &data)
+                    {
                         ghost_total = ghost_total.max(gh.unit.total_units());
                         let existing = gh.unit.total_units() as f32;
                         let ghost_p = if meta_adv.active {
@@ -2261,6 +2297,7 @@ pub fn play(
                         });
                     if !has_armory
                         && any_t1_started_or_done
+                        && terran_tech_building_bio_ready(bio_count, world.tick, world.vespene)
                         && let Some(step) =
                             research::Step::build_only(OpeningBuilding::Armory, &world, &data, 1)
                     {
@@ -4250,7 +4287,16 @@ pub fn play(
                     .is_some_and(|w| natural::under_siege(&world, w, &data))
             {
                 planner.replace(&world, &frame, bank)
-            } else if expand && rush_commit.is_none() {
+            } else if expand
+                && rush_commit.is_none()
+                && !timing_attack_holds_third_base(
+                    race,
+                    timing_attack,
+                    census.bases,
+                    world.tick,
+                    bank.minerals,
+                )
+            {
                 planner.observe(
                     &world,
                     census,
@@ -4487,7 +4533,14 @@ pub fn play(
             )?;
         }
         if macro_gas {
-            mining.propose_with_gas(&world, &data, race, &slots, &mut external);
+            mining.propose_with_gas_pull(
+                &world,
+                &data,
+                race,
+                &slots,
+                &mut external,
+                books.as_ref().map_or(0, |b| b.active_gas_pull),
+            );
         } else {
             mining.propose(&world, race, &slots, &mut external);
         }
@@ -4649,6 +4702,7 @@ pub fn play(
                 squad_mgr.propose_early_recon(
                     &world,
                     &data,
+                    &map,
                     &active_front_tags,
                     &transport_owned,
                     ops_directives,
@@ -5183,10 +5237,12 @@ pub fn play(
                 front_directive,
             );
         }
-        // Universal physics guard: never command Stasis-frozen units (buff 11 -> 23/2 rejects
-        // in cliff29-10), never let external MOVE touch immobile/morphing/cocoon/burrowed units
-        // (eliminates Zerg `16/2` NotSupported, #430), and never let ATTACK (23) touch unarmed
-        // Changelings (12..=17) or deployed LiberatorAG (734).
+        // Universal physics guard: never command Stasis-frozen units (buff 129 -> 23/2 rejects
+        // in cliff29-10), never target Stasis-frozen enemies or Sieged Tank min-range (< 2.25t)
+        // with ATTACK (23), never let external MOVE touch immobile/morphing/cocoon/burrowed units
+        // (eliminates Zerg `16/2` NotSupported, #430), never let ATTACK (23) touch unarmed
+        // Changelings (12..=17) or deployed LiberatorAG (734), and never let Ghost Snipe (2714)
+        // target non-biological/CreepTumor/Egg/Larva/Locust units (#648).
         for order in &mut external {
             order.tags.retain(|t| {
                 world
@@ -5202,12 +5258,46 @@ pub fn play(
                         .is_some_and(|u| !mothman::defense::pro_policy::is_immobile_unit(u, &data))
                 });
             } else if order.ability == 23 {
-                order.tags.retain(|t| {
-                    world
-                        .allies
-                        .get(t)
-                        .is_some_and(|u| !matches!(u.kind, 12..=17 | 734))
-                });
+                if let Target::Unit(target_tag) = order.target
+                    && let Some(enemy) = world.enemies.get(&target_tag)
+                {
+                    if mothman::perception::in_stasis(enemy) {
+                        order.tags.clear();
+                    } else {
+                        order.tags.retain(|t| {
+                            world.allies.get(t).is_some_and(|u| {
+                                !matches!(u.kind, 12..=17 | 734)
+                                    && (u.kind != 32
+                                        || (!enemy.flying
+                                            && (enemy.x - u.x).hypot(enemy.y - u.y)
+                                                - u.radius
+                                                - enemy.radius
+                                                >= 2.25))
+                            })
+                        });
+                    }
+                } else {
+                    order.tags.retain(|t| {
+                        world
+                            .allies
+                            .get(t)
+                            .is_some_and(|u| !matches!(u.kind, 12..=17 | 734))
+                    });
+                }
+            } else if order.ability == 2714
+                && let Target::Unit(target_tag) = order.target
+                && let Some(enemy) = world.enemies.get(&target_tag)
+            {
+                let valid_bio = !mothman::perception::in_stasis(enemy)
+                    && !enemy.hallucination
+                    && !matches!(enemy.kind, 87 | 103 | 137 | 138 | 151 | 489)
+                    && data
+                        .units
+                        .get(&enemy.kind)
+                        .is_some_and(|k| !k.structure && k.attributes.contains(&3));
+                if !valid_bio {
+                    order.tags.clear();
+                }
             }
         }
         external.retain(|c| !c.tags.is_empty());
@@ -5431,36 +5521,30 @@ pub fn play(
                         ..
                     } = action
                     {
-                        if matches!(result.0, 2 | 13 | 14) {
+                        record_larva_morph_reject(
+                            &mut larva_reject_cooldown,
+                            &world,
+                            tags,
+                            result.0,
+                        );
+                        if result.0 == 2 {
                             rejected_ability_cooldown
                                 .insert(*ability, world.tick.saturating_add(160));
                             if *ability == 710 {
                                 nuke_armed_academies.extend(tags.iter().copied());
                             }
-                            // On FoodUsageImpossible (14), clamp remaining free supply halves
-                            // strictly below the rejected command's food cost until food_used
-                            // changes so 200/200 Zerg eggs/cargo never loop 14 rejects (#445).
-                            if result.0 == 14 {
-                                let req_halves = data
-                                    .units
-                                    .values()
-                                    .find(|u| u.ability == *ability)
-                                    .map_or(2, |u| {
-                                        let h = (u.food_required * 2.0).round() as u32;
-                                        if *ability == 1343 { 2 } else { h.max(2) }
-                                    });
-                                let cap_h = req_halves.saturating_sub(1);
-                                food_ceiling = Some((
-                                    world.food_used,
-                                    food_ceiling.map_or(cap_h, |(prev_u, prev_c)| {
-                                        if prev_u == world.food_used {
-                                            prev_c.min(cap_h)
-                                        } else {
-                                            cap_h
-                                        }
-                                    }),
-                                ));
-                            }
+                        } else if matches!(result.0, 13 | 14) {
+                            // On NotEnoughFood (13) or FoodUsageImpossible (14), clamp remaining
+                            // free supply halves strictly below the rejected command's food cost
+                            // until food_used or food_cap changes so fractional/egg supply never
+                            // loops 13/14 rejects while still allowing 0-supply Overlords (#445, #638).
+                            food_ceiling = Some(supply_ceiling_for_reject(
+                                &data,
+                                *ability,
+                                food_ceiling,
+                                world.food_used,
+                                world.food_cap,
+                            ));
                         }
                         if origin.is_some_and(|o| o.source == 1) {
                             if let Some(point) = world.placement_point(*target) {
@@ -5995,17 +6079,12 @@ fn apply_playstyle_tilt(
     } else if timing_attack {
         // Pure pro 2-base timing attack across all 3 races (5:30-7:30 push window):
         // Zerg 2-base Roach/Ravager/Ling-Bane, Terran 2-base Stim/Tank/Medivac/Lib,
-        // Protoss 2-base Blink/Immortal/Prism/Oracle.
+        // Protoss 2-base Blink/Immortal/Prism/Oracle. Focus on one unified main-army push
+        // rather than splintering into runbys/flanks (#648).
         meta_adv.intent_probs[mm::INTENT_TIMING_PUSH] =
             (meta_adv.intent_probs[mm::INTENT_TIMING_PUSH] + 0.15).min(1.0);
         meta_adv.prefer_army = true;
         ops_directives.p_main_push = (ops_directives.p_main_push + 0.15).min(1.0);
-        if ops_directives.p_runby > 0.0 {
-            ops_directives.p_runby = (ops_directives.p_runby + 0.12).min(1.0);
-        }
-        if ops_directives.p_flank > 0.0 {
-            ops_directives.p_flank = (ops_directives.p_flank + 0.12).min(1.0);
-        }
         meta_adv.research_probs[mm::RES_CORE_UNIT] =
             (meta_adv.research_probs[mm::RES_CORE_UNIT] + 0.12).min(1.0);
         match race {
@@ -6541,6 +6620,34 @@ fn propose_ground_hazard_worker_evacuation(
     }
 }
 
+/// Enforce `--timing-attack`'s 2-base commitment past book handoff through the ~6:30
+/// (`8_736L`) sharp 2-base timing window for Terran/Protoss (`TR`/`PR`/`XR` T,P) so they
+/// never drop a premature 400m 3rd base at 4:34-5:00 while staging their timing army
+/// (Zerg exempt since Hatch #3 is Larva production + Drone morph cushion; allows surplus
+/// expand at >= 850m) (#648/#664).
+const TIMING_ATTACK_HOLD_THIRD_UNTIL: u32 = 8_736;
+
+fn timing_attack_holds_third_base(
+    race: WorkerRace,
+    timing_attack: bool,
+    bases: u32,
+    tick: u32,
+    minerals: u32,
+) -> bool {
+    race != WorkerRace::Zerg
+        && timing_attack
+        && bases >= 2
+        && tick < TIMING_ATTACK_HOLD_THIRD_UNTIL
+        && minerals < 850
+}
+
+/// Gate Terran premature `Armory` and `GhostAcademy` construction on having a real bio core
+/// (`>= 16` bio) or `>= 6:00` (`8_064L`) or high gas bank (`>= 450g`) so early gas is spent
+/// on Stim/Shield/Tanks/Medivacs rather than idle late-game buildings (#648).
+fn terran_tech_building_bio_ready(bio_count: f32, tick: u32, vespene: u32) -> bool {
+    bio_count >= 16.0 || tick >= 8_064 || vespene >= 450
+}
+
 /// Ghost training probability, scale, and under-threat allowance (`t_ghost`).
 /// Before `GhostAcademy` exists, strictly follows `MacroMeta` `COMP_GHOST_EMP` /
 /// `EG_TECH_SWITCH`. Once `GhostAcademy` is already complete, boosts initial Ghost
@@ -6643,6 +6750,57 @@ fn high_templar_or_pending(world: &World, data: &UnitData) -> bool {
                         .iter()
                         .any(|o| o.ability == train_ab || o.ability == warp_ab)))
     })
+}
+
+/// Per-tag Larva (kind 151) morph-reject backoff duration in loops (~2.1s Faster) so
+/// unmorphable orphan Larvae never spam consecutive 4-tick frames (#638).
+const LARVA_MORPH_REJECT_COOLDOWN_LOOPS: u32 = 48;
+
+/// Record a short per-tag backoff on any rejected Larva (`kind == 151`) for morph failures
+/// (`NotSupported`, `NotEnoughFood`, `FoodUsageImpossible`, placement/reachability errors).
+fn record_larva_morph_reject(
+    cooldowns: &mut std::collections::BTreeMap<u64, u32>,
+    world: &World,
+    tags: &[u64],
+    result_code: i32,
+) {
+    if !matches!(result_code, 2 | 13 | 14 | 41 | 44 | 150 | 208) {
+        return;
+    }
+    let until = world.tick.saturating_add(LARVA_MORPH_REJECT_COOLDOWN_LOOPS);
+    for &tag in tags {
+        if world.allies.get(&tag).is_some_and(|u| u.kind == 151) {
+            cooldowns.insert(tag, until);
+        }
+    }
+}
+
+/// Compute a tightened supply-halves ceiling keyed on `(food_used, food_cap)` when SC2
+/// rejects a unit morph/train with `NotEnoughFood (13)` or `FoodUsageImpossible (14)`.
+fn supply_ceiling_for_reject(
+    data: &UnitData,
+    ability: u32,
+    prev: Option<(u32, u32, u32)>,
+    food_used: u32,
+    food_cap: u32,
+) -> (u32, u32, u32) {
+    let req_halves = data
+        .units
+        .values()
+        .find(|u| u.ability == ability)
+        .map_or(2, |u| {
+            let h = (u.food_required * 2.0).round() as u32;
+            if ability == 1343 { 2 } else { h.max(2) }
+        });
+    let cap_h = req_halves.saturating_sub(1);
+    let tightened = prev.map_or(cap_h, |(prev_u, prev_cap, prev_h)| {
+        if prev_u == food_used && prev_cap == food_cap {
+            prev_h.min(cap_h)
+        } else {
+            cap_h
+        }
+    });
+    (food_used, food_cap, tightened)
 }
 
 #[cfg(test)]
@@ -6954,8 +7112,8 @@ mod rejection_tests {
         assert!((mt.intent_probs[mm::INTENT_TIMING_PUSH] - 0.55).abs() < 1e-5);
         assert!(mt.prefer_army);
         assert!((ot.p_main_push - 0.60).abs() < 1e-5);
-        assert!((ot.p_runby - 0.42).abs() < 1e-5);
-        assert!((ot.p_flank - 0.37).abs() < 1e-5);
+        assert!((ot.p_runby - base_ops.p_runby).abs() < 1e-5);
+        assert!((ot.p_flank - base_ops.p_flank).abs() < 1e-5);
         assert!(mt.research_probs[mm::RES_CORE_UNIT] > 0.10);
         assert!(mt.comp_probs[mm::COMP_LIBERATOR] > 0.08);
         assert!(mt.eco_targets[mm::ECO_WORKERS] < base.eco_targets[mm::ECO_WORKERS]);
@@ -7519,5 +7677,130 @@ mod rejection_tests {
         assert!(terran_hellion_comp_params(8064, 2, 18.0, 0, 0, true, 0.80).is_none());
         assert!(terran_hellion_comp_params(7000, 2, 18.0, 4, 4, true, 0.80).is_none());
         assert!(terran_hellion_comp_params(7000, 2, 18.0, 0, 6, true, 0.80).is_none());
+    }
+
+    #[test]
+    fn orphan_larva_morph_reject_cooldown_and_code13_supply_ceiling() {
+        let mut data = UnitData::default();
+        data.units.insert(
+            105,
+            UnitType {
+                ability: 1343,
+                food_required: 0.5,
+                ..Default::default()
+            },
+        );
+        data.units.insert(
+            110,
+            UnitType {
+                ability: 1351,
+                food_required: 2.0,
+                ..Default::default()
+            },
+        );
+        let mut w = World {
+            tick: 15_272,
+            food_used: 155,
+            food_cap: 156,
+            ..Default::default()
+        };
+        w.allies.insert(
+            100,
+            Unit {
+                tag: 100,
+                kind: 151,
+                health: 25.0,
+                progress: 1.0,
+                ..Default::default()
+            },
+        );
+        w.allies.insert(
+            101,
+            Unit {
+                tag: 101,
+                kind: 86, // Hatchery (non-Larva must NOT enter larva_reject_cooldown)
+                health: 1500.0,
+                progress: 1.0,
+                ..Default::default()
+            },
+        );
+        let mut cd = std::collections::BTreeMap::new();
+        record_larva_morph_reject(&mut cd, &w, &[100, 101], 13);
+        assert_eq!(
+            cd.get(&100),
+            Some(&(15_272 + LARVA_MORPH_REJECT_COOLDOWN_LOOPS))
+        );
+        assert!(!cd.contains_key(&101));
+
+        // Code 13 on Roach (1351, 4 halves) clamps ceiling to 3 halves; follow-up 13 on
+        // Zergling (1343, 2 halves) tightens to 1 half (allowing 0-supply Overlords).
+        let c1 = supply_ceiling_for_reject(&data, 1351, None, 155, 156);
+        assert_eq!(c1, (155, 156, 3));
+        let c2 = supply_ceiling_for_reject(&data, 1343, Some(c1), 155, 156);
+        assert_eq!(c2, (155, 156, 1));
+        // Once an Overlord finishes (food_cap increases 156 -> 164), new reject resets cleanly.
+        let c3 = supply_ceiling_for_reject(&data, 1351, Some(c2), 155, 164);
+        assert_eq!(c3, (155, 164, 3));
+    }
+
+    #[test]
+    fn w20_timing_attack_third_base_hold_and_terran_armory_ghost_bio_gate() {
+        // 1. --timing-attack enforces 2-base hold through 6:30 (8736L) for Terran/Protoss,
+        //    while allowing Zerg Hatch #3 (Larva production + Drone morph cushion, #664).
+        assert!(timing_attack_holds_third_base(
+            WorkerRace::Terran,
+            true,
+            2,
+            6_150,
+            450
+        ));
+        assert!(timing_attack_holds_third_base(
+            WorkerRace::Protoss,
+            true,
+            2,
+            8_735,
+            600
+        ));
+        assert!(!timing_attack_holds_third_base(
+            WorkerRace::Zerg,
+            true,
+            2,
+            6_150,
+            450
+        ));
+        assert!(!timing_attack_holds_third_base(
+            WorkerRace::Terran,
+            true,
+            1,
+            6_150,
+            450
+        )); // natural base #2 allowed
+        assert!(!timing_attack_holds_third_base(
+            WorkerRace::Terran,
+            true,
+            2,
+            8_736,
+            450
+        )); // >= 6:30 allowed
+        assert!(!timing_attack_holds_third_base(
+            WorkerRace::Terran,
+            true,
+            2,
+            6_500,
+            850
+        )); // mineral surplus allowed
+        assert!(!timing_attack_holds_third_base(
+            WorkerRace::Terran,
+            false,
+            2,
+            6_500,
+            450
+        )); // non-timing unaffected
+
+        // 2. Terran Armory & GhostAcademy wait for >= 16 bio or 6:00 (8064L) or >= 450 gas.
+        assert!(!terran_tech_building_bio_ready(10.0, 6_000, 120));
+        assert!(terran_tech_building_bio_ready(16.0, 6_000, 100));
+        assert!(terran_tech_building_bio_ready(8.0, 8_064, 100));
+        assert!(terran_tech_building_bio_ready(8.0, 6_000, 450));
     }
 }

@@ -14,6 +14,8 @@ const EARLY_RUSH_UNITS_END: u32 = 5_040;
 const EARLY_ATTACK_END: u32 = 5_376;
 const ONE_BASE_PRODUCTION_START: u32 = 1_008;
 const ONE_BASE_GASLESS_PROD_START: u32 = 1_568;
+const MISSING_MAIN_PROD_START: u32 = 1_680;
+const MISSING_MAIN_PROD_ZERG_START: u32 = 2_016;
 const TWO_BASE_PRODUCTION_START: u32 = 2_576;
 const EARLY_THREE_PRODUCERS_END: u32 = 3_920;
 const EARLY_FOUR_PRODUCERS_END: u32 = 5_152;
@@ -21,6 +23,7 @@ const HOME_BREACH_VALUE: u32 = 175;
 const EARLY_ATTACK_VALUE: u32 = 200;
 
 const HATCHERY: u32 = 86;
+const SPAWNING_POOL: u32 = 89;
 const ZEALOT: u32 = 73;
 const MARAUDER: u32 = 51;
 const BUNKER: u32 = 24;
@@ -177,15 +180,24 @@ pub struct Threats {
     pub rush: bool,
 }
 
+/// Fog-honest early proxy scout memory: latches when a live post-1:15 (1:30 Zerg) scout
+/// explores the enemy main plateau and confirms 1 base with zero main production, and clears
+/// immediately once production, a 2nd base, or the early-game window ends.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ProxyScoutMemory {
+    pub missing_main_prod: bool,
+}
+
 /// Observe player-visible threats combined with fog-retained `EnemyStructureHistory`
-/// so early scouted production structures remain active after the worker scout leaves or dies.
+/// and optional empty-main proxy scout memory.
 pub fn observe_with_history(
     world: &World,
     data: &UnitData,
     map: &MapInfo,
     history: &mothman::owm::EnemyStructureHistory,
 ) -> Threats {
-    signals_with_history(world, data, &map.start_locations, history).0
+    let mut mem = ProxyScoutMemory::default();
+    signals_with_map(world, data, map, history, &mut mem).0
 }
 
 #[cfg(test)]
@@ -199,11 +211,41 @@ fn observe_visible(world: &World, data: &UnitData, starts: &[Point]) -> Threats 
     .0
 }
 
+pub fn signals_with_map(
+    world: &World,
+    data: &UnitData,
+    map: &MapInfo,
+    history: &mothman::owm::EnemyStructureHistory,
+    proxy_memory: &mut ProxyScoutMemory,
+) -> (Threats, ScoutSignals) {
+    signals_inner(
+        world,
+        data,
+        &map.start_locations,
+        Some(map),
+        history,
+        proxy_memory,
+    )
+}
+
+#[cfg(test)]
 pub fn signals_with_history(
     world: &World,
     data: &UnitData,
     starts: &[Point],
     history: &mothman::owm::EnemyStructureHistory,
+) -> (Threats, ScoutSignals) {
+    let mut mem = ProxyScoutMemory::default();
+    signals_inner(world, data, starts, None, history, &mut mem)
+}
+
+fn signals_inner(
+    world: &World,
+    data: &UnitData,
+    starts: &[Point],
+    map: Option<&MapInfo>,
+    history: &mothman::owm::EnemyStructureHistory,
+    proxy_memory: &mut ProxyScoutMemory,
 ) -> (Threats, ScoutSignals) {
     let mut halls: Vec<_> = world
         .allies
@@ -235,8 +277,9 @@ pub fn signals_with_history(
     let mut home_combat_value = 0;
     let mut natural_contested = false;
     let mut enemy_halls = 0;
-    let mut enemy_main_hall: Option<Point> = None;
+    let mut enemy_main_hall: Option<(u32, Point)> = None;
     let mut production = 0;
+    let mut enemy_has_main_production = false;
     let mut early_basic_production = 0;
     let mut enemy_gas = 0;
     let mut enemy_cyber_or_addon = false;
@@ -275,10 +318,20 @@ pub fn signals_with_history(
         let hall = !enemy.flying && town_hall(kind);
         if hall {
             enemy_halls += 1;
-            enemy_main_hall.get_or_insert_with(|| point(enemy));
+            let pt = point(enemy);
+            enemy_main_hall = Some(match (enemy_main_hall, enemy_start) {
+                (Some(prev), Some(start))
+                    if distance_sq(prev.1, start) <= distance_sq(pt, start) =>
+                {
+                    prev
+                }
+                (Some(prev), None) => prev,
+                _ => (kind, pt),
+            });
         }
         let produces = !enemy.flying && production_structure(kind);
         production += usize::from(produces);
+        enemy_has_main_production |= produces || (!enemy.flying && kind == SPAWNING_POOL);
         early_basic_production += usize::from(!enemy.flying && matches!(kind, 21 | 62 | 133));
         enemy_gas += usize::from(gas_structure(kind));
         enemy_cyber_or_addon |= !enemy.flying && matches!(kind, 37 | 38 | 72);
@@ -349,10 +402,19 @@ pub fn signals_with_history(
         let hall = town_hall(kind);
         if hall {
             enemy_halls += 1;
-            enemy_main_hall.get_or_insert(pt);
+            enemy_main_hall = Some(match (enemy_main_hall, enemy_start) {
+                (Some(prev), Some(start))
+                    if distance_sq(prev.1, start) <= distance_sq(pt, start) =>
+                {
+                    prev
+                }
+                (Some(prev), None) => prev,
+                _ => (kind, pt),
+            });
         }
         let produces = production_structure(kind);
         production += usize::from(produces);
+        enemy_has_main_production |= produces || kind == SPAWNING_POOL;
         early_basic_production += usize::from(matches!(kind, 21 | 62 | 133));
         enemy_gas += usize::from(gas_structure(kind));
         enemy_cyber_or_addon |= matches!(kind, 37 | 38 | 72);
@@ -381,7 +443,7 @@ pub fn signals_with_history(
     let unit_signature = world.tick <= EARLY_RUSH_UNITS_END
         && (early_unit || crossed_zealots >= 2 || zealots >= 3 || roaches >= 4 || reapers >= 2);
     let early_attack = world.tick <= EARLY_ATTACK_END && crossed_value >= EARLY_ATTACK_VALUE;
-    let geysers_checked = enemy_main_hall.is_some_and(|main_pt| {
+    let geysers_checked = enemy_main_hall.is_some_and(|(_, main_pt)| {
         world
             .neutral
             .values()
@@ -392,6 +454,22 @@ pub fn signals_with_history(
             })
             .all(|g| world.visibility(g.x, g.y).is_none_or(|v| v >= 1))
     });
+    if enemy_halls >= 2 || enemy_has_main_production || world.tick > EARLY_THREE_PRODUCERS_END {
+        proxy_memory.missing_main_prod = false;
+    } else if let Some((hall_kind, main_pt)) = enemy_main_hall {
+        let min_tick = if matches!(hall_kind, HATCHERY | 100 | 101) {
+            MISSING_MAIN_PROD_ZERG_START
+        } else {
+            MISSING_MAIN_PROD_START
+        };
+        if enemy_halls == 1
+            && world.tick >= min_tick
+            && main_production_zone_explored(world, map, main_pt)
+        {
+            proxy_memory.missing_main_prod = true;
+        }
+    }
+    let proxy_or_missing = proxy || proxy_memory.missing_main_prod;
     let early_gasless_two_prod = enemy_halls == 1
         && world.tick >= ONE_BASE_GASLESS_PROD_START
         && world.tick <= EARLY_THREE_PRODUCERS_END
@@ -418,19 +496,85 @@ pub fn signals_with_history(
         rush: early_pool
             || cannons
             || home_breach
-            || (one_base && (proxy || unit_signature || early_attack))
+            || (one_base && (proxy_or_missing || unit_signature || early_attack))
             || mass_production,
     };
     let scouts = ScoutSignals {
         enemy_worker_rush: threats.workers,
         enemy_cannon_rush: cannons,
         enemy_early_pool: early_pool,
-        enemy_proxy_or_missing_prod: proxy,
+        enemy_proxy_or_missing_prod: proxy_or_missing,
         enemy_one_base_allin: one_base && (unit_signature || early_attack || mass_production),
         // A contested natural alone does not prove that its footprint is blocked.
         ..ScoutSignals::default()
     };
     (threats, scouts)
+}
+
+/// Fog-honest check that our scout actually entered and surveyed the enemy main plateau at
+/// the current tick (returns `false` when no visibility grid is present or vision is stale).
+fn main_production_zone_explored(world: &World, map: Option<&MapInfo>, main_pt: Point) -> bool {
+    let Some(main_vis) = world.visibility(main_pt.0, main_pt.1) else {
+        return false;
+    };
+    let mut total = 0u32;
+    let mut explored = 0u32;
+    let mut visible_now = u32::from(main_vis == 2);
+    if let Some(map) = map {
+        let ((lo_x, lo_y), (hi_x, hi_y)) = map.playable;
+        let main_elev = map.elevation(main_pt.0, main_pt.1);
+        for dy in [-14, -10, -6, -2, 2, 6, 10, 14] {
+            for dx in [-14, -10, -6, -2, 2, 6, 10, 14] {
+                let d2 = (dx * dx + dy * dy) as f32;
+                if !(25.0..=240.25).contains(&d2) {
+                    continue;
+                }
+                let x = main_pt.0 + dx as f32;
+                let y = main_pt.1 + dy as f32;
+                if x < lo_x as f32
+                    || x >= hi_x as f32
+                    || y < lo_y as f32
+                    || y >= hi_y as f32
+                    || !map.pathable(x, y)
+                {
+                    continue;
+                }
+                if let Some(elev) = main_elev
+                    && map.elevation(x, y) != Some(elev)
+                {
+                    continue;
+                }
+                total += 1;
+                if let Some(v) = world.visibility(x, y) {
+                    if v >= 1 {
+                        explored += 1;
+                    }
+                    if v == 2 {
+                        visible_now += 1;
+                    }
+                }
+            }
+        }
+        total >= 6 && explored * 10 >= total * 6 && visible_now >= 1
+    } else {
+        for r in [7.0f32, 12.0] {
+            for k in 0..8 {
+                let ang = k as f32 * std::f32::consts::FRAC_PI_4;
+                let x = main_pt.0 + r * ang.cos();
+                let y = main_pt.1 + r * ang.sin();
+                if let Some(v) = world.visibility(x, y) {
+                    total += 1;
+                    if v >= 1 {
+                        explored += 1;
+                    }
+                    if v == 2 {
+                        visible_now += 1;
+                    }
+                }
+            }
+        }
+        total >= 12 && explored * 10 >= total * 6 && visible_now >= 1
+    }
 }
 
 fn live(world: &World, unit: &Unit) -> bool {
@@ -863,6 +1007,153 @@ mod tests {
         assert!(
             t4.rush && s4.enemy_one_base_allin,
             "2 Gateways with 0 gas and 0 nat at 1:10 must trigger 1-base rush"
+        );
+    }
+
+    #[test]
+    fn missing_main_production_triggers_on_explored_empty_main_and_persists_in_fog() {
+        let mut data = UnitData::default();
+        for kind in [18, 20, 21, 59, 62, 86, 89] {
+            data.units.insert(
+                kind,
+                UnitType {
+                    structure: true,
+                    ..Default::default()
+                },
+            );
+        }
+        // Build a 64x64 open playable MapInfo with start locations at (12, 12) and (44, 44).
+        let wrap = |tag: u8, payload: &[u8]| -> Vec<u8> {
+            let mut out = vec![tag];
+            let mut n = payload.len();
+            loop {
+                let mut byte = (n & 0x7f) as u8;
+                n >>= 7;
+                if n != 0 {
+                    byte |= 0x80;
+                }
+                out.push(byte);
+                if n == 0 {
+                    break;
+                }
+            }
+            out.extend_from_slice(payload);
+            out
+        };
+        let mut img = vec![0x08, 1, 0x12, 4, 0x08, 64, 0x10, 64];
+        img.extend(wrap(0x1a, &[0xff; 512]));
+        let start_raw = wrap(0x12, &img);
+        let game_info = wrap(0x22, &start_raw);
+        let raw = wrap(0x4a, &game_info);
+        let mut map = MapInfo::decode(&raw).unwrap();
+        map.start_locations = vec![(12.0, 12.0), (44.0, 44.0)];
+
+        let mut world = World {
+            tick: MISSING_MAIN_PROD_START, // 1:15 Faster
+            ..World::default()
+        };
+        world.allies.insert(1, unit(1, 18, 12.0, 12.0));
+        // Enemy Terran main at (44, 44) with CC + 2 Refineries, ZERO Barracks (proxy 2-Rax!).
+        world.enemies.insert(10, unit(10, 18, 44.0, 44.0));
+        world.enemies.insert(11, unit(11, 20, 50.0, 44.0));
+        world.enemies.insert(12, unit(12, 20, 44.0, 50.0));
+        let mut history = mothman::owm::EnemyStructureHistory::default();
+        history.observe(&world, &data);
+
+        // 1) No visibility grid -> MUST NOT fire.
+        let mut mem = ProxyScoutMemory::default();
+        let (t0, s0) = signals_with_map(&world, &data, &map, &history, &mut mem);
+        assert!(!t0.rush && !s0.enemy_proxy_or_missing_prod);
+
+        // 2) Unexplored visibility grid (all 0s) -> MUST NOT fire.
+        let mut vis = vec![0u8; 64 * 64];
+        world.visibility_map = mothman::world::VisibilityMap::from_pixels(64, 64, vis.clone());
+        let (t1, s1) = signals_with_map(&world, &data, &map, &history, &mut mem);
+        assert!(!t1.rush && !s1.enemy_proxy_or_missing_prod);
+
+        // 3) Scout explored the enemy main plateau (v=1) and actively sees it (v=2) BEFORE 1:15 -> NOT YET.
+        for y in 28..=60 {
+            for x in 28..=60 {
+                vis[y * 64 + x] = if (40..=48).contains(&x) && (40..=48).contains(&y) {
+                    2
+                } else {
+                    1
+                };
+            }
+        }
+        world.visibility_map = mothman::world::VisibilityMap::from_pixels(64, 64, vis.clone());
+        world.tick = MISSING_MAIN_PROD_START - 1;
+        let (t_early, s_early) = signals_with_map(&world, &data, &map, &history, &mut mem);
+        assert!(!t_early.rush && !s_early.enemy_proxy_or_missing_prod);
+
+        // 4) At 1:15 with explored empty enemy main + active scout vision -> MUST trigger proxy!
+        world.tick = MISSING_MAIN_PROD_START;
+        let (t2, s2) = signals_with_map(&world, &data, &map, &history, &mut mem);
+        assert!(
+            t2.rush && s2.enemy_proxy_or_missing_prod,
+            "explored empty enemy Terran main at 1:15 must trigger enemy_proxy_or_missing_prod"
+        );
+
+        // 5) Worker scout dies/leaves (vis drops to fog=1, world.enemies empty) -> persists in fog!
+        for v in &mut vis {
+            if *v == 2 {
+                *v = 1;
+            }
+        }
+        world.visibility_map = mothman::world::VisibilityMap::from_pixels(64, 64, vis.clone());
+        world.enemies.clear();
+        world.tick = MISSING_MAIN_PROD_START + 200;
+        history.observe(&world, &data);
+        let (t3, s3) = signals_with_map(&world, &data, &map, &history, &mut mem);
+        assert!(
+            t3.rush && s3.enemy_proxy_or_missing_prod,
+            "latched missing_main_prod must persist in fog after scout dies"
+        );
+
+        // 6) Enemy Barracks spotted (or 2nd CC spotted) -> clears cleanly!
+        let mut vis_back = vis.clone();
+        for y in 40..=48 {
+            for x in 40..=48 {
+                vis_back[y * 64 + x] = 2;
+            }
+        }
+        world.visibility_map = mothman::world::VisibilityMap::from_pixels(64, 64, vis_back.clone());
+        world.enemies.insert(13, unit(13, 21, 40.0, 44.0));
+        history.observe(&world, &data);
+        let (_, s4) = signals_with_map(&world, &data, &map, &history, &mut mem);
+        assert!(
+            !s4.enemy_proxy_or_missing_prod,
+            "spotting a Barracks must clear missing_main_prod"
+        );
+
+        // 7) Zerg Hatchery with Spawning Pool at 1:30 must NOT trigger; empty 1-base Zerg at 1:20 must NOT trigger; empty 1-base Zerg at 1:30 triggers.
+        let mut wz = World {
+            tick: MISSING_MAIN_PROD_START + 100, // 1:20 (< 1:30 Zerg threshold)
+            ..World::default()
+        };
+        wz.visibility_map = mothman::world::VisibilityMap::from_pixels(64, 64, vis_back);
+        wz.allies.insert(1, unit(1, 18, 12.0, 12.0));
+        wz.enemies.insert(20, unit(20, HATCHERY, 44.0, 44.0));
+        let mut hz = mothman::owm::EnemyStructureHistory::default();
+        hz.observe(&wz, &data);
+        let mut mz = ProxyScoutMemory::default();
+        assert!(
+            !signals_with_map(&wz, &data, &map, &hz, &mut mz)
+                .1
+                .enemy_proxy_or_missing_prod
+        );
+        wz.tick = MISSING_MAIN_PROD_ZERG_START; // 1:30
+        assert!(
+            signals_with_map(&wz, &data, &map, &hz, &mut mz)
+                .1
+                .enemy_proxy_or_missing_prod
+        );
+        wz.enemies.insert(21, unit(21, SPAWNING_POOL, 40.0, 44.0));
+        hz.observe(&wz, &data);
+        assert!(
+            !signals_with_map(&wz, &data, &map, &hz, &mut mz)
+                .1
+                .enemy_proxy_or_missing_prod
         );
     }
 }

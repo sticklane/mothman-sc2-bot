@@ -440,7 +440,7 @@ fn verify_retreat_hysteresis_and_wave_muster_bounds() {
     let mode: u8 = kani::any();
     let muster = wave_muster_supply(enemy_sup, fwd_sup, food_used, mode);
     assert!(muster.is_finite());
-    assert!((0.0..=44.0).contains(&muster));
+    assert!((0.0..=72.0).contains(&muster));
     if food_used >= 184 {
         assert_eq!(muster, 0.0);
     } else if mode == 1 {

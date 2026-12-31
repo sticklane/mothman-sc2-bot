@@ -93,6 +93,109 @@ fn queen_goal(bases: u32, pretrain: bool, air_warning: bool) -> u32 {
     }
 }
 
+/// Returns `(urgent_queen_target, protect_150m_escrow)` for Zerg's top-priority base Queens.
+/// Under ground pressure, caps urgent Queens at `<= bases.min(4)` (1/base) and drops the 150m
+/// `air_warning` escrow lockout whenever `live_queens >= bases`. Also drops the 150m lockout
+/// when `live_queens >= bases` and no actual air/Stargate/Starport threat is observed (#648).
+fn zerg_urgent_queen_policy(
+    bases: u32,
+    pretrain: bool,
+    air_warning: bool,
+    real_air_warning: bool,
+    ground_pressure: bool,
+    live_queens: u32,
+) -> (u32, bool) {
+    let target = if ground_pressure {
+        queen_goal(bases, false, false).min(4)
+    } else {
+        queen_goal(bases, pretrain, air_warning)
+    };
+    let drop_air_lockout = live_queens >= bases && (ground_pressure || !real_air_warning);
+    let protect_escrow = pretrain || (air_warning && !drop_air_lockout);
+    (target, protect_escrow)
+}
+
+/// Base #2 (all races) and calm Zerg Hatch #3+ may save via `Action::Save` so 50m Larva
+/// spawns never permanently starve a 300m Hatchery; Terran/Protoss base >= 3 and threatened
+/// Zerg NEVER freeze active combat production (#648/#664).
+fn hard_save_natural(
+    race: WorkerRace,
+    build_natural: super::natural::Action,
+    completed_bases: u32,
+    threatened: bool,
+) -> bool {
+    build_natural == super::natural::Action::Save
+        && (completed_bases <= 1 || (race == WorkerRace::Zerg && !threatened))
+}
+
+/// Saving for Terran/Protoss base >= 3 (or threatened Zerg) pauses non-essential new
+/// buildings/upgrades while active Barracks, Factory, Starport, Gateway, and Robo unit
+/// training keeps cycling continuously (#648/#664).
+fn saving_third_plus_base(
+    race: WorkerRace,
+    build_natural: super::natural::Action,
+    completed_bases: u32,
+    threatened: bool,
+) -> bool {
+    build_natural == super::natural::Action::Save
+        && !hard_save_natural(race, build_natural, completed_bases, threatened)
+}
+
+/// Gate Zerg Gas #2/#3 during early mid-game (`< 8:00` = `10_752L`) so Zerg never opens
+/// extra Extractors while mineral-starved or floating heavily, while still allowing Gas #2
+/// (`ready_geysers <= 1`) before 5:30 on saturated 2-3 bases (#648/#664).
+fn zerg_early_gas_capped(
+    tick: u32,
+    vespene: u32,
+    mineral_workers: u32,
+    ready_geysers: u32,
+) -> bool {
+    if tick >= 10_752 {
+        return false;
+    }
+    if ready_geysers <= 1 {
+        let gas_cap = if mineral_workers >= 30 { 500 } else { 350 };
+        vespene >= gas_cap || mineral_workers < 20
+    } else {
+        vespene >= 250 || mineral_workers < 28
+    }
+}
+
+/// Returns true when visible enemy non-worker ground combat value exceeds our own
+/// live non-worker ground combat value (and is at least 150 resources), used to release
+/// Zerg's 150m `air_warning` Queen escrow lockout and keep extra Queens behind core army (#648).
+fn enemy_ground_exceeds_ours(world: &World, data: &UnitData) -> bool {
+    let ground_combat_val = |u: &mothman::world::Unit| -> f32 {
+        if u.health <= 0.0
+            || u.progress < 1.0
+            || u.hallucination
+            || u.flying
+            || matches!(u.kind, 45 | 84 | 104)
+            || world.dead_units.contains(&u.tag)
+        {
+            return 0.0;
+        }
+        let Some(k) = data.units.get(&u.kind) else {
+            return 0.0;
+        };
+        if k.structure || k.ground_range <= 0.0 {
+            return 0.0;
+        }
+        (k.mineral_cost.saturating_add(k.vespene_cost)).max(25) as f32
+    };
+    let enemy_val: f32 = world
+        .enemies
+        .values()
+        .filter(|e| mothman::perception::enemy_visible(world, e))
+        .map(ground_combat_val)
+        .sum();
+    if enemy_val < 150.0 {
+        return false;
+    }
+    let own_val: f32 = world.allies.values().map(ground_combat_val).sum();
+    enemy_val > own_val
+}
+
 fn pending_base(
     world: &World,
     base_kind: u32,
@@ -406,9 +509,12 @@ pub struct Frame {
     food_used: u32,
     pub(super) building_placement_blocked: bool,
     pub(super) addon_blocked_producers: std::collections::BTreeSet<u64>,
+    pub(super) blocked_producers: std::collections::BTreeSet<u64>,
     reaper_capped: bool,
     midgame: bool,
     early_midgame: bool,
+    world_tick: u32,
+    ready_geysers: u32,
     builder_en_route: bool,
     incomplete_sites: u32,
     hunt: bool,
@@ -425,6 +531,7 @@ pub struct Frame {
     pub combat: CombatProduction,
     pub queen: Option<CombatProduction>,
     air_warning: bool,
+    real_air_warning: bool,
     pub(super) sites: u32,
     // Count all jobs when deciding whether to expand, even if some
     // should be filled by transfers rather than new workers.
@@ -653,6 +760,18 @@ impl Frame {
         let gt = gas_geysers_target.clamp(2, 12);
         let oct = oc_pf_target.clamp(3, 8);
         let inc = income::observe(world, self.race);
+        self.ready_geysers = inc.ready_geysers;
+        let gt = if self.race == WorkerRace::Zerg
+            && zerg_early_gas_capped(
+                world.tick,
+                world.vespene,
+                inc.mineral_workers,
+                inc.ready_geysers,
+            ) {
+            gt.min(inc.ready_geysers.max(1))
+        } else {
+            gt
+        };
         self.learned_base_target = Some(bt);
         self.learned_worker_target = Some(wt);
         self.learned_gas_target = Some(gt);
@@ -893,14 +1012,22 @@ impl Frame {
             ProductionBuilding::observe_goal(world, data, tech, goal)
         }
         .ok_or("missing production data")?;
+        let ready_geysers = income::observe(world, race).ready_geysers;
         let (gas, research, advanced, reaper_capped) = if use_gas {
-            let mut target = if expand {
-                gas_goal(income::observe(world, race))
-            } else {
-                1
-            };
+            let inc = income::observe(world, race);
+            let mut target = if expand { gas_goal(inc) } else { 1 };
             if expand {
-                target = midgame_gas_target(target, world.tick, income::observe(world, race));
+                target = midgame_gas_target(target, world.tick, inc);
+                if race == WorkerRace::Zerg
+                    && zerg_early_gas_capped(
+                        world.tick,
+                        world.vespene,
+                        inc.mineral_workers,
+                        inc.ready_geysers,
+                    )
+                {
+                    target = target.min(inc.ready_geysers.max(1));
+                }
             }
             let gas = GasProduction::observe_goal(world, data, race, target, |site| {
                 !structures.under_fire(data, site)
@@ -1016,9 +1143,12 @@ impl Frame {
             food_used: world.food_used,
             building_placement_blocked: false,
             addon_blocked_producers: std::collections::BTreeSet::new(),
+            blocked_producers: std::collections::BTreeSet::new(),
             reaper_capped,
             midgame: world.tick >= super::rush::TRANSITION_TICK,
             early_midgame: world.tick >= mothman::local::macro_meta::MACRO_META_MIN_TICK,
+            world_tick: world.tick,
+            ready_geysers,
             builder_en_route,
             incomplete_sites,
             hunt: false,
@@ -1055,6 +1185,8 @@ impl Frame {
             building,
             combat,
             air_warning: queen.is_some() && super::threats::air_warning(world, data, structures),
+            real_air_warning: queen.is_some()
+                && super::threats::air_warning(world, data, structures),
             queen,
             sites,
             workers_wanted,
@@ -1302,9 +1434,11 @@ impl Frame {
                         .flat_map(SoftMacroCandidate::open_slots),
                 )
                 .chain(self.combat.open_slots())
-                .chain(self.queen.iter().flat_map(CombatProduction::open_slots)),
+                .chain(self.queen.iter().flat_map(CombatProduction::open_slots))
+                .filter(|slot| !self.blocked_producers.contains(&slot.producer.0)),
             self.workers
                 .occupied_producers()
+                .chain(self.blocked_producers.iter().copied().map(ProducerTag))
                 .chain(self.combat.occupied_producers())
                 .chain(
                     self.book_product
@@ -2075,7 +2209,11 @@ impl Frame {
         {
             return false;
         }
-        if self.race == WorkerRace::Zerg && self.support.is_some() {
+        let zerg_early_gas_cap = if self.ready_geysers <= 1 { 450 } else { 250 };
+        if self.race == WorkerRace::Zerg
+            && self.support.is_some()
+            && (!self.early_midgame || self.world_tick >= 10_752 || bank.gas < zerg_early_gas_cap)
+        {
             return true;
         }
         let next = self
@@ -2088,8 +2226,16 @@ impl Frame {
             .unwrap_or_default();
         if self.early_midgame {
             // Past 5:00 (`MACRO_META_MIN_TICK`), scale active gas cleanly toward MacroMeta v5's
-            // learned `ECO_ACTIVE_GAS` target (pro 6-8 Zerg geysers in 8-16m).
-            let (gas_thresh, min_buf) = if self.learned_gas_target.is_some() {
+            // learned `ECO_ACTIVE_GAS` target (pro 6-8 Zerg geysers in 8-16m), while separating
+            // Zerg Gas #2 (<= 450g on 1 Extractor) from Gas #3+ (<= 250g) before 8:00 (#648/#664).
+            let (gas_thresh, min_buf) = if self.race == WorkerRace::Zerg && self.world_tick < 10_752
+            {
+                if self.ready_geysers <= 1 {
+                    (next.max(450), 100)
+                } else {
+                    (next.max(250), 150)
+                }
+            } else if self.learned_gas_target.is_some() {
                 if self.race == WorkerRace::Zerg {
                     (next.max(700), 100)
                 } else {
@@ -2754,8 +2900,17 @@ impl Frame {
                 }
             }
         }
+        // Base #2 (all races) and calm Zerg Hatch #3+ may save via `Action::Save`; Terran/Protoss
+        // base >= 3 and threatened Zerg keep active combat production cycling continuously (#648/#664).
+        let completed_bases = self.natural.as_ref().map_or(1, |n| n.completed_count());
+        let saving_natural =
+            hard_save_natural(self.race, build_natural, completed_bases, self.threatened);
+        let saving_third_plus =
+            saving_third_plus_base(self.race, build_natural, completed_bases, self.threatened);
+        let queen_ground_pressure = self.race == WorkerRace::Zerg
+            && (self.threatened || self.worker_raid || enemy_ground_exceeds_ours(world, data));
         if let Some(plan) = &self.support
-            && build_natural != super::natural::Action::Save
+            && !saving_natural
             && !need_first
             && !self.pair_due
             && !self.pair_budget
@@ -2776,6 +2931,7 @@ impl Frame {
                     self.threatened,
                 );
             if (safe || midgame_tech_ready)
+                && !saving_third_plus
                 && !counter_air
                 && plan.committed()
                 && let Some(step) = &self.mobility
@@ -2838,13 +2994,14 @@ impl Frame {
                     Decision::Train(product) => {
                         return Ok(product.reserve_idle(ledger).map(PurchasePlan::Army));
                     }
-                    Decision::Build(kind, site) => {
+                    Decision::Build(kind, site) if !saving_third_plus => {
                         return Ok(plan
                             .building
                             .reserve(ledger, site)
                             .map(|r| PurchasePlan::Building(kind, r)));
                     }
-                    Decision::Save => return Ok(None),
+                    Decision::Save if !saving_third_plus => return Ok(None),
+                    Decision::Build(_, _) | Decision::Save => {}
                     Decision::Continue { gas_floor } => {
                         floor = floor.max(plan.gas_floor(gas_floor, self.threatened));
                         let need_early_gas_escrow =
@@ -3032,9 +3189,6 @@ impl Frame {
                 && self.current_lines_staffed
                 && expanding;
             let warning = homes.is_some() && self.air_warning;
-            // Training stays behind opening and supply commitments. Only
-            // a post-opening warning may protect future mineral income.
-            let target = queen_goal(bases, pretrain, self.air_warning).max(self.extra_queens);
             let pending = world
                 .allies
                 .values()
@@ -3042,11 +3196,20 @@ impl Frame {
                 .flat_map(|u| &u.orders)
                 .filter(|o| o.ability == plan.ability())
                 .count() as u32;
-            if plan.completed_units() + pending < target {
+            let live_queens = plan.completed_units() + pending;
+            let (target, protect_escrow) = zerg_urgent_queen_policy(
+                bases,
+                pretrain,
+                warning,
+                self.real_air_warning,
+                queen_ground_pressure,
+                live_queens,
+            );
+            if live_queens < target {
                 if bank.minerals >= plan.price().minerals {
                     return Ok(plan.reserve_idle(ledger).map(PurchasePlan::Army));
                 }
-                if (pretrain || warning) && income::observe(world, self.race).minerals > 0. {
+                if protect_escrow && income::observe(world, self.race).minerals > 0. {
                     ledger.protect(plan.price());
                     return Ok(None);
                 }
@@ -3134,8 +3297,9 @@ impl Frame {
             );
         }
         // Preserve supply, core tech, workers and emergency purchases above.
-        // Reassess next observation. No synthetic ledger credit is created.
-        if build_natural == super::natural::Action::Save {
+        // Only natural base #2 may hard-freeze active combat production while saving;
+        // base >= 3 continues cycling active Barracks/Factory/Starport/Gateway/Robo lines (#648).
+        if saving_natural {
             return Ok(None);
         }
         if let Some((step, preserve)) = &self.blink
@@ -3175,14 +3339,23 @@ impl Frame {
         // 64L placement cooldown instead of firing 4-8 cascaded SC2 RPCs per tick (e02 latency).
         let mut site_blocked = world.tick >= 6720 && self.building_placement_blocked;
         if !counter_air
-            && build_natural == super::natural::Action::Wait
+            && (build_natural == super::natural::Action::Wait || saving_third_plus)
             && !self.soft_candidates.is_empty()
         {
             let cur_bank = ledger.available();
             let mut ranked: Vec<usize> = (0..self.soft_candidates.len())
                 .filter(|&i| {
                     let c = &self.soft_candidates[i];
-                    (!self.threatened || c.allow_when_threatened || midgame_tech_ready)
+                    let allowed_while_saving = !saving_third_plus
+                        || match &c.action {
+                            SoftMacroAction::Unit(_) => true,
+                            SoftMacroAction::Support(p) => p.building.goal_already_complete(),
+                            SoftMacroAction::Upgrade(_)
+                            | SoftMacroAction::Anchor(_)
+                            | SoftMacroAction::Morph(_) => false,
+                        };
+                    allowed_while_saving
+                        && (!self.threatened || c.allow_when_threatened || midgame_tech_ready)
                         && c.utility > 0.0
                         && c.is_physically_available()
                 })
@@ -3437,7 +3610,7 @@ impl Frame {
         // do not let ongoing map pressure freeze Terran out of Starport/Medivacs/Shield/Labs.
         if !counter_air
             && (!self.threatened || midgame_tech_ready)
-            && build_natural == super::natural::Action::Wait
+            && (build_natural == super::natural::Action::Wait || saving_third_plus)
             && let Some(plan) = &self.medivac
         {
             let mut med_bank = ledger.available();
@@ -3457,7 +3630,8 @@ impl Frame {
                 plan.decide(game, world, data, med_bank, false, self.shelter)?
             {
                 return Ok(product.reserve_idle(ledger).map(PurchasePlan::Army));
-            } else if !site_blocked
+            } else if !saving_third_plus
+                && !site_blocked
                 && need_starport
                 && plan.building.prerequisites_ready()
                 && plan.building.open_slots().next().is_some()
@@ -3593,7 +3767,7 @@ impl Frame {
         // Late-game splash ceiling: Protoss Robotics Bay + Colossi, Zerg Lurker Den + Lurkers.
         if !counter_air
             && (!self.threatened || midgame_tech_ready)
-            && build_natural == super::natural::Action::Wait
+            && (build_natural == super::natural::Action::Wait || saving_third_plus)
             && let Some(plan) = &self.splash
         {
             let s_bank = ledger.available();
@@ -3602,7 +3776,8 @@ impl Frame {
                 plan.decide(game, world, data, s_bank, false, self.shelter)?
             {
                 return Ok(product.reserve_idle(ledger).map(PurchasePlan::Army));
-            } else if !site_blocked
+            } else if !saving_third_plus
+                && !site_blocked
                 && !plan.building.goal_already_complete()
                 && !plan.building.observed_pending()
                 && plan.building.needs_site()
@@ -3629,7 +3804,7 @@ impl Frame {
         // Baneling, Corruptor, Viper, Ultralisk) driven by MacroMeta v3 comp head + army gaps.
         if !counter_air
             && (!self.threatened || midgame_tech_ready || self.macro_tech_priority)
-            && build_natural == super::natural::Action::Wait
+            && (build_natural == super::natural::Action::Wait || saving_third_plus)
             && let Some(plan) = &self.comp_unit
         {
             let c_bank = ledger.available();
@@ -3638,7 +3813,8 @@ impl Frame {
                 plan.decide(game, world, data, c_bank, false, self.shelter)?
             {
                 return Ok(product.reserve_idle(ledger).map(PurchasePlan::Army));
-            } else if !site_blocked
+            } else if !saving_third_plus
+                && !site_blocked
                 && !plan.building.goal_already_complete()
                 && !plan.building.observed_pending()
                 && plan.building.needs_site()
@@ -3838,6 +4014,40 @@ impl Frame {
             if has_gas_spender_waiting {
                 return Ok(None);
             }
+        }
+        // Extra creep/AA Queens (4..6) stay strictly behind Drones, Lair, tech, and core army:
+        // when calm (no ground pressure), train before pure-mineral Ling dump; under ground
+        // pressure, train only if core Larva army slots are already satisfied (#648).
+        let extra_queen_ready = self.rush.is_none()
+            && self.opening.is_none()
+            && self.extra_queens > 0
+            && self.queen.as_ref().is_some_and(|plan| {
+                if plan.open_slots().next().is_none()
+                    || plan.price().supply_halves > bank.supply_halves
+                    || ledger.available().minerals < plan.price().minerals
+                {
+                    return false;
+                }
+                let pending = world
+                    .allies
+                    .values()
+                    .filter(|u| mothman::perception::town_hall(u, world))
+                    .flat_map(|u| &u.orders)
+                    .filter(|o| o.ability == plan.ability())
+                    .count() as u32;
+                plan.completed_units() + pending < self.extra_queens
+            });
+        let combat_ready = self.combat.prerequisites_ready()
+            && self.combat.open_slots().next().is_some()
+            && ledger.available().minerals >= self.combat.price().minerals
+            && ledger.available().gas >= self.combat.price().gas
+            && ledger.available().supply_halves >= self.combat.price().supply_halves;
+        if extra_queen_ready && (!queen_ground_pressure || !combat_ready) {
+            return Ok(self
+                .queen
+                .as_ref()
+                .and_then(|plan| plan.reserve_idle(ledger))
+                .map(PurchasePlan::Army));
         }
         Ok(self.combat.reserve_idle(ledger).map(PurchasePlan::Army))
     }
@@ -5462,5 +5672,377 @@ mod tests {
         // 3) Without a BanelingNest (normal non-book Zerg / ZvP Roach): must NOT defer!
         w.allies.remove(&3);
         assert!(!frame.defer_fallback_roach_warren(&w, *tech, rw, bank));
+    }
+
+    #[test]
+    fn blocked_producers_excludes_rejected_larva_from_ledger_while_keeping_healthy_larva() {
+        let mut data = UnitData::default();
+        for (kind, ability, minerals, gas, food, provided, structure) in [
+            (86, 1152, 350, 0, 0.0, 6.0, true),
+            (88, 1154, 75, 0, 0.0, 0.0, true),
+            (89, 1155, 250, 0, 0.0, 0.0, true),
+            (97, 1165, 200, 0, 0.0, 0.0, true),
+            (104, 1342, 50, 0, 1.0, 0.0, false),
+            (105, 1343, 50, 0, 1.0, 0.0, false),
+            (106, 1344, 100, 0, 0.0, 8.0, false),
+            (110, 1351, 75, 25, 2.0, 0.0, false),
+            (126, 1632, 150, 0, 2.0, 0.0, false),
+            (151, 0, 0, 0, 0.0, 0.0, false),
+        ] {
+            data.units.insert(
+                kind,
+                mothman::world::UnitType {
+                    ability,
+                    mineral_cost: minerals,
+                    vespene_cost: gas,
+                    food_required: food,
+                    food_provided: provided,
+                    structure,
+                    ..Default::default()
+                },
+            );
+        }
+        let mut w = World {
+            tick: 15_280,
+            minerals: 200,
+            vespene: 0,
+            food_used: 20,
+            food_cap: 30,
+            ..Default::default()
+        };
+        w.allies.insert(
+            1,
+            Unit {
+                tag: 1,
+                kind: 86,
+                health: 1500.0,
+                progress: 1.0,
+                ..Default::default()
+            },
+        );
+        w.allies.insert(
+            2,
+            Unit {
+                tag: 2,
+                kind: 89,
+                health: 1000.0,
+                progress: 1.0,
+                ..Default::default()
+            },
+        );
+        // Two idle Larvae: tag 10 (orphan/rejected) and tag 11 (healthy).
+        w.allies.insert(
+            10,
+            Unit {
+                tag: 10,
+                kind: 151,
+                health: 25.0,
+                progress: 1.0,
+                ..Default::default()
+            },
+        );
+        w.allies.insert(
+            11,
+            Unit {
+                tag: 11,
+                kind: 151,
+                health: 25.0,
+                progress: 1.0,
+                ..Default::default()
+            },
+        );
+        let structures = mothman::owm::EnemyStructureHistory::default();
+        let mut frame =
+            Frame::observe(&w, &data, WorkerRace::Zerg, false, false, 0, &structures).unwrap();
+        frame.blocked_producers.insert(10);
+        let mut ledger = frame.ledger(&w);
+        let res = frame
+            .combat
+            .reserve(&mut ledger)
+            .expect("healthy Larva 11 must still reserve");
+        assert_eq!(
+            res.slot().producer.0,
+            11,
+            "rejected Larva 10 must be excluded while healthy Larva 11 still morphs"
+        );
+        res.commit(true);
+        assert!(
+            frame.combat.reserve_next(&mut ledger).is_none(),
+            "rejected Larva 10 must stay excluded on subsequent reservations in the same frame"
+        );
+    }
+
+    #[test]
+    fn w20_zerg_gas_cap_queen_ground_priority_and_third_base_save_non_freeze() {
+        use mothman::world::UnitType;
+        // 1. Zerg early mid-game gas cap separates Gas #2 (ready_geysers <= 1: allows up to
+        //    500g with >= 30 mineral Drones, 350g with 20..29) from Gas #3+ (>= 250g or < 28).
+        assert!(!zerg_early_gas_capped(7_000, 389, 49, 1)); // X2 ZvZ 3-base 49-Drone Gas #2 allowed!
+        assert!(zerg_early_gas_capped(7_000, 500, 49, 1));
+        assert!(zerg_early_gas_capped(8_000, 50, 16, 1));
+        assert!(!zerg_early_gas_capped(8_000, 50, 20, 1));
+        assert!(zerg_early_gas_capped(8_000, 260, 32, 2)); // Gas #3+ capped at >= 250g
+        assert!(zerg_early_gas_capped(8_000, 50, 24, 2)); // Gas #3+ requires >= 28 mineral Drones
+        assert!(!zerg_early_gas_capped(11_000, 500, 16, 2));
+
+        // 2. Zerg Queen air_warning lockout releases when live Queens >= bases under ground pressure,
+        //    and extra Queens (4..6) yield behind Drones/core army.
+        let mut zdata = UnitData::default();
+        for (kind, ab, m, g, food_req, food_prov, structure, ground_range) in [
+            (86, 1152, 300, 0, 0.0, 6.0, true, 0.0),
+            (88, 1154, 25, 0, 0.0, 0.0, true, 0.0),
+            (89, 1155, 200, 0, 0.0, 0.0, true, 0.0),
+            (97, 1165, 150, 0, 0.0, 0.0, true, 0.0),
+            (104, 1342, 50, 0, 1.0, 0.0, false, 0.1),
+            (105, 1343, 50, 0, 1.0, 0.0, false, 0.1),
+            (106, 1344, 100, 0, 0.0, 8.0, false, 0.0),
+            (126, 1632, 150, 0, 2.0, 0.0, false, 5.0),
+            (151, 0, 0, 0, 0.0, 0.0, false, 0.0),
+            (48, 560, 50, 0, 1.0, 0.0, false, 5.0),
+        ] {
+            zdata.units.insert(
+                kind,
+                UnitType {
+                    ability: ab,
+                    mineral_cost: m,
+                    vespene_cost: g,
+                    food_required: food_req,
+                    food_provided: food_prov,
+                    structure,
+                    ground_range,
+                    ..Default::default()
+                },
+            );
+        }
+        let mut zw = World {
+            tick: 7_500,
+            minerals: 100, // Enough for Drone/Ling (50m), shy of Queen (150m)
+            vespene: 0,
+            food_used: 30,
+            food_cap: 54,
+            ..Default::default()
+        };
+        zw.allies.insert(
+            1,
+            Unit {
+                tag: 1,
+                kind: 86,
+                x: 10.0,
+                y: 10.0,
+                health: 1500.0,
+                progress: 1.0,
+                ..Default::default()
+            },
+        );
+        zw.allies.insert(
+            2,
+            Unit {
+                tag: 2,
+                kind: 86,
+                x: 35.0,
+                y: 10.0,
+                health: 1500.0,
+                progress: 1.0,
+                ..Default::default()
+            },
+        );
+        zw.allies.insert(
+            3,
+            Unit {
+                tag: 3,
+                kind: 89,
+                x: 14.0,
+                y: 10.0,
+                health: 1000.0,
+                progress: 1.0,
+                ..Default::default()
+            },
+        );
+        // 2 live Queens (== 2 bases), 1 Larva, 1 Drone, and 4 visible enemy Marines (200m > 0m).
+        for qtag in [10, 11] {
+            zw.allies.insert(
+                qtag,
+                Unit {
+                    tag: qtag,
+                    kind: 126,
+                    x: 12.0,
+                    y: 10.0,
+                    health: 175.0,
+                    progress: 1.0,
+                    ..Default::default()
+                },
+            );
+        }
+        zw.allies.insert(
+            20,
+            Unit {
+                tag: 20,
+                kind: 151,
+                x: 11.0,
+                y: 10.0,
+                health: 25.0,
+                progress: 1.0,
+                ..Default::default()
+            },
+        );
+        zw.allies.insert(
+            21,
+            Unit {
+                tag: 21,
+                kind: 104,
+                x: 11.0,
+                y: 12.0,
+                health: 40.0,
+                progress: 1.0,
+                ..Default::default()
+            },
+        );
+        // 4 enemy Marines (200m) do NOT exceed 2 Queens (300m); 8 enemy Marines (400m) DO.
+        for mtag in 200..204 {
+            zw.enemies.insert(
+                mtag,
+                Unit {
+                    tag: mtag,
+                    kind: 48,
+                    x: 22.0,
+                    y: 10.0,
+                    health: 45.0,
+                    progress: 1.0,
+                    ..Default::default()
+                },
+            );
+        }
+        assert!(!enemy_ground_exceeds_ours(&zw, &zdata));
+        for mtag in 204..208 {
+            zw.enemies.insert(
+                mtag,
+                Unit {
+                    tag: mtag,
+                    kind: 48,
+                    x: 22.5,
+                    y: 10.0,
+                    health: 45.0,
+                    progress: 1.0,
+                    ..Default::default()
+                },
+            );
+        }
+        zw.neutral.insert(
+            900,
+            Unit {
+                tag: 900,
+                kind: 341,
+                x: 8.0,
+                y: 10.0,
+                mineral_contents: 1500,
+                ..Default::default()
+            },
+        );
+        assert!(enemy_ground_exceeds_ours(&zw, &zdata));
+        let structures = mothman::owm::EnemyStructureHistory::default();
+        let mut zf =
+            Frame::observe(&zw, &zdata, WorkerRace::Zerg, false, true, 0, &structures).unwrap();
+        zf.extra_queens = 5;
+        zf.trigger_air_warning();
+        assert!(!zf.real_air_warning);
+        // Under ground pressure on 2 bases with 2 live Queens, urgent target caps at 2 (<= 1/base)
+        // and the 150m air_warning escrow lockout drops; on 5 bases it still caps at 4.
+        assert_eq!(
+            zerg_urgent_queen_policy(2, false, true, false, true, 2),
+            (2, false)
+        );
+        assert_eq!(
+            zerg_urgent_queen_policy(5, false, true, true, true, 5),
+            (4, false)
+        );
+        // With actual air threat on 1 base and 0 live Queens, 150m escrow still protects Queen #1/#2.
+        assert_eq!(
+            zerg_urgent_queen_policy(1, false, true, true, false, 0),
+            (2, true)
+        );
+        // Extra Queens (4..6) do NOT inflate urgent_target above bases.
+        assert_eq!(
+            zerg_urgent_queen_policy(2, false, false, false, false, 2),
+            (2, false)
+        );
+        // Gas #2 (ready_geysers <= 1) is allowed at 350g when calm; Gas #3+ (ready_geysers >= 2)
+        // is capped at >= 250g.
+        zf.shelter = false;
+        zf.threatened = false;
+        zf.ready_geysers = 1;
+        assert!(zf.needs_more_gas(
+            Resources {
+                minerals: 300,
+                gas: 350,
+                ..Default::default()
+            },
+            super::super::natural::Action::Wait,
+            Resources {
+                minerals: 25,
+                ..Default::default()
+            },
+        ));
+        zf.ready_geysers = 2;
+        assert!(!zf.needs_more_gas(
+            Resources {
+                minerals: 300,
+                gas: 350,
+                ..Default::default()
+            },
+            super::super::natural::Action::Wait,
+            Resources {
+                minerals: 25,
+                ..Default::default()
+            },
+        ));
+
+        // 3. Terran/Protoss 3rd-base Action::Save (bases >= 2) MUST NOT hard-freeze active combat
+        //    production, while calm Zerg Hatch #3+ DOES save 300m (threatened Zerg fights) and
+        //    base #2 natural Action::Save (bases == 1) still preserves the natural save.
+        use super::super::natural::Action;
+        assert!(hard_save_natural(
+            WorkerRace::Terran,
+            Action::Save,
+            1,
+            false
+        ));
+        assert!(!saving_third_plus_base(
+            WorkerRace::Terran,
+            Action::Save,
+            1,
+            false
+        ));
+        assert!(!hard_save_natural(
+            WorkerRace::Terran,
+            Action::Save,
+            2,
+            false
+        ));
+        assert!(saving_third_plus_base(
+            WorkerRace::Terran,
+            Action::Save,
+            2,
+            false
+        ));
+        assert!(!hard_save_natural(
+            WorkerRace::Protoss,
+            Action::Save,
+            3,
+            false
+        ));
+        assert!(saving_third_plus_base(
+            WorkerRace::Protoss,
+            Action::Save,
+            3,
+            false
+        ));
+        assert!(hard_save_natural(WorkerRace::Zerg, Action::Save, 2, false));
+        assert!(!hard_save_natural(WorkerRace::Zerg, Action::Save, 2, true));
+        assert!(!saving_third_plus_base(
+            WorkerRace::Terran,
+            Action::Wait,
+            2,
+            false
+        ));
     }
 }

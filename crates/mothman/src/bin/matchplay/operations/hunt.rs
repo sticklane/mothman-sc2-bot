@@ -9,6 +9,7 @@ pub(super) struct Hunt {
     target: Option<EnemyStructure>,
     remaining: Vec<Point>,
     waypoint: Option<(u64, Point)>,
+    second_waypoint: Option<(u64, Point)>,
 }
 
 impl Operations {
@@ -44,7 +45,14 @@ impl Operations {
 }
 
 impl Hunt {
-    fn search(&mut self, world: &World, map: &MapInfo, from: Point, last: Point) -> Option<Point> {
+    fn search(
+        &mut self,
+        world: &World,
+        map: &MapInfo,
+        from: Point,
+        last: Point,
+        farthest: bool,
+    ) -> Option<Point> {
         if self.remaining.is_empty() {
             // At 12-tile spacing even the corners are within nine tiles
             // of a search point. Cover partial cells at the map edge.
@@ -57,25 +65,37 @@ impl Hunt {
                     ));
                 }
             }
-            if world.visibility(last.0, last.1) != Some(2) && distance(from, last) > 1. {
+            if !farthest && world.visibility(last.0, last.1) != Some(2) && distance(from, last) > 1.
+            {
                 return Some(last);
             }
         }
         // Clear a point on actual sight, even if a different unit saw it.
         self.remaining
             .retain(|&(x, y)| world.visibility(x, y) != Some(2));
-        self.remaining
-            .iter()
-            .copied()
-            .min_by(|&a, &b| distance(from, a).total_cmp(&distance(from, b)))
+        if farthest {
+            self.remaining.iter().copied().max_by(|&a, &b| {
+                distance(from, a)
+                    .total_cmp(&distance(from, b))
+                    .then_with(|| a.0.total_cmp(&b.0))
+                    .then_with(|| a.1.total_cmp(&b.1))
+            })
+        } else {
+            self.remaining.iter().copied().min_by(|&a, &b| {
+                distance(from, a)
+                    .total_cmp(&distance(from, b))
+                    .then_with(|| a.0.total_cmp(&b.0))
+                    .then_with(|| a.1.total_cmp(&b.1))
+            })
+        }
     }
 
-    fn following(&self, unit: &Unit) -> bool {
+    fn following_slot(slot: Option<(u64, Point)>, unit: &Unit) -> bool {
         let [order] = unit.orders.as_slice() else {
             return false;
         };
         matches!(order.ability, ATTACK | 3674)
-            && self.waypoint.is_some_and(|(tag, p)| {
+            && slot.is_some_and(|(tag, p)| {
                 tag == unit.tag && order.point_xy().is_some_and(|q| distance(p, q) < 0.1)
             })
     }
@@ -89,10 +109,12 @@ impl Hunt {
     ) {
         let Some(site) = self.target else {
             self.waypoint = None;
+            self.second_waypoint = None;
             return;
         };
         let p = (site.x, site.y);
         let mut idle = None;
+        let mut first_active = false;
         for unit in fighters.iter().filter_map(|t| world.allies.get(t)) {
             if unit.lifted() || out.iter().any(|c| c.tags.contains(&unit.tag)) {
                 continue;
@@ -104,36 +126,80 @@ impl Hunt {
             {
                 return;
             }
-            if self.following(unit) {
+            if Self::following_slot(self.waypoint, unit) {
                 if !site.visible {
-                    return;
+                    first_active = true;
+                    break;
                 }
                 idle = Some(unit);
                 break;
             }
-            if unit.orders.is_empty()
+            if !Self::following_slot(self.second_waypoint, unit)
+                && unit.orders.is_empty()
                 && idle.is_none_or(|current| distance(xy(unit), p) < distance(xy(current), p))
             {
                 idle = Some(unit);
             }
         }
-        let Some(fighter) = idle else { return };
-        let target = if site.visible {
-            Target::Unit(site.tag)
-        } else if let Some((x, y)) = self.search(world, map, xy(fighter), p) {
-            self.waypoint = Some((fighter.tag, (x, y)));
-            Target::Point { x, y }
-        } else {
-            return;
-        };
-        out.push(Candidate {
-            source: ARMY,
-            intent: Intent::Routine,
-            ability: ATTACK,
-            target,
-            tags: vec![fighter.tag],
-            value: 1,
-            events: NonZeroU32::MIN,
-        });
+        if !first_active && let Some(fighter) = idle {
+            let target = if site.visible {
+                self.second_waypoint = None;
+                Some(Target::Unit(site.tag))
+            } else if let Some((x, y)) = self.search(world, map, xy(fighter), p, false) {
+                self.waypoint = Some((fighter.tag, (x, y)));
+                Some(Target::Point { x, y })
+            } else {
+                None
+            };
+            if let Some(target) = target {
+                out.push(Candidate {
+                    source: ARMY,
+                    intent: Intent::Routine,
+                    ability: ATTACK,
+                    target,
+                    tags: vec![fighter.tag],
+                    value: 1,
+                    events: NonZeroU32::MIN,
+                });
+            }
+        }
+        // In late-game (>= 10:00) fog searches for lifted buildings, dispatch a second idle
+        // air fighter toward the opposite search corner so remaining lifted structures die 2x faster.
+        if world.tick >= 13_440 && !site.visible {
+            let second_busy = fighters
+                .iter()
+                .filter_map(|t| world.allies.get(t))
+                .any(|u| Self::following_slot(self.second_waypoint, u));
+            if !second_busy
+                && let Some(second) = fighters
+                    .iter()
+                    .filter_map(|t| world.allies.get(t))
+                    .filter(|u| {
+                        !u.lifted()
+                            && u.orders.is_empty()
+                            && self.waypoint.is_none_or(|(tag, _)| tag != u.tag)
+                            && !out.iter().any(|c| c.tags.contains(&u.tag))
+                    })
+                    .min_by_key(|u| u.tag)
+                && let Some((x, y)) = self.search(
+                    world,
+                    map,
+                    self.waypoint.map_or(xy(second), |(_, wp)| wp),
+                    p,
+                    true,
+                )
+            {
+                self.second_waypoint = Some((second.tag, (x, y)));
+                out.push(Candidate {
+                    source: ARMY,
+                    intent: Intent::Routine,
+                    ability: ATTACK,
+                    target: Target::Point { x, y },
+                    tags: vec![second.tag],
+                    value: 1,
+                    events: NonZeroU32::MIN,
+                });
+            }
+        }
     }
 }

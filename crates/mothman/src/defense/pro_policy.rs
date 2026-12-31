@@ -4133,7 +4133,9 @@ impl ProPolicyState {
                 && !unit.flying
                 && let Some(bane) = local_enemies.iter().copied().find(|e| {
                     e.kind == 9
+                        && targetable(e)
                         && in_reach(unit, kind, e)
+                        && sieged_tank_in_range(unit, e)
                         && splash::projected_contact(frame, data, e, kind.ground_range).is_some()
                 })
             {
@@ -4615,7 +4617,7 @@ impl ProPolicyState {
                         .iter()
                         .copied()
                         .filter_map(|e| {
-                            if !targetable(e) {
+                            if !targetable(e) || !sieged_tank_in_range(unit, e) {
                                 return None;
                             }
                             let wr = weapon_range(kind, e);
@@ -5154,16 +5156,23 @@ impl ProPolicyState {
                         && matches!(chosen, 1 | 2)
                         && (worker_raider.is_some() || ticks_since_routine >= 20)
                         && let Some(focus_target) = worker_raider
-                            .filter(|e| in_reach(unit, kind, e))
+                            .filter(|e| {
+                                targetable(e)
+                                    && in_reach(unit, kind, e)
+                                    && sieged_tank_in_range(unit, e)
+                            })
                             .or_else(|| {
                                 local_enemies
                                     .iter()
                                     .copied()
                                     .filter(|e| {
-                                        targetable(e) && in_reach(unit, kind, e) && {
-                                            let emax = (e.health_max + e.shield_max).max(1.0);
-                                            (e.health + e.shield) / emax <= 0.30
-                                        }
+                                        targetable(e)
+                                            && in_reach(unit, kind, e)
+                                            && sieged_tank_in_range(unit, e)
+                                            && {
+                                                let emax = (e.health_max + e.shield_max).max(1.0);
+                                                (e.health + e.shield) / emax <= 0.30
+                                            }
                                     })
                                     .min_by(|a, b| {
                                         (a.health + a.shield)
@@ -8469,12 +8478,7 @@ fn spell_sanity_guard(
             choose_transfuse_patient(unit, data, local_allies, range + 2.0).is_some()
         }
         SNIPE_ABILITY => local_enemies.iter().any(|e| {
-            targetable(e)
-                && distance_sq(start, xy(e)) <= (range + 2.0).powi(2)
-                && data
-                    .units
-                    .get(&e.kind)
-                    .is_some_and(|ek| !ek.structure && ek.attributes.contains(&ATTR_BIOLOGICAL))
+            snipe_target_valid(e, data) && distance_sq(start, xy(e)) <= (range + 2.0).powi(2)
         }),
         GRAVITON_BEAM_ABILITY => local_enemies.iter().any(|e| {
             targetable(e)
@@ -8903,6 +8907,45 @@ fn try_trigger_calibrated_spell(
 #[inline]
 fn spell_slot_margin(p: f32, tau: f32) -> f32 {
     p - tau
+}
+
+fn snipe_target_valid(e: &Unit, data: &UnitData) -> bool {
+    // Ghost SteadyTargeting (2714) requires a live biological non-structure combat unit
+    // (excludes Stasis, hallucinations, undetected cloak, Creep Tumors 87/137/138, Eggs 103,
+    // Larvae 151, and Locusts 489 to eliminate W18 `2714/2` NotSupported rejects).
+    if !targetable(e)
+        || e.hallucination
+        || e.cloak == 1
+        || matches!(e.kind, 87 | 103 | 137 | 138 | 151 | 489)
+    {
+        return false;
+    }
+    data.units
+        .get(&e.kind)
+        .is_some_and(|k| !k.structure && k.attributes.contains(&ATTR_BIOLOGICAL))
+}
+
+fn auto_turret_placement_valid(world: &World, map: &MapInfo, pt: Point) -> bool {
+    // Auto-Turret (1764) is a 2x2 Terran structure centered on integer coordinates.
+    // All 4 footprint cells must be buildable + pathable and clear of ALL ground units/buildings
+    // to prevent W18 `1764/44` CantBuildLocationInvalid rejects.
+    let cx = pt.0 as f32;
+    let cy = pt.1 as f32;
+    for (dx, dy) in [(-0.5_f32, -0.5), (0.5, -0.5), (-0.5, 0.5), (0.5, 0.5)] {
+        if !map.buildable_or_pathable(cx + dx, cy + dy) || !map.pathable(cx + dx, cy + dy) {
+            return false;
+        }
+    }
+    let blocks_turret = |u: &Unit| -> bool {
+        !u.flying
+            && !u.lifted()
+            && !world.dead_units.contains(&u.tag)
+            && (u.health > 0.0 || u.mineral_contents > 0 || u.vespene_contents > 0)
+            && distance_sq(pt, xy(u)) < (f64::from(u.radius.max(0.375)) + 1.15).powi(2)
+    };
+    !world.allies.values().any(blocks_turret)
+        && !world.enemies.values().any(blocks_turret)
+        && !world.neutral.values().any(blocks_turret)
 }
 
 fn kd8_placement_valid(world: &World, data: &UnitData, map: &MapInfo, pt: Point) -> bool {
@@ -9797,18 +9840,47 @@ fn execute_action(
                     }
                     chosen_pt?
                 }
-                AUTO_TURRET_ABILITY | STASIS_WARD_ABILITY => {
-                    let anchor = if meta.base75689_api_id == STASIS_WARD_ABILITY {
-                        local_enemies
-                            .iter()
-                            .copied()
-                            .find(|e| worker(e) && !e.flying)
-                            .or_else(|| local_enemies.iter().copied().find(|e| !e.flying))
-                            .map(xy)
-                            .unwrap_or(start)
-                    } else {
-                        xy(nearest)
-                    };
+                AUTO_TURRET_ABILITY => {
+                    let anchor = xy(nearest);
+                    let dir = direction(start, anchor);
+                    let max_r = f64::from(meta.cast_range.max(2.0));
+                    let desired_len = distance_sq(start, anchor).sqrt().clamp(1.5, max_r);
+                    let mut chosen_pt = None;
+                    for len_scale in [1.0_f64, 0.75, 0.5] {
+                        for off in [0, 1, -1, 2, -2, 3, -3, 4] {
+                            let raw = step(
+                                start,
+                                dir + f64::from(off) * FRAC_PI_8,
+                                desired_len * len_scale,
+                            );
+                            let cand = (raw.0.round(), raw.1.round());
+                            if distance_sq(start, cand) <= (max_r + 0.5).powi(2)
+                                && auto_turret_placement_valid(world, map, cand)
+                                && !front_ctx
+                                    .reserved_aoe_points
+                                    .iter()
+                                    .any(|&rp| distance_sq(cand, rp) <= 4.0)
+                            {
+                                chosen_pt = Some(cand);
+                                break;
+                            }
+                        }
+                        if chosen_pt.is_some() {
+                            break;
+                        }
+                    }
+                    let pt = chosen_pt?;
+                    front_ctx.reserved_aoe_points.push(pt);
+                    pt
+                }
+                STASIS_WARD_ABILITY => {
+                    let anchor = local_enemies
+                        .iter()
+                        .copied()
+                        .find(|e| worker(e) && !e.flying)
+                        .or_else(|| local_enemies.iter().copied().find(|e| !e.flying))
+                        .map(xy)
+                        .unwrap_or(start);
                     let dir = direction(start, anchor);
                     let max_r = f64::from(meta.cast_range.max(2.0));
                     let desired_len = distance_sq(start, anchor).sqrt().clamp(1.0, max_r);
@@ -10132,9 +10204,7 @@ fn execute_action(
                             && (meta.base75689_api_id != 140 || e.energy > 0.0)
                             && (meta.base75689_api_id != 2542 || e.flying)
                             && (meta.base75689_api_id != SNIPE_ABILITY
-                                || ek.is_some_and(|k| {
-                                    !k.structure && k.attributes.contains(&ATTR_BIOLOGICAL)
-                                }))
+                                || snipe_target_valid(e, data))
                             && (meta.base75689_api_id != GRAVITON_BEAM_ABILITY
                                 || (!e.flying
                                     && ek.is_some_and(|k| {
@@ -17084,5 +17154,84 @@ mod tests {
                 .any(|p| p.tags.contains(&20) && p.order.ability == VIKING_FIGHTER_ABILITY),
             "landed VikingAssault seeing Colossus must immediately take off (405), got {takeoff_props:?}"
         );
+    }
+
+    #[test]
+    fn w20_reject_hygiene_stasis_129_tank_min_range_auto_turret_and_snipe_targets() {
+        // 1. Stasis Ward buff is SC2 129 (NOT 11 = QueenSpawnLarvaTimer), and targetable() skips it.
+        assert_eq!(crate::perception::STASIS_WARD_BUFF, 129);
+        let mut injected_hatch = unit(1, 86, 5.0, 5.0);
+        injected_hatch.buffs.push(11);
+        assert!(!crate::perception::in_stasis(&injected_hatch));
+        let mut frozen = unit(2, 48, 8.0, 5.0);
+        frozen.buffs.push(129);
+        assert!(crate::perception::in_stasis(&frozen));
+        assert!(!targetable(&frozen));
+
+        // 2. Sieged Tank (kind 32) min-range rejects targets inside 2.25t edge distance.
+        let mut tank = unit(3, 32, 10.0, 10.0);
+        tank.radius = 0.875;
+        let mut close_ling = unit(4, 105, 12.0, 10.0);
+        close_ling.radius = 0.375;
+        let mut far_roach = unit(5, 110, 17.0, 10.0);
+        far_roach.radius = 0.625;
+        assert!(!sieged_tank_in_range(&tank, &close_ling));
+        assert!(sieged_tank_in_range(&tank, &far_roach));
+
+        // 3. Auto-Turret (1764) requires 2x2 buildable+pathable cells clear of ground units.
+        let map = test_map([0xff; 32]);
+        let unbuildable = test_map([0x00; 32]);
+        let mut w = World::default();
+        assert!(auto_turret_placement_valid(&w, &map, (8.0, 8.0)));
+        assert!(!auto_turret_placement_valid(&w, &unbuildable, (8.0, 8.0)));
+        // A ground Marine standing inside the 2x2 footprint invalidates turret placement.
+        let mut blocker = unit(6, 48, 8.5, 8.0);
+        blocker.radius = 0.375;
+        w.enemies.insert(6, blocker);
+        assert!(!auto_turret_placement_valid(&w, &map, (8.0, 8.0)));
+        // A flying Medivac overhead does NOT block ground turret placement.
+        w.enemies.get_mut(&6).unwrap().flying = true;
+        assert!(auto_turret_placement_valid(&w, &map, (8.0, 8.0)));
+
+        // 4. Ghost SteadyTargeting (2714) requires live non-structure biological combat units
+        //    and excludes non-bio, Stasis, Creep Tumors (87/137/138), Eggs (103), Larvae (151), Locusts (489).
+        let mut data = UnitData::default();
+        data.units.insert(
+            688,
+            UnitType {
+                attributes: vec![ATTR_BIOLOGICAL],
+                ..Default::default()
+            },
+        );
+        data.units.insert(
+            74,
+            UnitType {
+                attributes: vec![ATTR_ARMORED, ATTR_MECHANICAL],
+                ..Default::default()
+            },
+        );
+        data.units.insert(
+            489,
+            UnitType {
+                attributes: vec![ATTR_BIOLOGICAL],
+                ..Default::default()
+            },
+        );
+        data.units.insert(
+            137,
+            UnitType {
+                attributes: vec![ATTR_BIOLOGICAL],
+                structure: true,
+                ..Default::default()
+            },
+        );
+        let ravager = unit(10, 688, 15.0, 10.0);
+        assert!(snipe_target_valid(&ravager, &data));
+        let mut stasis_rav = unit(11, 688, 15.0, 10.0);
+        stasis_rav.buffs.push(129);
+        assert!(!snipe_target_valid(&stasis_rav, &data));
+        assert!(!snipe_target_valid(&unit(12, 74, 15.0, 10.0), &data));
+        assert!(!snipe_target_valid(&unit(13, 489, 15.0, 10.0), &data));
+        assert!(!snipe_target_valid(&unit(14, 137, 15.0, 10.0), &data));
     }
 }

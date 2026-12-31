@@ -32,6 +32,7 @@ pub struct Trace {
     skip_third_expand: bool,
     switches: Vec<BookSwitch>,
     ready_orders: Vec<u32>,
+    pub active_gas_pull: u32,
     pub next: Option<super::macro_plan::book_order::Job>,
     rows: Vec<Value>,
 }
@@ -48,6 +49,7 @@ impl Trace {
             skip_third_expand: false,
             switches: Vec::new(),
             ready_orders: Vec::new(),
+            active_gas_pull: 0,
             next: None,
             rows: Vec::new(),
         }
@@ -88,6 +90,7 @@ impl Trace {
         });
         self.active = book;
         self.finished = false;
+        self.active_gas_pull = 0;
         self.next = None;
         self.ready_orders.clear();
     }
@@ -109,6 +112,7 @@ impl Trace {
         scouts: ScoutSignals,
     ) {
         if self.finished {
+            self.active_gas_pull = 0;
             return;
         }
         self.receipts.reconcile(world);
@@ -143,6 +147,11 @@ impl Trace {
         });
         self.active = front.active_playbook;
         self.finished = front.handoff_active || (skip_third && self.next.is_none());
+        self.active_gas_pull = if self.finished {
+            0
+        } else {
+            front.active_gas_pull_count
+        };
         self.ready_orders.clear();
         self.ready_orders.extend(
             front

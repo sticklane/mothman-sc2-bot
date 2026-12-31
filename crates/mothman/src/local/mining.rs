@@ -105,13 +105,26 @@ impl Mining {
         reserved: &[ProductionSlot],
         orders: &mut Vec<Candidate>,
     ) {
+        self.propose_with_gas_pull(world, data, race, reserved, orders, 0);
+    }
+
+    pub fn propose_with_gas_pull(
+        &mut self,
+        world: &World,
+        data: &UnitData,
+        race: WorkerRace,
+        reserved: &[ProductionSlot],
+        orders: &mut Vec<Candidate>,
+        gas_pull_count: u32,
+    ) {
         if world.tick == 0 {
             return;
         }
         let mut excluded = self.excluded(reserved, orders);
         self.observe_gas(world, race);
         if let Some(state) = &mut self.gas {
-            for (worker, target) in state.propose(world, data, race, &mut excluded) {
+            for (worker, target) in state.propose(world, data, race, &mut excluded, gas_pull_count)
+            {
                 orders.push(Candidate {
                     source: MINING,
                     intent: Intent::Routine,
@@ -351,7 +364,7 @@ mod gas_tests {
             state.observe(&world, race);
             assert!(
                 state
-                    .propose(&world, &data, race, &mut HashSet::new())
+                    .propose(&world, &data, race, &mut HashSet::new(), 0)
                     .is_empty()
             );
         }
@@ -359,7 +372,7 @@ mod gas_tests {
         world.tick += 4;
         state.observe(&world, race);
         assert_eq!(
-            state.propose(&world, &data, race, &mut HashSet::new()),
+            state.propose(&world, &data, race, &mut HashSet::new(), 0),
             [(1, 21)]
         );
     }
@@ -379,7 +392,7 @@ mod gas_tests {
         state.observe(&w, race);
         assert!(
             state
-                .propose(&w, &UnitData::default(), race, &mut HashSet::new())
+                .propose(&w, &UnitData::default(), race, &mut HashSet::new(), 0)
                 .is_empty()
         );
         w.allies.get_mut(&1).unwrap().orders.clear();
@@ -387,11 +400,11 @@ mod gas_tests {
         state.observe(&w, race);
         assert!(
             state
-                .propose(&w, &UnitData::default(), race, &mut HashSet::from([1]))
+                .propose(&w, &UnitData::default(), race, &mut HashSet::from([1]), 0)
                 .is_empty()
         );
         assert_eq!(
-            state.propose(&w, &UnitData::default(), race, &mut HashSet::new()),
+            state.propose(&w, &UnitData::default(), race, &mut HashSet::new(), 0),
             [(1, 21)]
         );
         state.record(w.tick, 1, 21);
@@ -399,7 +412,7 @@ mod gas_tests {
         state.observe(&w, race);
         assert!(
             state
-                .propose(&w, &UnitData::default(), race, &mut HashSet::new())
+                .propose(&w, &UnitData::default(), race, &mut HashSet::new(), 0)
                 .is_empty()
         );
         w.dead_units.push(21);
@@ -407,7 +420,7 @@ mod gas_tests {
         state.observe(&w, race);
         assert!(
             state
-                .propose(&w, &UnitData::default(), race, &mut HashSet::new())
+                .propose(&w, &UnitData::default(), race, &mut HashSet::new(), 0)
                 .is_empty()
         );
     }
@@ -479,7 +492,8 @@ mod gas_tests {
                 &world,
                 &UnitData::default(),
                 WorkerRace::Zerg,
-                &mut excluded
+                &mut excluded,
+                0
             ),
             [(3, 21)]
         );
@@ -495,7 +509,8 @@ mod gas_tests {
                     &world,
                     &UnitData::default(),
                     WorkerRace::Zerg,
-                    &mut HashSet::new()
+                    &mut HashSet::new(),
+                    0
                 )
                 .is_empty()
         );
@@ -596,5 +611,67 @@ mod gas_tests {
         };
         mining.record_accepted(40, &batch, &statuses);
         assert_eq!(mining.accepted, [(40, 1, 21), (40, 2, 21)]);
+    }
+
+    #[test]
+    fn zerg_pull_off_gas_pulls_excess_non_carrying_drones_and_caps_resaturation() {
+        let mut world = fixture();
+        // 3 Drones mining Extractor (tag 21): Drone 1 carries gas cargo (buff 275),
+        // Drones 2 & 3 do not; Drone 4 is idle near the mineral line.
+        let mut carrier = worker(1, 5.0, Some(21));
+        carrier.buffs.push(275);
+        world.allies.extend([
+            (1, carrier),
+            (2, worker(2, 5.2, Some(21))),
+            (3, worker(3, 5.4, Some(21))),
+            (4, worker(4, 6.2, None)),
+        ]);
+        let mut mining = Mining::default();
+        let mut orders = Vec::new();
+        mining.propose_with_gas_pull(
+            &world,
+            &UnitData::default(),
+            WorkerRace::Zerg,
+            &[],
+            &mut orders,
+            2,
+        );
+        let pulled: Vec<u64> = orders
+            .iter()
+            .filter(|c| c.target == Target::Unit(40))
+            .flat_map(|c| c.tags.iter().copied())
+            .collect();
+        assert!(
+            pulled.contains(&2) && pulled.contains(&3),
+            "pull_off_gas=2 must pull the 2 non-carrying Drones (2,3) to mineral patch 40: {orders:?}"
+        );
+        assert!(
+            !pulled.contains(&1),
+            "Drone 1 carrying gas cargo must finish returning gas before pulling: {orders:?}"
+        );
+        assert!(
+            !orders.iter().any(|c| c.target == Target::Unit(21)),
+            "idle Drone 4 must not refill Extractor 21 while pull_off_gas=2 caps it at 1: {orders:?}"
+        );
+
+        // Once `resaturate_gas` clears pull_off_gas -> 0, idle Drone 4 refills Extractor 21.
+        world.tick += 4;
+        world.allies.get_mut(&2).unwrap().orders = vec![Order::unit(gas::GATHER, 40)];
+        world.allies.get_mut(&3).unwrap().orders = vec![Order::unit(gas::GATHER, 40)];
+        orders.clear();
+        mining.propose_with_gas_pull(
+            &world,
+            &UnitData::default(),
+            WorkerRace::Zerg,
+            &[],
+            &mut orders,
+            0,
+        );
+        assert!(
+            orders
+                .iter()
+                .any(|c| c.tags == vec![4] && c.target == Target::Unit(21)),
+            "clearing pull_off_gas to 0 must resume gas saturation: {orders:?}"
+        );
     }
 }

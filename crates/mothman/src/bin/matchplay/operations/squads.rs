@@ -75,6 +75,9 @@ pub struct OpsDirectives {
     pub active_recon_target: Option<Point>,
     pub p_active_recon: f32,
     pub cleanup_target: Option<Point>,
+    /// Ranked distinct cleanup targets (remembered structures + unscouted expansions)
+    /// for multi-squad late-game victory sweeps (>= 10:00 with >= 4x army lead).
+    pub cleanup_targets: [Option<Point>; 4],
     /// MacroMeta v4 learned periodic intel probabilities (`intel_probs[0..8]`).
     pub intel_changeling: f32,
     pub intel_halluc: f32,
@@ -201,6 +204,7 @@ impl SquadManager {
         self.propose_utilities(
             world,
             data,
+            map,
             active_front_tags,
             transport_owned,
             directives,
@@ -419,7 +423,11 @@ impl SquadManager {
         } else {
             0.0
         };
+        // Strict parity gate: never splinter off runby or flank squads unless our mobile
+        // army value leads baseline enemy army value by at least 1.10x (#648).
+        let parity_ok_for_splinter = own_mobile_val >= baseline_enemy_val * 1.10;
         if !has_runby
+            && parity_ok_for_splinter
             && p_runby > 0.0
             && let Some(rgoal) = directives.runby_target
         {
@@ -580,6 +588,7 @@ impl SquadManager {
             0.0
         };
         if !has_flank
+            && parity_ok_for_splinter
             && p_flank > 0.0
             && let Some(fgoal) = directives.flank_backstab
             && directives
@@ -797,58 +806,106 @@ impl SquadManager {
             }
         }
 
-        // 5b. Victory-Cleanup Sweep (#445 / W13-v3.3): when we are maxed (>= 188 supply) or
-        //     hold a crushing army lead and most of our army is not locked in a major front,
-        //     sweep remaining known enemy bases AND stalest MapGraph expansion nodes instead
-        //     of stalling at 200/200 while hidden bases survive (not blocked by a lone tumor).
+        // 5b. Victory-Cleanup Sweep (#445 / W13-v3.3 / W20): when maxed (>= 188 supply) or
+        //     holding a crushing army lead and most of our army is not locked in a major front,
+        //     sweep remaining remembered enemy structures & unscouted MapGraph expansion nodes.
+        //     Once tick >= 10:00 (13440L) with a >= 4x crushing army lead, split excess mobile
+        //     combat units across up to 3 concurrent Cleanup squads targeting distinct locations
+        //     so winning games finish scattered Gateways/Pylons/Hatcheries instead of timing out.
         let maxed_sweep = world.food_used >= 188 && own_mobile_val >= 1400.0;
         let crushing_lead = own_mobile_val >= 2200.0 && seen_enemy_val * 2.5 <= own_mobile_val;
+        let late_crushing_split =
+            now >= 13_440 && own_mobile_val >= 1400.0 && seen_enemy_val * 4.0 <= own_mobile_val;
         let front_is_small = active_front_tags.len().saturating_mul(3) <= all_combat_tags.len();
-        if (maxed_sweep || crushing_lead)
-            && front_is_small
-            && !self.squads.iter().any(|s| s.role == SquadRole::Cleanup)
-            && let Some(cgoal) = directives.cleanup_target
-        {
-            let mut sweepers: Vec<&Unit> = all_combat_tags
+        if (maxed_sweep || crushing_lead || late_crushing_split) && front_is_small {
+            let max_cleanup_squads: usize = if late_crushing_split { 3 } else { 1 };
+            let mut active_cleanup = self
+                .squads
                 .iter()
-                .filter_map(|t| world.allies.get(t))
-                .filter(|u| {
-                    alive(world, u)
-                        && !is_immobile_unit(u, data)
-                        && !is_support_caster(u.kind)
-                        && !active_front_tags.contains(&u.tag)
-                        && !transport_owned.contains(&u.tag)
-                        && !owned.contains(&u.tag)
-                        && !in_squad.contains(&u.tag)
-                        && data.units.get(&u.kind).is_some_and(|k| {
-                            !k.structure && (k.ground_range > 0.0 || k.air_range > 0.0)
-                        })
+                .filter(|s| s.role == SquadRole::Cleanup)
+                .count();
+            let mut goals: Vec<Point> = directives.cleanup_targets.into_iter().flatten().collect();
+            if goals.is_empty()
+                && let Some(cgoal) = directives.cleanup_target
+            {
+                goals.push(cgoal);
+            }
+            let distinct_new_goals = goals
+                .iter()
+                .filter(|&&cgoal| {
+                    !self
+                        .squads
+                        .iter()
+                        .any(|s| s.role == SquadRole::Cleanup && dist(s.goal, cgoal) <= 14.0)
                 })
-                .collect();
-            sweepers.sort_by(|a, b| {
-                dist((a.x, a.y), cgoal)
-                    .total_cmp(&dist((b.x, b.y), cgoal))
-                    .then(a.tag.cmp(&b.tag))
-            });
-            let take_n = if maxed_sweep {
-                (sweepers.len() / 2).clamp(8, 36).min(sweepers.len())
-            } else {
-                (sweepers.len() * 2 / 5).clamp(6, 24).min(sweepers.len())
-            };
-            if take_n >= 4 {
-                let picked: Vec<u64> = sweepers.into_iter().take(take_n).map(|u| u.tag).collect();
-                for &t in &picked {
-                    in_squad.insert(t);
+                .count();
+            let target_squads = active_cleanup
+                .saturating_add(distinct_new_goals)
+                .min(max_cleanup_squads);
+            let split_multi = late_crushing_split && target_squads >= 2;
+            for cgoal in goals {
+                if active_cleanup >= target_squads {
+                    break;
                 }
-                let id = self.alloc_id();
-                self.squads.push(Squad {
-                    id,
-                    role: SquadRole::Cleanup,
-                    goal: cgoal,
-                    waypoint: None,
-                    members: picked,
-                    created_tick: now,
+                if self
+                    .squads
+                    .iter()
+                    .any(|s| s.role == SquadRole::Cleanup && dist(s.goal, cgoal) <= 14.0)
+                {
+                    continue;
+                }
+                let mut sweepers: Vec<&Unit> = all_combat_tags
+                    .iter()
+                    .filter_map(|t| world.allies.get(t))
+                    .filter(|u| {
+                        alive(world, u)
+                            && !is_immobile_unit(u, data)
+                            && !is_support_caster(u.kind)
+                            && !active_front_tags.contains(&u.tag)
+                            && !transport_owned.contains(&u.tag)
+                            && !owned.contains(&u.tag)
+                            && !in_squad.contains(&u.tag)
+                            && data.units.get(&u.kind).is_some_and(|k| {
+                                !k.structure && (k.ground_range > 0.0 || k.air_range > 0.0)
+                            })
+                    })
+                    .collect();
+                sweepers.sort_by(|a, b| {
+                    dist((a.x, a.y), cgoal)
+                        .total_cmp(&dist((b.x, b.y), cgoal))
+                        .then(a.tag.cmp(&b.tag))
                 });
+                let take_n = if split_multi {
+                    let reserve = if seen_enemy_val > 0.0 { 4 } else { 0 };
+                    let avail = sweepers.len().saturating_sub(reserve);
+                    let remaining_slots = target_squads.saturating_sub(active_cleanup).max(1);
+                    if avail < 4 {
+                        0
+                    } else {
+                        (avail / remaining_slots).clamp(4, 14).min(avail)
+                    }
+                } else if maxed_sweep {
+                    (sweepers.len() / 2).clamp(8, 36).min(sweepers.len())
+                } else {
+                    (sweepers.len() * 2 / 5).clamp(6, 24).min(sweepers.len())
+                };
+                if take_n >= 4 {
+                    let picked: Vec<u64> =
+                        sweepers.into_iter().take(take_n).map(|u| u.tag).collect();
+                    for &t in &picked {
+                        in_squad.insert(t);
+                    }
+                    let id = self.alloc_id();
+                    self.squads.push(Squad {
+                        id,
+                        role: SquadRole::Cleanup,
+                        goal: cgoal,
+                        waypoint: None,
+                        members: picked,
+                        created_tick: now,
+                    });
+                    active_cleanup += 1;
+                }
             }
         }
 
@@ -1197,6 +1254,7 @@ impl SquadManager {
         &mut self,
         world: &World,
         data: &UnitData,
+        map: &MapInfo,
         active_front_tags: &BTreeSet<u64>,
         transport_owned: &BTreeSet<u64>,
         directives: OpsDirectives,
@@ -1206,6 +1264,7 @@ impl SquadManager {
         self.propose_utilities(
             world,
             data,
+            map,
             active_front_tags,
             transport_owned,
             directives,
@@ -1220,6 +1279,7 @@ impl SquadManager {
         &mut self,
         world: &World,
         data: &UnitData,
+        map: &MapInfo,
         active_front_tags: &BTreeSet<u64>,
         transport_owned: &BTreeSet<u64>,
         directives: OpsDirectives,
@@ -1546,6 +1606,7 @@ impl SquadManager {
                         && !active_front_tags.contains(&u.tag)
                         && !transport_owned.contains(&u.tag)
                         && !owned.contains(&u.tag)
+                        && changeling_spawn_clear(world, data, map, u.x, u.y)
                 })
                 .max_by(|a, b| a.energy.total_cmp(&b.energy).then(b.tag.cmp(&a.tag)))
         {
@@ -1775,6 +1836,38 @@ impl SquadManager {
             }
         }
     }
+}
+
+/// Guard `SPAWN_CHANGELING (181)` so an Overseer never casts over unpathable/edge terrain,
+/// cliffs, buildings, minerals, or geysers (`ActionResult(41) CantFindPlacementLocation`, #661).
+fn changeling_spawn_clear(world: &World, data: &UnitData, map: &MapInfo, x: f32, y: f32) -> bool {
+    for (dx, dy) in [
+        (0.0_f32, 0.0_f32),
+        (1.5, 0.0),
+        (-1.5, 0.0),
+        (0.0, 1.5),
+        (0.0, -1.5),
+        (1.06, 1.06),
+        (-1.06, 1.06),
+        (1.06, -1.06),
+        (-1.06, -1.06),
+    ] {
+        if !map.pathable(x + dx, y + dy) {
+            return false;
+        }
+    }
+    let blocks_landing = |u: &Unit| -> bool {
+        !u.flying
+            && !u.lifted()
+            && !world.dead_units.contains(&u.tag)
+            && (u.mineral_contents > 0
+                || u.vespene_contents > 0
+                || data.units.get(&u.kind).is_some_and(|k| k.structure))
+            && (u.x - x).hypot(u.y - y) < u.radius.max(0.75) + 1.0
+    };
+    !world.allies.values().any(blocks_landing)
+        && !world.enemies.values().any(blocks_landing)
+        && !world.neutral.values().any(blocks_landing)
 }
 
 #[cfg(test)]
@@ -2123,7 +2216,7 @@ mod tests {
             tick: 7200,
             ..Default::default()
         };
-        let mut ovs = unit(80, 129, 20.0, 20.0);
+        let mut ovs = unit(80, 129, 8.0, 8.0);
         ovs.energy = 75.0;
         wi.allies.insert(80, ovs);
         wi.allies.insert(81, unit(81, 74, 24.0, 20.0));
@@ -2248,9 +2341,11 @@ mod tests {
         let data = UnitData::default();
         let mut mgr = SquadManager::default();
         let mut ext = Vec::new();
+        let map = open_map();
         let owned = mgr.propose_early_recon(
             &world,
             &data,
+            &map,
             &BTreeSet::new(),
             &BTreeSet::new(),
             OpsDirectives::default(),
@@ -2347,6 +2442,284 @@ mod tests {
         assert!(
             ext.iter().any(|c| c.ability == BATTERY_OVERCHARGE),
             "available BatteryOvercharge (4107) must still fire when Nexus+Battery+combat match"
+        );
+    }
+
+    #[test]
+    fn late_crushing_lead_splits_cleanup_squads_across_distinct_targets() {
+        let mut data = UnitData::default();
+        data.units.insert(
+            74,
+            UnitType {
+                mineral_cost: 125,
+                vespene_cost: 50,
+                ground_range: 6.0,
+                air_range: 6.0,
+                movement_speed: 4.13,
+                ..Default::default()
+            },
+        );
+        let mut world = World {
+            tick: 15_000, // > 10:00 (13440L)
+            food_used: 150,
+            ..Default::default()
+        };
+        let mut tags = Vec::new();
+        for t in 1..=18u64 {
+            world
+                .allies
+                .insert(t, unit(t, 74, 40.0 + t as f32 * 0.5, 40.0));
+            tags.push(t);
+        }
+        let mut raw = vec![
+            0x4a, 46, 0x22, 44, 0x12, 42, 0x08, 1, 0x12, 4, 0x08, 16, 0x10, 16, 0x1a, 32,
+        ];
+        raw.extend([0xff; 32]);
+        let map = MapInfo::decode(&raw).unwrap();
+        let directives = OpsDirectives {
+            cleanup_target: Some((140.0, 140.0)),
+            cleanup_targets: [
+                Some((140.0, 140.0)),
+                Some((145.0, 80.0)),
+                Some((30.0, 140.0)),
+                None,
+            ],
+            ..Default::default()
+        };
+        let mut mgr = SquadManager::default();
+        let mut ext = Vec::new();
+        mgr.plan(
+            &world,
+            &data,
+            &map,
+            Some((10.0, 10.0)),
+            &tags,
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            directives,
+            &mut ext,
+        );
+        let cleanups: Vec<&Squad> = mgr
+            .squads
+            .iter()
+            .filter(|s| s.role == SquadRole::Cleanup)
+            .collect();
+        assert_eq!(
+            cleanups.len(),
+            3,
+            "late-game >= 4x crushing lead must split mobile army into 3 concurrent Cleanup squads"
+        );
+        // Pre-10:00 crushing lead stays single-squad to avoid over-fragmenting midgame army.
+        world.tick = 10_000;
+        let mut early_mgr = SquadManager::default();
+        ext.clear();
+        early_mgr.plan(
+            &world,
+            &data,
+            &map,
+            Some((10.0, 10.0)),
+            &tags,
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            directives,
+            &mut ext,
+        );
+        let early_cleanups = early_mgr
+            .squads
+            .iter()
+            .filter(|s| s.role == SquadRole::Cleanup)
+            .count();
+        assert_eq!(
+            early_cleanups, 1,
+            "pre-10:00 cleanup sweep must remain a single squad"
+        );
+    }
+
+    #[test]
+    fn w20_runby_and_flank_require_110x_mobile_parity_over_baseline_enemy() {
+        let mut raw = vec![
+            0x4a, 46, 0x22, 44, 0x12, 42, 0x08, 1, 0x12, 4, 0x08, 16, 0x10, 16, 0x1a, 32,
+        ];
+        raw.extend([0xff; 32]);
+        let map = MapInfo::decode(&raw).unwrap();
+        let mut data = UnitData::default();
+        data.units.insert(
+            59,
+            UnitType {
+                structure: true,
+                ..Default::default()
+            },
+        );
+        data.units.insert(
+            74,
+            UnitType {
+                mineral_cost: 125,
+                vespene_cost: 50,
+                ground_range: 6.0,
+                air_range: 6.0,
+                movement_speed: 4.13,
+                ..Default::default()
+            },
+        );
+        let mut world = World {
+            tick: 10_000,
+            ..Default::default()
+        };
+        world.allies.insert(1, unit(1, 59, 10.0, 10.0));
+        // 8 Stalkers (8 * 175 = 1400 mobile value) vs 8 enemy Stalkers (1400 value -> 1.00x < 1.10x).
+        let mut tags = Vec::new();
+        for i in 10..18 {
+            world
+                .allies
+                .insert(i, unit(i, 74, 15.0 + (i - 10) as f32, 15.0));
+            tags.push(i);
+        }
+        for i in 100..108 {
+            world.enemies.insert(i, unit(i, 74, 70.0, 70.0));
+        }
+        let directives = OpsDirectives {
+            main_push: Some((70.0, 70.0)),
+            p_main_push: 0.70,
+            runby_target: Some((15.0, 80.0)),
+            p_runby: 0.90,
+            flank_backstab: Some((80.0, 15.0)),
+            p_flank: 0.90,
+            ..Default::default()
+        };
+        let mut mgr = SquadManager::default();
+        let mut ext = Vec::new();
+        mgr.plan(
+            &world,
+            &data,
+            &map,
+            Some((10.0, 10.0)),
+            &tags,
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            directives,
+            &mut ext,
+        );
+        assert!(
+            !mgr.squads
+                .iter()
+                .any(|s| matches!(s.role, SquadRole::PreStagedRunby | SquadRole::FlankBackstab)),
+            "even 1.00x army must not splinter into runby or flank squads: {:?}",
+            mgr.squads
+        );
+
+        // Increase own army to 16 Stalkers (2800 >= 1.10 * 1400 = 1540): splintering unlocks.
+        for i in 18..26 {
+            world
+                .allies
+                .insert(i, unit(i, 74, 15.0 + (i - 18) as f32, 18.0));
+            tags.push(i);
+        }
+        ext.clear();
+        mgr.plan(
+            &world,
+            &data,
+            &map,
+            Some((10.0, 10.0)),
+            &tags,
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            directives,
+            &mut ext,
+        );
+        assert!(
+            mgr.squads
+                .iter()
+                .any(|s| matches!(s.role, SquadRole::PreStagedRunby | SquadRole::FlankBackstab)),
+            "2.00x army advantage must unlock runby/flank squads cleanly: {:?}",
+            mgr.squads
+        );
+    }
+
+    #[test]
+    fn w20_spawn_changeling_requires_clear_pathable_landing_ground() {
+        let map = open_map(); // 16x16 pathable interior
+        let mut data = UnitData::default();
+        data.units.insert(
+            86,
+            UnitType {
+                structure: true,
+                ..Default::default()
+            },
+        );
+        let mut world = World {
+            tick: 8_000,
+            ..Default::default()
+        };
+        let dirs = OpsDirectives {
+            active_recon_target: Some((140.0, 140.0)),
+            p_active_recon: 0.60,
+            intel_changeling: 0.55,
+            ..Default::default()
+        };
+
+        // 1. Overseer over map edge / unpathable cliff (x=0.5 -> x-1.5 = -1.0 unpathable): skipped.
+        let mut edge_ovs = unit(1, 129, 0.5, 8.0);
+        edge_ovs.flying = true;
+        edge_ovs.energy = 75.0;
+        world.allies.insert(1, edge_ovs);
+        let mut mgr = SquadManager::default();
+        let mut ext = Vec::new();
+        mgr.plan(
+            &world,
+            &data,
+            &map,
+            Some((8.0, 8.0)),
+            &[1],
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            dirs,
+            &mut ext,
+        );
+        assert!(
+            !ext.iter().any(|c| c.ability == SPAWN_CHANGELING),
+            "Overseer over unpathable edge must NOT cast SpawnChangeling (181): {ext:?}"
+        );
+
+        // 2. Overseer hovering directly over a Hatchery or mineral patch: skipped.
+        let mut hatch = unit(2, 86, 8.0, 8.0);
+        hatch.radius = 2.5;
+        world.allies.insert(2, hatch);
+        world.allies.get_mut(&1).unwrap().x = 8.5;
+        ext.clear();
+        mgr.plan(
+            &world,
+            &data,
+            &map,
+            Some((8.0, 8.0)),
+            &[1],
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            dirs,
+            &mut ext,
+        );
+        assert!(
+            !ext.iter().any(|c| c.ability == SPAWN_CHANGELING),
+            "Overseer over Hatchery footprint must NOT cast SpawnChangeling (181): {ext:?}"
+        );
+
+        // 3. Overseer over open pathable ground clear of buildings/minerals: casts 181 cleanly.
+        world.allies.remove(&2);
+        ext.clear();
+        mgr.plan(
+            &world,
+            &data,
+            &map,
+            Some((8.0, 8.0)),
+            &[1],
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            dirs,
+            &mut ext,
+        );
+        assert!(
+            ext.iter()
+                .any(|c| c.ability == SPAWN_CHANGELING && c.tags == vec![1]),
+            "Overseer over open pathable ground must cast SpawnChangeling (181): {ext:?}"
         );
     }
 }

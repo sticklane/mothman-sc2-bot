@@ -5,7 +5,8 @@ use std::collections::HashMap;
 
 pub const ORACLE: u32 = 495;
 pub const ORACLE_WEAPON: u32 = 99;
-pub const STASIS_WARD_BUFF: u32 = 11;
+/// SC2 BuffId::OracleStasisTrapTarget = 129 (BuffId 11 is QueenSpawnLarvaTimer; 72 is legacy Stasis).
+pub const STASIS_WARD_BUFF: u32 = 129;
 // SC2 exposes Pulsar Beam as a buff, even on builds with no weapon
 // entry for the Oracle. The cast range matches lib/sc2-game-constants.rkt.
 pub const PULSAR_RANGE: f32 = 4.;
@@ -16,7 +17,9 @@ pub fn beam_active(unit: &Unit) -> bool {
 
 /// Oracle Stasis Ward freezes units completely; SC2 rejects all unit orders with NotSupported (2).
 pub fn in_stasis(unit: &Unit) -> bool {
-    unit.buffs.contains(&STASIS_WARD_BUFF)
+    unit.buffs
+        .iter()
+        .any(|&b| matches!(b, 72 | STASIS_WARD_BUFF))
 }
 
 pub(crate) fn visible_beams(world: &World) -> impl Iterator<Item = &Unit> {
