@@ -36,7 +36,8 @@ const ADEPT_SHADE_COOLDOWN_LOOPS: u32 = 264; // 11.79s > SC2 11.0s (247L) Psioni
 const ORACLE_REVELATION_COOLDOWN_LOOPS: u32 = 232; // 10.36s > SC2 10.0s (224L) Revelation cooldown
 const BURROW_DOWN: u32 = 3661;
 const BATTERY_OVERCHARGE: u32 = 4107;
-const MIN_DYNAMIC_SQUAD_TICK: u32 = 6720; // 5:00 - strict opening neutrality (< 5:00 untouched)
+const MIN_DYNAMIC_SQUAD_TICK: u32 = 6720; // 5:00 fallback for Cheese/explicit/drills
+pub const MIN_OFFENSIVE_SQUAD_ARMY_VAL: f32 = 1400.0;
 
 type Point = (f32, f32);
 
@@ -470,9 +471,15 @@ impl SquadManager {
         } else {
             0.0
         };
+        // State-driven offensive squad gate (#697): replace the 5:00 (6720L) clock wall on
+        // offensive splinters (`PreStagedRunby`, `FlankBackstab`, `LiberatorHarass`) with an
+        // explicit post-opening + army-strength threshold (`own_mobile_val >= 1400.0`) so small
+        // 4:00 armies never feed Lings while saturated post-opening armies unlock naturally.
+        let offensive_army_ready = dynamic_active && own_mobile_val >= MIN_OFFENSIVE_SQUAD_ARMY_VAL;
         // Strict parity gate: never splinter off runby or flank squads unless our mobile
         // army value leads baseline enemy army value by at least 1.10x (#648).
-        let parity_ok_for_splinter = own_mobile_val >= baseline_enemy_val * 1.10;
+        let parity_ok_for_splinter =
+            offensive_army_ready && own_mobile_val >= baseline_enemy_val * 1.10;
         if !has_runby
             && parity_ok_for_splinter
             && p_runby > 0.0
@@ -541,6 +548,7 @@ impl SquadManager {
             .iter()
             .any(|s| s.role == SquadRole::LiberatorHarass);
         if !has_lib_harass
+            && offensive_army_ready
             && p_runby > 0.0
             && let Some(rgoal) = directives.runby_target
             && let Some(lib) = all_combat_tags
@@ -697,6 +705,10 @@ impl SquadManager {
 
         // 4. Force-Balanced Xel'Naga / Expansion Spotter driven by OpsPointer `p_spot` and
         //    MacroMeta v4 `intel_spotter` (Serral-style 1-3 cheap Zergling/Marine/Zealot spotters).
+        //    Unlocks immediately on clean post-opening full games (live Town Hall + >= 600 army
+        //    value + >= 250 spare value) while never stealing units on small tactical drills (#484, #697).
+        let spot_army_ready =
+            dynamic_active && !bases.is_empty() && own_mobile_val >= 600.0 && spare_val >= 250.0;
         let p_spot = if directives.p_spot > 0.0 || directives.intel_spotter > 0.0 {
             directives.p_spot.max(directives.intel_spotter * 0.85)
         } else if directives.spot_target.is_some() {
@@ -709,7 +721,7 @@ impl SquadManager {
         } else {
             2
         };
-        if has_macro_army
+        if spot_army_ready
             && p_spot > 0.0
             && let Some(sgoal) = directives.spot_target
             && !self
@@ -2901,6 +2913,174 @@ mod tests {
         assert!(
             !ext.iter().any(|c| c.ability == ADEPT_PHASE_SHIFT),
             "cross-source note_adept_shade_cast must block 2544 during 264L cooldown: {ext:?}"
+        );
+    }
+
+    #[test]
+    fn w24_option_b_handoff_at_410_unlocks_defensive_and_spot_but_gates_offensive_squads_on_1400_val()
+     {
+        let map = open_map();
+        let mut data = UnitData::default();
+        for &(id, m, g, food, gr, ar, spd, structure) in &[
+            (86u32, 300u32, 0u32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, true), // Hatchery
+            (105, 50, 0, 0.5, 0.1, 0.0, 4.13, false),                    // Zergling (val=25)
+            (110, 75, 25, 2.0, 4.0, 0.0, 3.15, false),                   // Roach (val=100)
+            (689, 150, 125, 3.0, 0.0, 5.0, 4.725, false),                // Liberator (val=275)
+            (74, 125, 50, 2.0, 6.0, 6.0, 4.13, false),                   // Stalker (val=175)
+        ] {
+            data.units.insert(
+                id,
+                UnitType {
+                    mineral_cost: m,
+                    vespene_cost: g,
+                    food_required: food,
+                    ground_range: gr,
+                    air_range: ar,
+                    movement_speed: spd,
+                    structure,
+                    ..Default::default()
+                },
+            );
+        }
+
+        // Tick 5600 (4:10): modest army (own_mobile_val = 6 * 100 + 275 + 10 * 25 = 1125 < 1400)
+        // with a Hatchery at (4, 4) and a raiding Stalker at (8, 4).
+        let mut w = World {
+            tick: 5_600,
+            ..Default::default()
+        };
+        w.allies.insert(1, unit(1, 86, 4.0, 4.0));
+        let mut tags = Vec::new();
+        for t in 10..16 {
+            w.allies.insert(t, unit(t, 110, 5.0, 6.0)); // 6 Roaches = 600
+            tags.push(t);
+        }
+        for t in 20..30 {
+            w.allies.insert(t, unit(t, 105, 4.0, 8.0)); // 10 Lings = 250
+            tags.push(t);
+        }
+        w.allies.insert(40, unit(40, 689, 5.0, 5.0)); // 1 Liberator = 275 (total = 1125 < 1400)
+        tags.push(40);
+        w.enemies.insert(900, unit(900, 74, 8.0, 4.0)); // 1 raiding Stalker at Hatchery
+
+        let dirs = OpsDirectives {
+            defend_anchor: Some((4.0, 4.0)),
+            p_defend: 0.80,
+            spot_target: Some((14.0, 14.0)),
+            p_spot: 0.85,
+            runby_target: Some((14.0, 14.0)),
+            p_runby: 0.90,
+            flank_backstab: Some((14.0, 2.0)),
+            p_flank: 0.90,
+            ..Default::default()
+        };
+
+        // 1. Pre-handoff / anti_handoff / pressure / Cheese (`post_opening == false`) at L5600:
+        //    strict no-op.
+        let mut mgr_pre = SquadManager::default();
+        let mut ext = Vec::new();
+        let owned_pre = mgr_pre.plan_with_handoff(
+            &w,
+            &data,
+            &map,
+            Some((4.0, 4.0)),
+            &tags,
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            dirs,
+            false,
+            &mut ext,
+        );
+        assert!(owned_pre.is_empty() && mgr_pre.squads.is_empty());
+
+        // 2. Clean handoff (`post_opening == true`) at L5600 with < 1400 army value:
+        //    unlocks LocalDefend (and Spot once enemy leaves) while STRICTLY blocking offensive
+        //    PreStagedRunby, FlankBackstab, and LiberatorHarass.
+        let mut mgr = SquadManager::default();
+        ext.clear();
+        mgr.plan_with_handoff(
+            &w,
+            &data,
+            &map,
+            Some((4.0, 4.0)),
+            &tags,
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            dirs,
+            true,
+            &mut ext,
+        );
+        assert!(
+            mgr.squads.iter().any(|s| s.role == SquadRole::LocalDefend),
+            "clean handoff at L5600 must immediately unlock LocalDefend: {:?}",
+            mgr.squads
+        );
+        assert!(
+            !mgr.squads.iter().any(|s| matches!(
+                s.role,
+                SquadRole::PreStagedRunby | SquadRole::FlankBackstab | SquadRole::LiberatorHarass
+            )),
+            "army < 1400 at L5600 must NOT launch offensive runby/flank/liberator squads: {:?}",
+            mgr.squads
+        );
+
+        // Remove local threat so a free Ling qualifies for Spot while army is still 1125 (< 1400).
+        w.enemies.clear();
+        let mut mgr_spot = SquadManager::default();
+        ext.clear();
+        mgr_spot.plan_with_handoff(
+            &w,
+            &data,
+            &map,
+            Some((4.0, 4.0)),
+            &tags,
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            dirs,
+            true,
+            &mut ext,
+        );
+        assert!(
+            mgr_spot.squads.iter().any(|s| s.role == SquadRole::Spot),
+            "clean handoff at L5600 must unlock Spot utility on full-game bases: {:?}",
+            mgr_spot.squads
+        );
+        assert!(
+            !mgr_spot.squads.iter().any(|s| matches!(
+                s.role,
+                SquadRole::PreStagedRunby | SquadRole::FlankBackstab | SquadRole::LiberatorHarass
+            )),
+            "army < 1400 must still block offensive squads even with zero enemies: {:?}",
+            mgr_spot.squads
+        );
+
+        // 3. Push army >= 1400 at L5600 (+6 more Roaches -> 1725 >= 1400, > 1.10x baseline):
+        //    offensive squads unlock cleanly WITHOUT waiting for 6720L.
+        for t in 50..56 {
+            w.allies.insert(t, unit(t, 110, 5.0, 6.0));
+            tags.push(t);
+        }
+        let mut mgr_strong = SquadManager::default();
+        ext.clear();
+        mgr_strong.plan_with_handoff(
+            &w,
+            &data,
+            &map,
+            Some((4.0, 4.0)),
+            &tags,
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            dirs,
+            true,
+            &mut ext,
+        );
+        assert!(
+            mgr_strong.squads.iter().any(|s| matches!(
+                s.role,
+                SquadRole::PreStagedRunby | SquadRole::FlankBackstab | SquadRole::LiberatorHarass
+            )),
+            "post-opening army >= 1400 at L5600 must unlock offensive squads without waiting for 6720L: {:?}",
+            mgr_strong.squads
         );
     }
 }

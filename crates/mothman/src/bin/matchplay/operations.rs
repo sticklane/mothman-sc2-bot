@@ -4434,4 +4434,110 @@ mod tests {
             "Operations must not issue a full-map MOVE to rally_hub while faster Stalker chases Roach: {orders:?}"
         );
     }
+
+    #[test]
+    fn w24_option_b_clean_handoff_at_410_unlocks_divert_home_and_rally_hub_while_anti_handoff_stays_gated()
+     {
+        let mut bytes = vec![
+            0x4a, 0xb1, 2, 0x22, 0xae, 2, 0x12, 0xab, 2, 8, 1, 0x12, 4, 8, 48, 16, 48, 0x1a, 0xa0,
+            2,
+        ];
+        bytes.extend(std::iter::repeat_n(0xffu8, 48 * 6));
+        let mut map = MapInfo::decode(&bytes).unwrap();
+        map.start_locations = vec![(6.0, 6.0), (42.0, 42.0)];
+
+        let mut data = UnitData::default();
+        data.units.insert(
+            86,
+            UnitType {
+                race: 2,
+                structure: true,
+                ..Default::default()
+            },
+        );
+        data.units.insert(
+            110,
+            UnitType {
+                race: 2,
+                ground_range: 4.0,
+                movement_speed: 3.15,
+                food_required: 2.0,
+                ..Default::default()
+            },
+        );
+        data.units.insert(
+            48,
+            UnitType {
+                race: 1,
+                ground_range: 5.0,
+                air_range: 5.0,
+                movement_speed: 3.15,
+                food_required: 1.0,
+                ..Default::default()
+            },
+        );
+
+        let mut world = World {
+            tick: 5_600, // 4:10 (< 6720L)
+            food_used: 60,
+            ..Default::default()
+        };
+        world.allies.insert(1, unit(1, 86, 6.0, 6.0));
+        // Outbound Roach at mid-map (30, 30) while enemy Marines raid home Hatchery at (10, 6).
+        world.allies.insert(2, unit(2, 110, 30.0, 30.0));
+        world.enemies.insert(100, unit(100, 48, 10.0, 6.0));
+
+        let dirs = squads::OpsDirectives {
+            defend_anchor: Some((8.0, 6.0)),
+            rally_hub: Some((12.0, 12.0)),
+            reinforce_mode: mothman::local::ops_pointer::REINFORCE_DIVERT_HOME,
+            ..Default::default()
+        };
+
+        // 1. Clean handoff (`post_opening == true`) at L5600 immediately unlocks DIVERT_HOME recall.
+        let mut ops_on = Operations {
+            first_departed: true,
+            departed: true,
+            ..Default::default()
+        };
+        ops_on.set_ops_context_with_handoff(true, dirs, 10.0);
+        let mut orders_on = Vec::new();
+        ops_on.plan(&world, &data, &map, &[2], &mut orders_on);
+        assert!(
+            orders_on.iter().any(|c| c.intent == Intent::Reinforce
+                && c.tags.contains(&2)
+                && matches!(c.target, Target::Point { x, y } if (x - 8.0).hypot(y - 6.0) <= 3.0)),
+            "clean handoff at L5600 must immediately unlock DIVERT_HOME recall: {orders_on:?}"
+        );
+
+        // 2. When no enemy is attacking home, clean handoff at L5600 also routes retreating units
+        //    to `rally_hub` (12, 12) instead of clobbering them with ATTACK opp_home.
+        world.enemies.clear();
+        ops_on.note_pro_retreat(5_590, &[2]);
+        orders_on.clear();
+        ops_on.plan(&world, &data, &map, &[2], &mut orders_on);
+        assert!(
+            orders_on.iter().any(|c| c.ability == 16
+                && c.tags == vec![2]
+                && matches!(c.target, Target::Point { x, y } if (x - 12.0).hypot(y - 12.0) <= 1.5)),
+            "clean handoff at L5600 must route retreating unit to rally_hub: {orders_on:?}"
+        );
+
+        // 3. Pre-handoff / anti_handoff / pressure / Cheese (`post_opening == false`) at L5600
+        //    must NOT trigger DIVERT_HOME recall or rally_hub hysteresis before 6720L.
+        world.enemies.insert(100, unit(100, 48, 10.0, 6.0));
+        let mut ops_off = Operations {
+            first_departed: true,
+            departed: true,
+            ..Default::default()
+        };
+        ops_off.set_ops_context_with_handoff(false, dirs, 10.0);
+        let mut orders_off = Vec::new();
+        ops_off.plan(&world, &data, &map, &[2], &mut orders_off);
+        assert!(
+            !orders_off.iter().any(|c| c.intent == Intent::Reinforce
+                && matches!(c.target, Target::Point { x, y } if (x - 8.0).hypot(y - 6.0) <= 3.0)),
+            "anti_handoff/pressure/Cheese (post_opening=false) at L5600 must not fire DIVERT_HOME: {orders_off:?}"
+        );
+    }
 }

@@ -4905,7 +4905,13 @@ pub fn play(
             .first()
             .map(|c| c.center)
             .or(ops_directives.main_push);
-        let midgame_ops_ready = world.tick >= mothman::local::macro_meta::MACRO_META_MIN_TICK;
+        // Option B (#697): unlock defensive operational control (`rally_hub`, `defend_anchor`,
+        // `DIVERT_HOME`, `wave_muster_supply`, `LocalDefend`, `Spot`, recon/macro utilities)
+        // immediately on clean `is_post_opening()` completion (`"handoff" | "past_opening"`),
+        // while keeping `"anti_handoff"`, `"pressure"`, Cheese, explicit books, and drills
+        // untouched until 5:00 (`6720L`). Offensive squads and drops remain state-gated inside
+        // `SquadManager` and `TransportController` (`own_mobile_val >= 1400`, parity/spare gates).
+        let midgame_ops_ready = post_opening;
         let transport_owned = if active && midgame_ops_ready {
             let p_drop = ops_directives.p_runby.max(ops_directives.p_flank);
             transport_ctrl.plan_with_handoff(

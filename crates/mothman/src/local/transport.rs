@@ -35,6 +35,9 @@ const WARP_PRISM_TRANSPORT_MODE: u32 = 1530;
 const MEDIVAC_BOOST: u32 = 2116;
 const LOAD_TRANSPORT: u32 = 3668;
 
+pub const MIN_DROP_OWN_ARMY_VAL: f32 = 1400.0;
+pub const MIN_DROP_SPARE_ARMY_VAL: f32 = 600.0;
+
 type Point = (f32, f32);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -499,7 +502,8 @@ impl TransportController {
         let effective_p_drop = p_drop.clamp(0.0, 1.0);
 
         if (post_opening || now >= 6720)
-            && (now >= 6720 || spare_army_val >= 600.0)
+            && own_mobile_val >= MIN_DROP_OWN_ARMY_VAL
+            && spare_army_val >= MIN_DROP_SPARE_ARMY_VAL
             && self.drops.is_empty()
             && effective_p_drop > 0.0
             && let Some(raw_target) = drop_target
@@ -1050,7 +1054,7 @@ mod tests {
             },
         );
 
-        // 1. Terran Widow Mine drop with 1 Medivac + 2 Mines + modest Bio support.
+        // 1. Terran Widow Mine drop with 1 Medivac + 2 Mines + >= 1400 mobile army support.
         let mut ctrl_t = TransportController::default();
         let mut wt = World {
             tick: 7000,
@@ -1061,7 +1065,7 @@ mod tests {
         wt.allies.insert(1, med);
         wt.allies.insert(2, unit(2, WIDOW_MINE, 5.0, 4.0));
         wt.allies.insert(3, unit(3, WIDOW_MINE, 5.5, 4.0));
-        for t in 10..30 {
+        for t in 10..34 {
             wt.allies.insert(t, unit(t, 48, 5.0, 5.0));
         }
         let mut ext = Vec::new();
@@ -1110,6 +1114,125 @@ mod tests {
         assert_eq!(
             unload_ability_for_ship(OVERLORD_TRANSPORT),
             OVERLORD_UNLOAD_ALL_AT
+        );
+    }
+
+    #[test]
+    fn w24_option_b_transport_drops_require_post_opening_1400_army_and_600_spare_without_clock_wall()
+     {
+        let map = open_map();
+        let mut data = UnitData::default();
+        data.units.insert(
+            48,
+            UnitType {
+                food_required: 1.0,
+                mineral_cost: 50,
+                ground_range: 5.0,
+                ..Default::default()
+            },
+        );
+        data.units.insert(
+            MEDIVAC,
+            UnitType {
+                food_required: 2.0,
+                mineral_cost: 100,
+                vespene_cost: 100,
+                ..Default::default()
+            },
+        );
+
+        let mut w = World {
+            tick: 5_600,
+            ..Default::default()
+        };
+        for (tag, x) in [(1u64, 4.0f32), (2, 6.0)] {
+            let mut med = unit(tag, MEDIVAC, x, 4.0);
+            med.flying = true;
+            w.allies.insert(tag, med);
+        }
+        // 22 Marines = 1100 mobile value (< 1400).
+        for t in 10..32 {
+            w.allies.insert(t, unit(t, 48, 5.0, 5.0));
+        }
+
+        // 1. Even with post_opening = true at L5600, army < 1400 blocks drops.
+        let mut ctrl = TransportController::default();
+        let mut ext = Vec::new();
+        let owned_small = ctrl.plan_with_handoff(
+            &w,
+            &data,
+            &map,
+            Some((3.0, 3.0)),
+            None,
+            Some((13.0, 13.0)),
+            0.70,
+            &BTreeSet::new(),
+            true,
+            &mut ext,
+        );
+        assert!(owned_small.is_empty(), "army < 1400 must not launch drops");
+
+        // 2. Increase to 30 Marines = 1500 (>= 1400), but post_opening = false stays blocked at L5600.
+        for t in 32..40 {
+            w.allies.insert(t, unit(t, 48, 5.0, 5.0));
+        }
+        let owned_pre = ctrl.plan_with_handoff(
+            &w,
+            &data,
+            &map,
+            Some((3.0, 3.0)),
+            None,
+            Some((13.0, 13.0)),
+            0.70,
+            &BTreeSet::new(),
+            false,
+            &mut ext,
+        );
+        assert!(
+            owned_pre.is_empty(),
+            "post_opening = false at L5600 must stay blocked"
+        );
+
+        // 3. With matching enemy army (28 enemy Marines = 1400 -> spare_army_val = 310 < 600),
+        //    drop stays blocked even when own_mobile_val >= 1400.
+        for t in 200..228 {
+            w.enemies.insert(t, unit(t, 48, 13.0, 13.0));
+        }
+        let owned_even = ctrl.plan_with_handoff(
+            &w,
+            &data,
+            &map,
+            Some((3.0, 3.0)),
+            None,
+            Some((13.0, 13.0)),
+            0.70,
+            &BTreeSet::new(),
+            true,
+            &mut ext,
+        );
+        assert!(
+            owned_even.is_empty(),
+            "spare_army_val < 600 must block drops even at >= 1400 own army"
+        );
+
+        // 4. Clear enemy parity pressure -> spare_army_val >= 600 & own_mobile_val >= 1400
+        //    at L5600 (4:10) unlocks the drop immediately without waiting for 6720L!
+        w.enemies.clear();
+        let owned_go = ctrl.plan_with_handoff(
+            &w,
+            &data,
+            &map,
+            Some((3.0, 3.0)),
+            None,
+            Some((13.0, 13.0)),
+            0.70,
+            &BTreeSet::new(),
+            true,
+            &mut ext,
+        );
+        assert!(
+            owned_go.contains(&1),
+            "post-opening army >= 1400 with spare >= 600 must launch drop at L5600 without waiting for 6720L"
         );
     }
 }

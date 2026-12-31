@@ -644,6 +644,40 @@ fn midgame_gas_target_enabled(base_target: u32, post_opening: bool, inc: Income)
     target
 }
 
+/// State-driven post-opening gas ramp with race-aware saturation thresholds (#697):
+/// - Strictly returns `base_target` unchanged while `!post_opening && tick < 6720`
+///   (preserves 48/48 `openings48`, `"anti_handoff"`, `"pressure"`, Cheese, explicit, and drills).
+/// - On clean early book completion (`post_opening && tick < 6720`):
+///   - Zerg requires `ready_bases >= 3 && mineral_workers >= 34` before unlocking early
+///     Gas #2/#3 ramp so Zerg never takes a premature 2nd Extractor before 3rd Hatchery.
+///   - Terran and Protoss require `ready_bases >= 2 && mineral_workers >= 28`.
+/// - Past the 5:00 (`6720L`) backstop (`tick >= 6720`), preserves the symmetric fallback.
+fn midgame_gas_target_for_race(
+    base_target: u32,
+    race: WorkerRace,
+    tick: u32,
+    post_opening: bool,
+    inc: Income,
+) -> u32 {
+    let past_backstop = tick >= mothman::local::macro_meta::MACRO_META_MIN_TICK;
+    if !post_opening && !past_backstop {
+        return base_target;
+    }
+    if !past_backstop {
+        let saturated = match race {
+            WorkerRace::Zerg => inc.ready_bases >= 3 && inc.mineral_workers >= 34,
+            WorkerRace::Terran | WorkerRace::Protoss => {
+                inc.ready_bases >= 2 && inc.mineral_workers >= 28
+            }
+        };
+        if !saturated {
+            return base_target;
+        }
+    }
+    midgame_gas_target_enabled(base_target, true, inc)
+}
+
+#[cfg(test)]
 fn midgame_gas_target(base_target: u32, tick: u32, inc: Income) -> u32 {
     midgame_gas_target_enabled(
         base_target,
@@ -1095,7 +1129,7 @@ impl Frame {
             let inc = income::observe(world, race);
             let mut target = if expand { gas_goal(inc) } else { 1 };
             if expand {
-                target = midgame_gas_target(target, world.tick, inc);
+                target = midgame_gas_target_for_race(target, race, world.tick, post_opening, inc);
                 if race == WorkerRace::Zerg
                     && zerg_early_gas_capped(
                         world.tick,
@@ -6658,5 +6692,85 @@ mod tests {
             .reserve_idle(&mut ledger_200)
             .expect("Colossus #1 must reserve immediately at 350m/200g");
         assert_eq!(res.slot().producer.0, 5);
+    }
+
+    #[test]
+    fn w24_option_b_race_aware_saturation_gates_early_midgame_gas_and_preserves_openings() {
+        let mk = |ready_bases, ready_geysers, mineral_workers, gas_workers| income::Income {
+            minerals: 20.0,
+            gas: 3.0,
+            mineral_workers,
+            gas_workers,
+            ready_bases,
+            active_mining_bases: ready_bases,
+            depleted_bases: 0,
+            ready_geysers,
+            rich_geysers: 0,
+            active_mules: 0,
+            total_bases: ready_bases,
+            facility_drain: 0.0,
+            facility_gas_drain: 0.0,
+            gas_ratio: 0.0,
+            mineral_ratio: 0.0,
+            total_slots: 0,
+            missing_addon_fraction: 0.0,
+        };
+
+        // 1. Clean Zerg handoff at L5600 (4:10) on 2 bases stays at 1 Extractor (never
+        //    takes premature Gas #2 before 3rd Hatchery, fixing W21-rc3 end#05/lad#13).
+        let z_two_base = mk(2, 1, 28, 3);
+        assert_eq!(
+            midgame_gas_target_for_race(1, WorkerRace::Zerg, 5_600, true, z_two_base),
+            1
+        );
+        // 3-base Zerg below 34 mineral workers still holds at 1 Extractor before 6720L.
+        let z_three_unsat = mk(3, 1, 30, 3);
+        assert_eq!(
+            midgame_gas_target_for_race(1, WorkerRace::Zerg, 5_600, true, z_three_unsat),
+            1
+        );
+        // Saturated 3-base Zerg (>= 3 bases, >= 34 mineral workers) unlocks early Gas #2/#3!
+        let z_three_sat = mk(3, 1, 34, 3);
+        assert_eq!(
+            midgame_gas_target_for_race(1, WorkerRace::Zerg, 5_600, true, z_three_sat),
+            3
+        );
+
+        // 2. Clean Terran/Protoss handoff at L5600 requires >= 2 bases & >= 28 mineral workers.
+        let tp_unsat = mk(2, 1, 24, 3);
+        assert_eq!(
+            midgame_gas_target_for_race(1, WorkerRace::Terran, 5_600, true, tp_unsat),
+            1
+        );
+        assert_eq!(
+            midgame_gas_target_for_race(1, WorkerRace::Protoss, 5_600, true, tp_unsat),
+            1
+        );
+        let tp_sat = mk(2, 1, 28, 3);
+        assert_eq!(
+            midgame_gas_target_for_race(1, WorkerRace::Terran, 5_600, true, tp_sat),
+            2
+        );
+        assert_eq!(
+            midgame_gas_target_for_race(1, WorkerRace::Protoss, 5_600, true, tp_sat),
+            2
+        );
+
+        // 3. Pre-handoff / anti_handoff / pressure / Cheese / drills (`post_opening == false`)
+        //    strictly stay untouched before 6720L even when saturated (openings48 zero-drift!).
+        assert_eq!(
+            midgame_gas_target_for_race(1, WorkerRace::Zerg, 5_600, false, z_three_sat),
+            1
+        );
+        assert_eq!(
+            midgame_gas_target_for_race(1, WorkerRace::Terran, 5_600, false, tp_sat),
+            1
+        );
+
+        // 4. 5:00 (6720L) backstop preserves symmetric fallback for Cheese/explicit/drills.
+        assert_eq!(
+            midgame_gas_target_for_race(1, WorkerRace::Zerg, 6_720, false, mk(2, 1, 22, 3)),
+            2
+        );
     }
 }
