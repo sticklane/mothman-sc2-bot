@@ -500,6 +500,7 @@ class FilmSeedAndContactSheetTests(unittest.TestCase):
         start: int,
         end: int,
         replay_sha: str | None,
+        gameplay_digest: str | None = None,
     ) -> None:
         media_dir.mkdir(parents=True, exist_ok=True)
         webp = media_dir / f"{key}.webp"
@@ -519,7 +520,218 @@ class FilmSeedAndContactSheetTests(unittest.TestCase):
         }
         if replay_sha is not None:
             meta["replay_sha256"] = replay_sha
+        if gameplay_digest is not None:
+            meta["gameplay_digest"] = gameplay_digest
         (media_dir / f"{key}.json").write_text(json.dumps(meta))
+
+    def test_cross_wave_gameplay_digest_reuse_and_fail_closed_on_1_order_or_hp_diff(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            def _make_case(name: str, *, p1_ability: int = 23, p1_lost: float = 100.0,
+                           p1_tag_offset: int = 0, include_p2: bool = True) -> tuple[Path, dict]:
+                cdir = root / name
+                fdir = cdir / "replays/inputs-1/game-1"
+                fdir.mkdir(parents=True)
+                (cdir / "case.json").write_text(
+                    json.dumps(
+                        {
+                            "schema_version": 3,
+                            "scenarios": [
+                                {
+                                    "id": "sc-1",
+                                    "map": "AcropolisAIE.SC2Map",
+                                    "our_race": "Protoss",
+                                    "enemy_race": "Terran",
+                                    "duel_seed": 42,
+                                    "p1_units": [["stalker", 4]],
+                                    "p2_units": [["marine", 8]],
+                                }
+                            ],
+                        }
+                    )
+                )
+                (fdir / "sent.json").write_text(
+                    json.dumps(
+                        {
+                            "100": [
+                                {
+                                    "ability": p1_ability,
+                                    "units": [1001 + p1_tag_offset, 1002 + p1_tag_offset],
+                                    "queued": False,
+                                    "target": 0,
+                                    "x": 50.0,
+                                    "y": 50.0,
+                                    "result": 1,
+                                }
+                            ]
+                        }
+                    )
+                )
+                if include_p2:
+                    (fdir / "p2_sent.json").write_text(
+                        json.dumps(
+                            {
+                                "104": [
+                                    {
+                                        "ability": 23,
+                                        "units": [2001 + p1_tag_offset],
+                                        "queued": False,
+                                        "target": 0,
+                                        "x": 45.0,
+                                        "y": 48.0,
+                                        "result": 1,
+                                    }
+                                ]
+                            }
+                        )
+                    )
+                row = {
+                    "id": "sc-1",
+                    "race": "Protoss",
+                    "enemy_race": "Terran",
+                    "opponent_mode": "self",
+                    "duel_inputs": "inputs-1",
+                    "start_loop": 100,
+                    "end_loop": 300,
+                    "p1_start_xy": [40.0, 40.0],
+                    "winner": "Mothman-P1",
+                    "win_type": "ko",
+                    "p1_lost_val": p1_lost,
+                    "p2_lost_val": 400.0,
+                    "p1_alive_cnt": 3,
+                    "p2_alive_cnt": 0,
+                    "p1_end_types": {"Stalker": 3},
+                    "p2_end_types": {},
+                    "p1_survivor_hp_shortfall": 15.0,
+                    "p2_survivor_hp_shortfall": 0.0,
+                }
+                return cdir, row
+
+            c_base, r_base = _make_case("base")
+            # Same gameplay with shifted SC2 tag base offsets -> identical gameplay_digest!
+            c_same, r_same = _make_case("same_offset", p1_tag_offset=900000)
+            # Single changed ability ID -> different gameplay_digest!
+            c_diff_order, r_diff_order = _make_case("diff_order", p1_ability=16)
+            # Single changed casualty/loss value -> different gameplay_digest!
+            c_diff_loss, r_diff_loss = _make_case("diff_loss", p1_lost=150.0)
+            # Missing p2_sent.json in live self-duel -> fail closed (None)!
+            c_missing_p2, r_missing_p2 = _make_case("missing_p2", include_p2=False)
+
+            gd_base = publish_pro_film_clips.compute_case_gameplay_digest(c_base, r_base)
+            gd_same = publish_pro_film_clips.compute_case_gameplay_digest(c_same, r_same)
+            gd_diff_order = publish_pro_film_clips.compute_case_gameplay_digest(
+                c_diff_order, r_diff_order
+            )
+            gd_diff_loss = publish_pro_film_clips.compute_case_gameplay_digest(
+                c_diff_loss, r_diff_loss
+            )
+            gd_missing = publish_pro_film_clips.compute_case_gameplay_digest(
+                c_missing_p2, r_missing_p2
+            )
+
+            self.assertIsNotNone(gd_base)
+            self.assertEqual(gd_base, gd_same)
+            self.assertNotEqual(gd_base, gd_diff_order)
+            self.assertNotEqual(gd_base, gd_diff_loss)
+            self.assertIsNone(gd_missing)
+
+            # Cross-wave reuse test: different arm key + different replay_sha256 (m_timeUTC)
+            # but IDENTICAL gameplay_digest -> MUST reuse via seeded_by_gameplay_digest!
+            seed_dir = root / "w18_media"
+            sidecar = root / "w20_sidecar"
+            self._write_fake_media(
+                seed_dir,
+                "w18-arm-key",
+                start=100,
+                end=300,
+                replay_sha="1" * 64,
+                gameplay_digest=gd_base,
+            )
+            self._write_fake_media(
+                seed_dir,
+                "w18-same-sha",
+                start=100,
+                end=300,
+                replay_sha="2" * 64,
+                gameplay_digest="9" * 64,
+            )
+
+            clips = [
+                {
+                    "key": "w20-arm-reused-by-gd",
+                    "name": "sc-1",
+                    "start": 100,
+                    "end": 300,
+                    "fronts": [],
+                    "sha": "a" * 64,  # differs from "1"*64 (fresh SC2Replay wall-clock header)
+                    "gameplay_digest": gd_same,
+                    "camera": [50.0, 50.0],
+                },
+                {
+                    "key": "w18-same-sha",
+                    "name": "sc-2",
+                    "start": 100,
+                    "end": 300,
+                    "fronts": [],
+                    "sha": "2" * 64,
+                    "gameplay_digest": "9" * 64,
+                    "camera": [50.0, 50.0],
+                },
+                {
+                    "key": "w20-arm-changed-order",
+                    "name": "sc-3",
+                    "start": 100,
+                    "end": 300,
+                    "fronts": [],
+                    "sha": "b" * 64,
+                    "gameplay_digest": gd_diff_order,
+                    "camera": [50.0, 50.0],
+                },
+            ]
+
+            rendered_keys: list[str] = []
+
+            def fake_renderer(sroot: Path, row: dict):
+                rendered_keys.append(row["key"])
+                self._write_fake_media(
+                    sroot / "media",
+                    row["key"],
+                    start=row["start"],
+                    end=row["end"],
+                    replay_sha=row["sha"],
+                    gameplay_digest=row.get("gameplay_digest"),
+                )
+
+            stats: dict[str, int] = {}
+            missing, seeded_n, rendered_n = publish_pro_film_clips.render_sidecar_clips(
+                sidecar,
+                clips,
+                jobs=1,
+                renderer=fake_renderer,
+                seed_media_dirs=[seed_dir],
+                stats_out=stats,
+            )
+            self.assertEqual(missing, [])
+            self.assertEqual(seeded_n, 2)
+            self.assertEqual(rendered_n, 1)
+            self.assertEqual(stats["seeded_by_replay_sha"], 1)
+            self.assertEqual(stats["seeded_by_gameplay_digest"], 1)
+            self.assertEqual(stats["rendered_fresh"], 1)
+            self.assertEqual(rendered_keys, ["w20-arm-changed-order"])
+
+            reused_meta = json.loads((sidecar / "media/w20-arm-reused-by-gd.json").read_text())
+            self.assertEqual(reused_meta["seeded_by"], "gameplay_digest")
+            self.assertEqual(reused_meta["seeded_from_key"], "w18-arm-key")
+            self.assertEqual(reused_meta["replay_sha256"], "a" * 64)
+            self.assertEqual(reused_meta["gameplay_digest"], gd_same)
+            # Mutated gameplay_digest must fail drill_gallery.full_rate().
+            self.assertFalse(
+                drill_gallery.full_rate(
+                    sidecar / "media/w20-arm-reused-by-gd.json",
+                    dict(clips[0], gameplay_digest=gd_diff_loss),
+                )
+            )
 
     def test_seed_media_dir_reuses_exact_sha_and_rejects_mismatch_or_missing_sha(self):
         with tempfile.TemporaryDirectory() as tmp:

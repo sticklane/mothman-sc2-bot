@@ -104,6 +104,197 @@ def _resolve_case_replay(case_dir: Path, row: dict[str, Any]) -> Path | None:
     return None
 
 
+def _round_canonical(value: Any) -> Any:
+    if isinstance(value, float):
+        return round(value, 3)
+    if isinstance(value, list):
+        return [_round_canonical(item) for item in value]
+    if isinstance(value, dict):
+        return {str(k): _round_canonical(v) for k, v in sorted(value.items())}
+    return value
+
+
+def _canonicalize_command_transcript(path: Path) -> list[list[Any]] | None:
+    """Canonicalize a sent.json / p2_sent.json action log into wall-clock-free tuples.
+
+    Unit tags are mapped to deterministic first-appearance ordinal indices so exact
+    per-unit command grouping is preserved even if SC2 shifts tag base offsets across runs.
+    """
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(raw, dict):
+        return None
+    tag_ordinals: dict[int, int] = {}
+
+    def _ord_tag(tag: Any) -> int:
+        if not isinstance(tag, int) or tag <= 0:
+            return 0
+        existing = tag_ordinals.get(tag)
+        if existing is None:
+            existing = len(tag_ordinals) + 1
+            tag_ordinals[tag] = existing
+        return existing
+
+    ticks_out: list[list[Any]] = []
+    try:
+        sorted_ticks = sorted(raw.keys(), key=lambda k: int(k))
+    except (TypeError, ValueError):
+        return None
+    for tick_key in sorted_ticks:
+        events = raw[tick_key]
+        if not isinstance(events, list):
+            return None
+        canon_events: list[list[Any]] = []
+        for ev in events:
+            if not isinstance(ev, dict):
+                return None
+            ability = ev.get("ability")
+            if ability is None:
+                ability = ev.get("ability_id")
+            units_raw = ev.get("units") or []
+            if not isinstance(units_raw, list):
+                return None
+            unit_ords = sorted(_ord_tag(u) for u in units_raw)
+            target_raw = ev.get("target")
+            target_sig = _ord_tag(target_raw) if isinstance(target_raw, int) else 0
+            x_val = round(float(ev["x"]), 3) if ev.get("x") is not None else None
+            y_val = round(float(ev["y"]), 3) if ev.get("y") is not None else None
+            canon_events.append(
+                [
+                    ability,
+                    unit_ords,
+                    bool(ev.get("queued", False)),
+                    target_sig,
+                    x_val,
+                    y_val,
+                    ev.get("result"),
+                ]
+            )
+        canon_events.sort(key=lambda item: json.dumps(item, separators=(",", ":")))
+        ticks_out.append([int(tick_key), canon_events])
+    return ticks_out
+
+
+def _locate_case_transcripts(case_dir: Path, row: dict[str, Any]) -> tuple[Path | None, Path | None]:
+    replays_dir = case_dir / "replays"
+    if not replays_dir.is_dir():
+        return None, None
+    duel_inputs = row.get("duel_inputs")
+    search_root = (
+        replays_dir / str(duel_inputs)
+        if isinstance(duel_inputs, str) and duel_inputs and (replays_dir / duel_inputs).is_dir()
+        else replays_dir
+    )
+    sent_matches = sorted(search_root.rglob("sent.json"))
+    p2_matches = sorted(search_root.rglob("p2_sent.json"))
+    sent_path = sent_matches[0] if len(sent_matches) == 1 else None
+    p2_path = p2_matches[0] if len(p2_matches) == 1 else None
+    return sent_path, p2_path
+
+
+def compute_case_gameplay_digest(case_dir: Path, row: dict[str, Any]) -> str | None:
+    """Compute a fail-closed gameplay equivalence SHA-256 digest for one drill case.
+
+    Hashes scenario definition, simulation window/outcomes, casualties/survivor HP,
+    and canonicalized P1+P2 action transcripts (excluding wall-clock replay headers).
+    Returns None if mandatory action transcripts are missing or unreadable.
+    """
+    sent_path, p2_path = _locate_case_transcripts(case_dir, row)
+    if sent_path is None:
+        return None
+    p1_cmds = _canonicalize_command_transcript(sent_path)
+    if p1_cmds is None:
+        return None
+    is_live_self = row.get("opponent_mode") == "self"
+    p2_cmds: list[list[Any]] | None = None
+    if p2_path is not None:
+        p2_cmds = _canonicalize_command_transcript(p2_path)
+        if p2_cmds is None:
+            return None
+    elif is_live_self:
+        return None
+
+    case_def: dict[str, Any] = {}
+    case_json = case_dir / "case.json"
+    if case_json.is_file():
+        try:
+            loaded = json.loads(case_json.read_text(encoding="utf-8"))
+            scenarios = loaded.get("scenarios") or []
+            if len(scenarios) == 1 and isinstance(scenarios[0], dict):
+                sc = scenarios[0]
+                for key in (
+                    "id",
+                    "map",
+                    "our_race",
+                    "enemy_race",
+                    "duel_seed",
+                    "origin_match_id",
+                    "scoring_mode",
+                    "max_loops",
+                    "terrain",
+                    "p1_units",
+                    "p2_units",
+                    "p1_upgrades",
+                    "p2_upgrades",
+                    "p1_natural_units",
+                    "p2_natural_units",
+                ):
+                    if key in sc:
+                        case_def[key] = sc[key]
+        except (OSError, ValueError):
+            return None
+
+    outcome_keys = (
+        "id",
+        "race",
+        "enemy_race",
+        "opponent_mode",
+        "duel_seed",
+        "start_loop",
+        "end_loop",
+        "p1_start_xy",
+        "p2_start_xy",
+        "winner",
+        "win_type",
+        "end_reason",
+        "p1_lost_val",
+        "p2_lost_val",
+        "our_surviving_val",
+        "enemy_surviving_val",
+        "net_econ_score",
+        "non_combat_score",
+        "p1_alive_cnt",
+        "p2_alive_cnt",
+        "p1_combat_alive_cnt",
+        "p2_combat_alive_cnt",
+        "workers_lost",
+        "enemy_workers_killed",
+        "minerals_gathered",
+        "pf_destroyed_cnt",
+        "detectors_destroyed",
+        "p1_end_types",
+        "p2_end_types",
+        "p1_survivor_hp_shortfall",
+        "p2_survivor_hp_shortfall",
+        "fronts",
+        "fight_snapshots",
+    )
+    outcomes = {k: row.get(k) for k in outcome_keys if k in row}
+    payload = _round_canonical(
+        {
+            "version": 1,
+            "case_def": case_def,
+            "outcomes": outcomes,
+            "p1_commands": p1_cmds,
+            "p2_commands": p2_cmds,
+        }
+    )
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
 def build_clip_from_case(
     case_dir: Path,
     arm: ArmSpec,
@@ -140,12 +331,13 @@ def build_clip_from_case(
         row["end_loop"] = min(end, start + max_loops)
 
     base = describe(report_path, report, row, replay, set())
+    gameplay_digest = compute_case_gameplay_digest(case_dir, row)
     key = hashlib.sha256(
         f"pro-cmp/{arm.label}/{base['key']}".encode()
     ).hexdigest()[:24]
     controllers = _infer_controllers(arm, row)
     base_desc = str(base.get("description") or row["id"])
-    return {
+    clip = {
         **base,
         "key": key,
         "collection": collection,
@@ -156,6 +348,9 @@ def build_clip_from_case(
         "observed": f"Live comparison clip ({arm.label}).",
         "description": f"[{arm.label}] {base_desc}",
     }
+    if gameplay_digest is not None:
+        clip["gameplay_digest"] = gameplay_digest
+    return clip
 
 
 def _existing_non_sidecar_keys(root: Path) -> set[str]:
@@ -275,50 +470,184 @@ def replace_playlist(
     return new_unique, archived_path
 
 
+def _view_camera_key(view: dict[str, Any]) -> tuple[float, ...] | None:
+    site = view["view"] if "view" in view else None
+    if site is not None:
+        fronts = view.get("fronts") or []
+        if 0 <= site < len(fronts) and isinstance(fronts[site], dict):
+            xy = fronts[site].get("xy")
+            if isinstance(xy, (list, tuple)) and len(xy) == 2:
+                return (round(float(xy[0]), 3), round(float(xy[1]), 3))
+    cam = view.get("camera")
+    if isinstance(cam, (list, tuple)) and len(cam) == 2:
+        return (round(float(cam[0]), 3), round(float(cam[1]), 3))
+    return None
+
+
+def _meta_camera_key(meta: dict[str, Any]) -> tuple[float, ...] | None:
+    cam = meta.get("camera")
+    if isinstance(cam, (list, tuple)) and len(cam) == 2:
+        try:
+            return (round(float(cam[0]), 3), round(float(cam[1]), 3))
+        except (TypeError, ValueError):
+            return None
+    return None
+
+
+def _meta_matches_view_frame(src_json: Path, meta: dict[str, Any], view: dict[str, Any]) -> bool:
+    """Verify non-SHA rendering invariants (step, site, camera, frame window, bytes, jpg)."""
+    try:
+        first = max(24, int(view["start"]))
+        end = int(view["end"])
+        webp_path = src_json.with_suffix(".webp")
+        jpg_path = src_json.with_suffix(".jpg")
+        if not (webp_path.is_file() and jpg_path.is_file()):
+            return False
+        size = webp_path.stat().st_size
+        if meta.get("step") != 1:
+            return False
+        if "view" in view and meta.get("site") != view["view"]:
+            return False
+        if "view" not in view and meta.get("site") is not None:
+            # Primary view for multi-front clips may have an integer site; allow matching camera.
+            pass
+        if "camera" in view and _meta_camera_key(meta) != _view_camera_key(view):
+            return False
+        last = meta.get("last")
+        frames = meta.get("frames")
+        return (
+            meta.get("first") == first
+            and isinstance(last, int)
+            and end - 3 <= last < end
+            and frames == last - first + 1
+            and 0 < meta.get("bytes", 0) == size <= 23_750_000
+        )
+    except (OSError, KeyError, TypeError, ValueError):
+        return False
+
+
+def _build_seed_media_index(seed_media_dirs: list[Path]) -> dict[str, dict[Any, list[tuple[Path, str, dict[str, Any]]]]]:
+    by_key: dict[str, list[tuple[Path, str, dict[str, Any]]]] = {}
+    by_sha: dict[str, list[tuple[Path, str, dict[str, Any]]]] = {}
+    by_gd: dict[str, list[tuple[Path, str, dict[str, Any]]]] = {}
+    for seed_dir in seed_media_dirs:
+        if not seed_dir.is_dir():
+            continue
+        for src_json in sorted(seed_dir.glob("*.json")):
+            src_key = src_json.stem
+            if not (src_json.with_suffix(".webp").is_file() and src_json.with_suffix(".jpg").is_file()):
+                continue
+            try:
+                meta = json.loads(src_json.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if not isinstance(meta, dict):
+                continue
+            entry = (src_json, src_key, meta)
+            by_key.setdefault(src_key, []).append(entry)
+            rsha = meta.get("replay_sha256")
+            if isinstance(rsha, str) and rsha:
+                by_sha.setdefault(rsha, []).append(entry)
+            gd = meta.get("gameplay_digest")
+            if isinstance(gd, str) and gd:
+                by_gd.setdefault(gd, []).append(entry)
+    return {"by_key": by_key, "by_sha": by_sha, "by_gd": by_gd}
+
+
+def _stage_seeded_view(
+    dst_media: Path,
+    dst_key: str,
+    view: dict[str, Any],
+    src_json: Path,
+    src_key: str,
+    src_meta: dict[str, Any],
+    match_kind: str,
+) -> bool:
+    dst_json = dst_media / f"{dst_key}.json"
+    dst_webp = dst_media / f"{dst_key}.webp"
+    dst_jpg = dst_media / f"{dst_key}.jpg"
+    if dst_webp.exists():
+        dst_webp.unlink()
+    if dst_jpg.exists():
+        dst_jpg.unlink()
+    storage_guard.stage_asset(src_json.with_suffix(".webp"), dst_webp)
+    storage_guard.stage_asset(src_json.with_suffix(".jpg"), dst_jpg)
+    staged_meta = dict(src_meta)
+    staged_meta["replay_sha256"] = view["sha"]
+    if isinstance(view.get("gameplay_digest"), str) and view["gameplay_digest"]:
+        staged_meta["gameplay_digest"] = view["gameplay_digest"]
+    staged_meta["seeded_by"] = match_kind
+    if src_key != dst_key:
+        staged_meta["seeded_from_key"] = src_key
+    save(dst_json, staged_meta)
+    if full_rate(dst_json, view):
+        return True
+    dst_json.unlink(missing_ok=True)
+    dst_webp.unlink(missing_ok=True)
+    dst_jpg.unlink(missing_ok=True)
+    return False
+
+
 def seed_view_from_media_dirs(
     sidecar_root: Path,
     view: dict[str, Any],
     seed_media_dirs: list[Path],
-) -> bool:
-    """Zero-copy stage a pre-rendered clip view if full_rate() AND replay_sha256 match.
+    *,
+    seed_index: dict[str, dict[Any, list[tuple[Path, str, dict[str, Any]]]]] | None = None,
+) -> str | None:
+    """Zero-copy stage a pre-rendered clip view if full_rate() AND replay_sha256 OR gameplay_digest match.
 
-    Strictly fail-closed: requires non-empty view['sha'] matching meta['replay_sha256']
-    so stale or differently-replayed clips never alias across waves.
+    Strictly fail-closed:
+    1. Exact key + exact replay_sha256 match -> returns 'replay_sha256'.
+    2. Cross-key exact replay_sha256 + matching frame/camera/site -> returns 'replay_sha256'.
+    3. Cross-wave exact gameplay_digest + matching frame/camera/site -> returns 'gameplay_digest'.
+    Returns None when neither digest matches or metadata is missing/incomplete.
     """
     expected_sha = view.get("sha")
     if not isinstance(expected_sha, str) or not expected_sha:
-        return False
+        return None
+    expected_gd = view.get("gameplay_digest")
+    if not isinstance(expected_gd, str) or not expected_gd:
+        expected_gd = None
     key = str(view["key"])
     dst_media = sidecar_root / "media"
     dst_json = dst_media / f"{key}.json"
     if full_rate(dst_json, view):
-        return False
-    for seed_dir in seed_media_dirs:
-        src_json = seed_dir / f"{key}.json"
-        src_webp = seed_dir / f"{key}.webp"
-        src_jpg = seed_dir / f"{key}.jpg"
-        if not (src_json.is_file() and src_webp.is_file() and src_jpg.is_file()):
-            continue
-        try:
-            meta = json.loads(src_json.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            continue
+        return None
+
+    idx = seed_index if seed_index is not None else _build_seed_media_index(seed_media_dirs)
+
+    # 1. Exact key + exact replay_sha256 match.
+    for src_json, src_key, meta in idx["by_key"].get(key, ()):
         if meta.get("replay_sha256") != expected_sha:
             continue
         if not full_rate(src_json, view):
             continue
-        dst_webp = dst_media / f"{key}.webp"
-        dst_jpg = dst_media / f"{key}.jpg"
-        if dst_webp.exists():
-            dst_webp.unlink()
-        if dst_jpg.exists():
-            dst_jpg.unlink()
-        storage_guard.stage_asset(src_webp, dst_webp)
-        storage_guard.stage_asset(src_jpg, dst_jpg)
-        save(dst_json, meta)
-        if full_rate(dst_json, view):
-            return True
-    return False
+        if _stage_seeded_view(dst_media, key, view, src_json, src_key, meta, "replay_sha256"):
+            return "replay_sha256"
+
+    # 2. Cross-key exact replay_sha256 match (same replay file under different arm label).
+    for src_json, src_key, meta in idx["by_sha"].get(expected_sha, ()):
+        if src_key == key:
+            continue
+        if not _meta_matches_view_frame(src_json, meta, view):
+            continue
+        if _stage_seeded_view(dst_media, key, view, src_json, src_key, meta, "replay_sha256"):
+            return "replay_sha256"
+
+    # 3. Cross-wave exact gameplay_digest match (wall-clock-free canonicalized gameplay equivalence).
+    if expected_gd is not None:
+        for src_json, src_key, meta in idx["by_gd"].get(expected_gd, ()):
+            if meta.get("gameplay_digest") != expected_gd:
+                continue
+            if not _meta_matches_view_frame(src_json, meta, view):
+                continue
+            if _stage_seeded_view(
+                dst_media, key, view, src_json, src_key, meta, "gameplay_digest"
+            ):
+                return "gameplay_digest"
+
+    return None
 
 
 def render_sidecar_clips(
@@ -328,11 +657,13 @@ def render_sidecar_clips(
     jobs: int = 4,
     renderer: Any = render_one,
     seed_media_dirs: list[Path] | None = None,
+    stats_out: dict[str, int] | None = None,
 ) -> tuple[list[str], int, int]:
     """Render primary and additional multi-front cameras into <sidecar_root>/media/.
 
-    Seeds matching verified assets from seed_media_dirs first, then drains remaining
-    unrendered views in longest-clip-first (LPT) order through one flat worker pool.
+    Seeds matching verified assets from seed_media_dirs first (by replay_sha256 or
+    canonical gameplay_digest), then drains remaining unrendered views in longest-clip-first
+    (LPT) order through one flat worker pool.
     """
     (sidecar_root / "media").mkdir(parents=True, exist_ok=True)
     views = [
@@ -340,16 +671,27 @@ def render_sidecar_clips(
         for row in clips
         for view in (row, *additional_views(row))
     ]
-    seeded_count = 0
+    seeded_by_replay_sha = 0
+    seeded_by_gameplay_digest = 0
+    already_ready = 0
     to_render: list[dict[str, Any]] = []
     seed_dirs = [Path(d).resolve() for d in (seed_media_dirs or [])]
+    seed_index = _build_seed_media_index(seed_dirs) if seed_dirs else None
     for view in views:
         done = sidecar_root / "media" / f"{view['key']}.json"
         if full_rate(done, view):
+            already_ready += 1
             continue
-        if seed_dirs and seed_view_from_media_dirs(sidecar_root, view, seed_dirs):
-            seeded_count += 1
-            continue
+        if seed_dirs:
+            match_kind = seed_view_from_media_dirs(
+                sidecar_root, view, seed_dirs, seed_index=seed_index
+            )
+            if match_kind == "replay_sha256":
+                seeded_by_replay_sha += 1
+                continue
+            if match_kind == "gameplay_digest":
+                seeded_by_gameplay_digest += 1
+                continue
         to_render.append(view)
     to_render.sort(
         key=lambda v: (
@@ -365,7 +707,23 @@ def render_sidecar_clips(
         for v in views
         if not full_rate(sidecar_root / "media" / f"{v['key']}.json", v)
     ]
-    return missing, seeded_count, len(to_render)
+    seeded_total = seeded_by_replay_sha + seeded_by_gameplay_digest
+    if stats_out is not None:
+        stats_out.update(
+            {
+                "seeded_by_replay_sha": seeded_by_replay_sha,
+                "seeded_by_gameplay_digest": seeded_by_gameplay_digest,
+                "rendered_fresh": len(to_render),
+                "already_ready": already_ready,
+            }
+        )
+    print(
+        f"Film render summary: seeded_by_replay_sha={seeded_by_replay_sha} "
+        f"seeded_by_gameplay_digest={seeded_by_gameplay_digest} "
+        f"rendered_fresh={len(to_render)} already_ready={already_ready}",
+        flush=True,
+    )
+    return missing, seeded_total, len(to_render)
 
 
 def publish_pro_comparison(
@@ -413,6 +771,12 @@ def publish_pro_comparison(
     missing_renders: list[str] = []
     seeded_count = 0
     rendered_count = 0
+    render_stats: dict[str, int] = {
+        "seeded_by_replay_sha": 0,
+        "seeded_by_gameplay_digest": 0,
+        "rendered_fresh": 0,
+        "already_ready": 0,
+    }
     if render and clips:
         missing_renders, seeded_count, rendered_count = render_sidecar_clips(
             sidecar_root,
@@ -420,6 +784,7 @@ def publish_pro_comparison(
             jobs=jobs,
             renderer=renderer,
             seed_media_dirs=seed_media_dirs,
+            stats_out=render_stats,
         )
 
     save(index_path, {"clips": final_clips})
@@ -441,6 +806,9 @@ def publish_pro_comparison(
         "arms": [a.label for a in arms],
         "rendered": render,
         "seeded_count": seeded_count,
+        "seeded_by_replay_sha": render_stats["seeded_by_replay_sha"],
+        "seeded_by_gameplay_digest": render_stats["seeded_by_gameplay_digest"],
+        "rendered_fresh": render_stats["rendered_fresh"],
         "rendered_count": rendered_count,
         "missing_renders": missing_renders,
         "playlist_length": playlist_len,

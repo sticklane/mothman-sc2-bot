@@ -377,6 +377,11 @@ def full_rate(done, row):
             and ("camera" not in row or meta.get("camera") == row["camera"])
             and ("view" not in row or meta.get("site") == row["view"])
             and ("replay_sha256" not in meta or meta["replay_sha256"] == row.get("sha"))
+            and (
+                "gameplay_digest" not in row
+                or "gameplay_digest" not in meta
+                or meta["gameplay_digest"] == row["gameplay_digest"]
+            )
             and meta["first"] == first
             and row["end"] - 3 <= meta["last"] < row["end"]
             and meta["frames"] == meta["last"] - first + 1
@@ -496,19 +501,20 @@ def render_one(root, row):
             image.thumbnail((320, 240))
             image.convert("RGB").save(done.with_suffix(".jpg"), quality=85)
         tmp.replace(done.with_suffix(".webp"))
-        save(
-            done,
-            {
-                "first": spec["start_loop"],
-                "last": spec["end_loop"],
-                "step": 1,
-                "frames": length,
-                "site": site,
-                "camera": list(xy),
-                "bytes": done.with_suffix(".webp").stat().st_size,
-                "replay_sha256": row["sha"],
-            },
-        )
+        meta_out = {
+            "first": spec["start_loop"],
+            "last": spec["end_loop"],
+            "step": 1,
+            "frames": length,
+            "site": site,
+            "camera": list(xy),
+            "bytes": done.with_suffix(".webp").stat().st_size,
+            "replay_sha256": row["sha"],
+        }
+        gameplay_digest = row.get("gameplay_digest")
+        if isinstance(gameplay_digest, str) and gameplay_digest:
+            meta_out["gameplay_digest"] = gameplay_digest
+        save(done, meta_out)
         print("OK", row["name"], length, spec["wall_sec"], flush=True)
     except Exception as e:  # noqa: BLE001 - keep rendering independent games
         print("ERROR", row["name"], str(e)[:300], flush=True)
