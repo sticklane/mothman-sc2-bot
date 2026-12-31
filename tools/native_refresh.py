@@ -481,6 +481,94 @@ def certify(folder, runs):
     )
 
 
+def _expected_binary_sha256(path):
+    """Return matchplay_sha256 from native_manifest.json, or None for retired Racket archives."""
+    if not is_native_archive(path):
+        return None
+    with zipfile.ZipFile(path) as z:
+        manifest = json.loads(z.read("native_manifest.json"))
+    sha = manifest.get("matchplay_sha256")
+    if not isinstance(sha, str) or not re.fullmatch("[0-9a-f]{64}", sha):
+        raise ValueError(f"Missing valid matchplay_sha256 in {path}")
+    return sha
+
+
+def certify_reuse(folder, prior_openings, *, strict_pro_openings=False):
+    """Reuse a previously certified openings.json when all 32 BotZips and matchplay binaries match.
+
+    Strictly fail-closed: any 1-byte mismatch in any previous/candidate archive SHA-256 or
+    embedded matchplay binary SHA-256 raises ValueError and requires a fresh openings48 run.
+    """
+    sys.path.insert(0, str(ROOT / "tools/eval-loop"))
+    from rust_evidence import check_opening_health
+    from rust_lane import STARTS
+
+    folder = Path(folder)
+    plan_path = folder / "plan.json"
+    plan_hash = fingerprint(plan_path)["sha256"]
+    plan = json.loads(plan_path.read_bytes())
+    select(folder, "refresh-" + plan["source"][:12], smoke=True)
+
+    prior = json.loads(Path(prior_openings).read_bytes())
+    if (
+        not isinstance(prior, dict)
+        or not isinstance(prior.get("profiles"), dict)
+        or prior["profiles"].keys() != RUST.keys()
+        or prior.get("pair_count") != len(STARTS) * len(RUST)
+    ):
+        raise ValueError("Prior openings.json does not cover the full 16-profile STARTS roster")
+
+    for name in sorted(RUST):
+        transition = slot_transition_kind(folder, name)
+        cand_bin_sha = _expected_binary_sha256(folder / "candidate" / f"{name}.zip")
+        prev_bin_sha = _expected_binary_sha256(folder / "previous" / f"{name}.zip")
+        pairs = prior["profiles"][name].get("pairs")
+        if not isinstance(pairs, list) or tuple(
+            (p["map"], p["opponent"], p["seed"]) for p in pairs
+        ) != STARTS:
+            raise ValueError(f"Prior openings pairs do not match STARTS for {name}")
+        for pair in pairs:
+            cand = pair.get("candidate") or {}
+            if (
+                cand.get("archive_sha256") != plan["candidate"][name]["sha256"]
+                or cand.get("binary_sha256") != cand_bin_sha
+            ):
+                raise ValueError(
+                    f"Candidate archive or binary SHA mismatch for {name}; cannot reuse openings"
+                )
+            prev = pair.get("previous") or {}
+            if prev.get("archive_sha256") != plan["previous"][name]["sha256"]:
+                raise ValueError(
+                    f"Previous archive SHA mismatch for {name}; cannot reuse openings"
+                )
+            if transition is None and prev.get("binary_sha256") != prev_bin_sha:
+                raise ValueError(
+                    f"Previous binary SHA mismatch for {name}; cannot reuse openings"
+                )
+            check_opening_health(
+                name,
+                pair,
+                cheese_profiles=CHEESE,
+                strict_pro_openings=strict_pro_openings,
+            )
+
+    report = dict(prior)
+    report["reused_from_source"] = prior.get("source")
+    report["reused_from_plan_sha256"] = prior.get("plan_sha256")
+    report["source"] = plan["source"]
+    report["plan_sha256"] = plan_hash
+    check_openings(folder, report, strict_pro_openings=strict_pro_openings)
+    output = folder / "openings.json"
+    tmp = output.with_suffix(".new")
+    tmp.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n")
+    tmp.replace(output)
+    print(
+        f"Reused verified {report['pair_count']} opening pairs "
+        f"({report['changed_order_pairs']} with changed orders) from {prior_openings}"
+    )
+    return report
+
+
 def release_inputs(folder, action, *, smoke=False):
     selected = select(folder, action, smoke=smoke)
     if action.startswith("refresh-"):
@@ -556,6 +644,10 @@ def main():
     evidence = commands.add_parser("certify")
     evidence.add_argument("folder", type=Path)
     evidence.add_argument("runs", type=Path, nargs="+")
+    reuse = commands.add_parser("certify-reuse")
+    reuse.add_argument("folder", type=Path)
+    reuse.add_argument("prior_openings", type=Path)
+    reuse.add_argument("--strict-pro-openings", action="store_true")
     commands.add_parser("check").add_argument("action")
     record = commands.add_parser("sync")
     record.add_argument("action")
@@ -566,6 +658,12 @@ def main():
         smoke(args.packages, args.maps, args.output)
     elif args.command == "certify":
         certify(args.folder, args.runs)
+    elif args.command == "certify-reuse":
+        certify_reuse(
+            args.folder,
+            args.prior_openings,
+            strict_pro_openings=args.strict_pro_openings,
+        )
     elif args.command == "check":
         release_inputs(DIRECTORY, args.action, smoke=True)
     elif args.command == "stage":

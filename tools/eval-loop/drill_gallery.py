@@ -376,6 +376,7 @@ def full_rate(done, row):
             meta["step"] == 1
             and ("camera" not in row or meta.get("camera") == row["camera"])
             and ("view" not in row or meta.get("site") == row["view"])
+            and ("replay_sha256" not in meta or meta["replay_sha256"] == row.get("sha"))
             and meta["first"] == first
             and row["end"] - 3 <= meta["last"] < row["end"]
             and meta["frames"] == meta["last"] - first + 1
@@ -505,6 +506,7 @@ def render_one(root, row):
                 "site": site,
                 "camera": list(xy),
                 "bytes": done.with_suffix(".webp").stat().st_size,
+                "replay_sha256": row["sha"],
             },
         )
         print("OK", row["name"], length, spec["wall_sec"], flush=True)

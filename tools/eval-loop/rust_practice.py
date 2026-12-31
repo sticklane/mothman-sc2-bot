@@ -93,6 +93,77 @@ def play(directory, side, frozen, fixture):
     return path
 
 
+def _run_profile_pair(batch_out, name, arms, fixture):
+    directory = batch_out / name
+    directory.mkdir()
+    if arms["previous"] is None:
+        cand_path = play(directory, "candidate", arms["candidate"], fixture)
+        row = dict(
+            compare_pair(cand_path, cand_path),
+            profile=name,
+            migration=True,
+            policy=arms["candidate"][2]["policy"],
+            archives={"previous": None, "candidate": arms["candidate"][1]},
+        )
+    else:
+        paths = [play(directory, side, arms[side], fixture) for side in ARMS]
+        row = dict(
+            compare_pair(*paths),
+            profile=name,
+            policy=arms["candidate"][2]["policy"],
+            archives={side: arms[side][1] for side in ARMS},
+        )
+    save(directory / "pair.json", row)
+    print(
+        name,
+        row["race"],
+        row["supply"],
+        "trade",
+        row["before"]["trade"],
+        row["after"]["trade"],
+        flush=True,
+    )
+    return row
+
+
+def practice_all_batches(root_out, folder, expected, jobs):
+    """Run all ENTRY_BATCH opening batches concurrently in one flat worker pool.
+
+    Preserves exact per-batch directory layout (batch-0, batch-1, batch-2 with
+    job.json, pins.json, frozen binaries, comparison.json, layouts.json) so
+    native_refresh.py certify consumes them unchanged with zero tail barriers.
+    """
+    batch_state = []
+    work_items = []
+    for number in range(ENTRY_BATCH):
+        batch_out = root_out / f"batch-{number}"
+        batch_out.mkdir(parents=True)
+        save(batch_out / "job.json", dict(expected, number=number))
+        level, opponent, seed = STARTS[number]
+        fixture = (resolve_map(ARENA, level), opponent, seed)
+        profiles = freeze(folder, batch_out, expected)
+        batch_state.append((number, batch_out, list(profiles.keys())))
+        for name, arms in profiles.items():
+            work_items.append((number, batch_out, name, arms, fixture))
+
+    def _run_item(item):
+        number, batch_out, name, arms, fixture = item
+        return number, name, _run_profile_pair(batch_out, name, arms, fixture)
+
+    per_batch = {number: {} for number in range(ENTRY_BATCH)}
+    with ThreadPoolExecutor(max_workers=max(1, jobs)) as pool:
+        for number, name, row in pool.map(_run_item, work_items):
+            per_batch[number][name] = row
+
+    batch_dirs = []
+    for number, batch_out, order in batch_state:
+        pairs = [per_batch[number][name] for name in order]
+        review_layouts(batch_out, pairs)
+        save(batch_out / "comparison.json", dict(expected, number=number, pairs=pairs))
+        batch_dirs.append(batch_out)
+    return batch_dirs
+
+
 def practice(out, folder, number, expected, jobs):
     if number == ENTRY_BATCH:
         profiles = freeze(folder, out, expected, entry=True)
@@ -116,37 +187,7 @@ def practice(out, folder, number, expected, jobs):
     profiles = freeze(folder, out, expected)
 
     def pair(name):
-        directory = out / name
-        directory.mkdir()
-        arms = profiles[name]
-        if arms["previous"] is None:
-            cand_path = play(directory, "candidate", arms["candidate"], fixture)
-            row = dict(
-                compare_pair(cand_path, cand_path),
-                profile=name,
-                migration=True,
-                policy=arms["candidate"][2]["policy"],
-                archives={"previous": None, "candidate": arms["candidate"][1]},
-            )
-        else:
-            paths = [play(directory, side, arms[side], fixture) for side in ARMS]
-            row = dict(
-                compare_pair(*paths),
-                profile=name,
-                policy=arms["candidate"][2]["policy"],
-                archives={side: arms[side][1] for side in ARMS},
-            )
-        save(directory / "pair.json", row)
-        print(
-            name,
-            row["race"],
-            row["supply"],
-            "trade",
-            row["before"]["trade"],
-            row["after"]["trade"],
-            flush=True,
-        )
-        return row
+        return _run_profile_pair(out, name, profiles[name], fixture)
 
     with ThreadPoolExecutor(jobs) as pool:
         pairs = list(pool.map(pair, profiles))
@@ -175,9 +216,22 @@ def main():
         "--refresh", type=Path, help="Run manually against a staged refresh folder"
     )
     parser.add_argument("--batch", type=int, choices=range(BATCHES), default=0)
-    parser.add_argument("--jobs", type=int, choices=range(1, 9), default=4)
+    parser.add_argument(
+        "--all-batches",
+        action="store_true",
+        help="Run all 3 opening batches (48 pairs) in one flat worker pool under out/batch-{0,1,2}",
+    )
+    parser.add_argument("--jobs", type=int, choices=range(1, 17), default=4)
     args = parser.parse_args()
     out = args.out.resolve()
+    if args.all_batches:
+        if not args.refresh:
+            parser.error("--all-batches requires --refresh <folder>")
+        out.mkdir(parents=True)
+        folder = args.refresh.resolve()
+        expected = plan(folder, ROOT)
+        practice_all_batches(out, folder, expected, args.jobs)
+        return
     if args.refresh:
         out.mkdir(parents=True)
         folder = args.refresh.resolve()

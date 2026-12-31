@@ -20,6 +20,7 @@ from functools import partial
 from pathlib import Path
 from typing import Any
 
+import storage_guard
 from drill_gallery import (
     ROOT,
     additional_views,
@@ -274,28 +275,97 @@ def replace_playlist(
     return new_unique, archived_path
 
 
+def seed_view_from_media_dirs(
+    sidecar_root: Path,
+    view: dict[str, Any],
+    seed_media_dirs: list[Path],
+) -> bool:
+    """Zero-copy stage a pre-rendered clip view if full_rate() AND replay_sha256 match.
+
+    Strictly fail-closed: requires non-empty view['sha'] matching meta['replay_sha256']
+    so stale or differently-replayed clips never alias across waves.
+    """
+    expected_sha = view.get("sha")
+    if not isinstance(expected_sha, str) or not expected_sha:
+        return False
+    key = str(view["key"])
+    dst_media = sidecar_root / "media"
+    dst_json = dst_media / f"{key}.json"
+    if full_rate(dst_json, view):
+        return False
+    for seed_dir in seed_media_dirs:
+        src_json = seed_dir / f"{key}.json"
+        src_webp = seed_dir / f"{key}.webp"
+        src_jpg = seed_dir / f"{key}.jpg"
+        if not (src_json.is_file() and src_webp.is_file() and src_jpg.is_file()):
+            continue
+        try:
+            meta = json.loads(src_json.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if meta.get("replay_sha256") != expected_sha:
+            continue
+        if not full_rate(src_json, view):
+            continue
+        dst_webp = dst_media / f"{key}.webp"
+        dst_jpg = dst_media / f"{key}.jpg"
+        if dst_webp.exists():
+            dst_webp.unlink()
+        if dst_jpg.exists():
+            dst_jpg.unlink()
+        storage_guard.stage_asset(src_webp, dst_webp)
+        storage_guard.stage_asset(src_jpg, dst_jpg)
+        save(dst_json, meta)
+        if full_rate(dst_json, view):
+            return True
+    return False
+
+
 def render_sidecar_clips(
     sidecar_root: Path,
     clips: list[dict[str, Any]],
     *,
     jobs: int = 4,
     renderer: Any = render_one,
-) -> list[str]:
-    """Render primary and additional multi-front cameras into <sidecar_root>/media/."""
+    seed_media_dirs: list[Path] | None = None,
+) -> tuple[list[str], int, int]:
+    """Render primary and additional multi-front cameras into <sidecar_root>/media/.
+
+    Seeds matching verified assets from seed_media_dirs first, then drains remaining
+    unrendered views in longest-clip-first (LPT) order through one flat worker pool.
+    """
     (sidecar_root / "media").mkdir(parents=True, exist_ok=True)
     views = [
         view
         for row in clips
         for view in (row, *additional_views(row))
     ]
-    with ThreadPoolExecutor(max_workers=max(1, jobs)) as pool:
-        list(pool.map(partial(renderer, sidecar_root), views))
+    seeded_count = 0
+    to_render: list[dict[str, Any]] = []
+    seed_dirs = [Path(d).resolve() for d in (seed_media_dirs or [])]
+    for view in views:
+        done = sidecar_root / "media" / f"{view['key']}.json"
+        if full_rate(done, view):
+            continue
+        if seed_dirs and seed_view_from_media_dirs(sidecar_root, view, seed_dirs):
+            seeded_count += 1
+            continue
+        to_render.append(view)
+    to_render.sort(
+        key=lambda v: (
+            -(int(v.get("end", 0)) - max(24, int(v.get("start", 0)))),
+            str(v.get("key", "")),
+        )
+    )
+    if to_render:
+        with ThreadPoolExecutor(max_workers=max(1, jobs)) as pool:
+            list(pool.map(partial(renderer, sidecar_root), to_render))
     missing = [
         str(v["key"])
         for v in views
         if not full_rate(sidecar_root / "media" / f"{v['key']}.json", v)
     ]
-    return missing
+    return missing, seeded_count, len(to_render)
 
 
 def publish_pro_comparison(
@@ -311,6 +381,7 @@ def publish_pro_comparison(
     prepend_to_playlist: bool = False,
     replace_active_playlist: bool = False,
     renderer: Any = render_one,
+    seed_media_dirs: list[Path] | None = None,
 ) -> dict[str, Any]:
     """Index paired pro comparison runs into <root>/pro-comparison/ without touching other indices."""
     if prepend_to_playlist and replace_active_playlist:
@@ -340,12 +411,15 @@ def publish_pro_comparison(
         raise ValueError(f"Sidecar clip keys collide with existing gallery indices: {collisions}")
 
     missing_renders: list[str] = []
+    seeded_count = 0
+    rendered_count = 0
     if render and clips:
-        missing_renders = render_sidecar_clips(
+        missing_renders, seeded_count, rendered_count = render_sidecar_clips(
             sidecar_root,
             clips,
             jobs=jobs,
             renderer=renderer,
+            seed_media_dirs=seed_media_dirs,
         )
 
     save(index_path, {"clips": final_clips})
@@ -366,6 +440,8 @@ def publish_pro_comparison(
         "total_sidecar_clips": len(final_clips),
         "arms": [a.label for a in arms],
         "rendered": render,
+        "seeded_count": seeded_count,
+        "rendered_count": rendered_count,
         "missing_renders": missing_renders,
         "playlist_length": playlist_len,
         "archived_playlist": archived_playlist,
@@ -378,8 +454,21 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--arm",
         action="append",
-        required=True,
+        default=[],
         help="Comparison arm as LABEL=RUN_DIR or LABEL|P1_NAME|P2_NAME=RUN_DIR (repeatable)",
+    )
+    parser.add_argument(
+        "--arms-manifest",
+        type=Path,
+        default=None,
+        help="Optional JSON list of arm specs (strings or {label, run_dir, p1_label, p2_label}) for single-batch rendering",
+    )
+    parser.add_argument(
+        "--seed-media-dir",
+        type=Path,
+        action="append",
+        default=[],
+        help="Pre-rendered media directory to reuse verified matching <key>.{webp,jpg,json} assets (repeatable, fail-closed on replay_sha256)",
     )
     parser.add_argument(
         "--scenario",
@@ -423,6 +512,29 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     os.environ.setdefault("PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION", "python")
     arms = [parse_arm_spec(raw) for raw in args.arm]
+    if args.arms_manifest is not None:
+        raw_manifest = json.loads(args.arms_manifest.read_text(encoding="utf-8"))
+        if not isinstance(raw_manifest, list):
+            raise ValueError("--arms-manifest must contain a JSON list of arm specs")
+        for item in raw_manifest:
+            if isinstance(item, str):
+                arms.append(parse_arm_spec(item))
+            elif isinstance(item, dict):
+                run_dir = Path(str(item["run_dir"])).expanduser().resolve()
+                if not run_dir.is_dir():
+                    raise FileNotFoundError(f"Arm run directory not found: {run_dir}")
+                arms.append(
+                    ArmSpec(
+                        label=str(item["label"]),
+                        run_dir=run_dir,
+                        p1_label=item.get("p1_label"),
+                        p2_label=item.get("p2_label"),
+                    )
+                )
+            else:
+                raise ValueError(f"Unsupported arm entry in manifest: {item!r}")
+    if not arms:
+        parser.error("provide at least one --arm or --arms-manifest entry")
     summary = publish_pro_comparison(
         args.root.resolve(),
         arms,
@@ -434,6 +546,7 @@ def main(argv: list[str] | None = None) -> int:
         jobs=args.jobs,
         prepend_to_playlist=args.prepend_playlist,
         replace_active_playlist=args.replace_playlist,
+        seed_media_dirs=args.seed_media_dir,
     )
     print(json.dumps(summary, indent=2))
     return 1 if summary["missing_renders"] else 0

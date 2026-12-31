@@ -174,6 +174,9 @@ class MatchTask:
     cohort: str = "core"  # core | unseen | selfplay | custom
     est_wall_sec: float | None = None
     random_seed: int = 0
+    suite: str = ""
+    max_game_time: int | None = None
+    timeout_sec: int | None = None
 
 
 def normalize_bench_seed(raw: str | None) -> str:
@@ -1697,8 +1700,11 @@ def run_single_match(
         cheese_profile=task.bot2.cheese_profile,
     )
 
+    eff_max_game_time = task.max_game_time if task.max_game_time is not None else max_game_time
+    eff_timeout_sec = task.timeout_sec if task.timeout_sec is not None else timeout_sec
+
     cfg_path = workdir / "config.toml"
-    write_config_toml(cfg_path, max_game_time, max_frame_time, strikes, realtime)
+    write_config_toml(cfg_path, eff_max_game_time, max_frame_time, strikes, realtime)
 
     matches_path = workdir / "matches"
     matches_path.write_text(
@@ -1772,8 +1778,8 @@ def run_single_match(
         "--map", task.map_name,
         "--replay-path", f"/replays/{task.slug}.SC2Replay",
         "--results-path", "/app/results.json",
-        "--max-game-time", str(max_game_time),
-        "--wall-timeout-sec", str(max(30, timeout_sec - 25)),
+        "--max-game-time", str(eff_max_game_time),
+        "--wall-timeout-sec", str(max(30, eff_timeout_sec - 25)),
     ])
     if task.random_seed > 0:
         cmd.extend(["--random-seed", str(task.random_seed)])
@@ -1798,7 +1804,7 @@ def run_single_match(
         with controller_log_dest.open("ab" if lobby_attempt else "wb") as clog:
             proc = subprocess.Popen(cmd, stdout=clog, stderr=subprocess.STDOUT)
             try:
-                exit_code = proc.wait(timeout=timeout_sec)
+                exit_code = proc.wait(timeout=eff_timeout_sec)
             except subprocess.TimeoutExpired:
                 timed_out = True
                 force_rm_container(runtime, cname)
@@ -1921,6 +1927,7 @@ def run_single_match(
         "bot2_elo": task.bot2.elo,
         "map": task.map_name,
         "random_seed": task.random_seed,
+        "max_game_time": eff_max_game_time,
         "p1_start_xy": p1_start_xy,
         "p2_start_xy": p2_start_xy,
         "raw_result": raw_result,
@@ -1938,6 +1945,8 @@ def run_single_match(
         "opp_log_path": opp_log_saved,
         "controller_log_path": str(controller_log_dest),
     }
+    if task.suite:
+        rec["suite"] = task.suite
     if wall_timeout_tie:
         rec.update(wall_timeout_tie=True, tie_cause="cpu_wall_timeout")
     if task.bot1.cheese_mode or task.bot1.cheese_profile:
@@ -2472,6 +2481,9 @@ def build_match_tasks(
         mf = Path(args.match_file)
         raw = json.loads(mf.read_text(encoding="utf-8"))
         entries = raw["matches"] if isinstance(raw, dict) and "matches" in raw else raw
+        schedule_order = str(getattr(args, "schedule_order", "sequential") or "sequential").lower()
+        default_mgt = int(getattr(args, "max_game_time", STANDARD_DEFAULT_MAX_GAME_TIME) or STANDARD_DEFAULT_MAX_GAME_TIME)
+        pair_est, opp_est = load_historical_wall_estimates(arena_dir) if schedule_order == "lpt" else ({}, {})
         pair_reps: dict[tuple[str, str], int] = {}
         for idx, item in enumerate(entries, start=1):
             p1_mode = str(item.get("p1_mode") or args.mothman_mode).strip()
@@ -2498,8 +2510,59 @@ def build_match_tasks(
             mp = mp[:-7] if mp.lower().endswith(".sc2map") else mp
             rseed = int(item["random_seed"]) if item.get("random_seed") is not None else det_seed
             coh = str(item.get("cohort") or _infer_cohort(b2))
-            slug = f"{idx:03d}_{sanitize_slug(b1.name)}_vs_{sanitize_slug(b2.name)}_{sanitize_slug(mp)}"
-            tasks.append(MatchTask(idx, b1, b2, mp, slug, cohort=coh, random_seed=rseed))
+            suite = str(item.get("suite") or "").strip()
+            item_mgt: int | None = None
+            if item.get("max_game_time") is not None:
+                item_mgt = int(item["max_game_time"])
+                if item_mgt <= 0:
+                    raise ValueError(f"match-file entry {idx} max_game_time must be positive")
+            item_timeout: int | None = None
+            if item.get("timeout_sec") is not None:
+                item_timeout = int(item["timeout_sec"])
+                if item_timeout <= 0:
+                    raise ValueError(f"match-file entry {idx} timeout_sec must be positive")
+            est = estimate_match_wall_sec(b1.name, b2.name, pair_est, opp_est) if schedule_order == "lpt" else None
+            suite_prefix = f"{sanitize_slug(suite)}_" if suite else ""
+            slug = f"{idx:03d}_{suite_prefix}{sanitize_slug(b1.name)}_vs_{sanitize_slug(b2.name)}_{sanitize_slug(mp)}"
+            tasks.append(
+                MatchTask(
+                    idx,
+                    b1,
+                    b2,
+                    mp,
+                    slug,
+                    cohort=coh,
+                    est_wall_sec=round(est, 1) if est is not None else None,
+                    random_seed=rseed,
+                    suite=suite,
+                    max_game_time=item_mgt,
+                    timeout_sec=item_timeout,
+                )
+            )
+        if schedule_order == "lpt":
+            tasks.sort(
+                key=lambda t: (
+                    -(t.max_game_time if t.max_game_time is not None else default_mgt),
+                    -(t.est_wall_sec if t.est_wall_sec is not None else 0.0),
+                    t.index,
+                )
+            )
+            tasks = [
+                MatchTask(
+                    new_idx,
+                    t.bot1,
+                    t.bot2,
+                    t.map_name,
+                    t.slug,
+                    cohort=t.cohort,
+                    est_wall_sec=t.est_wall_sec,
+                    random_seed=t.random_seed,
+                    suite=t.suite,
+                    max_game_time=t.max_game_time,
+                    timeout_sec=t.timeout_sec,
+                )
+                for new_idx, t in enumerate(tasks, start=1)
+            ]
         return tasks
 
     if bool(getattr(args, "cheese_radar", False)):

@@ -8,7 +8,7 @@ import re
 import shutil
 import subprocess
 import sys
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from fnmatch import fnmatchcase
 from pathlib import Path
 
@@ -344,7 +344,7 @@ def run_case(plan):
     return dict(report, status="ok")
 
 
-def run(args):
+def _validate_run_args(args):
     if args.jobs < 1 or (args.seed is not None and not 0 < args.seed < 2**32):
         raise ValueError("--jobs must be positive and --seed must be a positive uint32")
     release = args.two_base_release_loop
@@ -374,6 +374,148 @@ def run(args):
         pseed = getattr(args, attr, None)
         if pseed is not None and pseed < 0:
             raise ValueError(f"--{attr.replace('_', '-')} must be non-negative")
+    for attr in ("p1_policy", "p2_policy"):
+        pol = getattr(args, attr, None)
+        if pol is not None and pol not in POLICY_CHOICES:
+            raise ValueError(f"invalid {attr}: {pol}")
+    if args.mode not in ("fixed", "live"):
+        raise ValueError(f"invalid mode: {args.mode}")
+    for attr in ("profile_suffix", "rival_profile_suffix"):
+        if getattr(args, attr) not in ("", "R"):
+            raise ValueError(f"invalid {attr}: {getattr(args, attr)}")
+
+
+def _case_lpt_key(job_idx, plan):
+    _, case, _, _ = plan
+    max_loops = int(case.get("max_loops") or 0)
+    unit_cnt = 0
+    for key in ("p1_units", "p2_units", "p1_natural_units", "p2_natural_units"):
+        for entry in case.get(key) or ():
+            if isinstance(entry, (list, tuple)) and len(entry) >= 2 and isinstance(entry[1], int):
+                unit_cnt += entry[1]
+            elif isinstance(entry, dict) and isinstance(entry.get("count"), int):
+                unit_cnt += entry["count"]
+    return (-max_loops, -unit_cnt, job_idx, str(case.get("id", "")))
+
+
+def _job_namespace(raw_job, defaults, jobs):
+    merged = dict(defaults)
+    merged.update(raw_job)
+    for req in ("arena", "cases", "output", "maps_dir"):
+        if not merged.get(req):
+            raise ValueError(f"batch job missing required field '{req}'")
+    ns = argparse.Namespace(
+        arena=Path(merged["arena"]).resolve(),
+        cases=Path(merged["cases"]).resolve(),
+        output=Path(merged["output"]).absolute(),
+        repo_dir=Path(merged.get("repo_dir", REPO)).resolve(),
+        runner=Path(merged.get("runner", REPO / "tools" / "sc2-tactics-arena.py")).resolve(),
+        maps_dir=Path(merged["maps_dir"]).resolve(),
+        map=str(merged.get("map", DEFAULT_MAP)),
+        mode=str(merged.get("mode", "fixed")),
+        rival_arena=Path(merged["rival_arena"]).resolve() if merged.get("rival_arena") else None,
+        profile_suffix=str(merged.get("profile_suffix", "")),
+        rival_profile_suffix=str(merged.get("rival_profile_suffix", "")),
+        p1_policy=merged.get("p1_policy"),
+        p2_policy=merged.get("p2_policy"),
+        pro_weights=Path(merged["pro_weights"]).resolve() if merged.get("pro_weights") else None,
+        p1_pro_weights=Path(merged["p1_pro_weights"]).resolve() if merged.get("p1_pro_weights") else None,
+        p2_pro_weights=Path(merged["p2_pro_weights"]).resolve() if merged.get("p2_pro_weights") else None,
+        p1_temperature=merged.get("p1_temperature"),
+        p2_temperature=merged.get("p2_temperature"),
+        p1_pro_seed=merged.get("p1_pro_seed"),
+        p2_pro_seed=merged.get("p2_pro_seed"),
+        log_pro_trajectories=bool(merged.get("log_pro_trajectories", False)),
+        jobs=jobs,
+        two_base_release_loop=merged.get("two_base_release_loop"),
+        seed=merged.get("seed"),
+        name=list(merged.get("name") or []),
+        start_from=Path(merged["start_from"]).resolve() if merged.get("start_from") else None,
+        dry_run=False,
+    )
+    _validate_run_args(ns)
+    return ns
+
+
+def run_batch(args):
+    """Run multiple suite/arm duel jobs through one flat LPT worker pool.
+
+    Preserves identical per-job output directories and per-job summary.jsonl files
+    while eliminating inter-suite/inter-arm serial tail barriers.
+    """
+    if args.jobs < 1:
+        raise ValueError("--jobs must be positive")
+    raw = read_json(args.manifest)
+    if isinstance(raw, list):
+        defaults = {}
+        raw_jobs = raw
+    elif isinstance(raw, dict) and isinstance(raw.get("jobs"), list):
+        defaults = dict(raw.get("defaults") or {})
+        raw_jobs = raw["jobs"]
+    else:
+        raise ValueError("batch manifest must be a JSON list of jobs or {'defaults': ..., 'jobs': [...]}")
+    if not raw_jobs:
+        raise ValueError("batch manifest contains no jobs")
+
+    job_specs = []
+    seen_outputs = set()
+    flat_items = []
+    for job_idx, raw_job in enumerate(raw_jobs):
+        ns = _job_namespace(raw_job, defaults, args.jobs)
+        if ns.output in seen_outputs:
+            raise ValueError(f"duplicate output directory in batch manifest: {ns.output}")
+        seen_outputs.add(ns.output)
+        own = load_roster(ns.arena)
+        rivals = load_roster(ns.rival_arena) if ns.rival_arena is not None else {}
+        plans = [
+            prepare_case(ns, case, own, rivals)
+            for case in select_cases(ns.cases, ns.name)
+        ]
+        job_specs.append((job_idx, ns))
+        for plan in plans:
+            flat_items.append((job_idx, plan))
+
+    flat_items.sort(key=lambda item: _case_lpt_key(item[0], item[1]))
+    if args.dry_run:
+        for job_idx, (path, case, start, command) in flat_items:
+            print(
+                json.dumps(
+                    {
+                        "job_index": job_idx,
+                        "output": str(path),
+                        "case": case["id"],
+                        "start": start,
+                        "command": command,
+                    }
+                )
+            )
+        return 0
+
+    summary_streams = {}
+    try:
+        for job_idx, ns in job_specs:
+            ns.output.mkdir(parents=True, exist_ok=False)
+            summary_streams[job_idx] = (ns.output / "summary.jsonl").open("x")
+        failed = False
+        with ThreadPoolExecutor(max_workers=args.jobs) as pool:
+            futures = {
+                pool.submit(run_case, plan): job_idx for job_idx, plan in flat_items
+            }
+            for future in as_completed(futures):
+                job_idx = futures[future]
+                report = future.result()
+                failed |= report["status"] == "failed"
+                line = json.dumps(report)
+                print(line, file=summary_streams[job_idx], flush=True)
+                print(line, flush=True)
+        return int(failed)
+    finally:
+        for stream in summary_streams.values():
+            stream.close()
+
+
+def run(args):
+    _validate_run_args(args)
     own = load_roster(args.arena)
     rivals = load_roster(args.rival_arena) if args.rival_arena is not None else {}
     plans = [
@@ -467,11 +609,25 @@ def main(argv=None):
         action="store_true",
         help="validate and print commands without writing or running",
     )
+    batching = sub.add_parser(
+        "batch",
+        help="run multiple suite/arm duel jobs through one flat LPT worker pool",
+    )
+    batching.add_argument("manifest", type=Path)
+    batching.add_argument("--jobs", type=int, default=1)
+    batching.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="validate and print LPT-ordered commands without writing or running",
+    )
     args = parser.parse_args(argv)
     try:
         if args.task == "stage":
             stage(args.arena.resolve(), args.binary.resolve(), args.output.absolute())
             return 0
+        if args.task == "batch":
+            args.manifest = args.manifest.resolve()
+            return run_batch(args)
         for key in (
             "arena",
             "cases",
