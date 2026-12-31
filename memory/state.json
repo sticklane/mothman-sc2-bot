@@ -1,63 +1,46 @@
 {
   "schema": "mothman-state/v1",
-  "rebuilt_at": "2026-12-31T08:49:40Z",
+  "rebuilt_at": "2026-12-31T09:15:10Z",
   "record_counts": {
     "decisions": 38,
-    "waves": 127
+    "waves": 130
   },
   "head_record_ids": {
     "decisions": "dec-20261231-0849-02",
-    "waves": "film-20261231-0849-01"
+    "waves": "wav-20261231-0915-01"
   },
   "live_production": {
-    "wave_id": "W15-v3.5",
-    "deploy_id": "dep-20261231-0507-01",
-    "source_sha": "0a1dba7fcd7d26c31bfe3b7a5893fb1f3c46958f",
-    "package_sha": "4ef46728945922c03a16048b6d4defe6e3f09de6",
+    "wave_id": "W16-v3.6",
+    "deploy_id": "dep-20261231-0915-01",
+    "source_sha": "700dfb2f666f081e13bbd76bc3319a474a9e4d26",
+    "package_sha": "12b061e6305e3e9534cf379fa183461b3cf476ad",
     "model_sha": "f8f97283a7633c099978ec187ee2126b75570bccb62578708e55d2dcf08df7dd",
-    "binary_sha": "fcefe414ff1155598f5845cc16239b326c01e6e0979f18f7bcef5104cb09ee9e",
+    "binary_sha": "925d35d6ce62e8fcda586d236a517c3727ca9b3a3bddad7969ec0703e8dd327e",
     "competition_id": 38,
-    "deploy_run_id": 52905073433,
-    "readback_run_id": 52905461423,
+    "deploy_run_id": 52936863094,
+    "readback_run_id": 52937191620,
     "controls_untouched": false,
-    "deployed_at": "2026-12-31T05:03:47Z",
+    "deployed_at": "2026-12-31T09:13:03Z",
     "rust_accounts_md5": {
-      "Mothman-P": "4e4d9bcd55554be230a30d721d0b41b3",
-      "Mothman-P2": "ce7eb136e43eea4764a80fd856464c68",
-      "Mothman-PC": "96b0a29a98bb2d35adef939dd8274bf7",
-      "Mothman-PR": "f4c6030385a6eae93ed597156bd2f42b",
-      "Mothman-T": "920ccb94abd0cad46cf5a6dea1cd0cb7",
-      "Mothman-T2": "7e938f5004de74e182a3a2d13af20cae",
-      "Mothman-TC": "30fdda83f280f63b7a2db3f90368166b",
-      "Mothman-TR": "058fa41a5e4531eb1753aec44822ffaa",
-      "Mothman-X": "d4b9fa5a1c1948422f29c30ab1c949bc",
-      "Mothman-X2": "debd4e8b69fd3ea08f9e80d6d8b7f985",
-      "Mothman-XC": "eb2ac927c415a23c74dab6c9c79e7f56",
-      "Mothman-XR": "5e4a0ac24db062c7264c94b144493017",
-      "Mothman-Z": "1b0f45bd10e4f7ffda3f293b4b97e8fd",
-      "Mothman-Z2": "57d4b13dfe64440e9c35b0c5deed0df7",
-      "Mothman-ZC": "26994e7ad9e18b1b3acadb0dda9313c8",
-      "Mothman-ZR": "01503b9680492af2c8042301081bbae0"
+      "Mothman-P": "db8ef1d15c194f2f12756f590249296e",
+      "Mothman-P2": "c576ca466f57d66e758914f2568a1b6b",
+      "Mothman-PC": "dd4f47131d69ac7fdbe670d5929caac9",
+      "Mothman-PR": "2f10065f826bdaaff0d7743fc39c4e1c",
+      "Mothman-T": "fb862ded3b5d821a29936a4bd196bc9a",
+      "Mothman-T2": "68dad44fae3394a5aaa642470739f70f",
+      "Mothman-TC": "1ce21ff76b67e763385722b8d4efe3a2",
+      "Mothman-TR": "fa8e477187cd8d21724acf70c596322f",
+      "Mothman-X": "a697dba72b6a780817ba4b32860ab714",
+      "Mothman-X2": "6c0abca49c2a149cac2026d548bf8b57",
+      "Mothman-XC": "4b6765f5f59464c8cb4e4d55571f6bba",
+      "Mothman-XR": "9df71a68a8a222d272de27162cacaace",
+      "Mothman-Z": "c9c29529fcdab37bee91d44d6f6da236",
+      "Mothman-Z2": "047a61b21391233adbaa2aa4f1c2d415",
+      "Mothman-ZC": "e7ab75a761de3f592ae1a6845474270e",
+      "Mothman-ZR": "8d304627f6f1d2e0e36547cceafe5092"
     }
   },
-  "active_wave": {
-    "wave_id": "W16-v3.6",
-    "parent_wave_id": "W15-v3.5",
-    "runtime_root": null,
-    "status": "in_progress",
-    "scorecard_version": "v3-d3-d6",
-    "opened_at": "2026-12-31T05:12:00Z",
-    "owners": {},
-    "gates": {
-      "ladder18": "passed",
-      "dev27-v2.5b": "passed",
-      "noncombat-v2.5b": "passed",
-      "blind-v5": "passed",
-      "blind-v6": "passed",
-      "film": "passed"
-    },
-    "summary": "Open W16-v3.6: MacroMeta v5 (90d pure-pro), canonical map_graph 28d/22d + OpsPointer v3, stratified macro hooks, Observer AA standoff, 10 Kani proofs."
-  },
+  "active_wave": null,
   "sealed_budgets": {
     "hsc28_virgin_2026": {
       "initial": 124,
@@ -258,8 +241,8 @@
       "red_casters": 0
     },
     "openings24": {
-      "wave_id": "W15-v3.5",
-      "gate_id": "gate-20261231-0507-openings48",
+      "wave_id": "W16-v3.6",
+      "gate_id": "gate-20261231-0915-openings48",
       "status": "passed",
       "scorecard_version": "v3-d3-d6",
       "suite_id": "openings48",
