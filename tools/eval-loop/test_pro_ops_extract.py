@@ -191,6 +191,52 @@ class TestProOpsExtract(unittest.TestCase):
         # After scan at tick 2800 (idx 2 -> tick 2800): enemy_main_freshness jumps to 1.0!
         self.assertAlmostEqual(float(gf[2, 12]), 1.0, places=3)
 
+    def test_v3_schema_early_start_local_val_adv_and_stratification(self) -> None:
+        self.assertEqual(POE.NODE_FEAT_DIM_V3, 28)
+        self.assertEqual(POE.GLOBAL_FEAT_DIM_V3, 22)
+        self.assertEqual(POE.OPS_START_TICK_V3, 1344)
+        bases = [
+            {"x": 30.0, "y": 30.0, "kind": "base", "mineral_total": 8, "mineral_died_ticks": [1400] * 8, "geyser_total": 2},
+            {"x": 55.0, "y": 35.0, "kind": "base", "mineral_total": 8, "mineral_died_ticks": [], "geyser_total": 2},
+            {"x": 150.0, "y": 150.0, "kind": "base", "mineral_total": 8, "mineral_died_ticks": [], "geyser_total": 2},
+        ]
+        units = [
+            (1, 1, 0, None, "CommandCenter", 30.0, 30.0, []),
+            (2, 1, 800, None, "CommandCenter", 55.0, 35.0, []),
+            (3, 1, 1200, None, "Hellion", 56.0, 35.0, []),
+            (4, 1, 1200, None, "Hellion", 57.0, 35.0, []),
+            (5, 1, 1200, None, "SiegeTank", 32.0, 30.0, []),
+            (10, 2, 0, None, "Nexus", 150.0, 150.0, []),
+        ]
+        res = POE._extract_ops_perspective(
+            units=units,
+            pos_ticks_by_tag={},
+            pos_xy_by_tag={},
+            econ_by_side={},
+            bases=bases,
+            watchtowers=[],
+            our_side=1,
+            matchup="TvP",
+            end_tick=2240,
+            schema_version=3,
+        )
+        self.assertEqual(len(res), 12)
+        nf, _nm, gf, _yt, _yv, _yr, _yrv, ticks, mu_id, own_st, _opp_st, ms = res
+        self.assertEqual(nf.shape[1:], (16, 28))
+        self.assertEqual(gf.shape[1], 22)
+        self.assertEqual(int(ticks[0]), 1344)  # starts at 1:00 in v3!
+        self.assertEqual(int(mu_id[0]), POE.PME.MATCHUP_TO_IDX["TvP"])
+        self.assertGreaterEqual(int(own_st[0]), 0)
+        # node_local_val_adv (col 27) > 0 at own natural (slot 1) where Hellions sit unopposed
+        self.assertGreater(float(nf[0, 1, 27]), 0.1)
+        # Global v3 features: enemy_race_known_flag (16) == 1.0, own_mobile_harass_frac (18) > 0, own_siege_heavy_frac (19) > 0
+        self.assertEqual(float(gf[0, 16]), 1.0)
+        self.assertGreater(float(gf[0, 18]), 0.0)
+        self.assertGreater(float(gf[0, 19]), 0.0)
+        # After tick 1400 (idx 1 -> tick 1400): main depleted -> depleted_bases_frac (15) == 0.5 & milestone bit 3 set!
+        self.assertAlmostEqual(float(gf[1, 15]), 0.5, places=3)
+        self.assertTrue(bool(ms[1] & 8))
+
 
 if __name__ == "__main__":
     unittest.main()

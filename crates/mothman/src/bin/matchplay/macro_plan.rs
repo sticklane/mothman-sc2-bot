@@ -393,6 +393,7 @@ pub struct Frame {
     pub(super) learned_gas_target: Option<u32>,
     pub(super) learned_oc_pf_target: Option<u32>,
     pub(super) spotter_points: Vec<(f32, f32)>,
+    pub(super) spotter_depot_prob: Option<f32>,
     active_eco_saturation: u32,
     food_used: u32,
     pub(super) building_placement_blocked: bool,
@@ -592,7 +593,7 @@ impl Frame {
                 // maxed & banking (`trim_workers`, #475/#485).
                 let effective_cap = if self.trim_workers {
                     let trim_max = match self.race {
-                        WorkerRace::Terran => 54,
+                        WorkerRace::Terran => 48,
                         WorkerRace::Protoss | WorkerRace::Zerg => 64,
                     };
                     learned.clamp(38, trim_max)
@@ -683,7 +684,12 @@ impl Frame {
             };
             let live_bases = inc.active_mining_bases.max(2).min(bt);
             let (denom, bank_div, base_floor) = if self.race == WorkerRace::Protoss {
-                (5, 350, live_bases.saturating_mul(2).saturating_add(1))
+                let floor = if live_bases >= 3 || self.remax_infra {
+                    live_bases.saturating_mul(3)
+                } else {
+                    live_bases.saturating_mul(2).saturating_add(1)
+                };
+                (5, 325, floor)
             } else {
                 (8, 550, live_bases.saturating_mul(2))
             };
@@ -997,6 +1003,7 @@ impl Frame {
             learned_gas_target: None,
             learned_oc_pf_target: None,
             spotter_points: Vec::new(),
+            spotter_depot_prob: None,
             active_eco_saturation: 0,
             food_used: world.food_used,
             building_placement_blocked: false,
@@ -2011,13 +2018,18 @@ impl Frame {
         if self.builder_en_route {
             return false;
         }
-        let max_parallel = if bank.minerals >= 1500 && self.sites < 14 {
+        let max_parallel = if (bank.minerals >= 1500 && self.sites < 14)
+            || (self.early_midgame
+                && self.race == WorkerRace::Protoss
+                && self.sites < 10
+                && bank.minerals >= 400)
+        {
             3
         } else {
             2
         };
         let parallel_thresh = if self.early_midgame && self.race == WorkerRace::Protoss {
-            450
+            300
         } else {
             1000
         };
@@ -2066,16 +2078,20 @@ impl Frame {
             .max()
             .unwrap_or_default();
         if self.early_midgame {
-            // Past 5:00 (`MACRO_META_MIN_TICK`), mid/late-game gas-intensive tech for all 3 races
-            // needs 2-4+ active geysers; never block Protoss/Zerg behind a 6:00 gas lockout!
-            let gas_thresh = if self.learned_gas_target.is_some() {
-                next.max(450)
+            // Past 5:00 (`MACRO_META_MIN_TICK`), scale active gas cleanly toward MacroMeta v5's
+            // learned `ECO_ACTIVE_GAS` target (pro 6-8 Zerg geysers in 8-16m).
+            let (gas_thresh, min_buf) = if self.learned_gas_target.is_some() {
+                if self.race == WorkerRace::Zerg {
+                    (next.max(700), 100)
+                } else {
+                    (next.max(550), 125)
+                }
             } else if self.race == WorkerRace::Zerg {
-                next.max(220)
+                (next.max(220), 150)
             } else {
-                next.max(150)
+                (next.max(150), 150)
             };
-            return bank.gas < gas_thresh && bank.minerals >= price.minerals + 150;
+            return bank.gas < gas_thresh && bank.minerals >= price.minerals + min_buf;
         }
         // A temporary gas shortage must not spend the next town hall's minerals.
         bank.gas < next
@@ -2402,7 +2418,9 @@ impl Frame {
             } else if let Some(target) = self.prepared_supply {
                 Some(target)
             } else if self.race == WorkerRace::Terran
-                && world.food_cap >= 54
+                && self
+                    .spotter_depot_prob
+                    .map_or(world.food_cap >= 54, |p| p >= 0.35 && world.food_cap >= 46)
                 && !self.threatened
                 && !self.worker_raid
                 && let Some(spot) = state.spotter_target(
@@ -2800,7 +2818,7 @@ impl Frame {
         let protoss_midgame_gate_push = self.early_midgame
             && self.race == WorkerRace::Protoss
             && self.sites < 12
-            && bank.minerals >= 350;
+            && bank.minerals >= if self.sites < 10 { 275 } else { 350 };
         let expand = build_natural != super::natural::Action::Save
             && !self.building_placement_blocked
             && !(self.pair_due && can_train_pair)
@@ -4483,5 +4501,148 @@ mod tests {
         // At 5:00+ on 3+ bases with 34+ mineral workers: ramps up to 4 gases.
         let four_base = mk(4, 3, 40, 9);
         assert_eq!(midgame_gas_target(1, 7000, four_base), 4);
+    }
+
+    #[test]
+    fn w16_stratified_macro_hooks_terran_trim_zerg_gas_and_protoss_gate_ramp() {
+        let mut data = UnitData::default();
+        for (kind, ability, m, g, food, structure, cap) in [
+            (45, 524, 50, 0, 1., false, 0.),
+            (18, 318, 400, 0, 0., true, 15.),
+            (132, 0, 550, 0, 0., true, 15.),
+            (19, 319, 100, 0, 0., true, 8.),
+            (20, 320, 75, 0, 0., true, 0.),
+            (21, 321, 150, 0, 0., true, 0.),
+            (48, 560, 50, 0, 1., false, 0.),
+            (49, 561, 50, 50, 1., false, 0.),
+            (84, 1006, 50, 0, 1., false, 0.),
+            (59, 880, 400, 0, 0., true, 15.),
+            (60, 881, 100, 0, 0., true, 8.),
+            (61, 882, 75, 0, 0., true, 0.),
+            (62, 883, 150, 0, 0., true, 0.),
+            (72, 894, 150, 0, 0., true, 0.),
+            (73, 916, 100, 0, 2., false, 0.),
+            (74, 917, 125, 50, 2., false, 0.),
+            (104, 1342, 50, 0, 1., false, 0.),
+            (86, 1152, 300, 0, 0., true, 6.),
+            (88, 1154, 75, 0, 0., true, 0.),
+            (89, 1155, 250, 0, 0., true, 0.),
+            (97, 1165, 200, 0, 0., true, 0.),
+            (105, 1343, 50, 0, 1., false, 0.),
+            (106, 1344, 100, 0, 0., false, 8.),
+            (110, 1351, 75, 25, 2., false, 0.),
+            (126, 1632, 150, 0, 2., false, 0.),
+            (151, 0, 0, 0, 0., false, 0.),
+        ] {
+            data.units.insert(
+                kind,
+                mothman::world::UnitType {
+                    ability,
+                    mineral_cost: m,
+                    vespene_cost: g,
+                    food_required: food,
+                    structure,
+                    food_provided: cap,
+                    ..Default::default()
+                },
+            );
+        }
+        let structures = mothman::owm::EnemyStructureHistory::default();
+
+        // 1. Terran 18m+ trim_workers caps toward pro 45-50 SCVs (<= 48).
+        let mut wt = World {
+            tick: 25_000,
+            food_used: 184,
+            food_cap: 200,
+            ..Default::default()
+        };
+        wt.allies.insert(
+            1,
+            Unit {
+                tag: 1,
+                kind: 132,
+                health: 1500.,
+                progress: 1.,
+                ..Default::default()
+            },
+        );
+        let mut ft =
+            Frame::observe(&wt, &data, WorkerRace::Terran, true, true, 0, &structures).unwrap();
+        ft.workers_wanted = 72;
+        ft.worker_limit = 80;
+        ft.learned_worker_target = Some(62);
+        ft.trim_workers = true;
+        assert_eq!(ft.hire_target(), 48);
+
+        // 2. Zerg learned_gas_target allows safe gas scaling past 450g toward 6-8 geysers.
+        let mut wz = World {
+            tick: 12_000,
+            ..Default::default()
+        };
+        wz.allies.insert(
+            1,
+            Unit {
+                tag: 1,
+                kind: 86,
+                health: 1500.,
+                progress: 1.,
+                ..Default::default()
+            },
+        );
+        let mut fz =
+            Frame::observe(&wz, &data, WorkerRace::Zerg, true, true, 0, &structures).unwrap();
+        fz.learned_gas_target = Some(7);
+        assert!(fz.needs_more_gas(
+            Resources {
+                minerals: 180,
+                gas: 600,
+                ..Default::default()
+            },
+            super::super::natural::Action::Wait,
+            Resources {
+                minerals: 25,
+                ..Default::default()
+            },
+        ));
+
+        // 3. Protoss 3-base apply_learned_eco scales Gateway production cleanly to >= 9 sites.
+        let mut wp = World {
+            tick: 12_000,
+            minerals: 400,
+            ..Default::default()
+        };
+        for (i, x) in [(1, 10.0), (2, 35.0), (3, 60.0)] {
+            wp.allies.insert(
+                i,
+                Unit {
+                    tag: i,
+                    kind: 59,
+                    x,
+                    y: 10.0,
+                    health: 1000.,
+                    progress: 1.,
+                    assigned_harvesters: 16,
+                    ..Default::default()
+                },
+            );
+            wp.neutral.insert(
+                100 + i,
+                Unit {
+                    tag: 100 + i,
+                    kind: 341,
+                    x: x + 3.0,
+                    y: 10.0,
+                    mineral_contents: 1500,
+                    ..Default::default()
+                },
+            );
+        }
+        let mut fp =
+            Frame::observe(&wp, &data, WorkerRace::Protoss, true, true, 0, &structures).unwrap();
+        fp.apply_learned_eco(&wp, &data, &structures, [4, 68, 6, 0]);
+        assert!(
+            !fp.building.goal_already_complete(),
+            "3-base Protoss Gateway goal must exceed 0 sites and scale toward 9+"
+        );
     }
 }

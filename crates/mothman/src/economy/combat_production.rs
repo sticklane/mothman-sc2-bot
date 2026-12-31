@@ -24,6 +24,8 @@ const FACTORY_TECH_LAB: u32 = 39;
 pub const STARPORT_TECH_LAB: u32 = 41;
 pub const GHOST: u32 = 50;
 const MARAUDER: u32 = 51;
+pub const HELLION: u32 = 53;
+const HELLBAT: u32 = 484;
 const MEDIVAC: u32 = 54;
 pub const RAVEN: u32 = 56;
 pub const BATTLECRUISER: u32 = 57;
@@ -39,7 +41,9 @@ pub const COLOSSUS: u32 = 4;
 pub const HIGH_TEMPLAR: u32 = 75;
 pub const DARK_TEMPLAR: u32 = 76;
 pub const SENTRY: u32 = 77;
+pub const PHOENIX: u32 = 78;
 pub const CARRIER: u32 = 79;
+pub const ADEPT: u32 = 311;
 pub const ORACLE: u32 = 495;
 pub const TEMPEST: u32 = 496;
 pub const DISRUPTOR: u32 = 694;
@@ -152,6 +156,10 @@ impl CombatProduction {
         Self::observe_unit(world, data, WIDOW_MINE, FACTORY, WorkerRace::Terran)
     }
 
+    pub fn observe_hellion(world: &World, data: &UnitData) -> Option<Self> {
+        Self::observe_unit(world, data, HELLION, FACTORY, WorkerRace::Terran)
+    }
+
     pub fn observe_cyclone(world: &World, data: &UnitData) -> Option<Self> {
         Self::observe_unit(world, data, CYCLONE, FACTORY, WorkerRace::Terran)
     }
@@ -239,6 +247,21 @@ impl CombatProduction {
 
     pub fn observe_sentry(world: &World, data: &UnitData) -> Option<Self> {
         Self::observe_unit(world, data, SENTRY, 62, WorkerRace::Protoss)
+    }
+
+    pub fn observe_adept(world: &World, data: &UnitData) -> Option<Self> {
+        let has_cyber = world
+            .allies
+            .iter()
+            .any(|(&tag, u)| alive(world, tag, u) && u.kind == 72 && complete(u) && u.powered);
+        if !has_cyber {
+            return None;
+        }
+        Self::observe_unit(world, data, ADEPT, 62, WorkerRace::Protoss)
+    }
+
+    pub fn observe_phoenix(world: &World, data: &UnitData) -> Option<Self> {
+        Self::observe_unit(world, data, PHOENIX, STARGATE, WorkerRace::Protoss)
     }
 
     pub fn observe_oracle(world: &World, data: &UnitData) -> Option<Self> {
@@ -911,7 +934,7 @@ impl CombatProduction {
             HIGH_TEMPLAR => 68,         // Templar Archives
             DARK_TEMPLAR => 69,         // Dark Shrine
             SENTRY | 74 => 72,          // Cybernetics Core
-            ORACLE => 67,               // Stargate
+            ORACLE | PHOENIX => 67,     // Stargate
             TEMPEST | CARRIER => 64,    // Fleet Beacon
             110 => 97,                  // Roach Warren
             HYDRALISK => 91,            // Hydralisk Den
@@ -935,6 +958,7 @@ impl CombatProduction {
             let completed = complete(unit);
             let same_unit = unit.kind == kind
                 || (kind == SIEGE_TANK && unit.kind == SIEGED_TANK)
+                || (kind == HELLION && unit.kind == HELLBAT)
                 || (kind == VIKING_FIGHTER && unit.kind == VIKING_ASSAULT)
                 || (kind == LIBERATOR && unit.kind == LIBERATOR_AG)
                 || (kind == WIDOW_MINE && unit.kind == WIDOW_MINE_BURROWED)

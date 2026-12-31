@@ -46,6 +46,12 @@ NODE_FEAT_DIM_V2 = 27
 GLOBAL_FEAT_DIM_V2 = 14
 NUM_POINTER_TASKS_V2 = 8
 
+SCHEMA_VERSION_V3 = 3
+SCHEMA_NAME_V3 = "pro-ops-pointer-v3"
+NODE_FEAT_DIM_V3 = 28
+GLOBAL_FEAT_DIM_V3 = 22
+NUM_POINTER_TASKS_V3 = 8
+
 # Backward-compatible aliases imported by v1 tests
 SCHEMA_VERSION = SCHEMA_VERSION_V1
 SCHEMA_NAME = SCHEMA_NAME_V1
@@ -56,6 +62,22 @@ GLOBAL_FEAT_DIM = GLOBAL_FEAT_DIM_V1
 NUM_POINTER_TASKS = NUM_POINTER_TASKS_V1
 NUM_REINFORCE_MODES = 3
 LN_EPS = 1e-5
+
+ENEMY_RACE_GLOBAL_COLS = (3, 4, 5)
+ENEMY_RACE_KNOWN_GLOBAL_COL_V3 = 16
+PROGRESSION_WINDOWS: tuple[tuple[str, int, int], ...] = (
+    ("0-4m", 0, 5376),
+    ("4-8m", 5376, 10752),
+    ("8-12m", 10752, 16128),
+    ("12-18m", 16128, 24192),
+    ("18m+", 24192, 10**9),
+)
+STATE_MILESTONE_NAMES: tuple[str, ...] = (
+    "at_2base",
+    "at_3base",
+    "at_180_supply",
+    "at_depleted_main",
+)
 
 DEFAULT_TASK_NAMES_V1: tuple[str, ...] = (
     "main_push",
@@ -275,7 +297,7 @@ def _np_softmax(logits: np.ndarray) -> np.ndarray:
 
 
 def validate_ops_bundle(bundle: dict[str, Any]) -> None:
-    """Validate Contract D (`schema=1`) or W11 (`schema=2`) ops_pointer JSON bundle."""
+    """Validate Contract D (`schema=1`), W11 (`schema=2`), or W16 (`schema=3`) ops_pointer JSON bundle."""
     schema = bundle.get("schema")
     name = bundle.get("name")
     if schema == SCHEMA_VERSION_V1 and name == SCHEMA_NAME_V1:
@@ -286,6 +308,11 @@ def validate_ops_bundle(bundle: dict[str, Any]) -> None:
     elif schema == SCHEMA_VERSION_V2 and name == SCHEMA_NAME_V2:
         exp_ndim = NODE_FEAT_DIM_V2
         exp_gdim = GLOBAL_FEAT_DIM_V2
+        min_tasks = NUM_POINTER_TASKS_V1 + 1
+        max_tasks = 10
+    elif schema == SCHEMA_VERSION_V3 and name == SCHEMA_NAME_V3:
+        exp_ndim = NODE_FEAT_DIM_V3
+        exp_gdim = GLOBAL_FEAT_DIM_V3
         min_tasks = NUM_POINTER_TASKS_V1 + 1
         max_tasks = 10
     else:
@@ -552,11 +579,18 @@ def train_and_export(
     lr: float = 1.5e-3,
     dropout: float = 0.12,
     weight_decay: float = 5e-3,
+    enemy_race_mask_prob: float | None = None,
+    reinforce_class_power: float = 0.50,
+    reinforce_max_weight: float = 3.5,
+    late_weight: float = 1.0,
     seed: int = 2026,
     device_str: str = "auto",
+    cpu_threads: int = 4,
 ) -> dict[str, Any]:
-    """Train and export Contract D `ops_pointer_v1.json` + golden vectors + evaluation."""
+    """Train and export Contract D/W11/W16 `ops_pointer_v{1,2,3}.json` + golden vectors + evaluation."""
     t0 = time.monotonic()
+    if cpu_threads > 0:
+        torch.set_num_threads(int(cpu_threads))
     torch.manual_seed(seed)
     np.random.seed(seed)
     device = (
@@ -564,16 +598,13 @@ def train_and_export(
         if device_str == "auto"
         else torch.device(device_str)
     )
-    print(
-        f"Training Contract D Looped OpsPointer (d={d}, H={n_heads}, ff={ff_dim}, L={loop_steps}) on {device}",
-        flush=True,
-    )
 
     leakage_audit: dict[str, Any] = {"test_origins": 0, "reserved_origins": 0}
     cand_summary = summary_path
     if cand_summary is None:
         for name in (
             dataset_path.with_suffix(".summary.json"),
+            dataset_path.parent / "ops_pointer_v3_summary.json",
             dataset_path.parent / "ops_pointer_v2_summary.json",
             dataset_path.parent / "ops_pointer_v1_summary.json",
             dataset_path.parent / "ops_pointer_summary.json",
@@ -584,7 +615,13 @@ def train_and_export(
     if cand_summary is not None and cand_summary.is_file():
         sdoc = json.loads(cand_summary.read_bytes())
         la = sdoc.get("leakage_audit") or {}
-        if int(la.get("test_origins", 0)) != 0 or int(la.get("reserved_origins", 0)) != 0:
+        if (
+            int(la.get("test_origins", 0)) != 0
+            or int(la.get("reserved_origins", 0)) != 0
+            or int(la.get("hsc28_origins", 0)) != 0
+            or int(la.get("year_2026_plus", 0)) != 0
+            or int(la.get("blind_origins", 0)) != 0
+        ):
             raise ValueError(f"Refusing leaked ops_pointer dataset: {la}")
         leakage_audit = dict(la)
 
@@ -598,25 +635,45 @@ def train_and_export(
     y_rval = raw["y_reinforce_valid"].astype(np.bool_)
     split = raw["split"].astype(np.int8)
 
+    tick_all = raw["tick"].astype(np.int32) if "tick" in raw.files else None
+    matchup_id_all = raw["matchup_id"].astype(np.int8) if "matchup_id" in raw.files else None
+    own_strat_all = raw["own_strat_id"].astype(np.int8) if "own_strat_id" in raw.files else None
+    milestone_all = raw["milestone_flags"].astype(np.uint8) if "milestone_flags" in raw.files else None
+    strategy_names = (
+        [str(v) for v in raw["strategy_names"].tolist()] if "strategy_names" in raw.files else []
+    )
+    matchup_names = (
+        [str(v) for v in raw["matchup_names"].tolist()] if "matchup_names" in raw.files else []
+    )
+
     n_dim = int(nf.shape[2])
     g_dim = int(gf.shape[1])
     num_tasks = int(y_node.shape[1])
-    is_v2 = (
+    is_v3 = (n_dim == NODE_FEAT_DIM_V3) or (g_dim == GLOBAL_FEAT_DIM_V3)
+    is_v2 = (not is_v3) and (
         (n_dim == NODE_FEAT_DIM_V2)
         or (g_dim == GLOBAL_FEAT_DIM_V2)
         or (num_tasks > NUM_POINTER_TASKS_V1)
     )
-    schema_ver = SCHEMA_VERSION_V2 if is_v2 else SCHEMA_VERSION_V1
-    schema_name = SCHEMA_NAME_V2 if is_v2 else SCHEMA_NAME_V1
-    exp_ndim = NODE_FEAT_DIM_V2 if is_v2 else NODE_FEAT_DIM_V1
-    exp_gdim = GLOBAL_FEAT_DIM_V2 if is_v2 else GLOBAL_FEAT_DIM_V1
+    has_v2_tasks = is_v2 or is_v3
+    schema_ver = SCHEMA_VERSION_V3 if is_v3 else (SCHEMA_VERSION_V2 if is_v2 else SCHEMA_VERSION_V1)
+    schema_name = SCHEMA_NAME_V3 if is_v3 else (SCHEMA_NAME_V2 if is_v2 else SCHEMA_NAME_V1)
+    exp_ndim = NODE_FEAT_DIM_V3 if is_v3 else (NODE_FEAT_DIM_V2 if is_v2 else NODE_FEAT_DIM_V1)
+    exp_gdim = GLOBAL_FEAT_DIM_V3 if is_v3 else (GLOBAL_FEAT_DIM_V2 if is_v2 else GLOBAL_FEAT_DIM_V1)
+    erm_prob = (0.15 if is_v3 else 0.0) if enemy_race_mask_prob is None else float(enemy_race_mask_prob)
+
+    print(
+        f"Training {schema_name} (N={exp_ndim}, G={exp_gdim}, d={d}, H={n_heads}, ff={ff_dim}, "
+        f"L={loop_steps}, step_emb={use_step_emb}, erm={erm_prob}) on {device}",
+        flush=True,
+    )
 
     if nf.shape[1:] != (MAX_NODES, exp_ndim) or g_dim != exp_gdim:
         raise ValueError(f"Unexpected shapes: node_feats={nf.shape} global_feats={gf.shape}")
     if not (np.isfinite(nf).all() and np.isfinite(gf).all() and np.isfinite(nm).all()):
         raise ValueError("Non-finite values in ops_pointer dataset")
 
-    default_tn = DEFAULT_TASK_NAMES_V2[:num_tasks] if is_v2 else DEFAULT_TASK_NAMES_V1
+    default_tn = DEFAULT_TASK_NAMES_V2[:num_tasks] if has_v2_tasks else DEFAULT_TASK_NAMES_V1
     task_names = (
         [str(v) for v in raw["task_names"].tolist()]
         if "task_names" in raw.files
@@ -646,25 +703,53 @@ def train_and_export(
         raise ValueError("ops_pointer dataset requires both train (split=0) and val (split=1) rows")
 
     # Train-only normalization computed strictly over valid (unmasked) nodes!
+    # Constant columns use inv_std=1.0 to avoid 1000x OOD spikes; actively masked
+    # enemy_race_known_flag uses symmetric {-1,+1} scaling (mean=0.5, inv_std=2.0).
     tr_valid_nodes = nm[tr_m] > 0.5
     if not tr_valid_nodes.any():
         raise ValueError("No valid nodes found in train split")
     nf_tr_valid = nf[tr_m][tr_valid_nodes]
     node_mean = nf_tr_valid.mean(axis=0).astype(np.float32)
-    node_inv_std = (1.0 / np.maximum(nf_tr_valid.std(axis=0), 1e-3)).astype(np.float32)
+    n_std = nf_tr_valid.std(axis=0).astype(np.float32)
+    node_inv_std = (1.0 / np.where(n_std < 1e-3, 1.0, n_std)).astype(np.float32)
     global_mean = gf[tr_m].mean(axis=0).astype(np.float32)
-    global_inv_std = (1.0 / np.maximum(gf[tr_m].std(axis=0), 1e-3)).astype(np.float32)
+    g_std = gf[tr_m].std(axis=0).astype(np.float32)
+    global_inv_std = (1.0 / np.where(g_std < 1e-3, 1.0, g_std)).astype(np.float32)
+    if is_v3 and erm_prob > 0.0:
+        global_mean[ENEMY_RACE_KNOWN_GLOBAL_COL_V3] = 0.5
+        global_inv_std[ENEMY_RACE_KNOWN_GLOBAL_COL_V3] = 2.0
 
     xn_all = (((nf - node_mean) * node_inv_std) * nm[:, :, None]).astype(np.float32)
     xg_all = ((gf - global_mean) * global_inv_std).astype(np.float32)
+    sw_all = (
+        np.where(tick_all >= 16128, float(late_weight), 1.0).astype(np.float32)
+        if (tick_all is not None and float(late_weight) > 1.0)
+        else np.ones((len(nf),), dtype=np.float32)
+    )
 
-    # Mild balanced class weights for reinforce mode computed strictly on train valid rows
+    race_cols_g = (
+        (*ENEMY_RACE_GLOBAL_COLS, ENEMY_RACE_KNOWN_GLOBAL_COL_V3)
+        if is_v3
+        else ENEMY_RACE_GLOBAL_COLS
+    )
+    race_cols_gt = torch.tensor(race_cols_g, dtype=torch.long, device=device)
+    race_zero_gn = torch.tensor(
+        [(0.0 - float(global_mean[c])) * float(global_inv_std[c]) for c in race_cols_g],
+        dtype=torch.float32,
+        device=device,
+    )
+
+    # Balanced class weights for reinforce mode computed strictly on train valid rows
     tr_rv_mask = tr_m & y_rval
     if tr_rv_mask.any():
         r_freq = np.bincount(y_reinf[tr_rv_mask], minlength=NUM_REINFORCE_MODES) / float(
             tr_rv_mask.sum()
         )
-        rw_np = np.clip(1.0 / np.sqrt(np.maximum(r_freq, 1e-3)), 0.5, 3.5)
+        rw_np = np.clip(
+            1.0 / np.power(np.maximum(r_freq, 1e-3), float(reinforce_class_power)),
+            0.4,
+            float(reinforce_max_weight),
+        )
         rw_t = torch.tensor(rw_np / rw_np.mean(), dtype=torch.float32, device=device)
     else:
         rw_t = torch.ones((NUM_REINFORCE_MODES,), dtype=torch.float32, device=device)
@@ -676,6 +761,7 @@ def train_and_export(
     ynv_d = torch.from_numpy(y_nval).to(device)
     yr_d = torch.from_numpy(y_reinf).to(device)
     yrv_d = torch.from_numpy(y_rval).to(device)
+    sw_d = torch.from_numpy(sw_all).to(device)
 
     tr_idx = torch.from_numpy(np.flatnonzero(tr_m)).to(device)
     va_idx = torch.from_numpy(np.flatnonzero(va_m)).to(device)
@@ -711,24 +797,35 @@ def train_and_export(
         net.train()
         perm = tr_idx[torch.randperm(len(tr_idx), device=device)]
         for bi in perm.split(bs):
-            outs = net.forward_steps(xn_d[bi], xg_d[bi], nm_d[bi])
+            b_xg = xg_d[bi]
+            if erm_prob > 0.0:
+                rm_g = torch.rand((len(bi),), device=device) < erm_prob
+                if rm_g.any():
+                    b_xg = b_xg.clone()
+                    b_xg[:, race_cols_gt] = torch.where(rm_g.unsqueeze(-1), race_zero_gn, b_xg[:, race_cols_gt])
+            outs = net.forward_steps(xn_d[bi], b_xg, nm_d[bi])
             loss = xg_d.new_zeros(())
             yn_b = yn_d[bi]
             ynv_b = ynv_d[bi]
             yr_b = yr_d[bi]
             yrv_b = yrv_d[bi]
+            bsw = sw_d[bi]
             for wk, (nl, rl) in zip(step_w, outs):
                 step_l = xg_d.new_zeros(())
                 for t in range(num_tasks):
                     tm = ynv_b[:, t] & (yn_b[:, t] >= 0) & (yn_b[:, t] < MAX_NODES)
                     if tm.any():
-                        step_l = step_l + task_loss_w[t] * F.cross_entropy(
-                            nl[tm, t, :], yn_b[tm, t], label_smoothing=0.02
+                        tw_b = bsw[tm]
+                        ce_t = F.cross_entropy(
+                            nl[tm, t, :], yn_b[tm, t], label_smoothing=0.02, reduction="none"
                         )
+                        step_l = step_l + task_loss_w[t] * (ce_t * tw_b).sum() / tw_b.sum().clamp_min(1e-6)
                 if yrv_b.any():
-                    step_l = step_l + 1.0 * F.cross_entropy(
-                        rl[yrv_b], yr_b[yrv_b], weight=rw_t, label_smoothing=0.02
+                    rw_b = bsw[yrv_b]
+                    ce_r = F.cross_entropy(
+                        rl[yrv_b], yr_b[yrv_b], weight=rw_t, label_smoothing=0.02, reduction="none"
                     )
+                    step_l = step_l + 1.0 * (ce_r * rw_b).sum() / rw_b.sum().clamp_min(1e-6)
                 loss = loss + wk * step_l
 
             opt.zero_grad(set_to_none=True)
@@ -850,7 +947,9 @@ def train_and_export(
     validate_ops_bundle(bundle)
 
     out_dir.mkdir(parents=True, exist_ok=True)
-    model_path = out_dir / ("ops_pointer_v2.json" if is_v2 else "ops_pointer_v1.json")
+    model_path = out_dir / (
+        "ops_pointer_v3.json" if is_v3 else ("ops_pointer_v2.json" if is_v2 else "ops_pointer_v1.json")
+    )
     model_bytes = (
         json.dumps(bundle, separators=(",", ":"), allow_nan=False) + "\n"
     ).encode("utf-8")
@@ -993,110 +1092,224 @@ def train_and_export(
             }
         )
 
-    # Counterfactual spatial probe: verify runby_target responds to `seen_enemy_away_exposure` (col 15)
-    # and defend_anchor responds to `seen_enemy_army_here` (col 11) + `own_base_here` (col 6)
+    # Name-indexed counterfactual spatial probes (aligned with canonical pro_ops_extract.py layout!)
     counterfactual_probes: dict[str, float] = {}
+    nf_col = {name: i for i, name in enumerate(node_feature_names)}
+    gf_col = {name: i for i, name in enumerate(global_feature_names)}
     with torch.no_grad():
         sub_idx = va_global[: min(2048, len(va_global))]
         nf_sub = nf[sub_idx].copy()
         gf_sub = gf[sub_idx].copy()
         nm_sub = nm[sub_idx].copy()
-        # Pick graphs where slot 3 (enemy_nat) and slot 1 (own_nat) are valid
         ok_m = (nm_sub[:, 1] > 0.5) & (nm_sub[:, 3] > 0.5)
         if ok_m.any():
             nf0 = nf_sub[ok_m].copy()
             gf0 = gf_sub[ok_m].copy()
             nm0 = nm_sub[ok_m].copy()
 
-            def _run_probe(nf_in: np.ndarray, gf_in: np.ndarray | None = None) -> np.ndarray:
+            def _run_probe(
+                nf_in: np.ndarray, gf_in: np.ndarray | None = None
+            ) -> tuple[np.ndarray, np.ndarray]:
                 xn_p = (((nf_in - node_mean) * node_inv_std) * nm0[:, :, None]).astype(np.float32)
                 gf_use = gf0 if gf_in is None else gf_in
                 xg_p = ((gf_use - global_mean) * global_inv_std).astype(np.float32)
-                nl_p, _ = net(
+                nl_p, rl_p = net(
                     torch.from_numpy(xn_p).to(device),
                     torch.from_numpy(xg_p).to(device),
                     torch.from_numpy(nm0).to(device),
                 )
-                return F.softmax(nl_p, dim=-1).cpu().numpy()
+                return F.softmax(nl_p, dim=-1).cpu().numpy(), F.softmax(rl_p / reinforce_temp, dim=-1).cpu().numpy()
 
-            # Probe 1: expose enemy_nat (slot 3, col 15=1.0, col 7=1.0, col 11=0.0) vs fortified (col 15=0.0, col 11=0.8)
+            c_own_b = nf_col.get("node_type_own_base", 0)
+            c_en_b = nf_col.get("node_type_enemy_base", 1)
+            c_neu_b = nf_col.get("node_type_neutral_exp", 2)
+            c_en_army = nf_col.get("seen_enemy_army_val_near", 9)
+            c_t_scout = nf_col.get("time_since_scouted_norm", 14)
+            c_rec_atk = nf_col.get("recently_attacked_flag", 15)
+            c_rem_min = nf_col.get("remaining_minerals_frac", 17)
+            c_runby = nf_col.get("runby_exposure_score", 18)
+            c_en_tr = nf_col.get("seen_enemy_transit_here_flag", 25)
+            c_rem_gas = nf_col.get("remaining_gas_frac")
+            c_val_adv = nf_col.get("node_local_val_adv")
+
+            # Probe 1: exposed enemy_nat (slot 3) vs fortified -> lifts runby_target (task 2)
             nf_exp = nf0.copy()
-            nf_exp[:, 3, 7] = 1.0
-            nf_exp[:, 3, 11] = 0.0
-            nf_exp[:, 3, 15] = 1.0
+            nf_exp[:, 3, c_own_b] = 0.0
+            nf_exp[:, 3, c_en_b] = 1.0
+            nf_exp[:, 3, c_neu_b] = 0.0
+            nf_exp[:, 3, c_en_army] = 0.0
+            nf_exp[:, 3, c_runby] = 1.5
+            if c_val_adv is not None:
+                nf_exp[:, 3, c_val_adv] = 0.5
             nf_fort = nf0.copy()
-            nf_fort[:, 3, 7] = 1.0
-            nf_fort[:, 3, 11] = 0.8
-            nf_fort[:, 3, 15] = 0.0
-            p_exp = _run_probe(nf_exp)
-            p_fort = _run_probe(nf_fort)
+            nf_fort[:, 3, c_own_b] = 0.0
+            nf_fort[:, 3, c_en_b] = 1.0
+            nf_fort[:, 3, c_neu_b] = 0.0
+            nf_fort[:, 3, c_en_army] = 1.0
+            nf_fort[:, 3, c_runby] = 0.0
+            if c_val_adv is not None:
+                nf_fort[:, 3, c_val_adv] = -0.5
+            p_exp, _ = _run_probe(nf_exp)
+            p_fort, _ = _run_probe(nf_fort)
             counterfactual_probes["exposed_nat_delta_p_runby_slot3"] = round(
                 float((p_exp[:, 2, 3] - p_fort[:, 2, 3]).mean()), 4
             )
 
-            # Probe 2: enemy army attacking own_nat (slot 1, col 6=1.0, col 11=0.8) vs quiet (col 11=0.0)
+            # Probe 2: enemy army attacking own_nat (slot 1) vs quiet -> lifts defend_anchor (task 4)
             nf_atk = nf0.copy()
-            nf_atk[:, 1, 6] = 1.0
-            nf_atk[:, 1, 11] = 0.8
-            nf_atk[:, 1, 18] = 0.5
+            nf_atk[:, 1, c_own_b] = 1.0
+            nf_atk[:, 1, c_en_b] = 0.0
+            nf_atk[:, 1, c_en_army] = 0.8
+            nf_atk[:, 1, c_rec_atk] = 1.0
+            if c_val_adv is not None:
+                nf_atk[:, 1, c_val_adv] = -0.6
             nf_quiet = nf0.copy()
-            nf_quiet[:, 1, 6] = 1.0
-            nf_quiet[:, 1, 11] = 0.0
-            nf_quiet[:, 1, 18] = 0.0
-            p_atk = _run_probe(nf_atk)
-            p_quiet = _run_probe(nf_quiet)
+            nf_quiet[:, 1, c_own_b] = 1.0
+            nf_quiet[:, 1, c_en_b] = 0.0
+            nf_quiet[:, 1, c_en_army] = 0.0
+            nf_quiet[:, 1, c_rec_atk] = 0.0
+            if c_val_adv is not None:
+                nf_quiet[:, 1, c_val_adv] = 0.2
+            p_atk, _ = _run_probe(nf_atk)
+            p_quiet, _ = _run_probe(nf_quiet)
             counterfactual_probes["attacked_own_nat_delta_p_defend_slot1"] = round(
                 float((p_atk[:, 4, 1] - p_quiet[:, 4, 1]).mean()), 4
             )
 
-            # Probe 3: enemy transit (Nydus/Prism/Medivac, col 25=1.0) in own_main (slot 0) -> defend_anchor
+            # Probe 3: enemy transit (Nydus/Prism/Medivac) in own_main (slot 0) -> lifts defend_anchor
             nf_nyd = nf0.copy()
-            nf_nyd[:, 0, 6] = 1.0
-            nf_nyd[:, 0, 25] = 1.0
+            nf_nyd[:, 0, c_own_b] = 1.0
+            nf_nyd[:, 0, c_en_tr] = 1.0
+            nf_nyd[:, 0, c_rec_atk] = 1.0
             nf_cln = nf0.copy()
-            nf_cln[:, 0, 6] = 1.0
-            nf_cln[:, 0, 25] = 0.0
-            p_nyd = _run_probe(nf_nyd)
-            p_cln = _run_probe(nf_cln)
+            nf_cln[:, 0, c_own_b] = 1.0
+            nf_cln[:, 0, c_en_tr] = 0.0
+            nf_cln[:, 0, c_rec_atk] = 0.0
+            p_nyd, _ = _run_probe(nf_nyd)
+            p_cln, _ = _run_probe(nf_cln)
             counterfactual_probes["enemy_transit_own_main_delta_p_defend_slot0"] = round(
                 float((p_nyd[:, 4, 0] - p_cln[:, 4, 0]).mean()), 4
             )
 
-            # Probe 4 (W11 schema=2): stale enemy_main (slot 2) lifts active_recon_target -> slot 2!
-            if is_v2 and num_tasks >= 7 and bool((nm0[:, 2] > 0.5).all()):
+            # Probe 4 (v2/v3): stale enemy_main (slot 2) lifts active_recon_target (task 6) -> slot 2!
+            if has_v2_tasks and num_tasks >= 7 and bool((nm0[:, 2] > 0.5).all()):
+                c_g_mf = gf_col.get("enemy_main_freshness", 12)
+                c_g_ps = gf_col.get("phase_norm_main_staleness")
                 nf_st = nf0.copy()
                 gf_st = gf0.copy()
-                nf_st[:, 2, 14] = 1.0
-                gf_st[:, 12] = 0.0
+                nf_st[:, 2, c_t_scout] = 1.0
+                gf_st[:, c_g_mf] = 0.0
+                if c_g_ps is not None:
+                    gf_st[:, c_g_ps] = 1.0
                 nf_fr = nf0.copy()
                 gf_fr = gf0.copy()
-                nf_fr[:, 2, 14] = 0.0
-                gf_fr[:, 12] = 1.0
-                p_st = _run_probe(nf_st, gf_st)
-                p_fr = _run_probe(nf_fr, gf_fr)
+                nf_fr[:, 2, c_t_scout] = 0.0
+                gf_fr[:, c_g_mf] = 1.0
+                if c_g_ps is not None:
+                    gf_fr[:, c_g_ps] = 0.0
+                p_st, _ = _run_probe(nf_st, gf_st)
+                p_fr, _ = _run_probe(nf_fr, gf_fr)
                 counterfactual_probes["stale_enemy_main_delta_p_recon_slot2"] = round(
                     float((p_st[:, 6, 2] - p_fr[:, 6, 2]).mean()), 4
                 )
                 if num_tasks >= 8 and bool((nm0[:, 4] > 0.5).all()):
-                    # Probe 5 (W11 schema=2): fresh mineral+gas unheld outer expansion (slot 4)
-                    # lifts p(next_expand_or_anchor_target -> slot 4) vs depleted/held!
+                    # Probe 5 (v2/v3): fresh mineral+gas neutral outer expansion (slot 4) lifts next_expand
                     nf_fe = nf0.copy()
-                    nf_fe[:, 4, 6] = 0.0
-                    nf_fe[:, 4, 7] = 0.0
-                    nf_fe[:, 4, 16] = 1.0
-                    if n_dim >= 27:
-                        nf_fe[:, 4, 26] = 1.0
+                    nf_fe[:, 4, c_own_b] = 0.0
+                    nf_fe[:, 4, c_en_b] = 0.0
+                    nf_fe[:, 4, c_neu_b] = 1.0
+                    nf_fe[:, 4, c_rem_min] = 1.0
+                    if c_rem_gas is not None:
+                        nf_fe[:, 4, c_rem_gas] = 1.0
                     nf_de = nf0.copy()
-                    nf_de[:, 4, 6] = 0.0
-                    nf_de[:, 4, 7] = 0.0
-                    nf_de[:, 4, 16] = 0.0
-                    if n_dim >= 27:
-                        nf_de[:, 4, 26] = 0.0
-                    p_fe = _run_probe(nf_fe)
-                    p_de = _run_probe(nf_de)
+                    nf_de[:, 4, c_own_b] = 0.0
+                    nf_de[:, 4, c_en_b] = 0.0
+                    nf_de[:, 4, c_neu_b] = 1.0
+                    nf_de[:, 4, c_rem_min] = 0.0
+                    if c_rem_gas is not None:
+                        nf_de[:, 4, c_rem_gas] = 0.0
+                    p_fe, _ = _run_probe(nf_fe)
+                    p_de, _ = _run_probe(nf_de)
                     counterfactual_probes["fresh_exp_delta_p_next_expand_slot4"] = round(
                         float((p_fe[:, 7, 4] - p_de[:, 7, 4]).mean()), 4
                     )
+
+            # Probe 6 (v3): mobile harass vs siege-heavy army composition -> reinforce stream/batch_hold
+            if is_v3 and "own_mobile_harass_frac" in gf_col and "own_siege_heavy_frac" in gf_col:
+                c_mh = gf_col["own_mobile_harass_frac"]
+                c_sh = gf_col["own_siege_heavy_frac"]
+                gf_mh = gf0.copy()
+                gf_mh[:, c_mh] = 0.8
+                gf_mh[:, c_sh] = 0.0
+                gf_sh = gf0.copy()
+                gf_sh[:, c_mh] = 0.0
+                gf_sh[:, c_sh] = 0.8
+                _, r_mh = _run_probe(nf0, gf_mh)
+                _, r_sh = _run_probe(nf0, gf_sh)
+                counterfactual_probes["harass_minus_siege_delta_p_stream"] = round(
+                    float((r_mh[:, 0] - r_sh[:, 0]).mean()), 4
+                )
+
+    def _eval_ops_slice(sl_mask: np.ndarray) -> dict[str, Any]:
+        if int(sl_mask.sum()) < 20:
+            return {"rows": int(sl_mask.sum())}
+        t_top1s: dict[str, float] = {}
+        valid_vals: list[float] = []
+        for t, tname in enumerate(task_names):
+            tm = sl_mask & y_nval[va_m, t] & (y_node[va_m, t] >= 0)
+            if int(tm.sum()) < 10:
+                continue
+            yt_s = y_node[va_m, t][tm]
+            lt_s = np.where(nm_va[tm] > 0.5, nl_va[tm, t, :] / pointer_temps[t], -1e9)
+            acc = float((lt_s.argmax(axis=1) == yt_s).mean())
+            t_top1s[tname] = round(acc, 5)
+            valid_vals.append(acc)
+        rm_s = sl_mask & rm_va
+        rf1_s = (
+            round(
+                macro_f1(
+                    y_reinf[va_m][rm_s],
+                    (rl_va[rm_s] / reinforce_temp).argmax(axis=1),
+                    NUM_REINFORCE_MODES,
+                )[0],
+                5,
+            )
+            if int(rm_s.sum()) >= 20
+            else -1.0
+        )
+        return {
+            "rows": int(sl_mask.sum()),
+            "mean_task_top1": round(float(np.mean(valid_vals)) if valid_vals else 0.0, 5),
+            "task_top1": t_top1s,
+            "reinforce_macro_f1": rf1_s,
+        }
+
+    val_stratified: dict[str, Any] = {}
+    if tick_all is not None:
+        tk_va = tick_all[va_m]
+        val_stratified["by_window"] = {
+            wname: _eval_ops_slice((tk_va >= lo) & (tk_va < hi))
+            for wname, lo, hi in PROGRESSION_WINDOWS
+        }
+    if milestone_all is not None:
+        ms_va = milestone_all[va_m]
+        val_stratified["by_milestone"] = {
+            mname: _eval_ops_slice((ms_va & (1 << bi)) != 0)
+            for bi, mname in enumerate(STATE_MILESTONE_NAMES)
+        }
+    if matchup_id_all is not None and matchup_names:
+        mu_va = matchup_id_all[va_m]
+        val_stratified["by_matchup"] = {
+            mname: _eval_ops_slice(mu_va == mi)
+            for mi, mname in enumerate(matchup_names)
+        }
+    if own_strat_all is not None and strategy_names:
+        st_va = own_strat_all[va_m]
+        val_stratified["by_own_strategy"] = {
+            sname: _eval_ops_slice(st_va == si)
+            for si, sname in enumerate(strategy_names)
+            if int((st_va == si).sum()) >= 50
+        }
 
     param_count = int(sum(p.numel() for p in net.parameters()) + 2 * (n_dim + g_dim))
     report = {
@@ -1116,6 +1329,7 @@ def train_and_export(
         "calibration": calibration,
         "val_tasks": task_eval,
         "val_reinforce": reinf_eval,
+        "val_stratified": val_stratified,
         "counterfactual_probes": counterfactual_probes,
     }
     (out_dir / "evaluation.json").write_text(
@@ -1145,8 +1359,13 @@ def main() -> None:
     p.add_argument("--lr", type=float, default=1.5e-3)
     p.add_argument("--dropout", type=float, default=0.12)
     p.add_argument("--weight-decay", type=float, default=5e-3)
+    p.add_argument("--enemy-race-mask-prob", type=float, default=None)
+    p.add_argument("--reinforce-class-power", type=float, default=0.50)
+    p.add_argument("--reinforce-max-weight", type=float, default=3.5)
+    p.add_argument("--late-weight", type=float, default=1.0)
     p.add_argument("--seed", type=int, default=2026)
     p.add_argument("--device", default="auto")
+    p.add_argument("--cpu-threads", type=int, default=4)
     args = p.parse_args()
 
     train_and_export(
@@ -1164,8 +1383,13 @@ def main() -> None:
         lr=args.lr,
         dropout=args.dropout,
         weight_decay=args.weight_decay,
+        enemy_race_mask_prob=args.enemy_race_mask_prob,
+        reinforce_class_power=args.reinforce_class_power,
+        reinforce_max_weight=args.reinforce_max_weight,
+        late_weight=args.late_weight,
         seed=args.seed,
         device_str=args.device,
+        cpu_threads=args.cpu_threads,
     )
 
 

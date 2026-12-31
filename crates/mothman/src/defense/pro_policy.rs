@@ -3581,10 +3581,12 @@ impl ProPolicyState {
         }
         if !detect_targets.is_empty() {
             let ((lo_x, lo_y), (hi_x, hi_y)) = map.playable;
-            let enemy_aa_pts: Vec<Point> = visible_enemies
+            let enemy_aa: Vec<(Point, f64)> = visible_enemies
                 .iter()
-                .filter(|e| data.units.get(&e.kind).is_some_and(|k| k.air_range > 0.0))
-                .map(|e| xy(e))
+                .filter_map(|e| {
+                    let k = data.units.get(&e.kind)?;
+                    (k.air_range > 0.0).then(|| (xy(e), (f64::from(k.air_range) + 1.5).max(7.5)))
+                })
                 .collect();
             for &tag in &sorted_tags {
                 let Some(u) = world.allies.get(&tag) else {
@@ -3614,48 +3616,83 @@ impl ProPolicyState {
                     } else {
                         direction(dt, up)
                     };
-                    // Pick the safest point along the 8.5t (or 7.5t) standoff arc around `dt`
-                    // so the detector stays strictly inside its 11.0t detection radius while
-                    // maximizing separation from enemy anti-air (Hydras, Marines, Spores).
+                    // Pick the safest point inside the 11.0t detection radius around `dt`
+                    // (searching radii [desired_r, 9.5, 10.3] x 12 angles) so the detector
+                    // stays >= 7.5t (and >= air_range + 1.5t) away from enemy anti-air
+                    // (Hydralisks, Marines, Spores) without re-cloaking the target (#599 pg34-07).
                     let clamp_pt = |pt: Point| -> Point {
                         (
                             pt.0.clamp(f64::from(lo_x) + 1.0, f64::from(hi_x) - 1.0),
                             pt.1.clamp(f64::from(lo_y) + 1.0, f64::from(hi_y) - 1.0),
                         )
                     };
-                    let min_aa_dist_sq = |pt: Point| -> f64 {
-                        enemy_aa_pts
+                    let min_aa_margin = |pt: Point| -> f64 {
+                        enemy_aa
                             .iter()
-                            .map(|&aa| distance_sq(pt, aa))
+                            .map(|&(aa, req_r)| distance_sq(pt, aa).sqrt() - req_r)
                             .fold(f64::INFINITY, f64::min)
                     };
+                    let up_aa_margin = min_aa_margin(up);
                     let mut best_pt = clamp_pt(step(dt, base_dir, desired_r));
-                    if !enemy_aa_pts.is_empty() && min_aa_dist_sq(best_pt) < 7.5_f64.powi(2) {
-                        let mut best_aa = min_aa_dist_sq(best_pt);
-                        for offset in [
-                            std::f64::consts::FRAC_PI_4,
-                            -std::f64::consts::FRAC_PI_4,
+                    let mut best_margin = min_aa_margin(best_pt);
+                    if !enemy_aa.is_empty() && best_margin < 0.5 {
+                        const ANGLES: [f64; 12] = [
+                            0.0,
+                            std::f64::consts::FRAC_PI_6,
+                            -std::f64::consts::FRAC_PI_6,
+                            std::f64::consts::FRAC_PI_3,
+                            -std::f64::consts::FRAC_PI_3,
                             std::f64::consts::FRAC_PI_2,
                             -std::f64::consts::FRAC_PI_2,
-                        ] {
-                            let cand = clamp_pt(step(dt, base_dir + offset, desired_r));
-                            let aa_d2 = min_aa_dist_sq(cand);
-                            if aa_d2 > best_aa {
-                                best_aa = aa_d2;
-                                best_pt = cand;
+                            2.0 * std::f64::consts::FRAC_PI_3,
+                            -2.0 * std::f64::consts::FRAC_PI_3,
+                            5.0 * std::f64::consts::FRAC_PI_6,
+                            -5.0 * std::f64::consts::FRAC_PI_6,
+                            std::f64::consts::PI,
+                        ];
+                        let mut found_safe = false;
+                        let mut best_safe_cost = f64::INFINITY;
+                        for r in [desired_r, 9.5, 10.3] {
+                            for offset in ANGLES {
+                                let cand = clamp_pt(step(dt, base_dir + offset, r));
+                                let margin = min_aa_margin(cand);
+                                if margin >= 0.5 {
+                                    let mid = ((up.0 + cand.0) * 0.5, (up.1 + cand.1) * 0.5);
+                                    let mid_pen = if min_aa_margin(mid) < -0.5 {
+                                        100.0
+                                    } else {
+                                        0.0
+                                    };
+                                    let cost = mid_pen
+                                        + distance_sq(up, cand).sqrt()
+                                        + (r - desired_r) * 0.5
+                                        + offset.abs() * 0.5;
+                                    if !found_safe || cost < best_safe_cost {
+                                        found_safe = true;
+                                        best_safe_cost = cost;
+                                        best_margin = margin;
+                                        best_pt = cand;
+                                    }
+                                } else if !found_safe && margin > best_margin {
+                                    best_margin = margin;
+                                    best_pt = cand;
+                                }
                             }
                         }
                     }
                     // Always claim the detector in `detector_seen` so AA-avoidance never
                     // pushes it past 11.0t and re-cloaks the burrowed/cloaked enemy.
                     detector_seen.insert(tag);
-                    let in_aa_danger = min_aa_dist_sq(up) <= 6.5_f64.powi(2);
+                    let in_aa_danger = up_aa_margin < 0.0;
+                    let best_r = distance_sq(dt, best_pt).sqrt();
+                    let max_hold_r = (best_r + 0.7)
+                        .max(if revealed { 9.2 } else { 8.5 })
+                        .min(10.6);
+                    let aa_peel = in_aa_danger && best_margin > up_aa_margin + 0.25;
                     let need_reposition = if revealed {
-                        d > 9.2
-                            || d < 7.0
-                            || (in_aa_danger && min_aa_dist_sq(best_pt) > min_aa_dist_sq(up) + 2.0)
+                        d > max_hold_r || d < 7.0 || aa_peel
                     } else {
-                        d > 8.5
+                        d > max_hold_r || aa_peel
                     };
                     if need_reposition {
                         let target = Target::Point {
@@ -16548,6 +16585,129 @@ mod tests {
         assert!(
             !hold_props.iter().any(|p| p.tags.contains(&10)),
             "Observer at clean 8.5t standoff must hold steady rather than fleeing past 11t, got {hold_props:?}"
+        );
+    }
+
+    #[test]
+    fn observer_peels_outside_hydralisk_aa_range_while_keeping_lurker_revealed() {
+        let mut data = UnitData::default();
+        data.units.insert(
+            82,
+            UnitType {
+                movement_speed: 2.625,
+                ..Default::default()
+            },
+        );
+        data.units.insert(
+            83,
+            UnitType {
+                ground_range: 6.0,
+                movement_speed: 3.15,
+                ..Default::default()
+            },
+        );
+        data.units.insert(
+            503,
+            UnitType {
+                ground_range: 8.0,
+                ..Default::default()
+            },
+        );
+        data.units.insert(
+            107,
+            UnitType {
+                ground_range: 6.0,
+                air_range: 6.0,
+                movement_speed: 3.15,
+                ..Default::default()
+            },
+        );
+        let mut map = test_map([0xff; 32]);
+        map.playable = ((0, 0), (40, 40));
+        let mut bias = [0.0_f32; NUM_ACTIONS];
+        bias[6] = 6.0;
+        let st = state_with_synthetic_bundle(CombatPolicy::ProHybrid, 1, None, bias, None);
+
+        // #599 pg34-07 geometry: Hydralisk advances between Observer and burrowed Lurker
+        // (Observer at 9.2t from Lurker, only 4.7t from Hydralisk). Observer MUST peel to
+        // >= 7.5t from Hydralisk while staying strictly inside 11.0t Lurker detection radius.
+        let mut w = World {
+            tick: 480,
+            ..World::default()
+        };
+        let mut obs = unit(10, 82, 15.3, 20.0);
+        obs.flying = true;
+        w.allies.insert(10, obs);
+        w.allies.insert(11, unit(11, 83, 15.0, 20.0));
+
+        let mut lurker = unit(100, 503, 24.5, 20.0);
+        lurker.is_burrowed = true;
+        lurker.cloak = 3;
+        w.enemies.insert(100, lurker);
+        w.enemies.insert(101, unit(101, 107, 20.0, 20.0));
+
+        let props = st.plan_front(&FramePerception::new(&w), &data, &map, &[10, 11], &[], true);
+        let obs_prop = props
+            .iter()
+            .find(|p| p.tags.contains(&10))
+            .expect("Observer at 4.7t from Hydralisk must peel outside AA range");
+        assert_eq!(obs_prop.order.ability, MOVE);
+        let (gx, gy) = obs_prop.order.point_xy().expect("move point");
+        let dist_to_hydra = (gx - 20.0).hypot(gy - 20.0);
+        let dist_to_lurker = (gx - 24.5).hypot(gy - 20.0);
+        assert!(
+            dist_to_hydra >= 7.5,
+            "Observer peel target ({gx:.2}, {gy:.2}) must stay >= 7.5t from Hydralisk, got {dist_to_hydra:.2}"
+        );
+        assert!(
+            dist_to_lurker <= 10.5,
+            "Observer peel target ({gx:.2}, {gy:.2}) must stay inside 11.0t Lurker detection, got {dist_to_lurker:.2}"
+        );
+
+        // Once Observer arrives at that peeled standoff point, it holds steady (no oscillation).
+        let obs_mut = w.allies.get_mut(&10).unwrap();
+        obs_mut.x = gx;
+        obs_mut.y = gy;
+        let hold_props =
+            st.plan_front(&FramePerception::new(&w), &data, &map, &[10, 11], &[], true);
+        assert!(
+            !hold_props.iter().any(|p| p.tags.contains(&10)),
+            "Observer at peeled AA-safe standoff ({gx:.2}, {gy:.2}) must hold steady, got {hold_props:?}"
+        );
+
+        // Also verify unrevealed LurkerSpines (EffectId == 12) peels away from advancing Hydra.
+        let mut w_hidden = World {
+            tick: 480,
+            ..World::default()
+        };
+        let mut obs2 = unit(10, 82, 16.5, 20.0);
+        obs2.flying = true;
+        w_hidden.allies.insert(10, obs2);
+        w_hidden.allies.insert(11, unit(11, 83, 15.0, 20.0));
+        w_hidden.enemies.insert(101, unit(101, 107, 20.0, 20.0));
+        w_hidden.effects.push(crate::world::Effect {
+            id: 12,
+            owner: 2,
+            alliance: 4,
+            positions: vec![(24.5, 20.0)],
+            radius: 0.5,
+        });
+        let hidden_props = st.plan_front(
+            &FramePerception::new(&w_hidden),
+            &data,
+            &map,
+            &[10, 11],
+            &[],
+            true,
+        );
+        let obs_hidden = hidden_props
+            .iter()
+            .find(|p| p.tags.contains(&10))
+            .expect("Observer near unrevealed LurkerSpines + Hydralisk at 3.5t must peel");
+        let (hx, hy) = obs_hidden.order.point_xy().expect("move point");
+        assert!(
+            (hx - 20.0).hypot(hy - 20.0) >= 7.5 && (hx - 24.5).hypot(hy - 20.0) <= 10.5,
+            "Hidden-target Observer peel ({hx:.2}, {hy:.2}) must keep >= 7.5t from Hydra and <= 10.5t from LurkerSpines"
         );
     }
 

@@ -15,27 +15,36 @@ import torch.nn.functional as F
 from train_pro_macro_meta import (
     DEFAULT_COMP_NAMES,
     DEFAULT_COMP_NAMES_V4,
+    DEFAULT_COMP_NAMES_V5,
     DEFAULT_ECO_TARGET_NAMES,
     DEFAULT_ENDGAME_NAMES,
     DEFAULT_INTEL_NAMES,
+    DEFAULT_INTEL_NAMES_V5,
     DEFAULT_NUM_ECO_TARGETS_V4,
     DEFAULT_NUM_INTEL_V4,
+    DEFAULT_NUM_INTEL_V5,
     DEFAULT_RESEARCH_NAMES,
+    DEFAULT_RESEARCH_NAMES_V5,
     FEATURE_DIM_V1,
     FEATURE_DIM_V3,
     FEATURE_DIM_V4,
+    FEATURE_DIM_V5,
     NUM_COMP,
     NUM_COMP_V4,
+    NUM_COMP_V5,
     NUM_ENDGAME,
     NUM_INTENTS,
     NUM_POSTURES,
     NUM_RESEARCH,
+    NUM_RESEARCH_V5,
     SCHEMA_NAME_V1,
     SCHEMA_NAME_V3,
     SCHEMA_NAME_V4,
+    SCHEMA_NAME_V5,
     SCHEMA_VERSION_V1,
     SCHEMA_VERSION_V3,
     SCHEMA_VERSION_V4,
+    SCHEMA_VERSION_V5,
     STEP_LOOPS,
     LoopedMacroMetaNet,
     _export_linear,
@@ -509,6 +518,140 @@ class TestProMacroMeta(unittest.TestCase):
             bad_eco["weights"]["eco_head"]["w"] = bad_eco["weights"]["eco_head"]["w"][:-1]
             with self.assertRaises(ValueError):
                 validate_macro_bundle(bad_eco)
+
+    def test_train_and_export_end_to_end_synthetic_v5_pure_pro(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            npz_path = tdir / "macro_meta_v5.npz"
+            rng = np.random.default_rng(155)
+            n_train, n_val = 240, 120
+            total = n_train + n_val
+            x = rng.normal(0.0, 0.5, size=(total, FEATURE_DIM_V5)).astype(np.float32)
+            x[:, 0:3] = 0.0
+            for i in range(total):
+                x[i, i % 3] = 1.0
+            x[:, 7] = rng.uniform(0.3, 1.2, size=total).astype(np.float32)
+            x[:, 30] = rng.choice([0.0, 0.6], size=total, p=[0.6, 0.4]).astype(np.float32)
+            x[:, 31] = rng.choice([0.0, 1.0], size=total, p=[0.7, 0.3]).astype(np.float32)
+            x[:, 35] = rng.choice([-1.0, 0.0, 1.0], size=total, p=[0.25, 0.45, 0.30]).astype(np.float32)
+            x[:, 55] = rng.choice([0.0, 0.5, 1.0], size=total, p=[0.6, 0.2, 0.2]).astype(np.float32)
+            x[:, 60:90] = rng.uniform(0.0, 1.0, size=(total, 30)).astype(np.float32)
+            x[:, 88] = 1.0
+
+            split = np.zeros(total, dtype=np.int8)
+            split[n_train:] = 1
+            src = np.zeros(total, dtype=np.int8)  # 100% pure pro (0 AI Arena rows!)
+            done = np.zeros(total, dtype=np.bool_)
+            for ep_end in range(19, total, 20):
+                done[ep_end] = True
+            done[n_train - 1] = True
+            done[-1] = True
+
+            y_res_m = np.ones((total, NUM_RESEARCH_V5), dtype=np.bool_)
+            y_res_m[:, 7] = x[:, 2] > 0.5  # overlord_speed Zerg-only
+            comp_m = np.zeros((total, NUM_COMP_V5), dtype=np.bool_)
+            comp_m[np.ix_(x[:, 1] > 0.5, [0, 1, 2, 8, 9, 10, 17, 18, 19])] = True
+            comp_m[np.ix_(x[:, 0] > 0.5, [3, 4, 11, 12, 13, 20, 21, 22, 23])] = True
+            comp_m[np.ix_(x[:, 2] > 0.5, [5, 6, 7, 14, 15, 16, 24])] = True
+            intel_m = np.ones((total, DEFAULT_NUM_INTEL_V5), dtype=np.bool_)
+            intel_m[:, 8] = x[:, 1] > 0.5  # terran_spotter_depot Terran-only
+            eco_m = np.ones((total, DEFAULT_NUM_ECO_TARGETS_V4), dtype=np.bool_)
+            eco_m[:, 3] = x[:, 1] > 0.5
+
+            np.savez_compressed(
+                npz_path,
+                X=x,
+                split=split,
+                source=src,
+                done=done,
+                r_step=rng.normal(0.0, 0.1, size=total).astype(np.float32),
+                y_posture=rng.integers(0, NUM_POSTURES, size=total, dtype=np.int64),
+                y_threats=np.stack(
+                    [(x[:, 31] > 0.5).astype(np.float32), (x[:, 30] > 0.2).astype(np.float32)],
+                    axis=1,
+                ),
+                y_intent=rng.integers(0, NUM_INTENTS - 1, size=total, dtype=np.int64),  # 0 rows of intent 6!
+                y_research=(rng.random((total, NUM_RESEARCH_V5)) < 0.25).astype(np.float32),
+                y_research_valid=np.ones(total, dtype=np.bool_),
+                y_research_mask=y_res_m,
+                y_comp=(rng.random((total, NUM_COMP_V5)) < 0.20).astype(np.float32),
+                y_comp_mask=comp_m,
+                y_endgame=(rng.random((total, NUM_ENDGAME)) < 0.25).astype(np.float32),
+                y_endgame_mask=x[:, 55] >= 0.5,
+                y_intel=(rng.random((total, DEFAULT_NUM_INTEL_V5)) < 0.25).astype(np.float32),
+                y_intel_mask=intel_m,
+                y_eco_targets=rng.uniform(0.1, 1.1, size=(total, DEFAULT_NUM_ECO_TARGETS_V4)).astype(np.float32),
+                y_eco_target_mask=eco_m,
+                sample_weight=np.where(x[:, 55] >= 0.5, 2.5, 1.0).astype(np.float32),
+                tick=rng.integers(112, 26000, size=total, dtype=np.int32),
+                matchup_id=rng.integers(0, 9, size=total, dtype=np.int8),
+                own_strat_id=rng.integers(1, 5, size=total, dtype=np.int8),
+                opp_strat_id=rng.integers(1, 5, size=total, dtype=np.int8),
+                milestone_flags=rng.integers(0, 16, size=total, dtype=np.uint8),
+                feature_names=np.asarray([f"f{i}" for i in range(FEATURE_DIM_V5)]),
+                posture_names=np.asarray([f"p{i}" for i in range(NUM_POSTURES)]),
+                threat_names=np.asarray(["cloak_or_burrow_threat", "air_tech_threat"]),
+                intent_names=np.asarray([f"i{i}" for i in range(NUM_INTENTS)]),
+                research_names=np.asarray(DEFAULT_RESEARCH_NAMES_V5),
+                comp_names=np.asarray(DEFAULT_COMP_NAMES_V5),
+                endgame_names=np.asarray(DEFAULT_ENDGAME_NAMES),
+                intel_names=np.asarray(DEFAULT_INTEL_NAMES_V5),
+                eco_target_names=np.asarray(DEFAULT_ECO_TARGET_NAMES),
+                strategy_names=np.asarray([f"s{i}" for i in range(16)]),
+                matchup_names=np.asarray(["PvP", "PvT", "PvZ", "TvP", "TvT", "TvZ", "ZvP", "ZvT", "ZvZ"]),
+            )
+            (tdir / "macro_meta_v5_summary.json").write_text(
+                json.dumps(
+                    {
+                        "feature_dim": FEATURE_DIM_V5,
+                        "total_rows": total,
+                        "finite_check": True,
+                        "leakage_audit": {
+                            "test_origins": 0,
+                            "reserved_origins": 0,
+                            "hsc28_origins": 0,
+                            "year_2026_plus": 0,
+                            "blind_origins": 0,
+                        },
+                    }
+                )
+            )
+            out_dir = tdir / "exported_v5"
+            report = train_and_export(
+                npz_path,
+                out_dir,
+                d=16,
+                loop_mid_dim=12,
+                max_loops=4,
+                pol_h=8,
+                strat_h=12,
+                crit_h=8,
+                use_step_emb=True,
+                fixedpt_eps=0.20,
+                belief_epochs=2,
+                critic_epochs=2,
+                awr_epochs=1,
+                distill_epochs=2,
+                batch_size=64,
+                device_str="cpu",
+                cpu_threads=2,
+            )
+            bundle = json.loads((out_dir / "macro_meta_v5.json").read_text())
+            validate_macro_bundle(bundle)
+            self.assertEqual(bundle["schema"], SCHEMA_VERSION_V5)
+            self.assertEqual(bundle["name"], SCHEMA_NAME_V5)
+            self.assertEqual(bundle["feature_dim"], FEATURE_DIM_V5)
+            self.assertEqual(len(bundle["research_names"]), NUM_RESEARCH_V5)
+            self.assertEqual(len(bundle["comp_names"]), NUM_COMP_V5)
+            self.assertEqual(len(bundle["intel_names"]), DEFAULT_NUM_INTEL_V5)
+            self.assertEqual(report["val_aiarena"]["rows"], 0)
+            self.assertGreaterEqual(report["golden_cases"], 25)
+            self.assertLess(report["golden_parity_max_abs_diff"], 1e-4)
+            self.assertLessEqual(max(bundle["norm"]["inv_std"]), 50.0)
+            self.assertAlmostEqual(bundle["norm"]["mean"][88], 0.5, places=4)
+            self.assertAlmostEqual(bundle["norm"]["inv_std"][88], 2.0, places=4)
+            self.assertIn("by_window", report["val_stratified"])
+            self.assertIn("terran_mech_minus_bio_delta_p_hellion", report["counterfactual_probes"])
 
 
 def _write_synthetic_v4_dataset(

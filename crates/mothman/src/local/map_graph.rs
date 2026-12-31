@@ -1,5 +1,5 @@
-//! Canonical <= 16-node spatial MapGraph matching `pro_ops_extract.py` (#383 + #389) 1:1.
-//! Extracts exact `node_feats [16, 26]`, `global_feats [12]`, and `node_mask [16]` strictly
+//! Canonical <= 16-node spatial MapGraph matching `pro_ops_extract.py` (#383 + #389 + W16 v3) 1:1.
+//! Extracts exact `node_feats [16, 28]`, `global_feats [22]`, and `node_mask [16]` strictly
 //! from fog-of-war-only SC2 observations (`World` + `EnemyStructureHistory` + `MapInfo`).
 
 use crate::{
@@ -15,13 +15,127 @@ pub const OPS_NODE_FEAT_DIM: usize = 26;
 pub const OPS_GLOBAL_FEAT_DIM: usize = 12;
 pub const OPS_NODE_FEAT_DIM_V2: usize = 27;
 pub const OPS_GLOBAL_FEAT_DIM_V2: usize = 14;
+pub const OPS_NODE_FEAT_DIM_V3: usize = 28;
+pub const OPS_GLOBAL_FEAT_DIM_V3: usize = 22;
+
+// Canonical `pro_ops_extract.py` node feature layout (`0..27`).
+// Always index node feature arrays through these constants to make slot scrambling impossible.
+pub const NF_NODE_TYPE_OWN_BASE: usize = 0;
+pub const NF_NODE_TYPE_ENEMY_BASE: usize = 1;
+pub const NF_NODE_TYPE_NEUTRAL_EXP: usize = 2;
+pub const NF_NODE_TYPE_WATCHTOWER_CHOKE: usize = 3;
+pub const NF_DIST_OWN_MAIN: usize = 4;
+pub const NF_DIST_ENEMY_MAIN: usize = 5;
+pub const NF_OWN_ARMY_VAL: usize = 6;
+pub const NF_OWN_WORKER_CNT: usize = 7;
+pub const NF_OWN_STATIC_DEF_VAL: usize = 8;
+pub const NF_SEEN_ENEMY_ARMY_VAL: usize = 9;
+pub const NF_SEEN_ENEMY_WORKER_CNT: usize = 10;
+pub const NF_SEEN_ENEMY_STATIC_DEF_VAL: usize = 11;
+pub const NF_MIN_DIST_OWN_ARMY: usize = 12;
+pub const NF_MIN_DIST_SEEN_ENEMY_ARMY: usize = 13;
+pub const NF_TIME_SINCE_SCOUTED: usize = 14;
+pub const NF_RECENTLY_ATTACKED: usize = 15;
+pub const NF_IS_FORWARD_RALLY_CAND: usize = 16;
+pub const NF_REMAINING_MINERALS_FRAC: usize = 17;
+pub const NF_RUNBY_EXPOSURE: usize = 18;
+pub const NF_FLANK_ANGLE: usize = 19;
+pub const NF_OWN_GROUND_SUSTAIN_VAL: usize = 20;
+pub const NF_OWN_AA_RADAR_VAL: usize = 21;
+pub const NF_SEEN_ENEMY_GROUND_SUSTAIN_VAL: usize = 22;
+pub const NF_SEEN_ENEMY_AA_RADAR_VAL: usize = 23;
+pub const NF_OWN_TRANSIT_HERE: usize = 24;
+pub const NF_SEEN_ENEMY_TRANSIT_HERE: usize = 25;
+pub const NF_REMAINING_GAS_FRAC: usize = 26;
+pub const NF_NODE_LOCAL_VAL_ADV: usize = 27;
+
+pub const NODE_FEATURE_NAMES_V3: [&str; OPS_NODE_FEAT_DIM_V3] = [
+    "node_type_own_base",
+    "node_type_enemy_base",
+    "node_type_neutral_exp",
+    "node_type_watchtower_choke",
+    "dist_to_own_main_norm",
+    "dist_to_enemy_main_norm",
+    "own_army_val_near",
+    "own_worker_cnt_near",
+    "own_static_def_val",
+    "seen_enemy_army_val_near",
+    "seen_enemy_worker_cnt_near",
+    "seen_enemy_static_def_val",
+    "min_dist_own_army_to_node",
+    "min_dist_seen_enemy_army_to_node",
+    "time_since_scouted_norm",
+    "recently_attacked_flag",
+    "is_forward_rally_cand",
+    "remaining_minerals_frac",
+    "runby_exposure_score",
+    "flank_angle_score",
+    "own_ground_sustain_val",
+    "own_aa_radar_val",
+    "seen_enemy_ground_sustain_val",
+    "seen_enemy_aa_radar_val",
+    "own_transit_here_flag",
+    "seen_enemy_transit_here_flag",
+    "remaining_gas_frac",
+    "node_local_val_adv",
+];
+
+// Canonical `pro_ops_extract.py` global feature layout (`0..21`).
+pub const GF_OWN_PROTOSS: usize = 0;
+pub const GF_OWN_TERRAN: usize = 1;
+pub const GF_OWN_ZERG: usize = 2;
+pub const GF_ENEMY_PROTOSS: usize = 3;
+pub const GF_ENEMY_TERRAN: usize = 4;
+pub const GF_ENEMY_ZERG: usize = 5;
+pub const GF_LOG_TICK: usize = 6;
+pub const GF_OWN_ARMY_VAL_K: usize = 7;
+pub const GF_SEEN_ENEMY_ARMY_VAL_K: usize = 8;
+pub const GF_ARMY_VAL_ADV: usize = 9;
+pub const GF_HOME_THREAT_VAL_K: usize = 10;
+pub const GF_SUPPLY_USED_FRAC: usize = 11;
+pub const GF_ENEMY_MAIN_FRESHNESS: usize = 12;
+pub const GF_MEAN_ENEMY_EXP_FRESHNESS: usize = 13;
+pub const GF_OWN_BASES_NORM: usize = 14;
+pub const GF_DEPLETED_BASES_FRAC: usize = 15;
+pub const GF_ENEMY_RACE_KNOWN_FLAG: usize = 16;
+pub const GF_PHASE_NORM_MAIN_STALENESS: usize = 17;
+pub const GF_OWN_MOBILE_HARASS_FRAC: usize = 18;
+pub const GF_OWN_SIEGE_HEAVY_FRAC: usize = 19;
+pub const GF_SEEN_ENEMY_MOBILE_HARASS_FRAC: usize = 20;
+pub const GF_SEEN_ENEMY_SIEGE_HEAVY_FRAC: usize = 21;
+
+pub const GLOBAL_FEATURE_NAMES_V3: [&str; OPS_GLOBAL_FEAT_DIM_V3] = [
+    "own_protoss",
+    "own_terran",
+    "own_zerg",
+    "enemy_protoss",
+    "enemy_terran",
+    "enemy_zerg",
+    "log_tick",
+    "own_army_val_k",
+    "seen_enemy_army_val_k",
+    "army_val_adv",
+    "home_threat_val_k",
+    "supply_used_frac",
+    "enemy_main_freshness",
+    "mean_enemy_exp_freshness",
+    "own_bases_norm",
+    "depleted_bases_frac",
+    "enemy_race_known_flag",
+    "phase_norm_main_staleness",
+    "own_mobile_harass_frac",
+    "own_siege_heavy_frac",
+    "seen_enemy_mobile_harass_frac",
+    "seen_enemy_siege_heavy_frac",
+];
 
 pub type MapPoint = (f32, f32);
 
 const CLUSTER_RADIUS: f32 = 14.0;
+const BASE_WORKER_RADIUS: f32 = 12.0;
 const NODE_RADIUS: f32 = 14.0;
 const TRANSIT_RADIUS: f32 = 16.0;
-const DEATH_WINDOW_LOOPS: u32 = 336;
+const DEATH_WINDOW_LOOPS: u32 = 672;
 const FRESHNESS_WINDOW_LOOPS: f32 = 2688.0;
 const MOBILE_MEMORY_LOOPS: u32 = 672;
 const PROXY_DIST_THRESH: f32 = 45.0;
@@ -60,8 +174,8 @@ struct SeenEnemy {
     is_transit: bool,
 }
 
-/// Live fog-of-war spatial map graph feeding `OpsPointer` (`node_feats [16, 26]`,
-/// `global_feats [12]`, `node_mask [16]`) and operational squad/rally/transport planners.
+/// Live fog-of-war spatial map graph feeding `OpsPointer` (`node_feats [16, 28]`,
+/// `global_feats [22]`, `node_mask [16]`) and operational squad/rally/transport planners.
 pub struct MapGraph {
     own_race: WorkerRace,
     enemy_race: Option<Sc2Race>,
@@ -72,11 +186,93 @@ pub struct MapGraph {
     alive_total_patches: u32,
     seen_enemies: HashMap<u64, SeenEnemy>,
     counted_dead: HashSet<u64>,
-    own_army_last: HashMap<u64, ((f32, f32), f32)>,
+    own_unit_last: HashMap<u64, (f32, f32)>,
+    recent_own_deaths: Vec<(u32, (f32, f32))>,
 }
 
 fn dist(a: (f32, f32), b: (f32, f32)) -> f32 {
     (a.0 - b.0).hypot(a.1 - b.1)
+}
+
+fn point_to_segment_perp(p: (f32, f32), a: (f32, f32), b: (f32, f32)) -> f32 {
+    let dx = b.0 - a.0;
+    let dy = b.1 - a.1;
+    let seg_len2 = dx * dx + dy * dy;
+    if seg_len2 < 1e-6 {
+        return 0.0;
+    }
+    let t = (((p.0 - a.0) * dx + (p.1 - a.1) * dy) / seg_len2).clamp(0.0, 1.0);
+    let proj_x = a.0 + t * dx;
+    let proj_y = a.1 + t * dy;
+    (p.0 - proj_x).hypot(p.1 - proj_y)
+}
+
+/// Pure canonical node ownership one-hot `[own_base, enemy_base, neutral_exp, watchtower_choke]`.
+pub(crate) fn canonical_node_type_onehot(
+    is_choke: bool,
+    own_base_here: bool,
+    seen_enemy_base_here: bool,
+) -> [f32; 4] {
+    let is_own = !is_choke && own_base_here;
+    let is_enemy = !is_choke && !own_base_here && seen_enemy_base_here;
+    let is_neutral = !is_choke && !own_base_here && !seen_enemy_base_here;
+    [
+        if is_own { 1.0 } else { 0.0 },
+        if is_enemy { 1.0 } else { 0.0 },
+        if is_neutral { 1.0 } else { 0.0 },
+        if is_choke { 1.0 } else { 0.0 },
+    ]
+}
+
+/// Pure canonical runby exposure score (`NF_RUNBY_EXPOSURE`, bounded `[0.0, 2.0]`).
+pub(crate) fn canonical_runby_exposure(
+    onehot: [f32; 4],
+    dist_enemy_main: f32,
+    main_dist: f32,
+    seen_enemy_workers: f32,
+    seen_enemy_static_norm: f32,
+    seen_enemy_army_norm: f32,
+) -> f32 {
+    let is_own_base = onehot[NF_NODE_TYPE_OWN_BASE] > 0.5;
+    let is_seen_enemy_base = onehot[NF_NODE_TYPE_ENEMY_BASE] > 0.5;
+    let is_neutral_exp = onehot[NF_NODE_TYPE_NEUTRAL_EXP] > 0.5;
+    if !is_own_base
+        && (is_seen_enemy_base || (is_neutral_exp && dist_enemy_main < 0.55 * main_dist))
+    {
+        let w = if seen_enemy_workers.is_finite() {
+            seen_enemy_workers.clamp(0.0, 1000.0)
+        } else {
+            0.0
+        };
+        let sn = if seen_enemy_static_norm.is_finite() {
+            seen_enemy_static_norm.clamp(0.0, 100.0)
+        } else {
+            0.0
+        };
+        let an = if seen_enemy_army_norm.is_finite() {
+            seen_enemy_army_norm.clamp(0.0, 100.0)
+        } else {
+            0.0
+        };
+        let base_bonus = if is_seen_enemy_base { 0.5 } else { 0.0 };
+        ((w / 16.0 + base_bonus) / (1.0 + sn + an)).clamp(0.0, 2.0)
+    } else {
+        0.0
+    }
+}
+
+fn is_mobile_harass_unit(kind: u32) -> bool {
+    matches!(
+        kind,
+        9 | 49 | 53 | 54 | 55 | 76 | 78 | 81 | 105 | 108 | 115 | 119 | 136 | 311 | 484 | 495 | 692
+    )
+}
+
+fn is_siege_heavy_unit(kind: u32) -> bool {
+    matches!(
+        kind,
+        4 | 32 | 33 | 52 | 75 | 83 | 114 | 493 | 494 | 502 | 503 | 689 | 691 | 694 | 734
+    )
 }
 
 fn is_townhall(kind: u32) -> bool {
@@ -347,7 +543,8 @@ impl MapGraph {
             alive_total_patches: init_total_patches,
             seen_enemies: HashMap::new(),
             counted_dead: HashSet::new(),
-            own_army_last: HashMap::new(),
+            own_unit_last: HashMap::new(),
+            recent_own_deaths: Vec::new(),
         }
     }
 
@@ -424,24 +621,23 @@ impl MapGraph {
             .filter(|u| u.mineral_contents > 0)
             .count() as u32;
 
-        // Track combat deaths by nearest node within 336L window.
+        // Track recent 30s (672L) own unit deaths for `NF_RECENTLY_ATTACKED` (`d <= 16.0`).
         for &dead in &world.dead_units {
             if !self.counted_dead.insert(dead) {
                 continue;
             }
-            if let Some((pos, val)) = self.own_army_last.remove(&dead)
-                && let Some(idx) = self.nearest_node(pos)
-                && dist(self.nodes[idx].pos, pos) <= NODE_RADIUS + 4.0
-            {
-                self.nodes[idx].recent_deaths.push((now, val));
+            if let Some(pos) = self.own_unit_last.remove(&dead) {
+                self.recent_own_deaths.push((now, pos));
+                if let Some(idx) = self.nearest_node(pos)
+                    && dist(self.nodes[idx].pos, pos) <= TRANSIT_RADIUS
+                {
+                    self.nodes[idx].recent_deaths.push((now, 1.0));
+                }
             }
-            if let Some(eu) = self.seen_enemies.remove(&dead)
-                && let Some(idx) = self.nearest_node(eu.pos)
-                && dist(self.nodes[idx].pos, eu.pos) <= NODE_RADIUS + 4.0
-            {
-                self.nodes[idx].recent_deaths.push((now, eu.val));
-            }
+            self.seen_enemies.remove(&dead);
         }
+        self.recent_own_deaths
+            .retain(|&(t, _)| now.saturating_sub(t) <= DEATH_WINDOW_LOOPS);
         for node in &mut self.nodes {
             node.recent_deaths
                 .retain(|&(t, _)| now.saturating_sub(t) <= DEATH_WINDOW_LOOPS);
@@ -458,15 +654,10 @@ impl MapGraph {
             }
         }
 
-        // Update own combat unit positions/values for causal death attribution.
+        // Update own unit positions for causal death attribution (matches `pro_ops_extract.py`).
         for (&tag, u) in &world.allies {
-            if u.health > 0.0
-                && !u.hallucination
-                && !world.dead_units.contains(&tag)
-                && is_combat_mobile(u, data)
-            {
-                self.own_army_last
-                    .insert(tag, ((u.x, u.y), unit_val(u.kind, data)));
+            if u.health > 0.0 && !u.hallucination && !world.dead_units.contains(&tag) {
+                self.own_unit_last.insert(tag, (u.x, u.y));
             }
         }
 
@@ -502,148 +693,143 @@ impl MapGraph {
             .retain(|_, eu| now.saturating_sub(eu.last_tick) <= MOBILE_MEMORY_LOOPS);
     }
 
-    /// Emit exact `#383` + `#389` `OpsPointer v1` tensors:
-    /// `node_feats [16, 26]`, `global_feats [12]`, `node_mask [16]`.
-    pub fn extract_ops_features(
+    /// Emit exact canonical `pro_ops_extract.py` `OpsPointer v3` tensors:
+    /// `node_feats [16, 28]`, `global_feats [22]`, `node_mask [16]`.
+    pub fn extract_ops_features_v3(
         &self,
         world: &World,
         data: &UnitData,
         structures: &EnemyStructureHistory,
     ) -> (
-        [[f32; OPS_NODE_FEAT_DIM]; MAX_MAP_NODES],
-        [f32; OPS_GLOBAL_FEAT_DIM],
+        [[f32; OPS_NODE_FEAT_DIM_V3]; MAX_MAP_NODES],
+        [f32; OPS_GLOBAL_FEAT_DIM_V3],
         [f32; MAX_MAP_NODES],
     ) {
-        let mut nf = [[0.0_f32; OPS_NODE_FEAT_DIM]; MAX_MAP_NODES];
-        let mut gf = [0.0_f32; OPS_GLOBAL_FEAT_DIM];
+        let mut nf = [[0.0_f32; OPS_NODE_FEAT_DIM_V3]; MAX_MAP_NODES];
+        let mut gf = [0.0_f32; OPS_GLOBAL_FEAT_DIM_V3];
         let mut mask = [0.0_f32; MAX_MAP_NODES];
         let now = world.tick;
+        let main_dist = dist(self.own_main, self.enemy_main).max(25.0);
 
-        // Precompute own army & enemy totals for global & relative features.
+        // Precompute own combat & seen enemy combat aggregates for distances and global features.
         let mut total_own_army_val = 0.0_f32;
-        let mut total_own_combat_cnt = 0usize;
-        let mut own_combat_units: Vec<&Unit> = Vec::new();
+        let mut own_mob_val = 0.0_f32;
+        let mut own_siege_val = 0.0_f32;
+        let mut own_combat_pts: Vec<(f32, f32)> = Vec::new();
         for u in world.allies.values() {
             if u.health > 0.0
                 && !u.hallucination
                 && !world.dead_units.contains(&u.tag)
                 && is_combat_mobile(u, data)
             {
-                total_own_army_val += unit_val(u.kind, data);
-                total_own_combat_cnt += 1;
-                own_combat_units.push(u);
-            }
-        }
-        let total_seen_enemy_army: f32 = self
-            .seen_enemies
-            .values()
-            .filter(|e| !e.is_worker && !is_static_def(e.kind) && !is_townhall(e.kind))
-            .map(|e| e.val)
-            .sum();
-
-        let mut home_threat_val = 0.0_f32;
-        for u in world.allies.values() {
-            if is_townhall(u.kind) && u.health > 0.0 && !world.dead_units.contains(&u.tag) {
-                for e in world.enemies.values() {
-                    if e.health > 0.0
-                        && !e.hallucination
-                        && !world.dead_units.contains(&e.tag)
-                        && !is_worker(e.kind)
-                        && dist((u.x, u.y), (e.x, e.y)) <= 18.0
-                    {
-                        home_threat_val += unit_val(e.kind, data);
-                    }
+                let v = unit_val(u.kind, data);
+                total_own_army_val += v;
+                if is_mobile_harass_unit(u.kind) {
+                    own_mob_val += v;
                 }
+                if is_siege_heavy_unit(u.kind) {
+                    own_siege_val += v;
+                }
+                own_combat_pts.push((u.x, u.y));
             }
         }
 
-        // Global features [12] per #389:
-        // [own_P, own_T, own_Z, opp_P, opp_T, opp_Z, log_tick, own_army_val_k,
-        //  seen_enemy_army_val_k, army_val_adv, home_threat_val_k, supply_used_frac]
+        let mut total_seen_enemy_army = 0.0_f32;
+        let mut enemy_mob_val = 0.0_f32;
+        let mut enemy_siege_val = 0.0_f32;
+        let mut home_threat_val = 0.0_f32;
+        let mut seen_e_combat_pts: Vec<(f32, f32)> = Vec::new();
+        for eu in self.seen_enemies.values() {
+            if eu.is_worker || is_static_def(eu.kind) || is_townhall(eu.kind) {
+                continue;
+            }
+            total_seen_enemy_army += eu.val;
+            if is_mobile_harass_unit(eu.kind) {
+                enemy_mob_val += eu.val;
+            }
+            if is_siege_heavy_unit(eu.kind) {
+                enemy_siege_val += eu.val;
+            }
+            if dist(eu.pos, self.own_main) <= 28.0 {
+                home_threat_val += eu.val;
+            }
+            seen_e_combat_pts.push(eu.pos);
+        }
+
+        // Global features 0..11 (exact canonical `pro_ops_extract.py` scales & caps).
         match self.own_race {
-            WorkerRace::Protoss => gf[0] = 1.0,
-            WorkerRace::Terran => gf[1] = 1.0,
-            WorkerRace::Zerg => gf[2] = 1.0,
+            WorkerRace::Protoss => gf[GF_OWN_PROTOSS] = 1.0,
+            WorkerRace::Terran => gf[GF_OWN_TERRAN] = 1.0,
+            WorkerRace::Zerg => gf[GF_OWN_ZERG] = 1.0,
         }
         match self.enemy_race {
-            Some(Sc2Race::Protoss) => gf[3] = 1.0,
-            Some(Sc2Race::Terran) => gf[4] = 1.0,
-            Some(Sc2Race::Zerg) => gf[5] = 1.0,
+            Some(Sc2Race::Protoss) => gf[GF_ENEMY_PROTOSS] = 1.0,
+            Some(Sc2Race::Terran) => gf[GF_ENEMY_TERRAN] = 1.0,
+            Some(Sc2Race::Zerg) => gf[GF_ENEMY_ZERG] = 1.0,
             _ => {}
         }
-        gf[6] = (1.0 + (now as f32) / 1344.0).ln() / 3.0;
-        gf[7] = (total_own_army_val / 5000.0).min(2.0);
-        gf[8] = (total_seen_enemy_army / 5000.0).min(2.0);
-        gf[9] = ((total_own_army_val + 200.0) / (total_seen_enemy_army + 200.0))
+        gf[GF_LOG_TICK] = (1.0 + (now as f32) / 1344.0).ln() / 3.0;
+        gf[GF_OWN_ARMY_VAL_K] = (total_own_army_val / 5000.0).min(3.0);
+        gf[GF_SEEN_ENEMY_ARMY_VAL_K] = (total_seen_enemy_army / 5000.0).min(3.0);
+        gf[GF_ARMY_VAL_ADV] = ((total_own_army_val + 250.0) / (total_seen_enemy_army + 250.0))
             .ln()
             .tanh();
-        gf[10] = (home_threat_val / 1000.0).min(2.0);
-        gf[11] = (world.food_used as f32 / 200.0).clamp(0.0, 1.0);
+        gf[GF_HOME_THREAT_VAL_K] = (home_threat_val / 2000.0).min(3.0);
+        gf[GF_SUPPLY_USED_FRAC] = (world.food_used as f32 / 200.0).clamp(0.0, 1.0);
+
+        let has_neutral_minerals = world.neutral.values().any(|u| u.mineral_contents > 0);
+        let mut own_bases_cnt = 0usize;
+        let mut active_own_bases_cnt = 0usize;
+        let mut enemy_exp_fresh_sum = 0.0_f32;
+        let mut enemy_exp_cnt = 0usize;
 
         for (i, node) in self.nodes.iter().enumerate() {
             mask[i] = 1.0;
             let p = node.pos;
-            // 0..3: node type one-hot
-            match node.kind {
-                NodeKind::OwnMainNat => nf[i][0] = 1.0,
-                NodeKind::EnemyMainNat => nf[i][1] = 1.0,
-                NodeKind::Expansion => nf[i][2] = 1.0,
-                NodeKind::CenterOrTower => nf[i][3] = 1.0,
-            }
-            nf[i][4] = (node.dist_own_main / 120.0).min(2.0);
-            nf[i][5] = (node.dist_enemy_main / 120.0).min(2.0);
+            let is_choke = node.kind == NodeKind::CenterOrTower;
 
-            let mut own_base = 0.0_f32;
+            let mut own_base_here = false;
             let mut own_workers = 0.0_f32;
             let mut own_army = 0.0_f32;
             let mut own_static = 0.0_f32;
             let mut own_ground_sustain = 0.0_f32;
             let mut own_aa_radar = 0.0_f32;
             let mut own_transit = 0.0_f32;
-            let mut own_heading_cnt = 0usize;
 
             for u in world.allies.values() {
                 if u.health <= 0.0 || u.hallucination || world.dead_units.contains(&u.tag) {
                     continue;
                 }
                 let d = dist((u.x, u.y), p);
-                if d <= TRANSIT_RADIUS {
-                    let forward_pylon =
-                        u.kind == 60 && dist((u.x, u.y), self.own_main) > PROXY_DIST_THRESH;
-                    if is_transit_unit_or_struct(u.kind) || forward_pylon {
-                        own_transit = 1.0;
-                    }
+                if d > TRANSIT_RADIUS {
+                    continue;
                 }
-                if d <= NODE_RADIUS {
-                    if is_townhall(u.kind) {
-                        own_base = 1.0;
-                    } else if is_worker(u.kind) {
-                        own_workers += 1.0;
-                    } else if is_static_def(u.kind) {
-                        let v = unit_val(u.kind, data);
-                        own_static += v;
-                        if is_ground_sustain_static(u.kind) {
-                            own_ground_sustain += v;
-                        }
-                        if is_aa_radar_static(u.kind) {
-                            own_aa_radar += v;
-                        }
-                    } else if is_combat_mobile(u, data) {
-                        own_army += unit_val(u.kind, data);
-                    }
+                if is_townhall(u.kind) && d <= BASE_WORKER_RADIUS {
+                    own_base_here = true;
                 }
-            }
-            for u in &own_combat_units {
-                if u.orders
-                    .first()
-                    .and_then(|o| o.point_xy())
-                    .is_some_and(|pt| dist(pt, p) <= NODE_RADIUS)
-                {
-                    own_heading_cnt += 1;
+                if is_worker(u.kind) && d <= BASE_WORKER_RADIUS {
+                    own_workers += 1.0;
+                }
+                if is_static_def(u.kind) && d <= NODE_RADIUS {
+                    let v = unit_val(u.kind, data);
+                    own_static += v;
+                    if is_ground_sustain_static(u.kind) {
+                        own_ground_sustain += v;
+                    }
+                    if is_aa_radar_static(u.kind) {
+                        own_aa_radar += v;
+                    }
+                } else if is_combat_mobile(u, data) {
+                    own_army += unit_val(u.kind, data);
+                }
+                let forward_pylon =
+                    u.kind == 60 && dist((u.x, u.y), self.own_main) > PROXY_DIST_THRESH;
+                if is_transit_unit_or_struct(u.kind) || forward_pylon {
+                    own_transit = 1.0;
                 }
             }
 
-            let mut enemy_base = 0.0_f32;
+            let mut seen_e_base_here = false;
             let mut enemy_workers = 0.0_f32;
             let mut enemy_army = 0.0_f32;
             let mut enemy_static = 0.0_f32;
@@ -653,132 +839,110 @@ impl MapGraph {
 
             for rec in structures.records() {
                 let d = dist((rec.x, rec.y), p);
-                if d <= TRANSIT_RADIUS {
-                    let proxy_pylon =
-                        rec.kind == 60 && dist((rec.x, rec.y), self.enemy_main) > PROXY_DIST_THRESH;
-                    if is_transit_unit_or_struct(rec.kind) || proxy_pylon {
-                        enemy_transit = 1.0;
+                if d > TRANSIT_RADIUS {
+                    continue;
+                }
+                if is_townhall(rec.kind) && d <= BASE_WORKER_RADIUS {
+                    seen_e_base_here = true;
+                }
+                if is_static_def(rec.kind) && d <= NODE_RADIUS {
+                    let v = unit_val(rec.kind, data);
+                    enemy_static += v;
+                    if is_ground_sustain_static(rec.kind) {
+                        enemy_ground_sustain += v;
+                    }
+                    if is_aa_radar_static(rec.kind) {
+                        enemy_aa_radar += v;
                     }
                 }
-                if d <= NODE_RADIUS {
-                    if is_townhall(rec.kind) {
-                        enemy_base = 1.0;
-                    } else if is_static_def(rec.kind) {
-                        let v = unit_val(rec.kind, data);
-                        enemy_static += v;
-                        if is_ground_sustain_static(rec.kind) {
-                            enemy_ground_sustain += v;
-                        }
-                        if is_aa_radar_static(rec.kind) {
-                            enemy_aa_radar += v;
-                        }
-                    }
+                let proxy_pylon =
+                    rec.kind == 60 && dist((rec.x, rec.y), self.enemy_main) > PROXY_DIST_THRESH;
+                if is_transit_unit_or_struct(rec.kind) || proxy_pylon {
+                    enemy_transit = 1.0;
                 }
             }
             for eu in self.seen_enemies.values() {
                 let d = dist(eu.pos, p);
-                if d <= TRANSIT_RADIUS && eu.is_transit {
+                if d > TRANSIT_RADIUS {
+                    continue;
+                }
+                if eu.is_transit {
                     enemy_transit = 1.0;
                 }
-                if d <= NODE_RADIUS {
-                    if is_townhall(eu.kind) {
-                        enemy_base = 1.0;
-                    } else if eu.is_worker {
-                        enemy_workers += 1.0;
-                    } else if !is_static_def(eu.kind) {
-                        enemy_army += eu.val;
-                    } else {
-                        // Static defenses already tracked in structures; include live unseen-in-history too.
-                        if enemy_static == 0.0 {
-                            enemy_static += eu.val;
-                            if eu.is_ground_sustain {
-                                enemy_ground_sustain += eu.val;
-                            }
-                            if eu.is_aa_radar {
-                                enemy_aa_radar += eu.val;
-                            }
+                if is_townhall(eu.kind) && d <= BASE_WORKER_RADIUS {
+                    seen_e_base_here = true;
+                } else if eu.is_worker && d <= BASE_WORKER_RADIUS {
+                    enemy_workers += 1.0;
+                } else if is_static_def(eu.kind) && d <= NODE_RADIUS {
+                    // Static defenses already tracked in structures; include live unseen-in-history too.
+                    if enemy_static == 0.0 {
+                        enemy_static += eu.val;
+                        if eu.is_ground_sustain {
+                            enemy_ground_sustain += eu.val;
+                        }
+                        if eu.is_aa_radar {
+                            enemy_aa_radar += eu.val;
                         }
                     }
+                } else if !eu.is_worker && !is_static_def(eu.kind) && !is_townhall(eu.kind) {
+                    enemy_army += eu.val;
                 }
             }
 
-            let enemy_elsewhere = (total_seen_enemy_army - enemy_army).max(0.0);
-            let exposure = if enemy_base > 0.5 && enemy_army < 450.0 && enemy_elsewhere >= 1200.0 {
+            let onehot = canonical_node_type_onehot(is_choke, own_base_here, seen_e_base_here);
+            let is_own_base = onehot[NF_NODE_TYPE_OWN_BASE] > 0.5;
+
+            let min_d_own = own_combat_pts
+                .iter()
+                .map(|&pt| dist(pt, p))
+                .fold(210.0_f32, f32::min);
+            let min_d_opp = seen_e_combat_pts
+                .iter()
+                .map(|&pt| dist(pt, p))
+                .fold(210.0_f32, f32::min);
+            let t_scout = node.last_scouted_tick.map_or(1.0, |t| {
+                ((now.saturating_sub(t) as f32) / FRESHNESS_WINDOW_LOOPS).clamp(0.0, 1.0)
+            });
+            let rec_atk = if self
+                .recent_own_deaths
+                .iter()
+                .any(|&(_, dp)| dist(dp, p) <= TRANSIT_RADIUS)
+            {
                 1.0
             } else {
                 0.0
             };
-            let freshness = node.last_scouted_tick.map_or(0.0, |t| {
-                (1.0 - (now.saturating_sub(t) as f32) / FRESHNESS_WINDOW_LOOPS).clamp(0.0, 1.0)
-            });
+            let fwd_rally =
+                (is_own_base && node.dist_own_main >= 12.0 && node.dist_enemy_main < main_dist)
+                    || (is_choke && node.dist_own_main <= 0.60 * main_dist);
+
             let alive_here = world
                 .neutral
                 .values()
                 .filter(|u| u.mineral_contents > 0 && dist((u.x, u.y), p) <= NODE_RADIUS)
                 .count() as f32;
-            let min_ratio = if node.init_mineral_patches > 0 {
+            let rem_min = if !is_choke && node.init_mineral_patches > 0 {
                 (alive_here / node.init_mineral_patches as f32).clamp(0.0, 1.0)
             } else {
                 0.0
             };
-            let deaths_val: f32 = node.recent_deaths.iter().map(|&(_, v)| v).sum();
 
-            nf[i][6] = own_base;
-            nf[i][7] = enemy_base;
-            nf[i][8] = (own_workers / 20.0).min(2.0);
-            nf[i][9] = (enemy_workers / 20.0).min(2.0);
-            nf[i][10] = (own_army / 3000.0).min(2.0);
-            nf[i][11] = (enemy_army / 3000.0).min(2.0);
-            nf[i][12] = (own_static / 1000.0).min(2.0);
-            nf[i][13] = (enemy_static / 1000.0).min(2.0);
-            nf[i][14] = if total_own_combat_cnt > 0 {
-                (own_heading_cnt as f32 / total_own_combat_cnt as f32).clamp(0.0, 1.0)
-            } else {
-                0.0
-            };
-            nf[i][15] = exposure;
-            nf[i][16] = freshness;
-            nf[i][17] = min_ratio;
-            nf[i][18] = (deaths_val / 1500.0).min(2.0);
-            nf[i][19] = ((own_army + own_static + 200.0) / (enemy_army + enemy_static + 200.0))
-                .ln()
-                .tanh();
-            // #389 tactical structure & transit features 20..25
-            nf[i][20] = (own_ground_sustain / 800.0).min(2.0);
-            nf[i][21] = (own_aa_radar / 600.0).min(2.0);
-            nf[i][22] = (enemy_ground_sustain / 800.0).min(2.0);
-            nf[i][23] = (enemy_aa_radar / 600.0).min(2.0);
-            nf[i][24] = own_transit;
-            nf[i][25] = enemy_transit;
-        }
-        (nf, gf, mask)
-    }
+            let own_val_norm = (own_army / 2500.0).min(3.0);
+            let seen_e_val_norm = (enemy_army / 2500.0).min(3.0);
+            let seen_e_stat_norm = (enemy_static / 800.0).min(2.0);
+            let runby_exp = canonical_runby_exposure(
+                onehot,
+                node.dist_enemy_main,
+                main_dist,
+                enemy_workers,
+                seen_e_stat_norm,
+                seen_e_val_norm,
+            );
+            let flank_angle = (point_to_segment_perp(p, self.own_main, self.enemy_main)
+                / (0.45 * main_dist).max(15.0))
+            .clamp(0.0, 1.0);
 
-    /// Emit exact W11-v3.1 `OpsPointer v2` tensors:
-    /// `node_feats [16, 27]` (`[26] = remaining_gas_frac`), `global_feats [14]`
-    /// (`[12..13] = enemy_main_freshness, mean_enemy_exp_freshness`), `node_mask [16]`.
-    pub fn extract_ops_features_v2(
-        &self,
-        world: &World,
-        data: &UnitData,
-        structures: &EnemyStructureHistory,
-    ) -> (
-        [[f32; OPS_NODE_FEAT_DIM_V2]; MAX_MAP_NODES],
-        [f32; OPS_GLOBAL_FEAT_DIM_V2],
-        [f32; MAX_MAP_NODES],
-    ) {
-        let (nf1, gf1, mask) = self.extract_ops_features(world, data, structures);
-        let mut nf = [[0.0_f32; OPS_NODE_FEAT_DIM_V2]; MAX_MAP_NODES];
-        let mut gf = [0.0_f32; OPS_GLOBAL_FEAT_DIM_V2];
-        gf[..OPS_GLOBAL_FEAT_DIM].copy_from_slice(&gf1);
-
-        let mut enemy_exp_fresh_sum = 0.0_f32;
-        let mut enemy_exp_cnt = 0usize;
-
-        for (i, node) in self.nodes.iter().enumerate() {
-            nf[i][..OPS_NODE_FEAT_DIM].copy_from_slice(&nf1[i]);
-            let p = node.pos;
-            let rem_gas = if node.kind == NodeKind::CenterOrTower {
+            let rem_gas = if is_choke {
                 0.0
             } else if node.init_gas_total > 0 {
                 let mut cur_gas: u32 = world
@@ -800,8 +964,6 @@ impl MapGraph {
                         .map(|u| u.vespene_contents as u32)
                         .sum::<u32>(),
                 );
-                // When fogged, SC2 keeps neutral geysers in snapshots or hides enemy extractors;
-                // fall back to full if fogged with no observed depletion.
                 if cur_gas == 0 && world.visibility(p.0, p.1) != Some(2) {
                     1.0
                 } else {
@@ -810,26 +972,143 @@ impl MapGraph {
             } else {
                 1.0
             };
-            nf[i][26] = rem_gas;
 
+            let local_val_adv = ((own_army + own_static + 200.0)
+                / (enemy_army + enemy_static + 200.0))
+                .ln()
+                .tanh();
+
+            nf[i][NF_NODE_TYPE_OWN_BASE] = onehot[0];
+            nf[i][NF_NODE_TYPE_ENEMY_BASE] = onehot[1];
+            nf[i][NF_NODE_TYPE_NEUTRAL_EXP] = onehot[2];
+            nf[i][NF_NODE_TYPE_WATCHTOWER_CHOKE] = onehot[3];
+            nf[i][NF_DIST_OWN_MAIN] = (node.dist_own_main / 140.0).min(1.5);
+            nf[i][NF_DIST_ENEMY_MAIN] = (node.dist_enemy_main / 140.0).min(1.5);
+            nf[i][NF_OWN_ARMY_VAL] = own_val_norm;
+            nf[i][NF_OWN_WORKER_CNT] = (own_workers / 24.0).min(1.5);
+            nf[i][NF_OWN_STATIC_DEF_VAL] = (own_static / 800.0).min(2.0);
+            nf[i][NF_SEEN_ENEMY_ARMY_VAL] = seen_e_val_norm;
+            nf[i][NF_SEEN_ENEMY_WORKER_CNT] = (enemy_workers / 24.0).min(1.5);
+            nf[i][NF_SEEN_ENEMY_STATIC_DEF_VAL] = seen_e_stat_norm;
+            nf[i][NF_MIN_DIST_OWN_ARMY] = (min_d_own / 140.0).min(1.5);
+            nf[i][NF_MIN_DIST_SEEN_ENEMY_ARMY] = (min_d_opp / 140.0).min(1.5);
+            nf[i][NF_TIME_SINCE_SCOUTED] = t_scout;
+            nf[i][NF_RECENTLY_ATTACKED] = rec_atk;
+            nf[i][NF_IS_FORWARD_RALLY_CAND] = if fwd_rally { 1.0 } else { 0.0 };
+            nf[i][NF_REMAINING_MINERALS_FRAC] = rem_min;
+            nf[i][NF_RUNBY_EXPOSURE] = runby_exp;
+            nf[i][NF_FLANK_ANGLE] = flank_angle;
+            nf[i][NF_OWN_GROUND_SUSTAIN_VAL] = (own_ground_sustain / 800.0).min(2.0);
+            nf[i][NF_OWN_AA_RADAR_VAL] = (own_aa_radar / 600.0).min(2.0);
+            nf[i][NF_SEEN_ENEMY_GROUND_SUSTAIN_VAL] = (enemy_ground_sustain / 800.0).min(2.0);
+            nf[i][NF_SEEN_ENEMY_AA_RADAR_VAL] = (enemy_aa_radar / 600.0).min(2.0);
+            nf[i][NF_OWN_TRANSIT_HERE] = own_transit;
+            nf[i][NF_SEEN_ENEMY_TRANSIT_HERE] = enemy_transit;
+            nf[i][NF_REMAINING_GAS_FRAC] = rem_gas;
+            nf[i][NF_NODE_LOCAL_VAL_ADV] = local_val_adv;
+
+            if is_own_base {
+                own_bases_cnt += 1;
+                if !has_neutral_minerals || rem_min > 0.05 {
+                    active_own_bases_cnt += 1;
+                }
+            }
             if i != 2
                 && matches!(node.kind, NodeKind::EnemyMainNat | NodeKind::Expansion)
                 && node.dist_enemy_main < node.dist_own_main
                 && node.dist_enemy_main >= 10.0
             {
-                enemy_exp_fresh_sum += nf[i][16];
+                enemy_exp_fresh_sum += (1.0 - t_scout).clamp(0.0, 1.0);
                 enemy_exp_cnt += 1;
             }
         }
 
-        let enemy_main_fresh = self.nodes.get(2).map_or(0.0, |n| nf[n.index][16]);
-        let enemy_nat_fresh = self.nodes.get(3).map_or(0.0, |n| nf[n.index][16]);
-        gf[12] = enemy_main_fresh;
-        gf[13] = if enemy_exp_cnt > 0 {
+        // Global features 12..21 (v2 freshness + v3 eco/race/staleness/comp-tempo).
+        let enemy_main_fresh = self.nodes.get(2).map_or(0.0, |n| {
+            (1.0 - nf[n.index][NF_TIME_SINCE_SCOUTED]).clamp(0.0, 1.0)
+        });
+        let enemy_nat_fresh = self.nodes.get(3).map_or(enemy_main_fresh, |n| {
+            (1.0 - nf[n.index][NF_TIME_SINCE_SCOUTED]).clamp(0.0, 1.0)
+        });
+        gf[GF_ENEMY_MAIN_FRESHNESS] = enemy_main_fresh;
+        gf[GF_MEAN_ENEMY_EXP_FRESHNESS] = if enemy_exp_cnt > 0 {
             (enemy_exp_fresh_sum / enemy_exp_cnt as f32).clamp(0.0, 1.0)
         } else {
             enemy_nat_fresh
         };
+        gf[GF_OWN_BASES_NORM] = (own_bases_cnt as f32 / 5.0).min(2.0);
+        gf[GF_DEPLETED_BASES_FRAC] = if own_bases_cnt > 0 {
+            (own_bases_cnt.saturating_sub(active_own_bases_cnt) as f32 / own_bases_cnt as f32)
+                .clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        gf[GF_ENEMY_RACE_KNOWN_FLAG] = if self.enemy_race.is_some() { 1.0 } else { 0.0 };
+        gf[GF_PHASE_NORM_MAIN_STALENESS] =
+            crate::local::macro_meta::phase_norm_main_staleness(enemy_main_fresh, now);
+        gf[GF_OWN_MOBILE_HARASS_FRAC] = if total_own_army_val > 1e-6 {
+            (own_mob_val / total_own_army_val.max(1.0)).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        gf[GF_OWN_SIEGE_HEAVY_FRAC] = if total_own_army_val > 1e-6 {
+            (own_siege_val / total_own_army_val.max(1.0)).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        gf[GF_SEEN_ENEMY_MOBILE_HARASS_FRAC] = if total_seen_enemy_army > 1e-6 {
+            (enemy_mob_val / total_seen_enemy_army.max(1.0)).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        gf[GF_SEEN_ENEMY_SIEGE_HEAVY_FRAC] = if total_seen_enemy_army > 1e-6 {
+            (enemy_siege_val / total_seen_enemy_army.max(1.0)).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+
+        (nf, gf, mask)
+    }
+
+    /// Emit exact canonical `pro_ops_extract.py` `OpsPointer v1` tensors (`[16, 26]`, `[12]`).
+    pub fn extract_ops_features(
+        &self,
+        world: &World,
+        data: &UnitData,
+        structures: &EnemyStructureHistory,
+    ) -> (
+        [[f32; OPS_NODE_FEAT_DIM]; MAX_MAP_NODES],
+        [f32; OPS_GLOBAL_FEAT_DIM],
+        [f32; MAX_MAP_NODES],
+    ) {
+        let (nf3, gf3, mask) = self.extract_ops_features_v3(world, data, structures);
+        let mut nf = [[0.0_f32; OPS_NODE_FEAT_DIM]; MAX_MAP_NODES];
+        let mut gf = [0.0_f32; OPS_GLOBAL_FEAT_DIM];
+        gf.copy_from_slice(&gf3[..OPS_GLOBAL_FEAT_DIM]);
+        for i in 0..MAX_MAP_NODES {
+            nf[i].copy_from_slice(&nf3[i][..OPS_NODE_FEAT_DIM]);
+        }
+        (nf, gf, mask)
+    }
+
+    /// Emit exact canonical `pro_ops_extract.py` `OpsPointer v2` tensors (`[16, 27]`, `[14]`).
+    pub fn extract_ops_features_v2(
+        &self,
+        world: &World,
+        data: &UnitData,
+        structures: &EnemyStructureHistory,
+    ) -> (
+        [[f32; OPS_NODE_FEAT_DIM_V2]; MAX_MAP_NODES],
+        [f32; OPS_GLOBAL_FEAT_DIM_V2],
+        [f32; MAX_MAP_NODES],
+    ) {
+        let (nf3, gf3, mask) = self.extract_ops_features_v3(world, data, structures);
+        let mut nf = [[0.0_f32; OPS_NODE_FEAT_DIM_V2]; MAX_MAP_NODES];
+        let mut gf = [0.0_f32; OPS_GLOBAL_FEAT_DIM_V2];
+        gf.copy_from_slice(&gf3[..OPS_GLOBAL_FEAT_DIM_V2]);
+        for i in 0..MAX_MAP_NODES {
+            nf[i].copy_from_slice(&nf3[i][..OPS_NODE_FEAT_DIM_V2]);
+        }
         (nf, gf, mask)
     }
 
@@ -852,25 +1131,25 @@ impl MapGraph {
     }
 
     /// Stalest non-owned enemy-side node for fallback active recon when `ops_pointer` has no sharp pick.
-    pub fn stalest_recon_node(
+    pub fn stalest_recon_node<const D: usize>(
         &self,
-        nf: &[[f32; OPS_NODE_FEAT_DIM_V2]; MAX_MAP_NODES],
+        nf: &[[f32; D]; MAX_MAP_NODES],
         now: u32,
     ) -> Option<(usize, (f32, f32))> {
         self.nodes
             .iter()
             .filter(|n| {
                 matches!(n.kind, NodeKind::EnemyMainNat | NodeKind::Expansion)
-                    && nf[n.index][6] < 0.5
-                    && nf[n.index][16] < 0.55
+                    && nf[n.index][NF_NODE_TYPE_OWN_BASE] < 0.5
+                    && nf[n.index][NF_TIME_SINCE_SCOUTED] > 0.45
                     && n.last_scouted_tick
                         .is_none_or(|t| now.saturating_sub(t) >= 672)
             })
-            .min_by(|a, b| {
-                nf[a.index][16]
-                    .total_cmp(&nf[b.index][16])
-                    .then_with(|| a.dist_enemy_main.total_cmp(&b.dist_enemy_main))
-                    .then(a.index.cmp(&b.index))
+            .max_by(|a, b| {
+                nf[a.index][NF_TIME_SINCE_SCOUTED]
+                    .total_cmp(&nf[b.index][NF_TIME_SINCE_SCOUTED])
+                    .then_with(|| b.dist_enemy_main.total_cmp(&a.dist_enemy_main))
+                    .then(b.index.cmp(&a.index))
             })
             .map(|n| (n.index, n.pos))
     }
@@ -885,14 +1164,18 @@ impl MapGraph {
             .filter(|n| {
                 n.index != 0
                     && n.index != 1
-                    && nf[n.index][7] > 0.5 // seen_enemy_base_here
-                    && nf[n.index][11] < 0.20 // low enemy army (<600)
-                    && nf[n.index][22] < 0.65 // not heavily fortified
+                    && nf[n.index][NF_NODE_TYPE_ENEMY_BASE] > 0.5
+                    && nf[n.index][NF_SEEN_ENEMY_ARMY_VAL] < 0.24 // low enemy army (<600)
+                    && nf[n.index][NF_SEEN_ENEMY_GROUND_SUSTAIN_VAL] < 0.65 // not heavily fortified
             })
             .max_by(|a, b| {
                 // Prefer exposed bases with workers and furthest from enemy main.
-                let sa = nf[a.index][15] * 2.0 + nf[a.index][9] + a.dist_enemy_main / 120.0;
-                let sb = nf[b.index][15] * 2.0 + nf[b.index][9] + b.dist_enemy_main / 120.0;
+                let sa = nf[a.index][NF_RUNBY_EXPOSURE] * 2.0
+                    + nf[a.index][NF_SEEN_ENEMY_WORKER_CNT]
+                    + a.dist_enemy_main / 140.0;
+                let sb = nf[b.index][NF_RUNBY_EXPOSURE] * 2.0
+                    + nf[b.index][NF_SEEN_ENEMY_WORKER_CNT]
+                    + b.dist_enemy_main / 140.0;
                 sa.total_cmp(&sb).then(b.index.cmp(&a.index))
             })
             .map(|n| (n.index, n.pos))
@@ -908,12 +1191,15 @@ impl MapGraph {
             return self
                 .nodes
                 .get(1)
-                .filter(|n| nf[n.index][6] > 0.5)
+                .filter(|n| nf[n.index][NF_NODE_TYPE_OWN_BASE] > 0.5)
                 .map_or(self.own_main, |n| n.pos);
         }
         self.nodes
             .iter()
-            .filter(|n| nf[n.index][6] > 0.5 && nf[n.index][11] < 0.10)
+            .filter(|n| {
+                nf[n.index][NF_NODE_TYPE_OWN_BASE] > 0.5
+                    && nf[n.index][NF_SEEN_ENEMY_ARMY_VAL] < 0.12
+            })
             .min_by(|a, b| a.dist_enemy_main.total_cmp(&b.dist_enemy_main))
             .map_or(self.own_main, |n| n.pos)
     }
@@ -928,8 +1214,8 @@ impl MapGraph {
             .iter()
             .filter(|n| {
                 n.is_watchtower
-                    && nf[n.index][10] < 0.01 // no own army already spotting it
-                    && nf[n.index][11] < 0.15 // not held by big enemy army
+                    && nf[n.index][NF_OWN_ARMY_VAL] < 0.01 // no own army already spotting it
+                    && nf[n.index][NF_SEEN_ENEMY_ARMY_VAL] < 0.18 // not held by big enemy army
             })
             .map(|n| (n.index, n.pos))
             .collect();
@@ -939,9 +1225,9 @@ impl MapGraph {
                 .iter()
                 .filter(|n| {
                     n.index >= 4
-                        && nf[n.index][6] < 0.5
-                        && nf[n.index][10] < 0.01
-                        && nf[n.index][16] < 0.25
+                        && nf[n.index][NF_NODE_TYPE_OWN_BASE] < 0.5
+                        && nf[n.index][NF_OWN_ARMY_VAL] < 0.01
+                        && nf[n.index][NF_TIME_SINCE_SCOUTED] > 0.75
                 })
                 .min_by(|a, b| a.dist_own_main.total_cmp(&b.dist_own_main))
         {
@@ -961,7 +1247,7 @@ impl MapGraph {
         if let Some(n) = self
             .nodes
             .iter()
-            .filter(|n| n.index != 0 && n.index != 1 && nf[n.index][7] > 0.5)
+            .filter(|n| n.index != 0 && n.index != 1 && nf[n.index][NF_NODE_TYPE_ENEMY_BASE] > 0.5)
             .min_by(|a, b| {
                 a.dist_own_main
                     .total_cmp(&b.dist_own_main)
@@ -975,7 +1261,7 @@ impl MapGraph {
             .iter()
             .filter(|n| {
                 matches!(n.kind, NodeKind::EnemyMainNat | NodeKind::Expansion)
-                    && nf[n.index][6] < 0.5
+                    && nf[n.index][NF_NODE_TYPE_OWN_BASE] < 0.5
                     && n.last_scouted_tick
                         .is_none_or(|t| now.saturating_sub(t) >= 336)
             })
@@ -997,7 +1283,7 @@ impl MapGraph {
                     .iter()
                     .filter(|n| {
                         matches!(n.kind, NodeKind::EnemyMainNat | NodeKind::Expansion)
-                            && nf[n.index][6] < 0.5
+                            && nf[n.index][NF_NODE_TYPE_OWN_BASE] < 0.5
                     })
                     .min_by(|a, b| {
                         let ta = a.last_scouted_tick.unwrap_or(0);
@@ -1162,10 +1448,10 @@ mod tests {
         let (idx_base, pos_base) = g
             .cleanup_sweep_target(&nf2, 7000)
             .expect("known enemy base cleanup target");
-        assert!(nf2[idx_base][7] > 0.5);
+        assert!(nf2[idx_base][NF_NODE_TYPE_ENEMY_BASE] > 0.5);
         assert!((pos_base.0 - ex).hypot(pos_base.1 - ey) < 1.0);
 
-        // W11 v2 features: allied Scan refreshes enemy_main_freshness (gf[12]) and
+        // W11 v2 / W16 v3 features: allied Scan refreshes enemy_main_freshness (gf[12]) and
         // remaining_gas_frac (nf[i][26]) is populated in [0, 1].
         w.effects.push(crate::world::Effect {
             id: 6,
@@ -1177,13 +1463,446 @@ mod tests {
         g.observe(&w, &data, &structures);
         let (nf_v2, gf_v2, _) = g.extract_ops_features_v2(&w, &data, &structures);
         assert!(
-            (gf_v2[12] - 1.0).abs() < 1e-5,
+            (gf_v2[GF_ENEMY_MAIN_FRESHNESS] - 1.0).abs() < 1e-5,
             "scan refreshes gf[12] enemy_main_freshness"
         );
         assert_eq!(
-            nf_v2[4][26], 0.0,
+            nf_v2[4][NF_REMAINING_GAS_FRAC], 0.0,
             "center/watchtower has 0 remaining_gas_frac"
         );
-        assert!((0.0..=1.0).contains(&nf_v2[0][26]));
+        assert!((0.0..=1.0).contains(&nf_v2[0][NF_REMAINING_GAS_FRAC]));
+    }
+
+    #[test]
+    fn canonical_v3_ops_feature_layout_matches_pro_ops_extract_slot_for_slot() {
+        let map = open_map();
+        let mut data = UnitData::default();
+        // Own Stalker (74), Oracle (495 mobile harass), Colossus (4 siege heavy), Probe (84), Cannon (66)
+        data.units.insert(
+            74,
+            UnitType {
+                mineral_cost: 125,
+                vespene_cost: 50,
+                food_required: 2.0,
+                ground_range: 6.0,
+                air_range: 6.0,
+                ..Default::default()
+            },
+        );
+        data.units.insert(
+            495,
+            UnitType {
+                mineral_cost: 150,
+                vespene_cost: 150,
+                food_required: 3.0,
+                ground_range: 4.0,
+                ..Default::default()
+            },
+        );
+        data.units.insert(
+            4,
+            UnitType {
+                mineral_cost: 300,
+                vespene_cost: 200,
+                food_required: 6.0,
+                ground_range: 7.0,
+                ..Default::default()
+            },
+        );
+        data.units.insert(
+            84,
+            UnitType {
+                mineral_cost: 50,
+                food_required: 1.0,
+                ..Default::default()
+            },
+        );
+        data.units.insert(
+            66,
+            UnitType {
+                mineral_cost: 150,
+                structure: true,
+                ..Default::default()
+            },
+        );
+        // Enemy Zergling (105 mobile harass), LurkerMP (502 siege heavy), Drone (104), Spine (98)
+        data.units.insert(
+            105,
+            UnitType {
+                mineral_cost: 50,
+                food_required: 0.5,
+                ground_range: 0.1,
+                ..Default::default()
+            },
+        );
+        data.units.insert(
+            502,
+            UnitType {
+                mineral_cost: 150,
+                vespene_cost: 150,
+                food_required: 3.0,
+                ground_range: 8.0,
+                ..Default::default()
+            },
+        );
+        data.units.insert(
+            104,
+            UnitType {
+                mineral_cost: 50,
+                food_required: 1.0,
+                ..Default::default()
+            },
+        );
+        data.units.insert(
+            98,
+            UnitType {
+                mineral_cost: 100,
+                structure: true,
+                ..Default::default()
+            },
+        );
+
+        let mut w = World {
+            tick: 0,
+            food_used: 80,
+            ..Default::default()
+        };
+        // Own main Nexus at (20,20)
+        w.allies.insert(
+            1,
+            Unit {
+                tag: 1,
+                kind: 59,
+                x: 20.0,
+                y: 20.0,
+                health: 1000.0,
+                progress: 1.0,
+                ..Default::default()
+            },
+        );
+        // Mineral clusters: own main (20,20), own nat (45,25), enemy main (140,140), enemy nat (115,135), flank (20,120)
+        let mut ntag = 100u64;
+        for &(cx, cy) in &[
+            (20.0, 20.0),
+            (45.0, 25.0),
+            (140.0, 140.0),
+            (115.0, 135.0),
+            (20.0, 120.0),
+        ] {
+            for k in 0..5 {
+                w.neutral.insert(
+                    ntag,
+                    Unit {
+                        tag: ntag,
+                        kind: 341,
+                        x: cx + k as f32 * 1.5,
+                        y: cy,
+                        mineral_contents: 1500,
+                        ..Default::default()
+                    },
+                );
+                ntag += 1;
+            }
+        }
+        let mut g = MapGraph::from_initial_world(WorkerRace::Protoss, None, &w, &map);
+
+        // Before seeing any enemy, enemy_race_known_flag (gf[16]) must be 0.0 and own_nat (no Nexus yet)
+        // must be classified as neutral_exp (slot 2), NOT statically own_base (slot 0)!
+        let structures = EnemyStructureHistory::default();
+        w.tick = 2016; // 1:30
+        g.observe(&w, &data, &structures);
+        let (nf0, gf0, _) = g.extract_ops_features_v3(&w, &data, &structures);
+        assert_eq!(gf0[GF_ENEMY_RACE_KNOWN_FLAG], 0.0);
+        assert!(
+            (gf0[GF_PHASE_NORM_MAIN_STALENESS] - 0.5).abs() < 1e-5,
+            "at tick 2016 with unscouted enemy main, phase_norm_main_staleness == 0.5"
+        );
+        assert_eq!(nf0[0][NF_NODE_TYPE_OWN_BASE], 1.0, "node 0 has own Nexus");
+        assert_eq!(
+            nf0[1][NF_NODE_TYPE_OWN_BASE], 0.0,
+            "node 1 has no Nexus yet -> NOT own_base"
+        );
+        assert_eq!(
+            nf0[1][NF_NODE_TYPE_NEUTRAL_EXP], 1.0,
+            "unoccupied own_nat is dynamically neutral_exp"
+        );
+        assert_eq!(
+            nf0[2][NF_NODE_TYPE_NEUTRAL_EXP], 1.0,
+            "unscouted enemy_main without seen townhall is dynamically neutral_exp"
+        );
+        assert_eq!(
+            nf0[4][NF_NODE_TYPE_WATCHTOWER_CHOKE], 1.0,
+            "map center is watchtower/choke"
+        );
+        assert_eq!(
+            nf0[2][NF_TIME_SINCE_SCOUTED], 1.0,
+            "unscouted node has time_since_scouted == 1.0 (NOT inverted freshness)"
+        );
+
+        // Now populate own units at natural (Nexus + 12 Probes + 1 Cannon + Oracle + Colossus),
+        // record a recent own death at natural, and observe enemy Hatchery + 8 Drones + 1 Spine +
+        // 4 Zerglings + 1 Lurker at enemy main (140,140) + 1 enemy Lurker threatening own main!
+        w.tick = 4032; // 3:00
+        g.set_opponent(Sc2Race::Zerg);
+        let nat_pos = g.nodes()[1].pos;
+        let emain_pos = g.nodes()[2].pos;
+        w.allies.insert(
+            2,
+            Unit {
+                tag: 2,
+                kind: 59,
+                x: nat_pos.0,
+                y: nat_pos.1,
+                health: 1000.0,
+                progress: 1.0,
+                ..Default::default()
+            },
+        );
+        for ptag in 10..22 {
+            w.allies.insert(
+                ptag,
+                Unit {
+                    tag: ptag,
+                    kind: 84,
+                    x: nat_pos.0 + 1.0,
+                    y: nat_pos.1,
+                    health: 40.0,
+                    progress: 1.0,
+                    ..Default::default()
+                },
+            );
+        }
+        w.allies.insert(
+            30,
+            Unit {
+                tag: 30,
+                kind: 66, // Cannon (150)
+                x: nat_pos.0 + 2.0,
+                y: nat_pos.1,
+                health: 300.0,
+                progress: 1.0,
+                ..Default::default()
+            },
+        );
+        w.allies.insert(
+            31,
+            Unit {
+                tag: 31,
+                kind: 495, // Oracle (300, mobile harass)
+                x: nat_pos.0,
+                y: nat_pos.1 + 1.0,
+                health: 160.0,
+                progress: 1.0,
+                ..Default::default()
+            },
+        );
+        w.allies.insert(
+            32,
+            Unit {
+                tag: 32,
+                kind: 4, // Colossus (500, siege heavy)
+                x: nat_pos.0,
+                y: nat_pos.1 - 1.0,
+                health: 350.0,
+                progress: 1.0,
+                ..Default::default()
+            },
+        );
+        // Unit 33 stands at natural on tick 4032 and dies on tick 4100.
+        w.allies.insert(
+            33,
+            Unit {
+                tag: 33,
+                kind: 74,
+                x: nat_pos.0 + 3.0,
+                y: nat_pos.1,
+                health: 160.0,
+                progress: 1.0,
+                ..Default::default()
+            },
+        );
+        g.observe(&w, &data, &structures);
+
+        w.tick = 4100;
+        w.allies.remove(&33);
+        w.dead_units = vec![33];
+        // Enemy base at emain_pos: Hatchery (86), 8 Drones (104), Spine (98), 4 Zerglings (105=25 each => 100), 1 Lurker (502=300)
+        w.enemies.insert(
+            500,
+            Unit {
+                tag: 500,
+                kind: 86,
+                x: emain_pos.0,
+                y: emain_pos.1,
+                health: 1500.0,
+                progress: 1.0,
+                ..Default::default()
+            },
+        );
+        for dtag in 501..509 {
+            w.enemies.insert(
+                dtag,
+                Unit {
+                    tag: dtag,
+                    kind: 104,
+                    x: emain_pos.0 + 1.0,
+                    y: emain_pos.1,
+                    health: 40.0,
+                    progress: 1.0,
+                    ..Default::default()
+                },
+            );
+        }
+        w.enemies.insert(
+            520,
+            Unit {
+                tag: 520,
+                kind: 98,
+                x: emain_pos.0 + 2.0,
+                y: emain_pos.1,
+                health: 300.0,
+                progress: 1.0,
+                ..Default::default()
+            },
+        );
+        for ltag in 530..534 {
+            w.enemies.insert(
+                ltag,
+                Unit {
+                    tag: ltag,
+                    kind: 105,
+                    x: emain_pos.0 - 2.0,
+                    y: emain_pos.1,
+                    health: 35.0,
+                    progress: 1.0,
+                    ..Default::default()
+                },
+            );
+        }
+        w.enemies.insert(
+            540,
+            Unit {
+                tag: 540,
+                kind: 502,
+                x: emain_pos.0,
+                y: emain_pos.1 - 2.0,
+                health: 200.0,
+                progress: 1.0,
+                ..Default::default()
+            },
+        );
+        // Enemy threat at own main (20,20): 1 Lurker (300)
+        w.enemies.insert(
+            541,
+            Unit {
+                tag: 541,
+                kind: 502,
+                x: 24.0,
+                y: 22.0,
+                health: 200.0,
+                progress: 1.0,
+                ..Default::default()
+            },
+        );
+        // Scan own nat so time_since_scouted == 0.0
+        w.effects.push(crate::world::Effect {
+            id: 6,
+            positions: vec![nat_pos],
+            owner: 1,
+            alliance: 1,
+            radius: 13.0,
+        });
+        g.observe(&w, &data, &structures);
+        let (nf, gf, mask) = g.extract_ops_features_v3(&w, &data, &structures);
+
+        // Verify EVERY canonical node slot on natural (node 1) and enemy main (node 2)
+        assert_eq!(mask[1], 1.0);
+        assert_eq!(nf[1][NF_NODE_TYPE_OWN_BASE], 1.0);
+        assert_eq!(nf[1][NF_NODE_TYPE_ENEMY_BASE], 0.0);
+        assert_eq!(nf[1][NF_NODE_TYPE_NEUTRAL_EXP], 0.0);
+        assert_eq!(nf[1][NF_NODE_TYPE_WATCHTOWER_CHOKE], 0.0);
+        assert!((nf[1][NF_DIST_OWN_MAIN] - g.nodes()[1].dist_own_main / 140.0).abs() < 1e-5);
+        assert!((nf[1][NF_DIST_ENEMY_MAIN] - g.nodes()[1].dist_enemy_main / 140.0).abs() < 1e-5);
+        assert!(
+            (nf[1][NF_OWN_ARMY_VAL] - 800.0 / 2500.0).abs() < 1e-5,
+            "Oracle(300)+Colossus(500)=800 -> slot 6 (/2500)"
+        );
+        assert!(
+            (nf[1][NF_OWN_WORKER_CNT] - 12.0 / 24.0).abs() < 1e-5,
+            "12 Probes -> slot 7 (/24)"
+        );
+        assert!(
+            (nf[1][NF_OWN_STATIC_DEF_VAL] - 150.0 / 800.0).abs() < 1e-5,
+            "1 Cannon(150) -> slot 8 (/800)"
+        );
+        assert!(
+            nf[1][NF_MIN_DIST_OWN_ARMY] < 0.05,
+            "own army right on nat -> slot 12 ~ 0"
+        );
+        assert_eq!(
+            nf[1][NF_TIME_SINCE_SCOUTED], 0.0,
+            "freshly scanned nat -> slot 14 == 0.0"
+        );
+        assert_eq!(
+            nf[1][NF_RECENTLY_ATTACKED], 1.0,
+            "own death at nat within 672L -> slot 15 == 1.0"
+        );
+        assert_eq!(
+            nf[1][NF_IS_FORWARD_RALLY_CAND], 1.0,
+            "owned natural closer to enemy -> slot 16 == 1.0"
+        );
+        assert!((nf[1][NF_REMAINING_MINERALS_FRAC] - 1.0).abs() < 1e-5);
+        assert_eq!(
+            nf[1][NF_RUNBY_EXPOSURE], 0.0,
+            "own base never has runby exposure -> slot 18 == 0.0"
+        );
+        assert!(
+            nf[1][NF_NODE_LOCAL_VAL_ADV] > 0.5,
+            "slot 27 positive local adv"
+        );
+
+        assert_eq!(nf[2][NF_NODE_TYPE_ENEMY_BASE], 1.0);
+        assert!(
+            (nf[2][NF_SEEN_ENEMY_ARMY_VAL] - 400.0 / 2500.0).abs() < 1e-5,
+            "4 Lings(100)+1 Lurker(300)=400 -> slot 9 (/2500)"
+        );
+        assert!(
+            (nf[2][NF_SEEN_ENEMY_WORKER_CNT] - 8.0 / 24.0).abs() < 1e-5,
+            "8 Drones -> slot 10 (/24)"
+        );
+        assert!(
+            (nf[2][NF_SEEN_ENEMY_STATIC_DEF_VAL] - 100.0 / 800.0).abs() < 1e-5,
+            "1 Spine(100) -> slot 11 (/800)"
+        );
+        assert!(
+            nf[2][NF_RUNBY_EXPOSURE] > 0.4,
+            "enemy base with workers and light defense has positive runby exposure in slot 18"
+        );
+        assert!(
+            nf[5][NF_FLANK_ANGLE] > 0.7,
+            "off-axis flank node (20,120) has high flank_angle_score in slot 19"
+        );
+        assert!(
+            nf[2][NF_NODE_LOCAL_VAL_ADV] < -0.5,
+            "slot 27 negative local adv"
+        );
+
+        // Verify global v3 slots 0..21
+        assert_eq!(gf[GF_OWN_PROTOSS], 1.0);
+        assert_eq!(gf[GF_ENEMY_ZERG], 1.0);
+        assert!((gf[GF_OWN_ARMY_VAL_K] - 800.0 / 5000.0).abs() < 1e-5);
+        assert!((gf[GF_SEEN_ENEMY_ARMY_VAL_K] - 700.0 / 5000.0).abs() < 1e-5);
+        assert!(
+            (gf[GF_HOME_THREAT_VAL_K] - 300.0 / 2000.0).abs() < 1e-5,
+            "home_threat divided by 2000.0 (not 1000.0!)"
+        );
+        assert!((gf[GF_OWN_BASES_NORM] - 2.0 / 5.0).abs() < 1e-5);
+        assert_eq!(gf[GF_DEPLETED_BASES_FRAC], 0.0);
+        assert_eq!(gf[GF_ENEMY_RACE_KNOWN_FLAG], 1.0);
+        assert!((gf[GF_PHASE_NORM_MAIN_STALENESS] - 1.0).abs() < 1e-5);
+        assert!((gf[GF_OWN_MOBILE_HARASS_FRAC] - 300.0 / 800.0).abs() < 1e-5);
+        assert!((gf[GF_OWN_SIEGE_HEAVY_FRAC] - 500.0 / 800.0).abs() < 1e-5);
+        assert!((gf[GF_SEEN_ENEMY_MOBILE_HARASS_FRAC] - 100.0 / 700.0).abs() < 1e-5);
+        assert!((gf[GF_SEEN_ENEMY_SIEGE_HEAVY_FRAC] - 600.0 / 700.0).abs() < 1e-5);
     }
 }

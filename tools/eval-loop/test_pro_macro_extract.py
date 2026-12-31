@@ -402,6 +402,108 @@ class TestProMacroExtract(unittest.TestCase):
         self.assertFalse(bool(res_ai[14].any()))  # y_intel_mask all False
         self.assertFalse(bool(res_ai[16].any()))  # y_eco_target_mask all False
 
+    def test_v5_schema_strategy_commit_new_heads_and_stratification(self) -> None:
+        self.assertEqual(len(PME.MACRO_FEATURE_NAMES_V5), 90)
+        self.assertEqual(len(PME.RESEARCH_NAMES_V5), 8)
+        self.assertEqual(len(PME.COMP_COUNTER_NAMES_V5), 25)
+        self.assertEqual(len(PME.INTEL_NAMES_V5), 9)
+        self.assertEqual(len(PME.STRATEGY_ARCHETYPE_NAMES), 16)
+        self.assertEqual(len(PME.MATCHUP_NAMES), 9)
+
+        # Terran mech commitment (3 Factories, 1 Barracks, 1 Starport), Hellion + Cyclone + spotter Depot,
+        # vs Protoss Stargate (seen via Scanner Sweep)
+        mineral_patches = [
+            *[(28.0 + 0.5 * i, 28.0, 5000) for i in range(6)],
+            *[(54.0 + 0.5 * i, 35.0, None) for i in range(6)],
+            *[(148.0 + 0.5 * i, 148.0, None) for i in range(6)],
+        ]
+        units = [
+            (1, 1, 0, None, "OrbitalCommand", 30.0, 30.0, []),
+            (2, 1, 1500, None, "OrbitalCommand", 55.0, 35.0, []),
+            (3, 1, 900, None, "Barracks", 34.0, 32.0, []),
+            (4, 1, 1400, None, "Factory", 36.0, 32.0, []),
+            (5, 1, 2200, None, "Factory", 38.0, 32.0, []),
+            (6, 1, 2600, None, "Factory", 40.0, 32.0, []),
+            (7, 1, 2800, None, "Starport", 42.0, 32.0, []),
+            (8, 1, 5750, None, "SupplyDepot", 100.0, 80.0, []),  # terran_spotter_depot (col 8)
+            (9, 1, 5900, None, "Hellion", 38.0, 35.0, []),
+            (10, 1, 5950, None, "Cyclone", 38.0, 36.0, []),
+            (11, 1, 4500, None, "Hellion", 38.0, 37.0, []),
+            (12, 1, 4600, None, "Hellion", 39.0, 37.0, []),
+            (13, 1, 4700, None, "SiegeTank", 40.0, 37.0, []),
+            (14, 1, 4800, None, "SiegeTank", 41.0, 37.0, []),
+            *[(100 + i, 1, 0, None, "SCV", 54.0, 35.0, []) for i in range(44)],
+            (200, 2, 0, None, "Nexus", 150.0, 150.0, []),
+            (201, 2, 2400, None, "Stargate", 148.0, 149.0, []),
+            (202, 2, 3200, None, "Phoenix", 149.0, 149.0, []),
+        ]
+        recon_cmds = {1: [(5600, "Scanner Sweep", 150.0, 150.0)], 2: []}
+        res = PME._extract_perspective_rows(
+            units=units,
+            pos_ticks_by_tag={},
+            pos_xy_by_tag={},
+            econ_by_side={},
+            upgrades_by_side={},
+            our_side=1,
+            matchup="TvP",
+            outcome=1.0,
+            opp_posture_idx=2,
+            is_rush_profile=False,
+            end_tick=6720,
+            upgrade_events_by_side={1: [(5800, "HighCapacityBarrels")]},
+            mineral_born_total=len(mineral_patches),
+            mineral_died_ticks=[5000] * 6,
+            mineral_patches=mineral_patches,
+            recon_cmds_by_side=recon_cmds,
+            is_pro_source=True,
+            schema_version=5,
+        )
+        self.assertEqual(len(res), 23)
+        X = res[0]
+        y_comp = res[8]
+        y_comp_m = res[9]
+        y_intel = res[13]
+        y_intel_m = res[14]
+        y_res_m = res[17]
+        ticks = res[18]
+        mu_id = res[19]
+        own_st = res[20]
+        milestones = res[22]
+
+        self.assertEqual(X.shape[1], 90)
+        self.assertEqual(y_comp.shape[1], 25)
+        self.assertEqual(y_intel.shape[1], 9)
+        self.assertEqual(y_res_m.shape[1], 8)
+        self.assertTrue(np.isfinite(X).all())
+        self.assertEqual(int(mu_id[0]), PME.MATCHUP_TO_IDX["TvP"])
+        self.assertEqual(int(own_st[0]), PME.STRATEGY_TO_IDX["Mech"])
+
+        idx_pre = (5376 // PME.STEP_LOOPS) - 1
+        idx_scan = (5600 // PME.STEP_LOOPS) - 1
+        # Mech commitment dominates bio rax frac
+        c_bio = PME.MACRO_FEATURE_NAMES_V5.index("own_bio_rax_frac")
+        c_mech = PME.MACRO_FEATURE_NAMES_V5.index("own_mech_fac_frac")
+        c_e_air = PME.MACRO_FEATURE_NAMES_V5.index("seen_opp_air_or_sg_commit")
+        c_er_k = PME.MACRO_FEATURE_NAMES_V5.index("enemy_race_known_flag")
+        c_pms = PME.MACRO_FEATURE_NAMES_V5.index("phase_norm_main_staleness")
+        self.assertGreater(float(X[idx_pre, c_mech]), float(X[idx_pre, c_bio]))
+        self.assertEqual(float(X[idx_pre, c_er_k]), 1.0)
+        self.assertGreater(float(X[idx_pre, c_pms]), 0.90)
+        self.assertEqual(float(X[idx_pre, c_e_air]), 0.0)
+        # After scan sees Stargate + Phoenix, seen_opp_air_or_sg_commit flips to 1.0 and staleness drops to 0.0
+        self.assertEqual(float(X[idx_scan, c_e_air]), 1.0)
+        self.assertAlmostEqual(float(X[idx_scan, c_pms]), 0.0, places=3)
+        # New heads: hellion (17) & cyclone (18) active, terran_spotter_depot (8) active, overlord_speed (7) masked False for Terran!
+        self.assertEqual(float(y_comp[idx_pre, 17]), 1.0)
+        self.assertEqual(float(y_comp[idx_pre, 18]), 1.0)
+        self.assertTrue(bool(y_comp_m[idx_pre, 17]))
+        self.assertFalse(bool(y_comp_m[idx_pre, 24]))  # hydralisk masked out for Terran
+        self.assertEqual(float(y_intel[idx_pre, 8]), 1.0)
+        self.assertTrue(bool(y_intel_m[idx_pre, 8]))
+        self.assertFalse(bool(y_res_m[idx_pre, 7]))  # overlord_speed strictly Zerg-only
+        self.assertEqual(int(ticks[idx_pre]), 5376)
+        self.assertTrue(bool(milestones[idx_pre] & 8))  # at_depleted_main set after tick 5000!
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -18,16 +18,21 @@ from train_pro_ops_pointer import (
     DEFAULT_TASK_NAMES_V2,
     GLOBAL_FEAT_DIM,
     GLOBAL_FEAT_DIM_V2,
+    GLOBAL_FEAT_DIM_V3,
     MAX_NODES,
     NODE_FEAT_DIM,
     NODE_FEAT_DIM_V2,
+    NODE_FEAT_DIM_V3,
     NUM_POINTER_TASKS,
     NUM_POINTER_TASKS_V2,
+    NUM_POINTER_TASKS_V3,
     NUM_REINFORCE_MODES,
     SCHEMA_NAME,
     SCHEMA_NAME_V2,
+    SCHEMA_NAME_V3,
     SCHEMA_VERSION,
     SCHEMA_VERSION_V2,
+    SCHEMA_VERSION_V3,
     STEP_LOOPS,
     LoopedOpsPointerNet,
     _export_linear,
@@ -361,6 +366,107 @@ class TestProOpsPointer(unittest.TestCase):
             self.assertLess(report["golden_parity_max_abs_diff"], 1e-4)
             self.assertIn("stale_enemy_main_delta_p_recon_slot2", report["counterfactual_probes"])
             self.assertIn("fresh_exp_delta_p_next_expand_slot4", report["counterfactual_probes"])
+
+    def test_train_and_export_end_to_end_synthetic_v3_and_rust_scramble_helper(self) -> None:
+        import audit_w16_live_parity as ALP
+        import pro_ops_extract as POE
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            npz = tdir / "ops_pointer_v3.npz"
+            rng = np.random.default_rng(303)
+            n_train, n_val = 160, 80
+            total = n_train + n_val
+            nf = rng.uniform(0.0, 1.0, size=(total, MAX_NODES, NODE_FEAT_DIM_V3)).astype(np.float32)
+            gf = rng.uniform(0.0, 1.0, size=(total, GLOBAL_FEAT_DIM_V3)).astype(np.float32)
+            gf[:, 16] = 1.0
+            nm = np.zeros((total, MAX_NODES), dtype=np.float32)
+            y_node = np.full((total, NUM_POINTER_TASKS_V3), -1, dtype=np.int64)
+            y_nval = np.zeros((total, NUM_POINTER_TASKS_V3), dtype=np.bool_)
+            for i in range(total):
+                k = int(rng.integers(10, MAX_NODES + 1))
+                nm[i, :k] = 1.0
+                nf[i, k:, :] = 0.0
+                for t in range(NUM_POINTER_TASKS_V3):
+                    if rng.random() < 0.75:
+                        y_node[i, t] = int(rng.integers(0, k))
+                        y_nval[i, t] = True
+            y_reinf = rng.integers(0, NUM_REINFORCE_MODES, size=total, dtype=np.int64)
+            y_rval = rng.random(total) < 0.80
+            split = np.zeros(total, dtype=np.int8)
+            split[n_train:] = 1
+            np.savez_compressed(
+                npz,
+                node_feats=nf,
+                global_feats=gf,
+                node_mask=nm,
+                y_node_target=y_node,
+                y_node_valid=y_nval,
+                y_reinforce_mode=y_reinf,
+                y_reinforce_valid=y_rval,
+                split=split,
+                tick=rng.integers(1344, 25000, size=total, dtype=np.int32),
+                matchup_id=rng.integers(0, 9, size=total, dtype=np.int8),
+                own_strat_id=rng.integers(1, 5, size=total, dtype=np.int8),
+                opp_strat_id=rng.integers(1, 5, size=total, dtype=np.int8),
+                milestone_flags=rng.integers(0, 16, size=total, dtype=np.uint8),
+                node_feature_names=np.asarray(POE.NODE_FEATURE_NAMES_V3),
+                global_feature_names=np.asarray(POE.GLOBAL_FEATURE_NAMES_V3),
+                task_names=np.asarray(DEFAULT_TASK_NAMES_V2),
+                reinforce_names=np.asarray(DEFAULT_REINFORCE_NAMES),
+                strategy_names=np.asarray(POE.PME.STRATEGY_ARCHETYPE_NAMES),
+                matchup_names=np.asarray(POE.PME.MATCHUP_NAMES),
+            )
+            (tdir / "ops_pointer_v3_summary.json").write_text(
+                json.dumps(
+                    {
+                        "total_rows": total,
+                        "leakage_audit": {
+                            "test_origins": 0,
+                            "reserved_origins": 0,
+                            "hsc28_origins": 0,
+                            "year_2026_plus": 0,
+                            "blind_origins": 0,
+                        },
+                    }
+                )
+            )
+            out_dir = tdir / "exported_v3"
+            report = train_and_export(
+                npz,
+                out_dir,
+                d=16,
+                n_heads=4,
+                ff_dim=16,
+                loop_steps=3,
+                reinforce_h=12,
+                use_step_emb=True,
+                epochs=2,
+                batch_size=64,
+                enemy_race_mask_prob=0.15,
+                reinforce_class_power=0.60,
+                reinforce_max_weight=5.0,
+                device_str="cpu",
+                cpu_threads=2,
+            )
+            bundle = json.loads((out_dir / "ops_pointer_v3.json").read_text())
+            validate_ops_bundle(bundle)
+            self.assertEqual(bundle["schema"], SCHEMA_VERSION_V3)
+            self.assertEqual(bundle["name"], SCHEMA_NAME_V3)
+            self.assertEqual(bundle["node_feat_dim"], NODE_FEAT_DIM_V3)
+            self.assertEqual(bundle["global_feat_dim"], GLOBAL_FEAT_DIM_V3)
+            self.assertLess(report["golden_parity_max_abs_diff"], 1e-4)
+            self.assertLessEqual(max(bundle["norm"]["global_inv_std"]), 50.0)
+            self.assertAlmostEqual(bundle["norm"]["global_mean"][16], 0.5, places=4)
+            self.assertAlmostEqual(bundle["norm"]["global_inv_std"][16], 2.0, places=4)
+            self.assertIn("harass_minus_siege_delta_p_stream", report["counterfactual_probes"])
+            self.assertIn("by_window", report["val_stratified"])
+
+            # Verify Rust map_graph.rs v2 scramble helper preserves shapes & masks cleanly
+            nf_s, gf_s = ALP.scramble_ops_for_rust_map_graph_v2(nf[:4], gf[:4], nm[:4])
+            self.assertEqual(nf_s.shape, (4, MAX_NODES, NODE_FEAT_DIM_V2))
+            self.assertEqual(gf_s.shape, (4, GLOBAL_FEAT_DIM_V2))
+            self.assertTrue(np.isfinite(nf_s).all() and np.isfinite(gf_s).all())
 
 
 if __name__ == "__main__":

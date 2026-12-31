@@ -212,6 +212,15 @@ impl Plan {
         })
     }
 
+    pub fn observe_hellion(world: &World, data: &UnitData) -> Option<Self> {
+        Some(Self {
+            kind: OpeningBuilding::Factory,
+            lab: None,
+            building: ProductionBuilding::observe(world, data, OpeningBuilding::Factory)?,
+            unit: CombatProduction::observe_hellion(world, data)?,
+        })
+    }
+
     pub fn observe_cyclone(world: &World, data: &UnitData) -> Option<Self> {
         Some(Self {
             kind: OpeningBuilding::Factory,
@@ -285,6 +294,15 @@ impl Plan {
             lab: None,
             building: ProductionBuilding::observe(world, data, OpeningBuilding::Stargate)?,
             unit: CombatProduction::observe_oracle(world, data)?,
+        })
+    }
+
+    pub fn observe_phoenix(world: &World, data: &UnitData) -> Option<Self> {
+        Some(Self {
+            kind: OpeningBuilding::Stargate,
+            lab: None,
+            building: ProductionBuilding::observe(world, data, OpeningBuilding::Stargate)?,
+            unit: CombatProduction::observe_phoenix(world, data)?,
         })
     }
 

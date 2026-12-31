@@ -272,24 +272,37 @@ impl FirstSupply {
                 .iter()
                 .any(|&(ex, ey)| (px - ex).hypot(py - ey) < 6.5)
         };
-        for &(px, py) in spotter_points {
-            let home_d = (px - hall.x).hypot(py - hall.y);
-            if !(19.0..=62.0).contains(&home_d) || min_hall_dist(px, py) <= 19.0 {
-                continue;
-            }
-            if existing_spotters
-                .iter()
-                .any(|&(sx, sy)| (sx - px).hypot(sy - py) < 12.0)
-            {
-                continue;
-            }
-            let enemy_near = world.enemies.values().any(|e| {
+        let enemy_near = |px: f32, py: f32| {
+            world.enemies.values().any(|e| {
                 e.health > 0.
                     && !e.hallucination
                     && !world.dead_units.contains(&e.tag)
                     && (e.x - px).hypot(e.y - py) <= 16.0
-            });
-            if enemy_near {
+            })
+        };
+        let spotter_taken = |px: f32, py: f32| {
+            existing_spotters
+                .iter()
+                .any(|&(sx, sy)| (sx - px).hypot(sy - py) < 12.0)
+        };
+        let safe_spotter_tile = |px: f32, py: f32| {
+            let off_minerals = !world
+                .neutral
+                .values()
+                .any(|u| u.mineral_contents > 0 && (u.x - px).hypot(u.y - py) < 7.5);
+            let explored = world.visibility(px, py).is_none_or(|v| v > 0);
+            min_hall_dist(px, py) > 19.0
+                && !near_expansion_center(px, py)
+                && off_minerals
+                && explored
+        };
+        for &(px, py) in spotter_points {
+            let home_d = (px - hall.x).hypot(py - hall.y);
+            if !(19.0..=64.0).contains(&home_d)
+                || min_hall_dist(px, py) <= 19.0
+                || spotter_taken(px, py)
+                || enemy_near(px, py)
+            {
                 continue;
             }
             let cx = px.round();
@@ -306,7 +319,7 @@ impl FirstSupply {
                 (-5., 5.),
             ] {
                 let pt = (cx + dx, cy + dy);
-                if min_hall_dist(pt.0, pt.1) > 19.0 && !near_expansion_center(pt.0, pt.1) {
+                if safe_spotter_tile(pt.0, pt.1) {
                     candidates.push(pt);
                 }
             }
@@ -334,24 +347,44 @@ impl FirstSupply {
                         (hall.x + dx * radius).round(),
                         (hall.y + dy * radius).round(),
                     );
-                    if min_hall_dist(pt.0, pt.1) <= 19.0 || near_expansion_center(pt.0, pt.1) {
-                        continue;
-                    }
-                    if existing_spotters
-                        .iter()
-                        .any(|&(sx, sy)| (sx - pt.0).hypot(sy - pt.1) < 12.0)
+                    if safe_spotter_tile(pt.0, pt.1)
+                        && !spotter_taken(pt.0, pt.1)
+                        && !enemy_near(pt.0, pt.1)
                     {
-                        continue;
-                    }
-                    let enemy_near = world.enemies.values().any(|e| {
-                        e.health > 0.
-                            && !e.hallucination
-                            && !world.dead_units.contains(&e.tag)
-                            && (e.x - pt.0).hypot(e.y - pt.1) <= 16.0
-                    });
-                    if !enemy_near {
                         candidates.push(pt);
                     }
+                }
+            }
+        }
+        // Fallback perimeter ring around outer town halls (24..30t out) when map watch points
+        // are already occupied by expansions or further than 64t from home.
+        if candidates.is_empty() {
+            for &(hx, hy) in &halls {
+                for (dx, dy) in [
+                    (24., 0.),
+                    (-24., 0.),
+                    (0., 24.),
+                    (0., -24.),
+                    (18., 18.),
+                    (-18., 18.),
+                    (18., -18.),
+                    (-18., -18.),
+                ] {
+                    let pt = ((hx + dx).round(), (hy + dy).round());
+                    if pt.0 <= 4.0 || pt.1 <= 4.0 {
+                        continue;
+                    }
+                    let home_d = (pt.0 - hall.x).hypot(pt.1 - hall.y);
+                    if (19.0..=64.0).contains(&home_d)
+                        && safe_spotter_tile(pt.0, pt.1)
+                        && !spotter_taken(pt.0, pt.1)
+                        && !enemy_near(pt.0, pt.1)
+                    {
+                        candidates.push(pt);
+                    }
+                }
+                if candidates.len() >= 24 {
+                    break;
                 }
             }
         }

@@ -48,6 +48,10 @@ SCHEMA_VERSION_V4 = 4
 SCHEMA_NAME_V4 = "pro-macro-meta-v4"
 FEATURE_DIM_V4 = 74
 
+SCHEMA_VERSION_V5 = 5
+SCHEMA_NAME_V5 = "pro-macro-meta-v5"
+FEATURE_DIM_V5 = 90
+
 # Backward-compatible aliases imported by tests
 SCHEMA_VERSION = SCHEMA_VERSION_V1
 SCHEMA_NAME = SCHEMA_NAME_V1
@@ -58,10 +62,13 @@ NUM_POSTURES = 5
 NUM_THREATS = 2
 NUM_INTENTS = 7
 NUM_RESEARCH = 7
+NUM_RESEARCH_V5 = 8
 NUM_COMP = 8
 NUM_COMP_V4 = 17
+NUM_COMP_V5 = 25
 NUM_ENDGAME = 5
 DEFAULT_NUM_INTEL_V4 = 8
+DEFAULT_NUM_INTEL_V5 = 9
 DEFAULT_NUM_ECO_TARGETS_V4 = 4
 ECO_TARGET_CLAMP_MAX = 2.0
 LN_EPS = 1e-5
@@ -74,6 +81,10 @@ DEFAULT_RESEARCH_NAMES: tuple[str, ...] = (
     "air_aa_tech",
     "detect_tech",
     "hive_t3_tech",
+)
+DEFAULT_RESEARCH_NAMES_V5: tuple[str, ...] = (
+    *DEFAULT_RESEARCH_NAMES,
+    "overlord_speed",
 )
 DEFAULT_COMP_NAMES: tuple[str, ...] = (
     "ghost_emp",
@@ -97,6 +108,17 @@ DEFAULT_COMP_NAMES_V4: tuple[str, ...] = (
     "broodlord",
     "infestor",
 )
+DEFAULT_COMP_NAMES_V5: tuple[str, ...] = (
+    *DEFAULT_COMP_NAMES_V4,
+    "hellion",
+    "cyclone",
+    "marauder",
+    "adept",
+    "stalker",
+    "colossus",
+    "phoenix",
+    "hydralisk",
+)
 DEFAULT_ENDGAME_NAMES: tuple[str, ...] = (
     "TRIM_WORKERS",
     "REMAX_INFRA",
@@ -114,6 +136,10 @@ DEFAULT_INTEL_NAMES: tuple[str, ...] = (
     "spotter_unit_patrol",
     "vision_perimeter_spread",
 )
+DEFAULT_INTEL_NAMES_V5: tuple[str, ...] = (
+    *DEFAULT_INTEL_NAMES,
+    "terran_spotter_depot",
+)
 DEFAULT_ECO_TARGET_NAMES: tuple[str, ...] = (
     "target_active_mining_bases_norm",
     "target_workers_norm",
@@ -121,11 +147,26 @@ DEFAULT_ECO_TARGET_NAMES: tuple[str, ...] = (
     "target_orbitals_plus_pf_norm",
 )
 
+PROGRESSION_WINDOWS: tuple[tuple[str, int, int], ...] = (
+    ("0-4m", 0, 5376),
+    ("4-8m", 5376, 10752),
+    ("8-12m", 10752, 16128),
+    ("12-18m", 16128, 24192),
+    ("18m+", 24192, 10**9),
+)
+STATE_MILESTONE_NAMES: tuple[str, ...] = (
+    "at_2base",
+    "at_3base",
+    "at_180_supply",
+    "at_depleted_main",
+)
+
 # Domain-specific telemetry columns (minerals_k=11, gas_k=12, upgrades_cnt=22,
 # floating_minerals=44, sup_block=45).
 DOMAIN_MASK_COLS = (11, 12, 22, 44, 45)
 DOMAIN_PRO_DEFAULTS = (0.2, 0.1, 0.0, 0.0, 0.0)
 ENEMY_RACE_COLS = (3, 4, 5)
+ENEMY_RACE_KNOWN_COL_V5 = 88
 
 
 def roc_auc_score(y_true: np.ndarray, y_score: np.ndarray) -> float:
@@ -307,7 +348,7 @@ def compute_nstep_and_mc_returns(
 
 
 class LoopedMacroMetaNet(nn.Module):
-    """Exact Contract B (`schema=1, D=48`), C (`schema=3, D=60`), and W11 (`schema=4, D=74`) MacroMeta."""
+    """Exact Contract B (`schema=1, D=48`), C (`schema=3, D=60`), W11 (`schema=4, D=74`), and W16 (`schema=5, D=90`)."""
 
     def __init__(
         self,
@@ -318,6 +359,7 @@ class LoopedMacroMetaNet(nn.Module):
         max_loops: int = 4,
         pol_h: int = 20,
         strat_h: int = 0,
+        num_research: int = NUM_RESEARCH,
         num_comp: int = NUM_COMP,
         num_intel: int = 0,
         num_eco_targets: int = 0,
@@ -332,6 +374,7 @@ class LoopedMacroMetaNet(nn.Module):
         self.max_loops = max(1, int(max_loops))
         self.pol_h = int(pol_h)
         self.strat_h = int(strat_h)
+        self.num_research = int(num_research)
         self.num_comp = int(num_comp)
         self.num_intel = int(num_intel)
         self.num_eco_targets = int(num_eco_targets)
@@ -365,7 +408,7 @@ class LoopedMacroMetaNet(nn.Module):
         if self.strat_h > 0:
             self.strat_fc: nn.Linear | None = nn.Linear(z_dim, self.strat_h)
             self.strat_ln: nn.LayerNorm | None = nn.LayerNorm(self.strat_h, eps=LN_EPS)
-            self.research_head: nn.Linear | None = nn.Linear(self.strat_h, NUM_RESEARCH)
+            self.research_head: nn.Linear | None = nn.Linear(self.strat_h, self.num_research)
             self.comp_head: nn.Linear | None = nn.Linear(self.strat_h, self.num_comp)
             self.endgame_head: nn.Linear | None = nn.Linear(self.strat_h, NUM_ENDGAME)
             self.intel_head: nn.Linear | None = (
@@ -543,21 +586,29 @@ def _np_kl_1d(p_cur: np.ndarray, p_prev: np.ndarray) -> float:
 
 
 def validate_macro_bundle(bundle: dict[str, Any]) -> None:
-    """Validate Contract B (`schema=1, D=48`), C (`schema=3, D=60`), or W11 (`schema=4, D=64`) JSON."""
+    """Validate Contract B (`schema=1, D=48`), C (`schema=3, D=60`), W11 (`schema=4, D=74`), or W16 (`schema=5, D=90`)."""
     schema = bundle.get("schema")
     name = bundle.get("name")
     if schema == SCHEMA_VERSION_V1 and name == SCHEMA_NAME_V1:
         exp_dim = FEATURE_DIM_V1
         has_strat = False
-        is_v4 = False
+        has_v4_heads = False
+        is_v5 = False
     elif schema == SCHEMA_VERSION_V3 and name == SCHEMA_NAME_V3:
         exp_dim = FEATURE_DIM_V3
         has_strat = True
-        is_v4 = False
+        has_v4_heads = False
+        is_v5 = False
     elif schema == SCHEMA_VERSION_V4 and name == SCHEMA_NAME_V4:
         exp_dim = FEATURE_DIM_V4
         has_strat = True
-        is_v4 = True
+        has_v4_heads = True
+        is_v5 = False
+    elif schema == SCHEMA_VERSION_V5 and name == SCHEMA_NAME_V5:
+        exp_dim = FEATURE_DIM_V5
+        has_strat = True
+        has_v4_heads = True
+        is_v5 = True
     else:
         raise ValueError(f"unexpected macro_meta schema={schema!r} name={name!r}")
 
@@ -573,24 +624,26 @@ def validate_macro_bundle(bundle: dict[str, Any]) -> None:
         raise ValueError("threat_names length mismatch")
     if len(bundle.get("intent_names", ())) != NUM_INTENTS:
         raise ValueError("intent_names length mismatch")
+    num_research = 0
     num_comp = 0
     num_intel = 0
     num_eco = 0
     if has_strat:
-        if len(bundle.get("research_names", ())) != NUM_RESEARCH:
-            raise ValueError("research_names length mismatch")
+        num_research = len(bundle.get("research_names", ()))
+        if (not is_v5 and num_research != NUM_RESEARCH) or (is_v5 and num_research < NUM_RESEARCH):
+            raise ValueError(f"research_names length mismatch: {num_research}")
         num_comp = len(bundle.get("comp_names", ()))
-        if (not is_v4 and num_comp != NUM_COMP) or (is_v4 and num_comp < NUM_COMP):
+        if (not has_v4_heads and num_comp != NUM_COMP) or (has_v4_heads and num_comp < NUM_COMP):
             raise ValueError(f"comp_names length mismatch: {num_comp}")
         if len(bundle.get("endgame_names", ())) != NUM_ENDGAME:
             raise ValueError("endgame_names length mismatch")
-    if is_v4:
+    if has_v4_heads:
         num_intel = len(bundle.get("intel_names", ()))
         if num_intel < 1:
-            raise ValueError("schema=4 requires non-empty intel_names")
+            raise ValueError(f"schema={schema} requires non-empty intel_names")
         num_eco = len(bundle.get("eco_target_names", ()))
         if num_eco < 1:
-            raise ValueError("schema=4 requires non-empty eco_target_names")
+            raise ValueError(f"schema={schema} requires non-empty eco_target_names")
 
     dims = bundle["dims"]
     d = int(dims["d"])
@@ -603,7 +656,9 @@ def validate_macro_bundle(bundle: dict[str, Any]) -> None:
         raise ValueError(f"invalid dims: {dims}")
     if has_strat and strat_h < 1:
         raise ValueError(f"schema={schema} requires positive strat_h: {dims}")
-    if is_v4:
+    if has_v4_heads:
+        if is_v5 and int(dims.get("num_research", 0)) != num_research:
+            raise ValueError(f"dims.num_research mismatch with research_names ({num_research}): {dims}")
         if int(dims.get("num_comp", 0)) != num_comp:
             raise ValueError(f"dims.num_comp mismatch with comp_names ({num_comp}): {dims}")
         if int(dims.get("num_intel", 0)) != num_intel:
@@ -642,13 +697,13 @@ def validate_macro_bundle(bundle: dict[str, Any]) -> None:
         lin_shapes.update(
             {
                 "strat_fc": (strat_h, z_dim),
-                "research_head": (NUM_RESEARCH, strat_h),
+                "research_head": (num_research, strat_h),
                 "comp_head": (num_comp, strat_h),
                 "endgame_head": (NUM_ENDGAME, strat_h),
             }
         )
         ln_shapes["strat_ln"] = strat_h
-    if is_v4:
+    if has_v4_heads:
         lin_shapes["intel_head"] = (num_intel, strat_h)
         lin_shapes["eco_head"] = (num_eco, strat_h)
 
@@ -668,11 +723,11 @@ def validate_macro_bundle(bundle: dict[str, Any]) -> None:
         raise ValueError(f"invalid calibration.threat_temps: {cal}")
     if has_strat:
         cal_checks = [
-            ("research_temps", NUM_RESEARCH),
+            ("research_temps", num_research),
             ("comp_temps", num_comp),
             ("endgame_temps", NUM_ENDGAME),
         ]
-        if is_v4:
+        if has_v4_heads:
             cal_checks.append(("intel_temps", num_intel))
         for k, exp_n in cal_checks:
             vals = cal.get(k, ())
@@ -685,13 +740,13 @@ def validate_macro_bundle(bundle: dict[str, Any]) -> None:
 
 
 def load_macro_net_from_bundle(bundle: dict[str, Any]) -> LoopedMacroMetaNet:
-    """Hydrate LoopedMacroMetaNet from a validated Contract B/C/W11 JSON bundle."""
+    """Hydrate LoopedMacroMetaNet from a validated Contract B/C/W11/W16 JSON bundle."""
     validate_macro_bundle(bundle)
     dims = bundle["dims"]
     w = bundle["weights"]
     schema = bundle["schema"]
-    has_strat = schema in (SCHEMA_VERSION_V3, SCHEMA_VERSION_V4)
-    is_v4 = schema == SCHEMA_VERSION_V4
+    has_strat = schema in (SCHEMA_VERSION_V3, SCHEMA_VERSION_V4, SCHEMA_VERSION_V5)
+    has_v4_heads = schema in (SCHEMA_VERSION_V4, SCHEMA_VERSION_V5)
     has_se = w.get("step_emb") is not None
     net = LoopedMacroMetaNet(
         feature_dim=int(bundle["feature_dim"]),
@@ -700,9 +755,10 @@ def load_macro_net_from_bundle(bundle: dict[str, Any]) -> LoopedMacroMetaNet:
         max_loops=int(dims["max_loops"]),
         pol_h=int(dims["pol_h"]),
         strat_h=int(dims.get("strat_h", 0)) if has_strat else 0,
+        num_research=len(bundle["research_names"]) if has_strat else NUM_RESEARCH,
         num_comp=len(bundle["comp_names"]) if has_strat else NUM_COMP,
-        num_intel=int(dims.get("num_intel", 0)) if is_v4 else 0,
-        num_eco_targets=int(dims.get("num_eco_targets", 0)) if is_v4 else 0,
+        num_intel=int(dims.get("num_intel", 0)) if has_v4_heads else 0,
+        num_eco_targets=int(dims.get("num_eco_targets", 0)) if has_v4_heads else 0,
         crit_h=int(dims["crit_h"]),
         use_step_emb=has_se,
         dropout=0.0,
@@ -723,7 +779,7 @@ def load_macro_net_from_bundle(bundle: dict[str, Any]) -> LoopedMacroMetaNet:
     if has_strat:
         lin_names.extend(["strat_fc", "research_head", "comp_head", "endgame_head"])
         ln_names.append("strat_ln")
-    if is_v4:
+    if has_v4_heads:
         lin_names.extend(["intel_head", "eco_head"])
     with torch.no_grad():
         for name in lin_names:
@@ -745,10 +801,10 @@ def reference_macro_forward(
     *,
     adaptive: bool = True,
 ) -> dict[str, Any]:
-    """Exact zero-PyTorch NumPy forward pass matching Contract B/C/W11 Rust 1:1."""
+    """Exact zero-PyTorch NumPy forward pass matching Contract B/C/W11/W16 Rust 1:1."""
     schema = bundle["schema"]
-    has_strat = schema in (SCHEMA_VERSION_V3, SCHEMA_VERSION_V4)
-    is_v4 = schema == SCHEMA_VERSION_V4
+    has_strat = schema in (SCHEMA_VERSION_V3, SCHEMA_VERSION_V4, SCHEMA_VERSION_V5)
+    has_v4_heads = schema in (SCHEMA_VERSION_V4, SCHEMA_VERSION_V5)
     x = np.asarray(x_raw, dtype=np.float32)
     x = np.where(np.isfinite(x), x, 0.0)
     mean = np.asarray(bundle["norm"]["mean"], dtype=np.float32)
@@ -858,7 +914,7 @@ def reference_macro_forward(
                 "endgame_probs": [round(float(v), 6) for v in _np_sigmoid(end_logits / end_temps)],
             }
         )
-        if is_v4:
+        if has_v4_heads:
             int_h_logits = _np_linear(hs, w["intel_head"])
             int_h_temps = np.asarray(cal["intel_temps"], dtype=np.float32)
             eco_raw = np.clip(_np_linear(hs, w["eco_head"]), 0.0, ECO_TARGET_CLAMP_MAX)
@@ -1156,9 +1212,12 @@ def train_and_export(
     rerank_beta: float = 0.50,
     seed: int = 2026,
     device_str: str = "auto",
+    cpu_threads: int = 4,
 ) -> dict[str, Any]:
-    """End-to-end Contract B (v1, D=48) or Contract C (v3, D=60) Looped MacroMeta trainer."""
+    """End-to-end Contract B (v1), C (v3), W11 (v4), or W16 (v5) Looped MacroMeta trainer."""
     t0 = time.monotonic()
+    if cpu_threads > 0:
+        torch.set_num_threads(int(cpu_threads))
     torch.manual_seed(seed)
     np.random.seed(seed)
     device = (
@@ -1173,9 +1232,11 @@ def train_and_export(
     if cand_summary is None:
         for name in (
             dataset_path.with_suffix(".summary.json"),
+            dataset_path.parent / "macro_meta_v5_summary.json",
             dataset_path.parent / "macro_meta_v4_summary.json",
             dataset_path.parent / "macro_meta_v3_summary.json",
             dataset_path.parent / "macro_meta_v2_summary.json",
+            dataset_path.parent / "macro_meta_summary_v5.json",
             dataset_path.parent / "macro_meta_summary_v4.json",
             dataset_path.parent / "macro_meta_summary_v3.json",
             dataset_path.parent / "macro_meta_summary_v2.json",
@@ -1187,16 +1248,26 @@ def train_and_export(
     if cand_summary is not None and cand_summary.is_file():
         sdoc = json.loads(cand_summary.read_bytes())
         la = sdoc.get("leakage_audit") or {}
-        if int(la.get("test_origins", 0)) != 0 or int(la.get("reserved_origins", 0)) != 0:
+        if (
+            int(la.get("test_origins", 0)) != 0
+            or int(la.get("reserved_origins", 0)) != 0
+            or int(la.get("hsc28_origins", 0)) != 0
+            or int(la.get("year_2026_plus", 0)) != 0
+            or int(la.get("blind_origins", 0)) != 0
+        ):
             raise ValueError(f"Refusing leaked macro dataset: {la}")
         leakage_audit = dict(la)
 
     raw = np.load(dataset_path, allow_pickle=False)
     x_all = raw["X"].astype(np.float32)
     feat_dim = int(x_all.shape[1])
-    is_v4 = (feat_dim == FEATURE_DIM_V4) or ("y_intel" in raw.files)
-    is_v3 = (not is_v4) and ((feat_dim == FEATURE_DIM_V3) or ("y_research" in raw.files))
-    has_strat = is_v3 or is_v4
+    is_v5 = (feat_dim == FEATURE_DIM_V5) or ("y_research_mask" in raw.files)
+    is_v4 = (not is_v5) and ((feat_dim == FEATURE_DIM_V4) or ("y_intel" in raw.files))
+    is_v3 = (not is_v5) and (not is_v4) and ((feat_dim == FEATURE_DIM_V3) or ("y_research" in raw.files))
+    has_v4_heads = is_v4 or is_v5
+    has_strat = is_v3 or has_v4_heads
+    if is_v5 and feat_dim != FEATURE_DIM_V5:
+        raise ValueError(f"v5 macro dataset expected X dim {FEATURE_DIM_V5}, got {x_all.shape}")
     if is_v4 and feat_dim != FEATURE_DIM_V4:
         raise ValueError(f"v4 macro dataset expected X dim {FEATURE_DIM_V4}, got {x_all.shape}")
     if is_v3 and feat_dim != FEATURE_DIM_V3:
@@ -1206,11 +1277,23 @@ def train_and_export(
     if not np.isfinite(x_all).all():
         raise ValueError("Non-finite values in macro dataset X")
 
-    schema_ver = SCHEMA_VERSION_V4 if is_v4 else (SCHEMA_VERSION_V3 if is_v3 else SCHEMA_VERSION_V1)
-    schema_name = SCHEMA_NAME_V4 if is_v4 else (SCHEMA_NAME_V3 if is_v3 else SCHEMA_NAME_V1)
-    d_eff = (36 if is_v4 else (32 if is_v3 else 28)) if d is None else int(d)
-    mid_eff = (24 if is_v4 else 20) if loop_mid_dim is None else int(loop_mid_dim)
-    strat_h_eff = (28 if is_v4 else (20 if is_v3 else 0)) if strat_h is None else int(strat_h)
+    schema_ver = (
+        SCHEMA_VERSION_V5
+        if is_v5
+        else (SCHEMA_VERSION_V4 if is_v4 else (SCHEMA_VERSION_V3 if is_v3 else SCHEMA_VERSION_V1))
+    )
+    schema_name = (
+        SCHEMA_NAME_V5
+        if is_v5
+        else (SCHEMA_NAME_V4 if is_v4 else (SCHEMA_NAME_V3 if is_v3 else SCHEMA_NAME_V1))
+    )
+    d_eff = (44 if is_v5 else (36 if is_v4 else (32 if is_v3 else 28))) if d is None else int(d)
+    mid_eff = (32 if is_v5 else (24 if is_v4 else 20)) if loop_mid_dim is None else int(loop_mid_dim)
+    strat_h_eff = (
+        (36 if is_v5 else (28 if is_v4 else (20 if is_v3 else 0)))
+        if strat_h is None
+        else int(strat_h)
+    )
     dm_prob = (0.15 if has_strat else 0.50) if domain_mask_prob is None else float(domain_mask_prob)
 
     print(
@@ -1236,20 +1319,43 @@ def train_and_export(
     threat_names = [str(v) for v in raw["threat_names"].tolist()]
     intent_names = [str(v) for v in raw["intent_names"].tolist()]
 
+    tick_all = raw["tick"].astype(np.int32) if "tick" in raw.files else None
+    matchup_id_all = raw["matchup_id"].astype(np.int8) if "matchup_id" in raw.files else None
+    own_strat_all = raw["own_strat_id"].astype(np.int8) if "own_strat_id" in raw.files else None
+    milestone_all = raw["milestone_flags"].astype(np.uint8) if "milestone_flags" in raw.files else None
+    strategy_names = (
+        [str(v) for v in raw["strategy_names"].tolist()] if "strategy_names" in raw.files else []
+    )
+    matchup_names = (
+        [str(v) for v in raw["matchup_names"].tolist()] if "matchup_names" in raw.files else []
+    )
+
     if has_strat:
         y_res = raw["y_research"].astype(np.float32)
-        y_res_v = raw["y_research_valid"].astype(np.bool_)
+        y_res_v = (
+            raw["y_research_mask"].astype(np.bool_)
+            if "y_research_mask" in raw.files
+            else raw["y_research_valid"].astype(np.bool_)
+        )
         y_cmp = raw["y_comp"].astype(np.float32)
         y_cmp_m = raw["y_comp_mask"].astype(np.bool_)
         y_end = raw["y_endgame"].astype(np.float32)
         y_end_m = raw["y_endgame_mask"].astype(np.bool_)
+        num_research = int(y_res.shape[1])
         num_comp = int(y_cmp.shape[1])
+        default_res = DEFAULT_RESEARCH_NAMES_V5[:num_research] if is_v5 else DEFAULT_RESEARCH_NAMES[:num_research]
         research_names = (
             [str(v) for v in raw["research_names"].tolist()]
             if "research_names" in raw.files
-            else list(DEFAULT_RESEARCH_NAMES)
+            else list(default_res)
         )
-        default_cmp = DEFAULT_COMP_NAMES_V4[:num_comp] if is_v4 else DEFAULT_COMP_NAMES[:num_comp]
+        if len(research_names) != num_research:
+            raise ValueError(f"research_names length {len(research_names)} != y_research cols {num_research}")
+        default_cmp = (
+            DEFAULT_COMP_NAMES_V5[:num_comp]
+            if is_v5
+            else (DEFAULT_COMP_NAMES_V4[:num_comp] if is_v4 else DEFAULT_COMP_NAMES[:num_comp])
+        )
         comp_names = (
             [str(v) for v in raw["comp_names"].tolist()]
             if "comp_names" in raw.files
@@ -1264,17 +1370,19 @@ def train_and_export(
         )
     else:
         y_res = y_res_v = y_cmp = y_cmp_m = y_end = y_end_m = None
+        num_research = NUM_RESEARCH
         num_comp = NUM_COMP
         research_names = comp_names = endgame_names = []
 
-    if is_v4:
+    if has_v4_heads:
         y_intel = raw["y_intel"].astype(np.float32)
         y_intel_m = raw["y_intel_mask"].astype(np.bool_)
         num_intel = int(y_intel.shape[1])
+        default_intel = DEFAULT_INTEL_NAMES_V5[:num_intel] if is_v5 else DEFAULT_INTEL_NAMES[:num_intel]
         intel_names = (
             [str(v) for v in raw["intel_names"].tolist()]
             if "intel_names" in raw.files
-            else list(DEFAULT_INTEL_NAMES[:num_intel])
+            else list(default_intel)
         )
         if len(intel_names) != num_intel:
             raise ValueError(
@@ -1311,9 +1419,15 @@ def train_and_export(
     if non_term.any() and int((split[n_nxt[non_term]] != split[non_term]).sum()) != 0:
         raise ValueError("n-step transition crossed train/validation split boundary")
 
-    # Train-only z-score normalization
+    # Train-only z-score normalization (constant columns use inv_std=1.0 to avoid 1000x OOD spikes;
+    # actively masked enemy_race_known_flag uses symmetric {-1,+1} scaling: mean=0.5, inv_std=2.0).
     mean = x_all[tr_m].mean(axis=0).astype(np.float32)
-    inv_std = (1.0 / np.maximum(x_all[tr_m].std(axis=0), 1e-3)).astype(np.float32)
+    raw_std = x_all[tr_m].std(axis=0).astype(np.float32)
+    safe_std = np.where(raw_std < 1e-3, 1.0, raw_std).astype(np.float32)
+    inv_std = (1.0 / safe_std).astype(np.float32)
+    if is_v5 and enemy_race_mask_prob > 0.0:
+        mean[ENEMY_RACE_KNOWN_COL_V5] = 0.5
+        inv_std[ENEMY_RACE_KNOWN_COL_V5] = 2.0
     x_norm_all = ((x_all - mean) * inv_std).astype(np.float32)
 
     dom_cols_t = torch.tensor(DOMAIN_MASK_COLS, dtype=torch.long, device=device)
@@ -1325,9 +1439,12 @@ def train_and_export(
         dtype=torch.float32,
         device=device,
     )
-    race_cols_t = torch.tensor(ENEMY_RACE_COLS, dtype=torch.long, device=device)
+    race_cols_use = (
+        (*ENEMY_RACE_COLS, ENEMY_RACE_KNOWN_COL_V5) if is_v5 else ENEMY_RACE_COLS
+    )
+    race_cols_t = torch.tensor(race_cols_use, dtype=torch.long, device=device)
     race_zero_n = torch.tensor(
-        [(0.0 - float(mean[c])) * float(inv_std[c]) for c in ENEMY_RACE_COLS],
+        [(0.0 - float(mean[c])) * float(inv_std[c]) for c in race_cols_use],
         dtype=torch.float32,
         device=device,
     )
@@ -1359,7 +1476,7 @@ def train_and_export(
         yres_d = yresv_d = ycmp_d = ycmpm_d = yend_d = yendm_d = None
         res_pw = cmp_pw = end_pw = None
 
-    if is_v4:
+    if has_v4_heads:
         assert y_intel is not None and y_intel_m is not None
         assert y_eco is not None and y_eco_m is not None
         yint_d = torch.from_numpy(y_intel).to(device)
@@ -1407,6 +1524,7 @@ def train_and_export(
         max_loops=max_loops,
         pol_h=pol_h,
         strat_h=strat_h_eff,
+        num_research=num_research,
         num_comp=num_comp,
         num_intel=num_intel,
         num_eco_targets=num_eco,
@@ -1445,7 +1563,7 @@ def train_and_export(
             + list(net.comp_head.parameters())
             + list(net.endgame_head.parameters())
         )
-    if is_v4 and net.intel_head is not None and net.eco_head is not None:
+    if has_v4_heads and net.intel_head is not None and net.eco_head is not None:
         enc_pol_params.extend(
             list(net.intel_head.parameters()) + list(net.eco_head.parameters())
         )
@@ -1527,7 +1645,7 @@ def train_and_export(
                     l_cmp = _weighted_multilabel_bce(cl, ycmp_d[b], ycmpm_d[b], bsw, cmp_pw)
                     l_end = _weighted_multilabel_bce(el, yend_d[b], yendm_d[b], bsw, end_pw)
                     step_loss = step_loss + 1.0 * l_res + 1.1 * l_cmp + 1.1 * l_end
-                    if is_v4 and inl is not None and ecl is not None:
+                    if has_v4_heads and inl is not None and ecl is not None:
                         assert yint_d is not None and yintm_d is not None and int_pw is not None
                         assert yeco_d is not None and yecom_d is not None
                         l_int = _weighted_multilabel_bce(
@@ -1571,7 +1689,7 @@ def train_and_export(
                 )
                 rl_v, cl_v, el_v, inl_v, ecl_v = net.strat_and_intel_from_z(z_v)
                 r_au = _eval_multilabel_head(
-                    rl_v.cpu().numpy(), y_res[va_m], y_res_v[va_m], [1.0] * NUM_RESEARCH, research_names
+                    rl_v.cpu().numpy(), y_res[va_m], y_res_v[va_m], [1.0] * num_research, research_names
                 )["macro_auroc"]
                 c_au = _eval_multilabel_head(
                     cl_v.cpu().numpy(), y_cmp[va_m], y_cmp_m[va_m], [1.0] * num_comp, comp_names
@@ -1579,7 +1697,7 @@ def train_and_export(
                 e_au = _eval_multilabel_head(
                     el_v.cpu().numpy(), y_end[va_m], y_end_m[va_m], [1.0] * NUM_ENDGAME, endgame_names
                 )["macro_auroc"]
-                if is_v4 and inl_v is not None and ecl_v is not None:
+                if has_v4_heads and inl_v is not None and ecl_v is not None:
                     assert y_intel is not None and y_intel_m is not None
                     assert y_eco is not None and y_eco_m is not None
                     intel_auc = _eval_multilabel_head(
@@ -1600,7 +1718,7 @@ def train_and_export(
         cl_u = roc_auc_score(yt[va_m][unseen_cl_va, 0], tp_v[unseen_cl_va, 0]) if unseen_cl_va.any() else 0.5
         air_u = roc_auc_score(yt[va_m][unseen_air_va, 1], tp_v[unseen_air_va, 1]) if unseen_air_va.any() else 0.5
         i_acc = float((ip_v.argmax(axis=1) == yi[va_m]).mean())
-        if is_v4:
+        if has_v4_heads:
             sel_score = 0.20 * p_auc + 0.15 * cl_u + 0.15 * air_u + 0.12 * i_acc + 0.38 * strat_auc
         elif is_v3:
             sel_score = 0.25 * p_auc + 0.18 * cl_u + 0.18 * air_u + 0.14 * i_acc + 0.25 * strat_auc
@@ -1613,7 +1731,7 @@ def train_and_export(
         if ep in (1, 3, 5, 8, 12, 15, belief_epochs):
             extra = (
                 f" strat={strat_auc:.4f} intel={intel_auc:.4f} eco_r2={eco_r2:.4f}"
-                if is_v4
+                if has_v4_heads
                 else (f" strat_auc={strat_auc:.4f}" if is_v3 else "")
             )
             print(
@@ -1976,8 +2094,8 @@ def train_and_export(
         end_temps: list[float] = []
         intel_temps: list[float] = []
         with torch.no_grad():
-            for c in range(NUM_RESEARCH):
-                mc = y_res_v[va_m]
+            for c in range(num_research):
+                mc = y_res_v[va_m, c] if y_res_v.ndim == 2 else y_res_v[va_m]
                 tc, bc = fit_temp_and_bias_binary(rl_raw[mc, c], y_res[va_m][mc, c])
                 net.research_head.bias[c] += bc
                 res_temps.append(tc)
@@ -1991,7 +2109,7 @@ def train_and_export(
                 tc, bc = fit_temp_and_bias_binary(el_raw[mc, c], y_end[va_m][mc, c])
                 net.endgame_head.bias[c] += bc
                 end_temps.append(tc)
-            if is_v4 and net.intel_head is not None and inl_raw is not None:
+            if has_v4_heads and net.intel_head is not None and inl_raw is not None:
                 assert y_intel is not None and y_intel_m is not None
                 for c in range(num_intel):
                     mc = y_intel_m[va_m, c]
@@ -2008,7 +2126,7 @@ def train_and_export(
         calibration["research_temps"] = res_temps
         calibration["comp_temps"] = cmp_temps
         calibration["endgame_temps"] = end_temps
-        if is_v4:
+        if has_v4_heads:
             calibration["intel_temps"] = intel_temps
 
     q_rerank_cfg = {
@@ -2029,7 +2147,9 @@ def train_and_export(
     }
     if has_strat:
         dims_doc["strat_h"] = net.strat_h
-    if is_v4:
+    if is_v5:
+        dims_doc["num_research"] = num_research
+    if has_v4_heads:
         dims_doc["num_comp"] = num_comp
         dims_doc["num_intel"] = num_intel
         dims_doc["num_eco_targets"] = num_eco
@@ -2076,7 +2196,7 @@ def train_and_export(
                 "endgame_head": _export_linear(net.endgame_head, 6),
             }
         )
-    if is_v4 and net.intel_head is not None and net.eco_head is not None:
+    if has_v4_heads and net.intel_head is not None and net.eco_head is not None:
         weights_doc["intel_head"] = _export_linear(net.intel_head, 6)
         weights_doc["eco_head"] = _export_linear(net.eco_head, 6)
 
@@ -2089,7 +2209,7 @@ def train_and_export(
                 "endgame_names": endgame_names,
             }
         )
-    if is_v4:
+    if has_v4_heads:
         extra_names["intel_names"] = intel_names
         extra_names["eco_target_names"] = eco_target_names
 
@@ -2117,7 +2237,9 @@ def train_and_export(
 
     out_dir.mkdir(parents=True, exist_ok=True)
     model_fname = (
-        "macro_meta_v4.json" if is_v4 else ("macro_meta_v3.json" if is_v3 else "macro_meta_v1.json")
+        "macro_meta_v5.json"
+        if is_v5
+        else ("macro_meta_v4.json" if is_v4 else ("macro_meta_v3.json" if is_v3 else "macro_meta_v1.json"))
     )
     model_path = out_dir / model_fname
     model_bytes = (
@@ -2126,7 +2248,7 @@ def train_and_export(
     model_path.write_bytes(model_bytes)
     model_sha = hashlib.sha256(model_bytes).hexdigest()
 
-    # Build 30 deterministic golden vectors (Pro + AI Arena + Endgame for v3/v4),
+    # Build 30 deterministic golden vectors (Pro + AI Arena + Endgame for v3/v4/v5),
     # strictly filtered away from the exit threshold boundary!
     reloaded = load_macro_net_from_bundle(bundle).eval()
     va_global = np.flatnonzero(va_m)
@@ -2136,18 +2258,28 @@ def train_and_export(
     norm_mean_t = torch.tensor(bundle["norm"]["mean"], dtype=torch.float32)
     norm_inv_t = torch.tensor(bundle["norm"]["inv_std"], dtype=torch.float32)
 
+    aia_pool_va = va_global[src[va_global] == 1]
     if has_strat:
         end_va = x_all[va_global, 55] >= 0.5
-        pools: list[tuple[str, np.ndarray, int]] = [
-            ("pro_endgame", va_global[(src[va_global] == 0) & end_va], 8),
-            ("pro", va_global[(src[va_global] == 0) & (~end_va)], 10),
-            ("aiarena", va_global[src[va_global] == 1], 12),
-        ]
+        if len(aia_pool_va) > 0:
+            pools: list[tuple[str, np.ndarray, int]] = [
+                ("pro_endgame", va_global[(src[va_global] == 0) & end_va], 8),
+                ("pro", va_global[(src[va_global] == 0) & (~end_va)], 10),
+                ("aiarena", aia_pool_va, 12),
+            ]
+        else:
+            pools = [
+                ("pro_endgame", va_global[(src[va_global] == 0) & end_va], 12),
+                ("pro", va_global[(src[va_global] == 0) & (~end_va)], 18),
+            ]
     else:
-        pools = [
-            ("pro", va_global[src[va_global] == 0], 15),
-            ("aiarena", va_global[src[va_global] == 1], 15),
-        ]
+        if len(aia_pool_va) > 0:
+            pools = [
+                ("pro", va_global[src[va_global] == 0], 15),
+                ("aiarena", aia_pool_va, 15),
+            ]
+        else:
+            pools = [("pro", va_global[src[va_global] == 0], 30)]
 
     used_g: set[int] = set()
     for tag, pool, target_n in pools:
@@ -2262,7 +2394,7 @@ def train_and_export(
                         ),
                     ]
                 )
-                if is_v4 and inl_f is not None and inl_a is not None and ecl_f is not None and ecl_a is not None:
+                if has_v4_heads and inl_f is not None and inl_a is not None and ecl_f is not None and ecl_a is not None:
                     diffs.extend(
                         [
                             float(np.max(np.abs(np.asarray(ref_fix["intel_logits"]) - inl_f[0].numpy()))),
@@ -2331,7 +2463,7 @@ def train_and_export(
                     ]
                 )
                 adp_keys.extend(["research_probs", "comp_probs", "endgame_probs"])
-            if is_v4:
+            if has_v4_heads:
                 fix_keys.extend(["intel_logits", "intel_probs", "eco_targets"])
                 adp_keys.extend(["intel_probs", "eco_targets"])
             golden_cases.append(
@@ -2455,7 +2587,7 @@ def train_and_export(
             out_s["endgame_head"] = _eval_multilabel_head(
                 el_s[mask], y_end[va_m][mask], y_end_m[va_m][mask], calibration["endgame_temps"], endgame_names
             )
-            if is_v4 and inl_s is not None and ecl_s is not None:
+            if has_v4_heads and inl_s is not None and ecl_s is not None:
                 assert y_intel is not None and y_intel_m is not None
                 assert y_eco is not None and y_eco_m is not None
                 out_s["intel_head"] = _eval_multilabel_head(
@@ -2657,12 +2789,15 @@ def train_and_export(
                 float((pc1[:, 6] - pc0[:, 6]).mean()), 4
             )
 
-        if is_v4 and y_intel_m is not None:
-            # v4 Probe 1: Fog staleness (cols 60..62: 1.0 -> 0.0) lifts intel_probs
+        if has_v4_heads and y_intel_m is not None:
+            # v4/v5 Probe 1: Fog staleness (cols 60..62: 1.0 -> 0.0, plus v5 col 89 phase_norm_main_staleness: 0.0 -> 1.0)
             x_stale = sub_x.clone()
             x_stale[:, 60:63] = 0.0
             x_fresh = sub_x.clone()
             x_fresh[:, 60:63] = 1.0
+            if is_v5:
+                x_stale[:, 89] = 1.0
+                x_fresh[:, 89] = 0.0
             _, _, _, _, _, z_st = _probe(x_stale)
             _, _, _, _, _, z_fr = _probe(x_fresh)
             _, _, _, i_st, _ = net.strat_and_intel_from_z(z_st)
@@ -2679,7 +2814,7 @@ def train_and_export(
                         float((p_st[mc, c] - p_fr[mc, c]).mean()), 4
                     )
 
-            # v4 Probe 2: Mined-out base depletion (col 65: 0.0 -> 0.5) lifts eco active bases & starve
+            # v4/v5 Probe 2: Mined-out base depletion (col 65: 0.0 -> 0.5) lifts eco active bases & starve
             x_dep = sub_x.clone()
             x_dep[:, 65] = 0.5
             x_ful = sub_x.clone()
@@ -2698,7 +2833,7 @@ def train_and_export(
                 float((e_dp[:, 2] - e_fl[:, 2]).mean()), 4
             )
 
-            # v4 Probe 3: Maxed 195-supply trim (supply 196, 78w, endgame=1 vs 120s, 65w) -> worker target
+            # v4/v5 Probe 3: Maxed 195-supply trim (supply 196, 78w, endgame=1 vs 120s, 65w) -> worker target
             _, _, _, _, eco_mx = net.strat_and_intel_from_z(z_mx)
             _, _, _, _, eco_md = net.strat_and_intel_from_z(z_md)
             assert eco_mx is not None and eco_md is not None
@@ -2715,7 +2850,7 @@ def train_and_export(
                 4,
             )
 
-            # v4 Probe 4: Capital air seen (col 73: 0.0 -> 0.6) -> Viking/Corruptor/Tempest comp lift
+            # v4/v5 Probe 4: Capital air seen (col 73: 0.0 -> 0.6) -> Viking/Corruptor/Tempest comp lift
             x_ca0 = sub_x.clone()
             x_ca0[:, 73] = 0.0
             x_ca1 = sub_x.clone()
@@ -2732,6 +2867,118 @@ def train_and_export(
                     counterfactual_probes[f"cap_air_delta_p_{cname}"] = round(
                         float((p_c1[:, idx_c] - p_c0[:, idx_c]).mean()), 4
                     )
+
+        if is_v5:
+            # v5 Probe 5: Continuous own-strategy commitment conditioning within each race
+            ct_t = torch.tensor(calibration["comp_temps"], device=device, dtype=torch.float32)
+            t_rows = sub_x[:, 1] > 0.5
+            if t_rows.any():
+                x_mech = sub_x[t_rows].clone()
+                x_mech[:, 74] = 0.1
+                x_mech[:, 75] = 0.8
+                x_bio = sub_x[t_rows].clone()
+                x_bio[:, 74] = 0.8
+                x_bio[:, 75] = 0.0
+                _, _, _, _, _, z_mc = _probe(x_mech)
+                _, _, _, _, _, z_bi = _probe(x_bio)
+                _, c_mc, _, _, _ = net.strat_and_intel_from_z(z_mc)
+                _, c_bi, _, _, _ = net.strat_and_intel_from_z(z_bi)
+                p_mc = torch.sigmoid(c_mc / ct_t)
+                p_bi = torch.sigmoid(c_bi / ct_t)
+                for cname in ("hellion", "cyclone", "marauder"):
+                    if cname in comp_names:
+                        ci = comp_names.index(cname)
+                        counterfactual_probes[f"terran_mech_minus_bio_delta_p_{cname}"] = round(
+                            float((p_mc[:, ci] - p_bi[:, ci]).mean()), 4
+                        )
+            p_rows = sub_x[:, 0] > 0.5
+            if p_rows.any():
+                x_sg = sub_x[p_rows].clone()
+                x_sg[:, 77] = 0.8
+                x_sg[:, 78] = 0.0
+                x_rb = sub_x[p_rows].clone()
+                x_rb[:, 77] = 0.0
+                x_rb[:, 78] = 0.8
+                _, _, _, _, _, z_sg = _probe(x_sg)
+                _, _, _, _, _, z_rb = _probe(x_rb)
+                _, c_sg, _, _, _ = net.strat_and_intel_from_z(z_sg)
+                _, c_rb, _, _, _ = net.strat_and_intel_from_z(z_rb)
+                p_sg = torch.sigmoid(c_sg / ct_t)
+                p_rb = torch.sigmoid(c_rb / ct_t)
+                for cname in ("oracle", "phoenix", "colossus"):
+                    if cname in comp_names:
+                        ci = comp_names.index(cname)
+                        counterfactual_probes[f"protoss_sg_minus_robo_delta_p_{cname}"] = round(
+                            float((p_sg[:, ci] - p_rb[:, ci]).mean()), 4
+                        )
+            z_rows = sub_x[:, 2] > 0.5
+            if z_rows.any():
+                x_hl = sub_x[z_rows].clone()
+                x_hl[:, 80] = 0.1
+                x_hl[:, 82] = 0.8
+                x_rc = sub_x[z_rows].clone()
+                x_rc[:, 80] = 0.8
+                x_rc[:, 82] = 0.0
+                _, _, _, _, _, z_hl = _probe(x_hl)
+                _, _, _, _, _, z_rc = _probe(x_rc)
+                _, c_hl, _, _, _ = net.strat_and_intel_from_z(z_hl)
+                _, c_rc, _, _, _ = net.strat_and_intel_from_z(z_rc)
+                p_hl = torch.sigmoid(c_hl / ct_t)
+                p_rc = torch.sigmoid(c_rc / ct_t)
+                for cname in ("lurker", "hydralisk"):
+                    if cname in comp_names:
+                        ci = comp_names.index(cname)
+                        counterfactual_probes[f"zerg_hl_minus_roach_delta_p_{cname}"] = round(
+                            float((p_hl[:, ci] - p_rc[:, ci]).mean()), 4
+                        )
+
+    def _eval_strat_brief(mask: np.ndarray) -> dict[str, Any]:
+        if int(mask.sum()) < 20:
+            return {"rows": int(mask.sum())}
+        full = _eval_slice(mask, pl_vn, tl_vn, il_vn, qv_vn, vv_vn, rl_vn, cl_vn, el_vn, inl_vn, ecl_vn)
+        out_b: dict[str, Any] = {
+            "rows": full["rows"],
+            "posture_macro_ovr_auc": full["posture_macro_ovr_auc"],
+            "cloak_unseen_auroc": full["cloak_unseen_auroc"],
+            "air_unseen_auroc": full["air_unseen_auroc"],
+            "intent_top1_acc": full["intent_top1_acc"],
+        }
+        if "research_head" in full:
+            out_b["research_macro_auroc"] = full["research_head"]["macro_auroc"]
+            out_b["comp_macro_auroc"] = full["comp_head"]["macro_auroc"]
+            out_b["endgame_macro_auroc"] = full["endgame_head"]["macro_auroc"]
+        if "intel_head" in full:
+            out_b["intel_macro_auroc"] = full["intel_head"]["macro_auroc"]
+            out_b["eco_mean_mae"] = full["eco_head"]["mean_mae"]
+            out_b["eco_mean_r2"] = full["eco_head"]["mean_r2"]
+        return out_b
+
+    val_stratified: dict[str, Any] = {}
+    if tick_all is not None:
+        tk_va = tick_all[va_m]
+        val_stratified["by_window"] = {
+            wname: _eval_strat_brief(pro_va_m & (tk_va >= lo) & (tk_va < hi))
+            for wname, lo, hi in PROGRESSION_WINDOWS
+        }
+    if milestone_all is not None:
+        ms_va = milestone_all[va_m]
+        val_stratified["by_milestone"] = {
+            mname: _eval_strat_brief(pro_va_m & ((ms_va & (1 << bi)) != 0))
+            for bi, mname in enumerate(STATE_MILESTONE_NAMES)
+        }
+    if matchup_id_all is not None and matchup_names:
+        mu_va = matchup_id_all[va_m]
+        val_stratified["by_matchup"] = {
+            mname: _eval_strat_brief(pro_va_m & (mu_va == mi))
+            for mi, mname in enumerate(matchup_names)
+        }
+    if own_strat_all is not None and strategy_names:
+        st_va = own_strat_all[va_m]
+        val_stratified["by_own_strategy"] = {
+            sname: _eval_strat_brief(pro_va_m & (st_va == si))
+            for si, sname in enumerate(strategy_names)
+            if int((pro_va_m & (st_va == si)).sum()) >= 50
+        }
 
     end_va_mask = (x_all[va_m, 55] >= 0.5) if has_strat else (x_all[va_m, 13] >= 0.925)
     report: dict[str, Any] = {
@@ -2759,6 +3006,7 @@ def train_and_export(
         "val_aiarena": _eval_slice(aia_va_m, pl_vn, tl_vn, il_vn, qv_vn, vv_vn, rl_vn, cl_vn, el_vn, inl_vn, ecl_vn),
         "val_endgame": _eval_slice(end_va_mask, pl_vn, tl_vn, il_vn, qv_vn, vv_vn, rl_vn, cl_vn, el_vn, inl_vn, ecl_vn),
         "val_aiarena_domain_masked": aia_masked_eval,
+        "val_stratified": val_stratified,
         "counterfactual_probes": counterfactual_probes,
     }
     (out_dir / "evaluation.json").write_text(
@@ -2807,6 +3055,7 @@ def main() -> None:
     p.add_argument("--rerank-beta", type=float, default=0.50)
     p.add_argument("--seed", type=int, default=2026)
     p.add_argument("--device", default="auto")
+    p.add_argument("--cpu-threads", type=int, default=4)
     args = p.parse_args()
 
     train_and_export(
@@ -2843,6 +3092,7 @@ def main() -> None:
         rerank_beta=args.rerank_beta,
         seed=args.seed,
         device_str=args.device,
+        cpu_threads=args.cpu_threads,
     )
 
 

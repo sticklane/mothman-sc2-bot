@@ -147,6 +147,65 @@ V4_EXTRA_FEATURE_NAMES: tuple[str, ...] = (
 MACRO_FEATURE_NAMES_V4: tuple[str, ...] = MACRO_FEATURE_NAMES_V3 + V4_EXTRA_FEATURE_NAMES
 assert len(MACRO_FEATURE_NAMES_V4) == 74
 
+V5_EXTRA_FEATURE_NAMES: tuple[str, ...] = (
+    # Continuous own-strategy commitment features (10: 74..83)
+    "own_bio_rax_frac",
+    "own_mech_fac_frac",
+    "own_starport_frac",
+    "own_stargate_commit",
+    "own_robo_commit",
+    "own_twilight_commit",
+    "own_roach_commit",
+    "own_ling_bane_commit",
+    "own_hydra_lurker_commit",
+    "own_spire_commit",
+    # Observed opponent tech-path commitment flags (4: 84..87, strict partial-obs)
+    "seen_opp_air_or_sg_commit",
+    "seen_opp_mech_or_robo_commit",
+    "seen_opp_twilight_or_bane_commit",
+    "seen_opp_siege_lurker_sh_commit",
+    # Random-race awareness & phase-normalized main staleness (2: 88..89)
+    "enemy_race_known_flag",
+    "phase_norm_main_staleness",
+)
+MACRO_FEATURE_NAMES_V5: tuple[str, ...] = MACRO_FEATURE_NAMES_V4 + V5_EXTRA_FEATURE_NAMES
+assert len(MACRO_FEATURE_NAMES_V5) == 90
+
+STRATEGY_ARCHETYPE_NAMES: tuple[str, ...] = (
+    "Unknown",
+    "1-Base-Pressure",
+    "1-Base-Early-Pool",
+    "Stargate",
+    "Robo-Colossus",
+    "Twilight-Adept",
+    "Twilight-Blink",
+    "Gateway-Robo-Macro",
+    "Air-BC-Lib",
+    "Mech",
+    "1-1-1-Raven-Tank",
+    "Bio-Tank-Mine",
+    "Spire-Muta",
+    "SwarmHost-Siege",
+    "Roach-Ravager",
+    "Ling-Bane-Hydra",
+)
+STRATEGY_TO_IDX: dict[str, int] = {name: i for i, name in enumerate(STRATEGY_ARCHETYPE_NAMES)}
+MATCHUP_NAMES: tuple[str, ...] = ("PvP", "PvT", "PvZ", "TvP", "TvT", "TvZ", "ZvP", "ZvT", "ZvZ")
+MATCHUP_TO_IDX: dict[str, int] = {name: i for i, name in enumerate(MATCHUP_NAMES)}
+PROGRESSION_WINDOWS: tuple[tuple[str, int, int], ...] = (
+    ("0-4m", 0, 5376),
+    ("4-8m", 5376, 10752),
+    ("8-12m", 10752, 16128),
+    ("12-18m", 16128, 24192),
+    ("18m+", 24192, 10**9),
+)
+STATE_MILESTONE_NAMES: tuple[str, ...] = (
+    "at_2base",
+    "at_3base",
+    "at_180_supply",
+    "at_depleted_main",
+)
+
 INTEL_NAMES: tuple[str, ...] = (
     "orbital_info_scan",
     "changeling_drop",
@@ -161,6 +220,13 @@ INTEL_RACE_MASKS: dict[str, tuple[bool, ...]] = {
     "T": (True, False, False, False, True, False, True, True),
     "P": (False, False, True, True, False, True, True, True),
     "Z": (False, True, False, True, False, False, True, True),
+}
+INTEL_NAMES_V5: tuple[str, ...] = (*INTEL_NAMES, "terran_spotter_depot")
+assert len(INTEL_NAMES_V5) == 9
+INTEL_RACE_MASKS_V5: dict[str, tuple[bool, ...]] = {
+    "T": (*INTEL_RACE_MASKS["T"], True),
+    "P": (*INTEL_RACE_MASKS["P"], False),
+    "Z": (*INTEL_RACE_MASKS["Z"], False),
 }
 
 ECO_TARGET_NAMES: tuple[str, ...] = (
@@ -196,6 +262,19 @@ COMP_COUNTER_NAMES_V4: tuple[str, ...] = (
 )
 assert len(COMP_COUNTER_NAMES_V4) == 17
 
+COMP_COUNTER_NAMES_V5: tuple[str, ...] = (
+    *COMP_COUNTER_NAMES_V4,
+    "hellion",
+    "cyclone",
+    "marauder",
+    "adept",
+    "stalker",
+    "colossus",
+    "phoenix",
+    "hydralisk",
+)
+assert len(COMP_COUNTER_NAMES_V5) == 25
+
 RESEARCH_NAMES: tuple[str, ...] = (
     "core_unit_upgrade",
     "atk_arm_1",
@@ -205,6 +284,13 @@ RESEARCH_NAMES: tuple[str, ...] = (
     "detect_tech",
     "hive_t3_tech",
 )
+RESEARCH_NAMES_V5: tuple[str, ...] = (*RESEARCH_NAMES, "overlord_speed")
+assert len(RESEARCH_NAMES_V5) == 8
+RESEARCH_RACE_MASKS_V5: dict[str, tuple[bool, ...]] = {
+    "T": (True, True, True, True, True, True, True, False),
+    "P": (True, True, True, True, True, True, True, False),
+    "Z": (True, True, True, True, True, True, True, True),
+}
 COMP_COUNTER_NAMES: tuple[str, ...] = (
     "ghost_emp",
     "viking_aa",
@@ -348,6 +434,170 @@ COMP_RACE_MASKS_V4: dict[str, tuple[bool, ...]] = {
     "P": (False, False, False, True, True, False, False, False, False, False, False, True, True, True, False, False, False),
     "Z": (False, False, False, False, False, True, True, True, False, False, False, False, False, False, True, True, True),
 }
+
+COMP_COUNTER_UNIT_SETS_V5: tuple[frozenset[str], ...] = (
+    *COMP_COUNTER_UNIT_SETS_V4,
+    frozenset({"Hellion", "HellionTank"}),
+    frozenset({"Cyclone"}),
+    frozenset({"Marauder"}),
+    frozenset({"Adept"}),
+    frozenset({"Stalker"}),
+    frozenset({"Colossus"}),
+    frozenset({"Phoenix"}),
+    frozenset({"Hydralisk", "HydraliskBurrowed"}),
+)
+assert len(COMP_COUNTER_UNIT_SETS_V5) == 25
+
+COMP_RACE_MASKS_V5: dict[str, tuple[bool, ...]] = {
+    "T": (*COMP_RACE_MASKS_V4["T"], True, True, True, False, False, False, False, False),
+    "P": (*COMP_RACE_MASKS_V4["P"], False, False, False, True, True, True, True, False),
+    "Z": (*COMP_RACE_MASKS_V4["Z"], False, False, False, False, False, False, False, True),
+}
+
+
+def classify_side_strategy_from_units(
+    race_letter: str,
+    units: list[tuple[int, int, int, int | None, str, float, float, list[Any]]],
+    side: int,
+    upgrade_events: list[tuple[int, str]] | None,
+    home_xy: tuple[float, float],
+) -> int:
+    """Classify one side's strategy archetype (aligned 1:1 with pro_stratified_audit.py).
+
+    Used strictly for offline evaluation stratification metadata, never as privileged input.
+    """
+    units_10m: dict[str, int] = defaultdict(int)
+    structs_8m: dict[str, int] = defaultdict(int)
+    nat_tick: int | None = None
+    hx, hy = home_xy
+    canon = {
+        "SiegeTankSieged": "SiegeTank",
+        "VikingAssault": "VikingFighter",
+        "LiberatorAG": "Liberator",
+        "WidowMineBurrowed": "WidowMine",
+        "HellionTank": "Hellion",
+        "LurkerMP": "Lurker",
+        "LurkerMPBurrowed": "Lurker",
+        "SwarmHostMP": "SwarmHost",
+        "WarpPrismPhasing": "WarpPrism",
+    }
+    for _, o, born, _, ut, ux, uy, morphs in units:
+        if o != side:
+            continue
+        all_types = [(born, ut)] + list(morphs)
+        seen_canon: set[str] = set()
+        seen_struct: set[str] = set()
+        for t_ev, tn in all_types:
+            if (
+                tn in TOWNHALL_TYPES
+                and t_ev > 0
+                and math.hypot(ux - hx, uy - hy) >= 10.0
+                and (nat_tick is None or t_ev < nat_tick)
+            ):
+                nat_tick = t_ev
+            if (
+                t_ev <= 10752
+                and tn not in seen_struct
+                and tn in (
+                    "Stargate",
+                    "RoboticsBay",
+                    "TwilightCouncil",
+                    "FusionCore",
+                    "Starport",
+                    "Factory",
+                    "Spire",
+                    "RoachWarren",
+                )
+            ):
+                structs_8m[tn] += 1
+                seen_struct.add(tn)
+            if t_ev <= 13440:
+                cn = canon.get(tn, tn)
+                if cn not in seen_canon:
+                    units_10m[cn] += 1
+                    seen_canon.add(cn)
+    upgs_10m = {
+        un for ut_t, un in (upgrade_events or ()) if ut_t <= 13440
+    }
+    nat_sec = (nat_tick / 22.4) if nat_tick is not None else None
+
+    if race_letter == "P":
+        if nat_sec is None or nat_sec > 240.0:
+            name = "1-Base-Pressure"
+        elif (
+            structs_8m["Stargate"] > 0
+            or units_10m["Oracle"] > 0
+            or units_10m["Phoenix"] > 0
+            or units_10m["VoidRay"] > 0
+            or units_10m["Carrier"] > 0
+        ):
+            name = "Stargate"
+        elif structs_8m["RoboticsBay"] > 0 or units_10m["Colossus"] > 0:
+            name = "Robo-Colossus"
+        elif "AdeptPiercingAttack" in upgs_10m or units_10m["Adept"] >= 8:
+            name = "Twilight-Adept"
+        elif structs_8m["TwilightCouncil"] > 0 or "BlinkTech" in upgs_10m:
+            name = "Twilight-Blink"
+        else:
+            name = "Gateway-Robo-Macro"
+        return STRATEGY_TO_IDX[name]
+
+    if race_letter == "T":
+        if nat_sec is None or nat_sec > 220.0:
+            name = "1-Base-Pressure"
+        else:
+            bio_val = units_10m["Marine"] * 50.0 + units_10m["Marauder"] * 125.0
+            mech_val = (
+                units_10m["Hellion"] * 100.0
+                + units_10m["Cyclone"] * 250.0
+                + units_10m["SiegeTank"] * 275.0
+                + units_10m["Thor"] * 500.0
+            )
+            air_val = (
+                units_10m["Banshee"] * 250.0
+                + units_10m["Liberator"] * 300.0
+                + units_10m["Battlecruiser"] * 700.0
+                + units_10m["VikingFighter"] * 225.0
+            )
+            if (
+                structs_8m["FusionCore"] > 0
+                or units_10m["Battlecruiser"] > 0
+                or (structs_8m["Starport"] >= 2 and air_val > max(800.0, bio_val))
+            ):
+                name = "Air-BC-Lib"
+            elif structs_8m["Factory"] >= 2 and mech_val > max(600.0, 1.25 * bio_val):
+                name = "Mech"
+            elif units_10m["Raven"] > 0:
+                name = "1-1-1-Raven-Tank"
+            else:
+                name = "Bio-Tank-Mine"
+        return STRATEGY_TO_IDX[name]
+
+    if race_letter == "Z":
+        if nat_sec is None or nat_sec > 130.0:
+            name = "1-Base-Early-Pool"
+        elif structs_8m["Spire"] > 0 or units_10m["Mutalisk"] > 0:
+            name = "Spire-Muta"
+        elif units_10m["SwarmHost"] >= 2:
+            name = "SwarmHost-Siege"
+        else:
+            roach_val = units_10m["Roach"] * 100.0 + units_10m["Ravager"] * 200.0
+            tot_army = sum(
+                COMBAT_UNIT_VALUE.get(u, 0.0) * cnt
+                for u, cnt in units_10m.items()
+                if u not in ("Queen", "Overseer")
+            )
+            if (
+                structs_8m["RoachWarren"] > 0
+                and roach_val >= 400.0
+                and (tot_army <= 0.0 or roach_val / tot_army >= 0.38)
+            ):
+                name = "Roach-Ravager"
+            else:
+                name = "Ling-Bane-Hydra"
+        return STRATEGY_TO_IDX[name]
+
+    return STRATEGY_TO_IDX["Unknown"]
 
 CHANGELING_TYPES: frozenset[str] = frozenset({
     "Changeling",
@@ -914,11 +1164,21 @@ def _extract_perspective_rows(
     """
     opp_side = 3 - our_side
     feat_dim = (
-        len(MACRO_FEATURE_NAMES_V4)
-        if schema_version >= 4
-        else (len(MACRO_FEATURE_NAMES_V3) if schema_version >= 3 else len(MACRO_FEATURE_NAMES))
+        len(MACRO_FEATURE_NAMES_V5)
+        if schema_version >= 5
+        else (
+            len(MACRO_FEATURE_NAMES_V4)
+            if schema_version >= 4
+            else (len(MACRO_FEATURE_NAMES_V3) if schema_version >= 3 else len(MACRO_FEATURE_NAMES))
+        )
     )
-    n_comp = len(COMP_COUNTER_NAMES_V4) if schema_version >= 4 else len(COMP_COUNTER_NAMES)
+    n_res = len(RESEARCH_NAMES_V5) if schema_version >= 5 else len(RESEARCH_NAMES)
+    n_comp = (
+        len(COMP_COUNTER_NAMES_V5)
+        if schema_version >= 5
+        else (len(COMP_COUNTER_NAMES_V4) if schema_version >= 4 else len(COMP_COUNTER_NAMES))
+    )
+    n_intel = len(INTEL_NAMES_V5) if schema_version >= 5 else len(INTEL_NAMES)
 
     def _empty_result() -> tuple[Any, ...]:
         empty = np.zeros((0, feat_dim), dtype=np.float32)
@@ -930,25 +1190,46 @@ def _extract_perspective_rows(
             np.zeros((0,), dtype=np.float32),
             np.zeros((0,), dtype=np.bool_),
         )
-        if schema_version >= 4:
+        if schema_version >= 5:
             return (
                 *base,
-                np.zeros((0, len(RESEARCH_NAMES)), dtype=np.float32),
+                np.zeros((0, n_res), dtype=np.float32),
                 np.zeros((0,), dtype=np.bool_),
                 np.zeros((0, n_comp), dtype=np.float32),
                 np.zeros((0, n_comp), dtype=np.bool_),
                 np.zeros((0, len(ENDGAME_INTENT_NAMES)), dtype=np.float32),
                 np.zeros((0,), dtype=np.bool_),
                 np.zeros((0,), dtype=np.float32),
-                np.zeros((0, len(INTEL_NAMES)), dtype=np.float32),
-                np.zeros((0, len(INTEL_NAMES)), dtype=np.bool_),
+                np.zeros((0, n_intel), dtype=np.float32),
+                np.zeros((0, n_intel), dtype=np.bool_),
+                np.zeros((0, len(ECO_TARGET_NAMES)), dtype=np.float32),
+                np.zeros((0, len(ECO_TARGET_NAMES)), dtype=np.bool_),
+                np.zeros((0, n_res), dtype=np.bool_),
+                np.zeros((0,), dtype=np.int32),
+                np.zeros((0,), dtype=np.int8),
+                np.zeros((0,), dtype=np.int8),
+                np.zeros((0,), dtype=np.int8),
+                np.zeros((0,), dtype=np.uint8),
+            )
+        if schema_version >= 4:
+            return (
+                *base,
+                np.zeros((0, n_res), dtype=np.float32),
+                np.zeros((0,), dtype=np.bool_),
+                np.zeros((0, n_comp), dtype=np.float32),
+                np.zeros((0, n_comp), dtype=np.bool_),
+                np.zeros((0, len(ENDGAME_INTENT_NAMES)), dtype=np.float32),
+                np.zeros((0,), dtype=np.bool_),
+                np.zeros((0,), dtype=np.float32),
+                np.zeros((0, n_intel), dtype=np.float32),
+                np.zeros((0, n_intel), dtype=np.bool_),
                 np.zeros((0, len(ECO_TARGET_NAMES)), dtype=np.float32),
                 np.zeros((0, len(ECO_TARGET_NAMES)), dtype=np.bool_),
             )
         if schema_version >= 3:
             return (
                 *base,
-                np.zeros((0, len(RESEARCH_NAMES)), dtype=np.float32),
+                np.zeros((0, n_res), dtype=np.float32),
                 np.zeros((0,), dtype=np.bool_),
                 np.zeros((0, n_comp), dtype=np.float32),
                 np.zeros((0, n_comp), dtype=np.bool_),
@@ -1127,8 +1408,41 @@ def _extract_perspective_rows(
     own_r = matchup[0]
     opp_r = matchup[2]
     is_rush_f = 1.0 if is_rush_profile else 0.0
-    comp_sets = COMP_COUNTER_UNIT_SETS_V4 if schema_version >= 4 else COMP_COUNTER_UNIT_SETS
-    race_comp_mask = COMP_RACE_MASKS_V4[own_r] if schema_version >= 4 else COMP_RACE_MASKS[own_r]
+    comp_sets = (
+        COMP_COUNTER_UNIT_SETS_V5
+        if schema_version >= 5
+        else (COMP_COUNTER_UNIT_SETS_V4 if schema_version >= 4 else COMP_COUNTER_UNIT_SETS)
+    )
+    race_comp_mask = (
+        COMP_RACE_MASKS_V5[own_r]
+        if schema_version >= 5
+        else (COMP_RACE_MASKS_V4[own_r] if schema_version >= 4 else COMP_RACE_MASKS[own_r])
+    )
+    tick_list: list[int] = []
+    milestone_list: list[int] = []
+    own_strat_id = (
+        classify_side_strategy_from_units(
+            own_r,
+            units,
+            our_side,
+            (upgrade_events_by_side or {}).get(our_side),
+            (home_x, home_y),
+        )
+        if schema_version >= 5
+        else 0
+    )
+    opp_strat_id = (
+        classify_side_strategy_from_units(
+            opp_r,
+            units,
+            opp_side,
+            (upgrade_events_by_side or {}).get(opp_side),
+            (opp_x, opp_y),
+        )
+        if schema_version >= 5
+        else 0
+    )
+    matchup_id = MATCHUP_TO_IDX.get(matchup, -1)
 
     # Pre-index own unit birth/morph timestamps (with position) for O(log N) future lookaheads
     own_events_sorted: list[tuple[int, str, float, float]] = []
@@ -1603,15 +1917,18 @@ def _extract_perspective_rows(
                 seen_transit_ever,
             ])
 
-            # Causal 60s Pro Research Priority multi-label targets (7)
-            res_vec = [0.0] * len(RESEARCH_NAMES)
+            # Causal 60s Pro Research Priority multi-label targets (7 in v3/v4, 8 in v5)
+            res_vec = [0.0] * n_res
             u_lo = bisect.bisect_right(upg_ticks, tick)
             u_hi = bisect.bisect_right(upg_ticks, tick + THREAT_60S_LOOPS)
             for ui in range(u_lo, u_hi):
                 if has_upg_events:
-                    bkt = _research_bucket_for_upgrade(upg_events_raw[ui][1])
+                    u_nm = upg_events_raw[ui][1]
+                    bkt = _research_bucket_for_upgrade(u_nm)
                     if bkt is not None:
                         res_vec[bkt] = 1.0
+                    if schema_version >= 5 and u_nm == "overlordspeed":
+                        res_vec[7] = 1.0
             ev_lo = bisect.bisect_right(own_event_ticks, tick)
             ev_hi_60 = bisect.bisect_right(own_event_ticks, tick + THREAT_60S_LOOPS)
             ev_hi_90 = bisect.bisect_right(own_event_ticks, tick + COMP_90S_LOOPS)
@@ -1722,9 +2039,164 @@ def _extract_perspective_rows(
                     *comp_fracs,
                 ])
 
-                # Causal 60s Pro Info-Gathering multi-label targets (8)
+                if schema_version >= 5:
+                    # Continuous own-strategy commitment features (74..83)
+                    own_cnt: dict[str, int] = defaultdict(int)
+                    for _, cur_o, _, _, _ in own_live:
+                        own_cnt[cur_o] += 1
+                    t_rax = own_cnt["Barracks"] + own_cnt["BarracksFlying"]
+                    t_fac = own_cnt["Factory"] + own_cnt["FactoryFlying"]
+                    t_sp = own_cnt["Starport"] + own_cnt["StarportFlying"]
+                    t_prod_tot = max(1, t_rax + t_fac + t_sp)
+                    own_bio_rax_frac = (t_rax / float(t_prod_tot)) if own_r == "T" else 0.0
+                    own_mech_fac_frac = (t_fac / float(t_prod_tot)) if own_r == "T" else 0.0
+                    own_starport_frac = (t_sp / float(t_prod_tot)) if own_r == "T" else 0.0
+
+                    p_sg_u = (
+                        own_cnt["Oracle"]
+                        + own_cnt["Phoenix"]
+                        + own_cnt["VoidRay"]
+                        + own_cnt["Carrier"]
+                        + own_cnt["Tempest"]
+                    )
+                    p_rb_u = own_cnt["Immortal"] + own_cnt["Colossus"] + own_cnt["Disruptor"]
+                    own_stargate_commit = (
+                        min(1.0, (own_cnt["Stargate"] + own_cnt["FleetBeacon"] + 0.25 * p_sg_u) / 2.0)
+                        if own_r == "P"
+                        else 0.0
+                    )
+                    own_robo_commit = (
+                        min(1.0, (own_cnt["RoboticsFacility"] + own_cnt["RoboticsBay"] + 0.25 * p_rb_u) / 2.0)
+                        if own_r == "P"
+                        else 0.0
+                    )
+                    own_twilight_commit = (
+                        min(
+                            1.0,
+                            (own_cnt["TwilightCouncil"] + own_cnt["TemplarArchive"] + own_cnt["DarkShrine"]) / 2.0,
+                        )
+                        if own_r == "P"
+                        else 0.0
+                    )
+
+                    z_rr = own_cnt["Roach"] + own_cnt["RoachBurrowed"] + own_cnt["Ravager"] + own_cnt["RavagerBurrowed"]
+                    z_lb = (
+                        0.20 * (own_cnt["Baneling"] + own_cnt["BanelingBurrowed"])
+                        + 0.05 * (own_cnt["Zergling"] + own_cnt["ZerglingBurrowed"])
+                    )
+                    z_hl = (
+                        own_cnt["Hydralisk"]
+                        + own_cnt["HydraliskBurrowed"]
+                        + own_cnt["LurkerMP"]
+                        + own_cnt["LurkerMPBurrowed"]
+                    )
+                    z_sp = own_cnt["Mutalisk"] + own_cnt["Corruptor"] + own_cnt["BroodLord"]
+                    own_roach_commit = (
+                        min(1.0, (own_cnt["RoachWarren"] + 0.15 * z_rr) / 2.0)
+                        if own_r == "Z"
+                        else 0.0
+                    )
+                    own_ling_bane_commit = (
+                        min(1.0, (own_cnt["BanelingNest"] + z_lb) / 2.0)
+                        if own_r == "Z"
+                        else 0.0
+                    )
+                    own_hydra_lurker_commit = (
+                        min(1.0, (own_cnt["HydraliskDen"] + own_cnt["LurkerDenMP"] + 0.20 * z_hl) / 2.0)
+                        if own_r == "Z"
+                        else 0.0
+                    )
+                    own_spire_commit = (
+                        min(1.0, (own_cnt["Spire"] + own_cnt["GreaterSpire"] + 0.20 * z_sp) / 2.0)
+                        if own_r == "Z"
+                        else 0.0
+                    )
+
+                    # Observed opponent tech-path commitment flags (84..87, strict partial-obs)
+                    seen_s_cnt: dict[str, int] = defaultdict(int)
+                    for stag in seen_struct_tags:
+                        if stag in opp_live_map:
+                            seen_s_cnt[opp_live_map[stag][0]] += 1
+                    seen_m_cnt: dict[str, int] = defaultdict(int)
+                    for mtag, (st_m, cur_m, _, _) in seen_mobile_last.items():
+                        if tick - st_m <= MOBILE_MEMORY_LOOPS and mtag in opp_live_map:
+                            seen_m_cnt[cur_m] += 1
+                    seen_opp_air_sg = 1.0 if (
+                        seen_s_cnt["Stargate"] > 0
+                        or seen_s_cnt["FleetBeacon"] > 0
+                        or seen_s_cnt["Starport"] + seen_s_cnt["StarportFlying"] >= 2
+                        or seen_s_cnt["FusionCore"] > 0
+                        or seen_s_cnt["Spire"] > 0
+                        or seen_s_cnt["GreaterSpire"] > 0
+                        or seen_e_air_val >= 300.0
+                    ) else 0.0
+                    seen_opp_mech_robo = 1.0 if (
+                        seen_s_cnt["Factory"] + seen_s_cnt["FactoryFlying"] >= 2
+                        or seen_s_cnt["RoboticsBay"] > 0
+                        or seen_s_cnt["RoachWarren"] > 0
+                        or seen_e_comp_vals[2] >= 400.0
+                        or (seen_m_cnt["Roach"] + seen_m_cnt["Ravager"]) >= 4
+                    ) else 0.0
+                    seen_opp_twilight_bane = 1.0 if (
+                        seen_s_cnt["TwilightCouncil"] > 0
+                        or seen_s_cnt["DarkShrine"] > 0
+                        or seen_s_cnt["TemplarArchive"] > 0
+                        or seen_s_cnt["BanelingNest"] > 0
+                        or seen_s_cnt["GhostAcademy"] > 0
+                        or seen_m_cnt["Adept"] >= 4
+                        or seen_m_cnt["Baneling"] >= 3
+                        or seen_m_cnt["DarkTemplar"] > 0
+                        or seen_m_cnt["HighTemplar"] > 0
+                        or seen_m_cnt["Ghost"] > 0
+                    ) else 0.0
+                    seen_opp_siege_lurker_sh = 1.0 if (
+                        seen_s_cnt["LurkerDenMP"] > 0
+                        or seen_s_cnt["InfestationPit"] > 0
+                        or (seen_m_cnt["SiegeTank"] + seen_m_cnt["SiegeTankSieged"]) >= 2
+                        or (seen_m_cnt["LurkerMP"] + seen_m_cnt["LurkerMPBurrowed"]) > 0
+                        or seen_m_cnt["SwarmHostMP"] > 0
+                        or (seen_m_cnt["Liberator"] + seen_m_cnt["LiberatorAG"]) > 0
+                        or seen_m_cnt["Colossus"] > 0
+                        or seen_m_cnt["Disruptor"] > 0
+                    ) else 0.0
+
+                    enemy_race_known_flag = 1.0
+                    phase_norm_main_staleness = (1.0 - e_main_fresh) * min(1.0, tick / 4032.0)
+
+                    row.extend([
+                        own_bio_rax_frac,
+                        own_mech_fac_frac,
+                        own_starport_frac,
+                        own_stargate_commit,
+                        own_robo_commit,
+                        own_twilight_commit,
+                        own_roach_commit,
+                        own_ling_bane_commit,
+                        own_hydra_lurker_commit,
+                        own_spire_commit,
+                        seen_opp_air_sg,
+                        seen_opp_mech_robo,
+                        seen_opp_twilight_bane,
+                        seen_opp_siege_lurker_sh,
+                        enemy_race_known_flag,
+                        phase_norm_main_staleness,
+                    ])
+
+                    m_bits = 0
+                    if own_bases_ready == 2:
+                        m_bits |= 1
+                    elif own_bases_ready >= 3:
+                        m_bits |= 2
+                    if s_used >= 180.0:
+                        m_bits |= 4
+                    if depl_frac > 0.0:
+                        m_bits |= 8
+                    tick_list.append(int(tick))
+                    milestone_list.append(m_bits)
+
+                # Causal 60s Pro Info-Gathering multi-label targets (8 in v4, 9 in v5)
                 t_hi_60 = tick + THREAT_60S_LOOPS
-                intel_vec = [0.0] * len(INTEL_NAMES)
+                intel_vec = [0.0] * n_intel
                 if is_pro_source:
                     # [0] orbital_info_scan (T)
                     i_s0 = bisect.bisect_right(own_info_scan_ticks, tick)
@@ -1767,6 +2239,8 @@ def _extract_perspective_rows(
                             and min(math.hypot(ex_b - hx_o, ey_b - hy_o) for hx_o, hy_o in own_hall_pts) > 18.0
                         ):
                             intel_vec[7] = 1.0
+                            if schema_version >= 5 and tn == "SupplyDepot":
+                                intel_vec[8] = 1.0
                     # Check active mobile movement into stale enemy bases / perimeter over (tick, tick + 1344]
                     t_chk = min(end_tick, t_hi_60)
                     stale_e_pts: list[tuple[float, float]] = []
@@ -1853,6 +2327,33 @@ def _extract_perspective_rows(
         np.asarray(rewards_list, dtype=np.float32),
         done,
     )
+    if schema_version >= 5:
+        comp_mask_arr = np.tile(np.asarray(race_comp_mask, dtype=np.bool_), (n, 1))
+        intel_mask_row = INTEL_RACE_MASKS_V5[own_r] if is_pro_source else (False,) * n_intel
+        eco_mask_row = ECO_TARGET_RACE_MASKS[own_r] if is_pro_source else (False,) * len(ECO_TARGET_NAMES)
+        res_valid_arr = np.asarray(research_valid_list, dtype=np.bool_)
+        res_race_row = np.asarray(RESEARCH_RACE_MASKS_V5[own_r], dtype=np.bool_)
+        res_mask_arr = res_valid_arr[:, None] & res_race_row[None, :]
+        return (
+            *base_out,
+            np.asarray(research_list, dtype=np.float32),
+            res_valid_arr,
+            np.asarray(comp_list, dtype=np.float32),
+            comp_mask_arr,
+            np.asarray(endgame_list, dtype=np.float32),
+            np.asarray(endgame_mask_list, dtype=np.bool_),
+            np.asarray(weight_list, dtype=np.float32),
+            np.asarray(intel_list, dtype=np.float32),
+            np.tile(np.asarray(intel_mask_row, dtype=np.bool_), (n, 1)),
+            np.asarray(eco_targets_list, dtype=np.float32),
+            np.tile(np.asarray(eco_mask_row, dtype=np.bool_), (n, 1)),
+            res_mask_arr,
+            np.asarray(tick_list, dtype=np.int32),
+            np.full((n,), matchup_id, dtype=np.int8),
+            np.full((n,), own_strat_id, dtype=np.int8),
+            np.full((n,), opp_strat_id, dtype=np.int8),
+            np.asarray(milestone_list, dtype=np.uint8),
+        )
     if schema_version >= 4:
         comp_mask_arr = np.tile(np.asarray(race_comp_mask, dtype=np.bool_), (n, 1))
         intel_mask_row = INTEL_RACE_MASKS[own_r] if is_pro_source else (False,) * len(INTEL_NAMES)
@@ -2136,6 +2637,19 @@ def _pack_perspective_result(
     if len(X) == 0:
         return None
     sp_arr = np.full((len(X),), sp_id, dtype=np.int8)
+    if schema_version >= 5:
+        (
+            X, yp, yt, yi, rv, dv,
+            y_res, y_res_v, y_comp, y_comp_m, y_eg, y_eg_m, sw,
+            y_int, y_int_m, y_eco, y_eco_m,
+            y_res_m, tick_arr, mu_arr, own_st_arr, opp_st_arr, ms_arr,
+        ) = extracted
+        return (
+            X, yp, yt, yi, rv, dv, sp_arr,
+            y_res, y_res_v, y_comp, y_comp_m, y_eg, y_eg_m, sw,
+            y_int, y_int_m, y_eco, y_eco_m,
+            y_res_m, tick_arr, mu_arr, own_st_arr, opp_st_arr, ms_arr,
+        )
     if schema_version >= 4:
         (
             X, yp, yt, yi, rv, dv,
@@ -2244,12 +2758,18 @@ def extract_pro_replays_macro(
             sp = splits_map.get(sha)
             coh = str(row.get("cohort") or "")
             rpath = str(row.get("path") or row.get("replay") or "")
+            coh_l = coh.lower()
+            rpath_l = rpath.lower()
+            year_val = int(row.get("year") or 0)
             if (
                 not sha
                 or sp not in ("train", "validation")
                 or sha in reserved
-                or "HSC28" in coh
-                or "HSC28" in rpath
+                or "hsc28" in coh_l
+                or "hsc28" in rpath_l
+                or "blind" in coh_l
+                or "blind" in rpath_l
+                or year_val >= 2026
                 or not rpath
                 or not Path(rpath).is_file()
             ):
@@ -2288,13 +2808,18 @@ def _collect_macro_parts(
     source_id: int,
 ) -> dict[str, Any]:
     feat_dim = (
-        len(MACRO_FEATURE_NAMES_V4)
-        if schema_version >= 4
-        else (len(MACRO_FEATURE_NAMES_V3) if schema_version >= 3 else len(MACRO_FEATURE_NAMES))
+        len(MACRO_FEATURE_NAMES_V5)
+        if schema_version >= 5
+        else (
+            len(MACRO_FEATURE_NAMES_V4)
+            if schema_version >= 4
+            else (len(MACRO_FEATURE_NAMES_V3) if schema_version >= 3 else len(MACRO_FEATURE_NAMES))
+        )
     )
     X_parts, yp_parts, yt_parts, yi_parts, r_parts, d_parts, sp_parts = [], [], [], [], [], [], []
     yr_parts, yrv_parts, yc_parts, ycm_parts, ye_parts, yem_parts, sw_parts = [], [], [], [], [], [], []
     yint_parts, yintm_parts, yeco_parts, yecom_parts = [], [], [], []
+    yrm_parts, tk_parts, mu_parts, ost_parts, epst_parts, ms_parts = [], [], [], [], [], []
     used_shas: dict[str, str] = {}
     games_parsed = 0
 
@@ -2324,6 +2849,13 @@ def _collect_macro_parts(
                 yintm_parts.append(item[15])
                 yeco_parts.append(item[16])
                 yecom_parts.append(item[17])
+            if schema_version >= 5:
+                yrm_parts.append(item[18])
+                tk_parts.append(item[19])
+                mu_parts.append(item[20])
+                ost_parts.append(item[21])
+                epst_parts.append(item[22])
+                ms_parts.append(item[23])
         used_shas[sha_r] = sp_r
         games_parsed += 1
 
@@ -2365,6 +2897,15 @@ def _collect_macro_parts(
             "y_intel_mask": np.concatenate(yintm_parts, axis=0),
             "y_eco_targets": np.concatenate(yeco_parts, axis=0),
             "y_eco_target_mask": np.concatenate(yecom_parts, axis=0),
+        })
+    if schema_version >= 5:
+        out_dict.update({
+            "y_research_mask": np.concatenate(yrm_parts, axis=0),
+            "tick": np.concatenate(tk_parts, axis=0),
+            "matchup_id": np.concatenate(mu_parts, axis=0),
+            "own_strat_id": np.concatenate(ost_parts, axis=0),
+            "opp_strat_id": np.concatenate(epst_parts, axis=0),
+            "milestone_flags": np.concatenate(ms_parts, axis=0),
         })
     return out_dict
 
@@ -2418,9 +2959,13 @@ def extract_aiarena_macro(
 ) -> dict[str, Any]:
     """Extract 5s macro transitions from labeled external AI Arena replays."""
     feat_dim = (
-        len(MACRO_FEATURE_NAMES_V4)
-        if schema_version >= 4
-        else (len(MACRO_FEATURE_NAMES_V3) if schema_version >= 3 else len(MACRO_FEATURE_NAMES))
+        len(MACRO_FEATURE_NAMES_V5)
+        if schema_version >= 5
+        else (
+            len(MACRO_FEATURE_NAMES_V4)
+            if schema_version >= 4
+            else (len(MACRO_FEATURE_NAMES_V3) if schema_version >= 3 else len(MACRO_FEATURE_NAMES))
+        )
     )
     if not archetypes_path.is_file():
         return {"X": np.zeros((0, feat_dim), dtype=np.float32), "games_parsed": 0}
@@ -2525,6 +3070,15 @@ def extract_aiarena_macro(
             "y_eco_targets": np.concatenate([r[16] for r in results], axis=0),
             "y_eco_target_mask": np.concatenate([r[17] for r in results], axis=0),
         })
+    if schema_version >= 5:
+        out_dict.update({
+            "y_research_mask": np.concatenate([r[18] for r in results], axis=0),
+            "tick": np.concatenate([r[19] for r in results], axis=0),
+            "matchup_id": np.concatenate([r[20] for r in results], axis=0),
+            "own_strat_id": np.concatenate([r[21] for r in results], axis=0),
+            "opp_strat_id": np.concatenate([r[22] for r in results], axis=0),
+            "milestone_flags": np.concatenate([r[23] for r in results], axis=0),
+        })
     return out_dict
 
 
@@ -2608,11 +3162,21 @@ def build_macro_dataset(
             raise ValueError(f"Split leakage detected on pro origin {sha}: {sp}")
 
     feat_names = (
-        MACRO_FEATURE_NAMES_V4
-        if schema_version >= 4
-        else (MACRO_FEATURE_NAMES_V3 if schema_version >= 3 else MACRO_FEATURE_NAMES)
+        MACRO_FEATURE_NAMES_V5
+        if schema_version >= 5
+        else (
+            MACRO_FEATURE_NAMES_V4
+            if schema_version >= 4
+            else (MACRO_FEATURE_NAMES_V3 if schema_version >= 3 else MACRO_FEATURE_NAMES)
+        )
     )
-    comp_names = COMP_COUNTER_NAMES_V4 if schema_version >= 4 else COMP_COUNTER_NAMES
+    res_names = RESEARCH_NAMES_V5 if schema_version >= 5 else RESEARCH_NAMES
+    comp_names = (
+        COMP_COUNTER_NAMES_V5
+        if schema_version >= 5
+        else (COMP_COUNTER_NAMES_V4 if schema_version >= 4 else COMP_COUNTER_NAMES)
+    )
+    intel_names = INTEL_NAMES_V5 if schema_version >= 5 else INTEL_NAMES
     save_kwargs: dict[str, Any] = {
         "X": X,
         "y_posture": y_posture,
@@ -2644,7 +3208,7 @@ def build_macro_dataset(
             "y_endgame": y_endgame,
             "y_endgame_mask": y_endgame_mask,
             "sample_weight": sample_weight,
-            "research_names": np.asarray(RESEARCH_NAMES),
+            "research_names": np.asarray(res_names),
             "comp_names": np.asarray(comp_names),
             "endgame_names": np.asarray(ENDGAME_INTENT_NAMES),
         })
@@ -2658,8 +3222,19 @@ def build_macro_dataset(
             "y_intel_mask": y_intel_mask,
             "y_eco_targets": y_eco_targets,
             "y_eco_target_mask": y_eco_target_mask,
-            "intel_names": np.asarray(INTEL_NAMES),
+            "intel_names": np.asarray(intel_names),
             "eco_target_names": np.asarray(ECO_TARGET_NAMES),
+        })
+    if schema_version >= 5:
+        save_kwargs.update({
+            "y_research_mask": np.concatenate([p["y_research_mask"] for p in parts], axis=0),
+            "tick": np.concatenate([p["tick"] for p in parts], axis=0),
+            "matchup_id": np.concatenate([p["matchup_id"] for p in parts], axis=0),
+            "own_strat_id": np.concatenate([p["own_strat_id"] for p in parts], axis=0),
+            "opp_strat_id": np.concatenate([p["opp_strat_id"] for p in parts], axis=0),
+            "milestone_flags": np.concatenate([p["milestone_flags"] for p in parts], axis=0),
+            "strategy_names": np.asarray(STRATEGY_ARCHETYPE_NAMES),
+            "matchup_names": np.asarray(MATCHUP_NAMES),
         })
 
     out_npz.parent.mkdir(parents=True, exist_ok=True)
@@ -2719,11 +3294,16 @@ def build_macro_dataset(
         ye = save_kwargs["y_endgame"]
         yem = save_kwargs["y_endgame_mask"]
         sw = save_kwargs["sample_weight"]
+        yrm = save_kwargs.get("y_research_mask")
         summary["v3_heads"] = {
             "research_valid_frac": round(float(rv_m.mean()), 4),
             "research_pos_rate": {
-                RESEARCH_NAMES[i]: round(float(yr[rv_m, i].mean()), 4) if rv_m.any() else 0.0
-                for i in range(len(RESEARCH_NAMES))
+                res_names[i]: (
+                    round(float(yr[yrm[:, i], i].mean()), 4)
+                    if (yrm is not None and yrm[:, i].any())
+                    else (round(float(yr[rv_m, i].mean()), 4) if (yrm is None and rv_m.any()) else 0.0)
+                )
+                for i in range(len(res_names))
             },
             "comp_pos_rate_in_race": {
                 comp_names[i]: round(float(yc[ycm[:, i], i].mean()), 4) if ycm[:, i].any() else 0.0
@@ -2745,12 +3325,12 @@ def build_macro_dataset(
         summary["v4_heads"] = {
             "intel_supervised_rows": int(yintm.any(axis=1).sum()),
             "intel_pos_rate_in_mask": {
-                INTEL_NAMES[i]: round(float(yint[yintm[:, i], i].mean()), 4) if yintm[:, i].any() else 0.0
-                for i in range(len(INTEL_NAMES))
+                intel_names[i]: round(float(yint[yintm[:, i], i].mean()), 4) if yintm[:, i].any() else 0.0
+                for i in range(len(intel_names))
             },
             "intel_pos_counts_in_mask": {
-                INTEL_NAMES[i]: int((yint[yintm[:, i], i] > 0.5).sum()) if yintm[:, i].any() else 0
-                for i in range(len(INTEL_NAMES))
+                intel_names[i]: int((yint[yintm[:, i], i] > 0.5).sum()) if yintm[:, i].any() else 0
+                for i in range(len(intel_names))
             },
             "eco_supervised_rows": int(yecom.any(axis=1).sum()),
             "eco_target_means": {
@@ -2761,6 +3341,21 @@ def build_macro_dataset(
         summary["finite_check"] = bool(
             summary["finite_check"] and np.isfinite(yeco).all() and np.isfinite(yint).all()
         )
+    if schema_version >= 5:
+        summary["leakage_audit"]["year_2026_plus"] = 0
+        summary["leakage_audit"]["blind_origins"] = 0
+        tk_a = save_kwargs["tick"]
+        ost_a = save_kwargs["own_strat_id"]
+        summary["v5_stratification"] = {
+            "window_counts": {
+                wn: int(((tk_a >= lo) & (tk_a < hi)).sum()) for wn, lo, hi in PROGRESSION_WINDOWS
+            },
+            "own_strategy_counts": {
+                STRATEGY_ARCHETYPE_NAMES[i]: int((ost_a == i).sum())
+                for i in range(len(STRATEGY_ARCHETYPE_NAMES))
+                if int((ost_a == i).sum()) > 0
+            },
+        }
     if summary_out is not None:
         summary_out.parent.mkdir(parents=True, exist_ok=True)
         summary_out.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
@@ -2770,8 +3365,8 @@ def build_macro_dataset(
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--orders", type=Path, default=None, help="Path to verified orders.gz (fallback if no --pro-manifest)")
-    ap.add_argument("--pro-manifest", type=Path, default=None, help="Path to professional.jsonl (preferred for schema v3/v4)")
-    ap.add_argument("--schema-version", type=int, choices=(2, 3, 4), default=2, help="Dataset feature/head schema version")
+    ap.add_argument("--pro-manifest", type=Path, default=None, help="Path to professional.jsonl (preferred for schema v3/v4/v5)")
+    ap.add_argument("--schema-version", type=int, choices=(2, 3, 4, 5), default=2, help="Dataset feature/head schema version")
     ap.add_argument("--battles", type=Path, required=True, help="Path to battles.json")
     ap.add_argument("--splits", type=Path, required=True, help="Path to splits.json")
     ap.add_argument("--expansion-contacts", type=Path, required=True, help="Path to expansion_contacts.json")

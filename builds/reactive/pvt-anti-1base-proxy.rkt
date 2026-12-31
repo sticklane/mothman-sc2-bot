@@ -14,10 +14,11 @@
    [18  cybernetics-core #:placement main]
    [19  assimilator      #:total 2]
    [19  pylon            #:placement main]
+   [20  gateway          #:placement main]
+   [@cyber shield-battery #:placement main #:parallel #t]
    [@cyber stalker 2     #:chrono #t]
    [@cyber warp-gate-research]
-   [@cyber shield-battery #:placement main]
-   [23  gateway]
+   [23  shield-battery   #:total 2 #:placement main #:parallel #t]
    [24  expand           #:when (or (natural-safe?) (time>= 200.0)) #:parallel #t] ; pro-data: unlock Natural when safe or >= 200s without active home breach
    [26  robotics-facility]
    [@robo observer]

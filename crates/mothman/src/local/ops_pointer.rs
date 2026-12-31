@@ -1,13 +1,13 @@
-//! 2.5-second looped graph-attention operational pointer model (`pro-ops-pointer-v1`).
+//! 2.5-second looped graph-attention operational pointer model (`pro-ops-pointer-v1|v2|v3`).
 //!
-//! Operates strictly on fog-of-war-only `MapGraph` features (`node_feats [16, 26]`,
-//! `global_feats [12]`, `node_mask [16]`) matching Contract D (#388 + #389) 1:1.
-//! Strict no-op before `OPS_POINTER_MIN_TICK` (6720 = 5:00) so all 24/24 certified
-//! opening pairs stay 100% untouched.
+//! Operates strictly on fog-of-war-only `MapGraph` features (`node_feats [16, 28]`,
+//! `global_feats [22]`, `node_mask [16]`) matching `pro_ops_extract.py` 1:1.
+//! Strict no-op before `OPS_POINTER_MIN_TICK` (6720 = 5:00) on explicit opening books,
+//! or `OPS_POINTER_EARLY_MIN_TICK_V3` (1344 = 1:00) for v3 auto-pro-book matchplay.
 
 use crate::local::map_graph::{
-    MAX_MAP_NODES, OPS_GLOBAL_FEAT_DIM, OPS_GLOBAL_FEAT_DIM_V2, OPS_NODE_FEAT_DIM,
-    OPS_NODE_FEAT_DIM_V2,
+    MAX_MAP_NODES, OPS_GLOBAL_FEAT_DIM, OPS_GLOBAL_FEAT_DIM_V2, OPS_GLOBAL_FEAT_DIM_V3,
+    OPS_NODE_FEAT_DIM, OPS_NODE_FEAT_DIM_V2, OPS_NODE_FEAT_DIM_V3,
 };
 use serde::Deserialize;
 use std::env;
@@ -17,11 +17,14 @@ use std::sync::Arc;
 
 pub const OPS_POINTER_SCHEMA: u32 = 1;
 pub const OPS_POINTER_SCHEMA_V2: u32 = 2;
+pub const OPS_POINTER_SCHEMA_V3: u32 = 3;
 pub const OPS_POINTER_NAME: &str = "pro-ops-pointer-v1";
 pub const OPS_POINTER_NAME_V2: &str = "pro-ops-pointer-v2";
+pub const OPS_POINTER_NAME_V3: &str = "pro-ops-pointer-v3";
 pub const OPS_POINTER_STEP_LOOPS: u32 = 56;
 pub const OPS_POINTER_MIN_TICK: u32 = 6720; // 5:00 - strict opening guard
 pub const OPS_POINTER_EARLY_MIN_TICK: u32 = 2688; // 2:00 - exact v2 training start tick
+pub const OPS_POINTER_EARLY_MIN_TICK_V3: u32 = 1344; // 1:00 - exact v3 training start tick
 pub const NUM_OPS_TASKS: usize = 6;
 pub const NUM_OPS_TASKS_V2: usize = 8;
 pub const NUM_REINFORCE_MODES: usize = 3;
@@ -135,6 +138,10 @@ pub struct OpsPointerBundle {
     pub node_feat_dim: usize,
     pub global_feat_dim: usize,
     #[serde(default)]
+    pub node_feature_names: Vec<String>,
+    #[serde(default)]
+    pub global_feature_names: Vec<String>,
+    #[serde(default)]
     pub task_names: Vec<String>,
     #[serde(default)]
     pub reinforce_names: Vec<String>,
@@ -175,7 +182,8 @@ impl OpsPointerBundle {
 
     pub fn validate(&self) -> Result<(), String> {
         let valid_header = (self.schema == OPS_POINTER_SCHEMA && self.name == OPS_POINTER_NAME)
-            || (self.schema == OPS_POINTER_SCHEMA_V2 && self.name == OPS_POINTER_NAME_V2);
+            || (self.schema == OPS_POINTER_SCHEMA_V2 && self.name == OPS_POINTER_NAME_V2)
+            || (self.schema == OPS_POINTER_SCHEMA_V3 && self.name == OPS_POINTER_NAME_V3);
         if !valid_header {
             return Err(format!(
                 "unsupported ops_pointer schema={} name={}",
@@ -189,16 +197,16 @@ impl OpsPointerBundle {
             ));
         }
         if self.node_feat_dim == 0
-            || self.node_feat_dim > OPS_NODE_FEAT_DIM_V2
+            || self.node_feat_dim > OPS_NODE_FEAT_DIM_V3
             || self.global_feat_dim == 0
-            || self.global_feat_dim > OPS_GLOBAL_FEAT_DIM_V2
+            || self.global_feat_dim > OPS_GLOBAL_FEAT_DIM_V3
         {
             return Err(format!(
                 "unsupported ops_pointer feat dims node={} global={}",
                 self.node_feat_dim, self.global_feat_dim
             ));
         }
-        let expected_tasks = if self.schema == OPS_POINTER_SCHEMA_V2 {
+        let expected_tasks = if self.schema >= OPS_POINTER_SCHEMA_V2 {
             NUM_OPS_TASKS_V2
         } else {
             NUM_OPS_TASKS
@@ -275,6 +283,17 @@ impl OpsPointerBundle {
         &self,
         node_feats: &[[f32; OPS_NODE_FEAT_DIM_V2]; MAX_MAP_NODES],
         global_feats: &[f32; OPS_GLOBAL_FEAT_DIM_V2],
+        node_mask: &[f32; MAX_MAP_NODES],
+    ) -> OpsPointerOutput {
+        self.forward_generic(node_feats, global_feats, node_mask)
+    }
+
+    /// Exact pure-Rust forward pass matching W16-v3.6 (`v3`, 28/22/8; backward-compatible with
+    /// `v1`/`v2` bundles by reading their leading `node_feat_dim`/`global_feat_dim`).
+    pub fn forward_v3(
+        &self,
+        node_feats: &[[f32; OPS_NODE_FEAT_DIM_V3]; MAX_MAP_NODES],
+        global_feats: &[f32; OPS_GLOBAL_FEAT_DIM_V3],
         node_mask: &[f32; MAX_MAP_NODES],
     ) -> OpsPointerOutput {
         self.forward_generic(node_feats, global_feats, node_mask)
@@ -595,6 +614,20 @@ impl OpsPointerController {
         self.model.is_some()
     }
 
+    pub fn schema(&self) -> Option<u32> {
+        self.model.as_ref().map(|m| m.schema)
+    }
+
+    /// Early activation tick matching the loaded bundle's training horizon (`1:00` for v3,
+    /// `2:00` for v2/v1).
+    pub fn early_min_tick(&self) -> u32 {
+        if self.schema().is_some_and(|s| s >= OPS_POINTER_SCHEMA_V3) {
+            OPS_POINTER_EARLY_MIN_TICK_V3
+        } else {
+            OPS_POINTER_EARLY_MIN_TICK
+        }
+    }
+
     pub fn weights_sha256(&self) -> Option<&str> {
         self.weights_sha256.as_deref()
     }
@@ -667,6 +700,72 @@ impl OpsPointerController {
             global_feats,
             node_mask,
         )
+    }
+
+    /// Evaluate `OpsPointer v3` (`28d`/`22d`, backward-compatible with `v1`/`v2` bundles).
+    /// Strict no-op before `OPS_POINTER_MIN_TICK` (5:00).
+    pub fn observe_v3(
+        &mut self,
+        tick: u32,
+        home_threat: bool,
+        node_feats: &[[f32; OPS_NODE_FEAT_DIM_V3]; MAX_MAP_NODES],
+        global_feats: &[f32; OPS_GLOBAL_FEAT_DIM_V3],
+        node_mask: &[f32; MAX_MAP_NODES],
+    ) -> OpsPointerAdvice {
+        self.observe_v3_from(
+            tick,
+            OPS_POINTER_MIN_TICK,
+            home_threat,
+            node_feats,
+            global_feats,
+            node_mask,
+        )
+    }
+
+    /// Evaluate `OpsPointer v3` from `early_min_tick()` (`1:00` for v3, `2:00` for v2) onward.
+    pub fn observe_v3_early(
+        &mut self,
+        tick: u32,
+        home_threat: bool,
+        node_feats: &[[f32; OPS_NODE_FEAT_DIM_V3]; MAX_MAP_NODES],
+        global_feats: &[f32; OPS_GLOBAL_FEAT_DIM_V3],
+        node_mask: &[f32; MAX_MAP_NODES],
+    ) -> OpsPointerAdvice {
+        let min_tick = self.early_min_tick();
+        self.observe_v3_from(
+            tick,
+            min_tick,
+            home_threat,
+            node_feats,
+            global_feats,
+            node_mask,
+        )
+    }
+
+    fn observe_v3_from(
+        &mut self,
+        tick: u32,
+        min_tick: u32,
+        home_threat: bool,
+        node_feats: &[[f32; OPS_NODE_FEAT_DIM_V3]; MAX_MAP_NODES],
+        global_feats: &[f32; OPS_GLOBAL_FEAT_DIM_V3],
+        node_mask: &[f32; MAX_MAP_NODES],
+    ) -> OpsPointerAdvice {
+        let Some(model) = &self.model else {
+            return OpsPointerAdvice::default();
+        };
+        if tick < min_tick {
+            return OpsPointerAdvice::default();
+        }
+        let step = model.step_loops.max(1);
+        let due = self
+            .last_eval_tick
+            .is_none_or(|prev| tick.saturating_sub(prev) >= step);
+        if !due && !home_threat {
+            return self.current;
+        }
+        let out = model.forward_v3(node_feats, global_feats, node_mask);
+        self.apply_output(tick, home_threat, &out, node_mask)
     }
 
     fn observe_v2_from(
@@ -783,6 +882,8 @@ mod tests {
             max_nodes: MAX_MAP_NODES,
             node_feat_dim: nf_dim,
             global_feat_dim: OPS_GLOBAL_FEAT_DIM,
+            node_feature_names: vec![],
+            global_feature_names: vec![],
             task_names: vec![],
             reinforce_names: vec![],
             dims: OpsPointerDims {
@@ -847,6 +948,107 @@ mod tests {
         assert!(ctrl.observe(6720, false, &nf, &gf, &mask).active);
     }
 
+    #[test]
+    fn ops_pointer_v3_validates_28d_22d_and_activates_from_1m_early_horizon() {
+        let d = 8;
+        let nh = 2;
+        let ff = 8;
+        let rh = 6;
+        let lin = |out: usize, inp: usize, val: f32| LinearLayer {
+            w: vec![vec![val; inp]; out],
+            b: (0..out).map(|i| i as f32 * 0.01).collect(),
+        };
+        let ln = |dim: usize| LayerNormParams {
+            w: vec![1.0; dim],
+            b: vec![0.0; dim],
+        };
+        let bundle = OpsPointerBundle {
+            schema: OPS_POINTER_SCHEMA_V3,
+            name: OPS_POINTER_NAME_V3.into(),
+            step_loops: OPS_POINTER_STEP_LOOPS,
+            max_nodes: MAX_MAP_NODES,
+            node_feat_dim: OPS_NODE_FEAT_DIM_V3,
+            global_feat_dim: OPS_GLOBAL_FEAT_DIM_V3,
+            node_feature_names: crate::local::map_graph::NODE_FEATURE_NAMES_V3
+                .iter()
+                .map(|&s| s.to_owned())
+                .collect(),
+            global_feature_names: crate::local::map_graph::GLOBAL_FEATURE_NAMES_V3
+                .iter()
+                .map(|&s| s.to_owned())
+                .collect(),
+            task_names: vec![],
+            reinforce_names: vec![],
+            dims: OpsPointerDims {
+                d,
+                n_heads: nh,
+                ff_dim: ff,
+                loop_steps: 3,
+                reinforce_h: rh,
+            },
+            norm: OpsPointerNorm {
+                node_mean: vec![0.0; OPS_NODE_FEAT_DIM_V3],
+                node_inv_std: vec![1.0; OPS_NODE_FEAT_DIM_V3],
+                global_mean: vec![0.0; OPS_GLOBAL_FEAT_DIM_V3],
+                global_inv_std: vec![1.0; OPS_GLOBAL_FEAT_DIM_V3],
+            },
+            weights: OpsPointerWeights {
+                node_fc: lin(d, OPS_NODE_FEAT_DIM_V3 + OPS_GLOBAL_FEAT_DIM_V3, 0.02),
+                node_ln: ln(d),
+                attn_ln: ln(d),
+                attn_qkv: lin(3 * d, d, 0.03),
+                attn_proj: lin(d, d, 0.02),
+                ffn_ln: ln(d),
+                ffn_fc1: lin(ff, d, 0.02),
+                ffn_fc2: lin(d, ff, 0.02),
+                step_emb: Some(vec![vec![0.01; d]; 3]),
+                pointer_head: lin(NUM_OPS_TASKS_V2, 2 * d, 0.04),
+                reinforce_fc: lin(rh, 2 * d + OPS_GLOBAL_FEAT_DIM_V3, 0.02),
+                reinforce_ln: ln(rh),
+                reinforce_head: lin(NUM_REINFORCE_MODES, rh, 0.05),
+            },
+            calibration: OpsPointerCalibration {
+                pointer_temps: vec![1.0; NUM_OPS_TASKS_V2],
+                reinforce_temp: 1.0,
+            },
+        };
+        bundle.validate().expect("valid v3 ops pointer bundle");
+        let nf = [[0.15_f32; OPS_NODE_FEAT_DIM_V3]; MAX_MAP_NODES];
+        let gf = [0.2_f32; OPS_GLOBAL_FEAT_DIM_V3];
+        let mut mask = [0.0_f32; MAX_MAP_NODES];
+        for v in &mut mask[0..8] {
+            *v = 1.0;
+        }
+        let out = bundle.forward_v3(&nf, &gf, &mask);
+        assert_eq!(out.node_probs.len(), NUM_OPS_TASKS_V2);
+        for row in &out.node_probs {
+            let sum: f32 = row.iter().sum();
+            assert!((sum - 1.0).abs() < 1e-4);
+            for &prob in &row[8..] {
+                assert_eq!(prob, 0.0);
+            }
+        }
+        let mut ctrl = OpsPointerController {
+            model: Some(Arc::new(bundle)),
+            weights_sha256: Some("v3test".into()),
+            ..Default::default()
+        };
+        assert_eq!(ctrl.early_min_tick(), OPS_POINTER_EARLY_MIN_TICK_V3);
+        assert!(!ctrl.observe_v3_early(1340, false, &nf, &gf, &mask).active);
+        assert!(ctrl.observe_v3_early(1344, false, &nf, &gf, &mask).active);
+        assert!(!ctrl.observe_v3(6716, false, &nf, &gf, &mask).active);
+        assert!(ctrl.observe_v3(6720, false, &nf, &gf, &mask).active);
+    }
+
+    #[test]
+    fn ops_pointer_load_default_validates_embedded_weights_when_configured() {
+        let ctrl = OpsPointerController::load_default().expect("load_default must validate");
+        if let Some(sha) = ctrl.weights_sha256() {
+            assert_eq!(sha.len(), 64);
+            assert!(ctrl.has_model());
+        }
+    }
+
     #[derive(Deserialize)]
     struct GoldenFile {
         model_sha256: String,
@@ -870,18 +1072,38 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires MOTHMAN_OPS_POINTER_GOLDEN_DIR pointing to ops_pointer_v1|v2.json + golden_vectors.json"]
+    #[ignore = "requires MOTHMAN_OPS_POINTER_GOLDEN_DIR pointing to ops_pointer_v1|v2|v3.json + golden_vectors.json"]
     fn ops_pointer_v1_golden_vectors_match_python_when_exported() {
         let dir =
             env::var("MOTHMAN_OPS_POINTER_GOLDEN_DIR").expect("set MOTHMAN_OPS_POINTER_GOLDEN_DIR");
         let base = Path::new(&dir);
-        let model_path = if base.join("ops_pointer_v2.json").exists() {
+        let model_path = if base.join("ops_pointer_v3.json").exists() {
+            base.join("ops_pointer_v3.json")
+        } else if base.join("ops_pointer_v2.json").exists() {
             base.join("ops_pointer_v2.json")
         } else {
             base.join("ops_pointer_v1.json")
         };
         let (bundle, sha) =
             OpsPointerBundle::from_file(&model_path).expect("load ops_pointer json");
+        if bundle.schema == OPS_POINTER_SCHEMA_V3 {
+            let expected_nf: Vec<String> = crate::local::map_graph::NODE_FEATURE_NAMES_V3
+                .iter()
+                .map(|&s| s.to_owned())
+                .collect();
+            let expected_gf: Vec<String> = crate::local::map_graph::GLOBAL_FEATURE_NAMES_V3
+                .iter()
+                .map(|&s| s.to_owned())
+                .collect();
+            assert_eq!(
+                bundle.node_feature_names, expected_nf,
+                "Rust map_graph NODE_FEATURE_NAMES_V3 must match ops_pointer_v3.json slot-for-slot"
+            );
+            assert_eq!(
+                bundle.global_feature_names, expected_gf,
+                "Rust map_graph GLOBAL_FEATURE_NAMES_V3 must match ops_pointer_v3.json slot-for-slot"
+            );
+        }
         let gtxt =
             fs::read_to_string(base.join("golden_vectors.json")).expect("read golden_vectors.json");
         let golden: GoldenFile = serde_json::from_str(&gtxt).expect("parse golden_vectors.json");
@@ -891,18 +1113,18 @@ mod tests {
         let n_tasks = bundle.num_tasks();
         let mut max_diff = 0.0_f32;
         for (ci, case) in golden.cases.iter().enumerate() {
-            let mut nf = [[0.0_f32; OPS_NODE_FEAT_DIM_V2]; MAX_MAP_NODES];
+            let mut nf = [[0.0_f32; OPS_NODE_FEAT_DIM_V3]; MAX_MAP_NODES];
             for (i, row) in case.node_feats.iter().enumerate().take(MAX_MAP_NODES) {
-                for (k, &v) in row.iter().enumerate().take(OPS_NODE_FEAT_DIM_V2) {
+                for (k, &v) in row.iter().enumerate().take(OPS_NODE_FEAT_DIM_V3) {
                     nf[i][k] = v;
                 }
             }
-            let mut gf = [0.0_f32; OPS_GLOBAL_FEAT_DIM_V2];
+            let mut gf = [0.0_f32; OPS_GLOBAL_FEAT_DIM_V3];
             for (k, &v) in case
                 .global_feats
                 .iter()
                 .enumerate()
-                .take(OPS_GLOBAL_FEAT_DIM_V2)
+                .take(OPS_GLOBAL_FEAT_DIM_V3)
             {
                 gf[k] = v;
             }
@@ -910,7 +1132,7 @@ mod tests {
             for (i, &v) in case.node_mask.iter().enumerate().take(MAX_MAP_NODES) {
                 mask[i] = v;
             }
-            let out = bundle.forward_v2(&nf, &gf, &mask);
+            let out = bundle.forward_v3(&nf, &gf, &mask);
             assert_eq!(out.node_logits.len(), n_tasks);
             for t in 0..n_tasks {
                 for (i, &m) in mask.iter().enumerate() {

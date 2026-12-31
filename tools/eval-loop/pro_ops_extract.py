@@ -32,7 +32,8 @@ if str(HERE) not in sys.path:
 import pro_macro_extract as PME
 
 OPS_STEP_LOOPS: int = 56          # 2.5 seconds at Faster (22.4 loops/sec)
-OPS_START_TICK: int = 2688        # >= 2:00 (skip trivial opening)
+OPS_START_TICK: int = 2688        # >= 2:00 (v1/v2 backward-compatible start)
+OPS_START_TICK_V3: int = 1344     # >= 1:00 (v3 early recon/harass/perimeter start)
 OPS_LOOKAHEAD_20S: int = 448      # 20.0s causal pointer lookahead
 OPS_LOOKAHEAD_15S: int = 336      # 15.0s reinforcement routing lookahead
 OPS_RECENT_30S: int = 672         # 30.0s recently-attacked / mobile memory window
@@ -81,6 +82,9 @@ assert NODE_FEAT_DIM == 26
 NODE_FEATURE_NAMES_V2: tuple[str, ...] = (*NODE_FEATURE_NAMES, "remaining_gas_frac")
 NODE_FEAT_DIM_V2: int = len(NODE_FEATURE_NAMES_V2)
 assert NODE_FEAT_DIM_V2 == 27
+NODE_FEATURE_NAMES_V3: tuple[str, ...] = (*NODE_FEATURE_NAMES_V2, "node_local_val_adv")
+NODE_FEAT_DIM_V3: int = len(NODE_FEATURE_NAMES_V3)
+assert NODE_FEAT_DIM_V3 == 28
 
 GLOBAL_FEATURE_NAMES: tuple[str, ...] = (
     "own_protoss",
@@ -105,6 +109,56 @@ GLOBAL_FEATURE_NAMES_V2: tuple[str, ...] = (
 )
 GLOBAL_FEAT_DIM_V2: int = len(GLOBAL_FEATURE_NAMES_V2)
 assert GLOBAL_FEAT_DIM_V2 == 14
+GLOBAL_FEATURE_NAMES_V3: tuple[str, ...] = (
+    *GLOBAL_FEATURE_NAMES_V2,
+    "own_bases_norm",
+    "depleted_bases_frac",
+    "enemy_race_known_flag",
+    "phase_norm_main_staleness",
+    "own_mobile_harass_frac",
+    "own_siege_heavy_frac",
+    "seen_enemy_mobile_harass_frac",
+    "seen_enemy_siege_heavy_frac",
+)
+GLOBAL_FEAT_DIM_V3: int = len(GLOBAL_FEATURE_NAMES_V3)
+assert GLOBAL_FEAT_DIM_V3 == 22
+
+MOBILE_HARASS_UNIT_TYPES: frozenset[str] = frozenset({
+    "Zergling",
+    "ZerglingBurrowed",
+    "Baneling",
+    "BanelingBurrowed",
+    "Mutalisk",
+    "Reaper",
+    "Hellion",
+    "HellionTank",
+    "Cyclone",
+    "Medivac",
+    "Banshee",
+    "Adept",
+    "Oracle",
+    "Phoenix",
+    "WarpPrism",
+    "WarpPrismPhasing",
+    "DarkTemplar",
+})
+SIEGE_HEAVY_UNIT_TYPES: frozenset[str] = frozenset({
+    "SiegeTank",
+    "SiegeTankSieged",
+    "Liberator",
+    "LiberatorAG",
+    "Thor",
+    "ThorAP",
+    "Colossus",
+    "Immortal",
+    "HighTemplar",
+    "Disruptor",
+    "LurkerMP",
+    "LurkerMPBurrowed",
+    "SwarmHostMP",
+    "SwarmHostBurrowedMP",
+    "BroodLord",
+})
 
 TASK_NAMES: tuple[str, ...] = (
     "main_push",
@@ -375,7 +429,7 @@ def _parse_ops_replay(
 
         with _streams(rpath) as (archive, header, proto):
             end_tick = int(header["m_elapsedGameLoops"])
-            if end_tick < OPS_START_TICK + OPS_LOOKAHEAD_20S:
+            if end_tick < OPS_START_TICK_V3 + OPS_LOOKAHEAD_20S:
                 return None
             tracker_raw = archive.read_file("replay.tracker.events")
             if not tracker_raw:
@@ -389,6 +443,7 @@ def _parse_ops_replay(
             users: dict[int, int] = {}
             raw_pos_by_tag: dict[int, list[tuple[int, float, float]]] = defaultdict(list)
             econ_by_side: dict[int, list[tuple[int, float]]] = defaultdict(list)
+            upgrade_events_by_side: dict[int, list[tuple[int, str]]] = defaultdict(list)
 
             for ev in proto.decode_replay_tracker_events(tracker_raw):
                 et = ev["_event"]
@@ -441,6 +496,11 @@ def _parse_ops_replay(
                     if pid in (1, 2):
                         st = ev.get("m_stats") or {}
                         econ_by_side[pid].append((t, float(st.get("m_scoreValueFoodUsed", 0)) / 4096.0))
+                elif et == "NNet.Replay.Tracker.SUpgradeEvent":
+                    pid = int(ev.get("m_playerId") or 0)
+                    un = (ev.get("m_upgradeTypeName") or b"").decode("utf-8", errors="replace")
+                    if pid in (1, 2) and PME.is_real_upgrade(un):
+                        upgrade_events_by_side[pid].append((t, un))
 
             recon_cmds = (
                 PME.parse_recon_game_events(archive, header, proto, users)
@@ -470,6 +530,7 @@ def _parse_ops_replay(
             "bases": bases,
             "watchtowers": watchtowers,
             "recon_cmds_by_side": recon_cmds,
+            "upgrade_events_by_side": dict(upgrade_events_by_side),
         }
     except (OSError, KeyError, ValueError, TypeError, RuntimeError):
         return None
@@ -499,12 +560,20 @@ def _extract_ops_perspective(
     end_tick: int,
     step_loops: int = OPS_STEP_LOOPS,
     recon_cmds_by_side: dict[int, list[tuple[int, str, float | None, float | None]]] | None = None,
+    upgrade_events_by_side: dict[int, list[tuple[int, str]]] | None = None,
     schema_version: int = 1,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+) -> tuple[Any, ...]:
     """Extract 2.5s spatial operations snapshots & causal targets for one replay perspective."""
     opp_side = 3 - our_side
-    nf_dim = NODE_FEAT_DIM_V2 if schema_version >= 2 else NODE_FEAT_DIM
+    nf_dim = (
+        NODE_FEAT_DIM_V3
+        if schema_version >= 3
+        else (NODE_FEAT_DIM_V2 if schema_version >= 2 else NODE_FEAT_DIM)
+    )
     n_tasks = NUM_TASKS_V2 if schema_version >= 2 else NUM_TASKS
+    start_tick_ops = OPS_START_TICK_V3 if schema_version >= 3 else OPS_START_TICK
+    if end_tick < start_tick_ops + OPS_LOOKAHEAD_20S:
+        return _empty_ops_arrays(schema_version)
 
     def _pos_at(tag: int, tick: int, bx: float, by: float) -> tuple[float, float]:
         ts = pos_ticks_by_tag.get(tag)
@@ -647,7 +716,7 @@ def _extract_ops_perspective(
     econ_rows = econ_by_side.get(our_side) or []
     econ_ticks = [r[0] for r in econ_rows]
 
-    ticks = list(range(OPS_START_TICK, end_tick - OPS_LOOKAHEAD_15S + 1, step_loops))
+    ticks = list(range(start_tick_ops, end_tick - OPS_LOOKAHEAD_15S + 1, step_loops))
     if len(ticks) < 2:
         return _empty_ops_arrays(schema_version)
 
@@ -658,6 +727,31 @@ def _extract_ops_perspective(
 
     own_r = matchup[0]
     opp_r = matchup[2]
+    own_strat_id = (
+        PME.classify_side_strategy_from_units(
+            own_r,
+            units,
+            our_side,
+            (upgrade_events_by_side or {}).get(our_side),
+            (hx, hy),
+        )
+        if schema_version >= 3
+        else 0
+    )
+    opp_strat_id = (
+        PME.classify_side_strategy_from_units(
+            opp_r,
+            units,
+            opp_side,
+            (upgrade_events_by_side or {}).get(opp_side),
+            (ox, oy),
+        )
+        if schema_version >= 3
+        else 0
+    )
+    matchup_id = PME.MATCHUP_TO_IDX.get(matchup, -1)
+    out_ticks: list[int] = []
+    out_milestones: list[int] = []
     r_onehot = [
         1.0 if own_r == "P" else 0.0,
         1.0 if own_r == "T" else 0.0,
@@ -943,8 +1037,12 @@ def _extract_ops_perspective(
                     tot_cap = max(1, node_geyser_total[ni]) * GEYSER_DEPLETE_LOOPS
                     rem_gas = max(0.0, min(1.0, 1.0 - cum_gl / tot_cap))
                 nf[ni, 26] = rem_gas
+            if schema_version >= 3:
+                nf[ni, 27] = math.tanh(
+                    math.log((own_val_near + own_stat_val + 200.0) / (seen_e_val_near + seen_e_stat_val + 200.0))
+                )
 
-        # Global features (12 in v1, 14 in v2)
+        # Global features (12 in v1, 14 in v2, 22 in v3)
         if econ_ticks:
             eidx = max(0, bisect.bisect_right(econ_ticks, tick) - 1)
             s_used = econ_rows[eidx][1]
@@ -970,6 +1068,58 @@ def _extract_ops_perspective(
             else:
                 e_exp_f = e_main_f
             g_row.extend([e_main_f, e_exp_f])
+        if schema_version >= 3:
+            own_base_indices = [ni for ni in range(k_nodes) if node_is_own_base[ni]]
+            own_bases_cnt = len(own_base_indices)
+            act_bases_cnt = sum(1 for ni in own_base_indices if nf[ni, 17] > 0.05)
+            depl_frac = (
+                max(0.0, min(1.0, (own_bases_cnt - act_bases_cnt) / float(own_bases_cnt)))
+                if own_bases_cnt > 0
+                else 0.0
+            )
+            own_mob_val = sum(
+                PME.COMBAT_UNIT_VALUE.get(cur, 0.0)
+                for _, cur, _, _, _ in own_live
+                if cur in MOBILE_HARASS_UNIT_TYPES
+            )
+            own_siege_val = sum(
+                PME.COMBAT_UNIT_VALUE.get(cur, 0.0)
+                for _, cur, _, _, _ in own_live
+                if cur in SIEGE_HEAVY_UNIT_TYPES
+            )
+            e_mob_val = sum(
+                PME.COMBAT_UNIT_VALUE.get(cur, 0.0)
+                for cur, _, _ in seen_e_mobiles
+                if cur in MOBILE_HARASS_UNIT_TYPES
+            )
+            e_siege_val = sum(
+                PME.COMBAT_UNIT_VALUE.get(cur, 0.0)
+                for cur, _, _ in seen_e_mobiles
+                if cur in SIEGE_HEAVY_UNIT_TYPES
+            )
+            own_denom = max(1.0, own_army_val)
+            e_denom = max(1.0, seen_e_army_val)
+            g_row.extend([
+                min(2.0, own_bases_cnt / 5.0),
+                depl_frac,
+                1.0,
+                (1.0 - e_main_f) * min(1.0, tick / 4032.0),
+                min(1.0, own_mob_val / own_denom) if own_army_val > 1e-6 else 0.0,
+                min(1.0, own_siege_val / own_denom) if own_army_val > 1e-6 else 0.0,
+                min(1.0, e_mob_val / e_denom) if seen_e_army_val > 1e-6 else 0.0,
+                min(1.0, e_siege_val / e_denom) if seen_e_army_val > 1e-6 else 0.0,
+            ])
+            m_bits = 0
+            if own_bases_cnt == 2:
+                m_bits |= 1
+            elif own_bases_cnt >= 3:
+                m_bits |= 2
+            if s_used >= 180.0:
+                m_bits |= 4
+            if depl_frac > 0.0:
+                m_bits |= 8
+            out_ticks.append(int(tick))
+            out_milestones.append(m_bits)
 
         # =====================================================================
         # CAUSAL MULTI-FRONT TARGETS OVER [tick, tick + 448 (20s)]
@@ -1376,7 +1526,7 @@ def _extract_ops_perspective(
 
     if not out_node_feats:
         return _empty_ops_arrays(schema_version)
-    return (
+    base_res = (
         np.stack(out_node_feats, axis=0),
         np.stack(out_node_mask, axis=0),
         np.asarray(out_global, dtype=np.float32),
@@ -1385,15 +1535,34 @@ def _extract_ops_perspective(
         np.asarray(out_y_reinf, dtype=np.int64),
         np.asarray(out_y_reinf_v, dtype=np.bool_),
     )
+    if schema_version >= 3:
+        n_rows = len(out_node_feats)
+        return (
+            *base_res,
+            np.asarray(out_ticks, dtype=np.int32),
+            np.full((n_rows,), matchup_id, dtype=np.int8),
+            np.full((n_rows,), own_strat_id, dtype=np.int8),
+            np.full((n_rows,), opp_strat_id, dtype=np.int8),
+            np.asarray(out_milestones, dtype=np.uint8),
+        )
+    return base_res
 
 
 def _empty_ops_arrays(
     schema_version: int = 1,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    nf_dim = NODE_FEAT_DIM_V2 if schema_version >= 2 else NODE_FEAT_DIM
-    gf_dim = GLOBAL_FEAT_DIM_V2 if schema_version >= 2 else GLOBAL_FEAT_DIM
+) -> tuple[Any, ...]:
+    nf_dim = (
+        NODE_FEAT_DIM_V3
+        if schema_version >= 3
+        else (NODE_FEAT_DIM_V2 if schema_version >= 2 else NODE_FEAT_DIM)
+    )
+    gf_dim = (
+        GLOBAL_FEAT_DIM_V3
+        if schema_version >= 3
+        else (GLOBAL_FEAT_DIM_V2 if schema_version >= 2 else GLOBAL_FEAT_DIM)
+    )
     n_tasks = NUM_TASKS_V2 if schema_version >= 2 else NUM_TASKS
-    return (
+    base = (
         np.zeros((0, MAX_NODES, nf_dim), dtype=np.float32),
         np.zeros((0, MAX_NODES), dtype=np.float32),
         np.zeros((0, gf_dim), dtype=np.float32),
@@ -1402,6 +1571,16 @@ def _empty_ops_arrays(
         np.zeros((0,), dtype=np.int64),
         np.zeros((0,), dtype=np.bool_),
     )
+    if schema_version >= 3:
+        return (
+            *base,
+            np.zeros((0,), dtype=np.int32),
+            np.zeros((0,), dtype=np.int8),
+            np.zeros((0,), dtype=np.int8),
+            np.zeros((0,), dtype=np.int8),
+            np.zeros((0,), dtype=np.uint8),
+        )
+    return base
 
 
 def _ops_replay_worker(
@@ -1416,7 +1595,7 @@ def _ops_replay_worker(
     for side_i, mu in sides_info:
         if len(mu) != 3 or mu[0] not in ("P", "T", "Z") or mu[2] not in ("P", "T", "Z"):
             continue
-        nf, nm, gf, yt, yv, yr, yrv = _extract_ops_perspective(
+        res = _extract_ops_perspective(
             units=parsed["units"],
             pos_ticks_by_tag=parsed["pos_ticks"],
             pos_xy_by_tag=parsed["pos_xy"],
@@ -1427,10 +1606,18 @@ def _ops_replay_worker(
             matchup=mu,
             end_tick=parsed["end_tick"],
             recon_cmds_by_side=parsed["recon_cmds_by_side"],
+            upgrade_events_by_side=parsed.get("upgrade_events_by_side"),
             schema_version=schema_version,
         )
+        nf = res[0]
         if len(nf) > 0:
-            persp.append((nf, nm, gf, yt, yv, yr, yrv, np.full((len(nf),), sp_id, dtype=np.int8)))
+            sp_arr = np.full((len(nf),), sp_id, dtype=np.int8)
+            if schema_version >= 3:
+                nf, nm, gf, yt, yv, yr, yrv, tk, mu_a, ost, epst, ms = res
+                persp.append((nf, nm, gf, yt, yv, yr, yrv, sp_arr, tk, mu_a, ost, epst, ms))
+            else:
+                nf, nm, gf, yt, yv, yr, yrv = res
+                persp.append((nf, nm, gf, yt, yv, yr, yrv, sp_arr))
     if not persp:
         return None
     return sha, sp, persp
@@ -1469,12 +1656,18 @@ def build_ops_dataset(
             sp = splits_map.get(sha)
             coh = str(row.get("cohort") or "")
             rpath = str(row.get("path") or row.get("replay") or "")
+            coh_l = coh.lower()
+            rpath_l = rpath.lower()
+            year_val = int(row.get("year") or 0)
             if (
                 not sha
                 or sp not in ("train", "validation")
                 or sha in reserved
-                or "HSC28" in coh
-                or "HSC28" in rpath
+                or "hsc28" in coh_l
+                or "hsc28" in rpath_l
+                or "blind" in coh_l
+                or "blind" in rpath_l
+                or year_val >= 2026
                 or not rpath
                 or not Path(rpath).is_file()
             ):
@@ -1496,6 +1689,7 @@ def build_ops_dataset(
             break
 
     nf_p, nm_p, gf_p, yt_p, yv_p, yr_p, yrv_p, sp_p = [], [], [], [], [], [], [], []
+    tk_p, mu_p, ost_p, epst_p, ms_p = [], [], [], [], []
     used_shas: dict[str, str] = {}
     games_parsed = 0
 
@@ -1513,6 +1707,12 @@ def build_ops_dataset(
             yr_p.append(item[5])
             yrv_p.append(item[6])
             sp_p.append(item[7])
+            if schema_version >= 3:
+                tk_p.append(item[8])
+                mu_p.append(item[9])
+                ost_p.append(item[10])
+                epst_p.append(item[11])
+                ms_p.append(item[12])
         used_shas[sha_r] = sp_r
         games_parsed += 1
 
@@ -1541,27 +1741,46 @@ def build_ops_dataset(
     y_reinforce_valid = np.concatenate(yrv_p, axis=0)
     split = np.concatenate(sp_p, axis=0)
 
-    nf_names = NODE_FEATURE_NAMES_V2 if schema_version >= 2 else NODE_FEATURE_NAMES
-    gf_names = GLOBAL_FEATURE_NAMES_V2 if schema_version >= 2 else GLOBAL_FEATURE_NAMES
+    nf_names = (
+        NODE_FEATURE_NAMES_V3
+        if schema_version >= 3
+        else (NODE_FEATURE_NAMES_V2 if schema_version >= 2 else NODE_FEATURE_NAMES)
+    )
+    gf_names = (
+        GLOBAL_FEATURE_NAMES_V3
+        if schema_version >= 3
+        else (GLOBAL_FEATURE_NAMES_V2 if schema_version >= 2 else GLOBAL_FEATURE_NAMES)
+    )
     t_names = TASK_NAMES_V2 if schema_version >= 2 else TASK_NAMES
     n_tasks = len(t_names)
 
+    save_kwargs: dict[str, Any] = {
+        "node_feats": node_feats,
+        "node_mask": node_mask,
+        "global_feats": global_feats,
+        "y_node_target": y_node_target,
+        "y_node_valid": y_node_valid,
+        "y_reinforce_mode": y_reinforce_mode,
+        "y_reinforce_valid": y_reinforce_valid,
+        "split": split,
+        "node_feature_names": np.asarray(nf_names),
+        "global_feature_names": np.asarray(gf_names),
+        "task_names": np.asarray(t_names),
+        "reinforce_names": np.asarray(REINFORCE_NAMES),
+    }
+    if schema_version >= 3:
+        save_kwargs.update({
+            "tick": np.concatenate(tk_p, axis=0),
+            "matchup_id": np.concatenate(mu_p, axis=0),
+            "own_strat_id": np.concatenate(ost_p, axis=0),
+            "opp_strat_id": np.concatenate(epst_p, axis=0),
+            "milestone_flags": np.concatenate(ms_p, axis=0),
+            "strategy_names": np.asarray(PME.STRATEGY_ARCHETYPE_NAMES),
+            "matchup_names": np.asarray(PME.MATCHUP_NAMES),
+        })
+
     out_npz.parent.mkdir(parents=True, exist_ok=True)
-    np.savez_compressed(
-        out_npz,
-        node_feats=node_feats,
-        node_mask=node_mask,
-        global_feats=global_feats,
-        y_node_target=y_node_target,
-        y_node_valid=y_node_valid,
-        y_reinforce_mode=y_reinforce_mode,
-        y_reinforce_valid=y_reinforce_valid,
-        split=split,
-        node_feature_names=np.asarray(nf_names),
-        global_feature_names=np.asarray(gf_names),
-        task_names=np.asarray(t_names),
-        reinforce_names=np.asarray(REINFORCE_NAMES),
-    )
+    np.savez_compressed(out_npz, **save_kwargs)
 
     tr_m = split == 0
     va_m = split == 1
@@ -1612,8 +1831,23 @@ def build_ops_dataset(
             "test_origins": 0,
             "reserved_origins": 0,
             "hsc28_origins": 0,
+            "year_2026_plus": 0,
+            "blind_origins": 0,
         },
     }
+    if schema_version >= 3:
+        tk_a = save_kwargs["tick"]
+        ost_a = save_kwargs["own_strat_id"]
+        summary["v3_stratification"] = {
+            "window_counts": {
+                wn: int(((tk_a >= lo) & (tk_a < hi)).sum()) for wn, lo, hi in PME.PROGRESSION_WINDOWS
+            },
+            "own_strategy_counts": {
+                PME.STRATEGY_ARCHETYPE_NAMES[i]: int((ost_a == i).sum())
+                for i in range(len(PME.STRATEGY_ARCHETYPE_NAMES))
+                if int((ost_a == i).sum()) > 0
+            },
+        }
     if summary_out is not None:
         summary_out.parent.mkdir(parents=True, exist_ok=True)
         summary_out.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
@@ -1627,7 +1861,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--expansion-contacts", type=Path, required=True, help="Path to expansion_contacts.json")
     ap.add_argument("--out-npz", type=Path, required=True, help="Output compressed NPZ dataset path")
     ap.add_argument("--summary-out", type=Path, default=None, help="Optional JSON summary path")
-    ap.add_argument("--schema-version", type=int, choices=(1, 2), default=1, help="OpsPointer schema version (1 or 2)")
+    ap.add_argument("--schema-version", type=int, choices=(1, 2, 3), default=1, help="OpsPointer schema version (1, 2, or 3)")
     ap.add_argument("--max-pro-games", type=int, default=0, help="Optional cap on pro games (0 = all train/val)")
     ap.add_argument("--workers", type=int, default=8, help="Worker processes")
     args = ap.parse_args(argv)

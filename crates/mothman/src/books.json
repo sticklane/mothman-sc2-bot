@@ -17743,6 +17743,75 @@
           }
         },
         {
+          "count_basis": "live-or-in-progress",
+          "directives": {
+            "chrono": false,
+            "parallel": false,
+            "placement": "main",
+            "pull_off_gas": 0,
+            "resaturate_gas": false,
+            "swap_addon": null
+          },
+          "index": 6,
+          "kind": "build",
+          "prereqs": [
+            "pylon"
+          ],
+          "producer_slot": "worker",
+          "target_count": 2,
+          "target_sym": "gateway",
+          "tech": {
+            "build_frames": 1040,
+            "gas_cost": 0,
+            "mineral_cost": 150,
+            "spawn_count": 1,
+            "supply_cost": 0,
+            "supply_provided": 0,
+            "unique": false
+          },
+          "trigger": {
+            "guard_sexp": null,
+            "kind": "supply",
+            "milestone_sym": null,
+            "threshold": 20
+          }
+        },
+        {
+          "count_basis": "live-or-in-progress",
+          "directives": {
+            "chrono": false,
+            "parallel": true,
+            "placement": "main",
+            "pull_off_gas": 0,
+            "resaturate_gas": false,
+            "swap_addon": null
+          },
+          "index": 7,
+          "kind": "build",
+          "prereqs": [
+            "pylon",
+            "cybernetics-core"
+          ],
+          "producer_slot": "worker",
+          "target_count": 1,
+          "target_sym": "shield-battery",
+          "tech": {
+            "build_frames": 640,
+            "gas_cost": 0,
+            "mineral_cost": 100,
+            "spawn_count": 1,
+            "supply_cost": 0,
+            "supply_provided": 0,
+            "unique": false
+          },
+          "trigger": {
+            "guard_sexp": null,
+            "kind": "milestone-ready",
+            "milestone_sym": "cybernetics-core",
+            "threshold": 0.0
+          }
+        },
+        {
           "count_basis": "produced-or-retire",
           "directives": {
             "chrono": true,
@@ -17752,7 +17821,7 @@
             "resaturate_gas": false,
             "swap_addon": null
           },
-          "index": 6,
+          "index": 8,
           "kind": "train",
           "prereqs": [
             "gateway",
@@ -17787,7 +17856,7 @@
             "resaturate_gas": false,
             "swap_addon": null
           },
-          "index": 7,
+          "index": 9,
           "kind": "research",
           "prereqs": [
             "cybernetics-core"
@@ -17815,59 +17884,25 @@
           "count_basis": "live-or-in-progress",
           "directives": {
             "chrono": false,
-            "parallel": false,
+            "parallel": true,
             "placement": "main",
             "pull_off_gas": 0,
             "resaturate_gas": false,
             "swap_addon": null
           },
-          "index": 8,
+          "index": 10,
           "kind": "build",
           "prereqs": [
             "pylon",
             "cybernetics-core"
           ],
           "producer_slot": "worker",
-          "target_count": 1,
+          "target_count": 2,
           "target_sym": "shield-battery",
           "tech": {
             "build_frames": 640,
             "gas_cost": 0,
             "mineral_cost": 100,
-            "spawn_count": 1,
-            "supply_cost": 0,
-            "supply_provided": 0,
-            "unique": false
-          },
-          "trigger": {
-            "guard_sexp": null,
-            "kind": "milestone-ready",
-            "milestone_sym": "cybernetics-core",
-            "threshold": 0.0
-          }
-        },
-        {
-          "count_basis": "live-or-in-progress",
-          "directives": {
-            "chrono": false,
-            "parallel": false,
-            "placement": "auto",
-            "pull_off_gas": 0,
-            "resaturate_gas": false,
-            "swap_addon": null
-          },
-          "index": 9,
-          "kind": "build",
-          "prereqs": [
-            "pylon"
-          ],
-          "producer_slot": "worker",
-          "target_count": 2,
-          "target_sym": "gateway",
-          "tech": {
-            "build_frames": 1040,
-            "gas_cost": 0,
-            "mineral_cost": 150,
             "spawn_count": 1,
             "supply_cost": 0,
             "supply_provided": 0,
@@ -17890,7 +17925,7 @@
             "resaturate_gas": false,
             "swap_addon": null
           },
-          "index": 10,
+          "index": 11,
           "kind": "expand",
           "prereqs": [],
           "producer_slot": "worker",
@@ -17931,7 +17966,7 @@
             "resaturate_gas": false,
             "swap_addon": null
           },
-          "index": 11,
+          "index": 12,
           "kind": "build",
           "prereqs": [
             "pylon",
@@ -17966,7 +18001,7 @@
             "resaturate_gas": false,
             "swap_addon": null
           },
-          "index": 12,
+          "index": 13,
           "kind": "train",
           "prereqs": [
             "robotics-facility"
@@ -18000,7 +18035,7 @@
             "resaturate_gas": false,
             "swap_addon": null
           },
-          "index": 13,
+          "index": 14,
           "kind": "train",
           "prereqs": [
             "robotics-facility"
@@ -18034,7 +18069,7 @@
             "resaturate_gas": false,
             "swap_addon": null
           },
-          "index": 14,
+          "index": 15,
           "kind": "build",
           "prereqs": [
             "pylon",
@@ -18069,7 +18104,7 @@
             "resaturate_gas": false,
             "swap_addon": null
           },
-          "index": 15,
+          "index": 16,
           "kind": "build",
           "prereqs": [
             "pylon"

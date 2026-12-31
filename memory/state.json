@@ -1,13 +1,13 @@
 {
   "schema": "mothman-state/v1",
-  "rebuilt_at": "2026-12-31T05:07:10Z",
+  "rebuilt_at": "2026-12-31T08:49:40Z",
   "record_counts": {
-    "decisions": 36,
-    "waves": 120
+    "decisions": 38,
+    "waves": 127
   },
   "head_record_ids": {
-    "decisions": "dec-20261231-0445-01",
-    "waves": "wav-20261231-0507-01"
+    "decisions": "dec-20261231-0849-02",
+    "waves": "film-20261231-0849-01"
   },
   "live_production": {
     "wave_id": "W15-v3.5",
@@ -40,7 +40,24 @@
       "Mothman-ZR": "01503b9680492af2c8042301081bbae0"
     }
   },
-  "active_wave": null,
+  "active_wave": {
+    "wave_id": "W16-v3.6",
+    "parent_wave_id": "W15-v3.5",
+    "runtime_root": null,
+    "status": "in_progress",
+    "scorecard_version": "v3-d3-d6",
+    "opened_at": "2026-12-31T05:12:00Z",
+    "owners": {},
+    "gates": {
+      "ladder18": "passed",
+      "dev27-v2.5b": "passed",
+      "noncombat-v2.5b": "passed",
+      "blind-v5": "passed",
+      "blind-v6": "passed",
+      "film": "passed"
+    },
+    "summary": "Open W16-v3.6: MacroMeta v5 (90d pure-pro), canonical map_graph 28d/22d + OpsPointer v3, stratified macro hooks, Observer AA standoff, 10 Kani proofs."
+  },
   "sealed_budgets": {
     "hsc28_virgin_2026": {
       "initial": 124,
@@ -139,47 +156,48 @@
       "ability_rejects": 0
     },
     "dev27-v2.5b/sc-v3": {
-      "wave_id": "W15-v3.5",
-      "gate_id": "gate-20261231-0445-dev27",
+      "wave_id": "W16-v3.6",
+      "gate_id": "gate-20261231-0849-dev27",
       "status": "passed",
       "scorecard_version": "v3-d3-d6",
       "suite_id": "dev27-v2.5b",
       "split_provenance": "validation",
       "wins": 25,
-      "losses": 26,
-      "draws": 3,
-      "trade_net": -1175.0,
+      "losses": 27,
+      "draws": 2,
+      "trade_net": -4512.5,
       "active_engaged_pct": 100.0,
-      "per_ctx_jsd_bits": 0.1923
+      "per_ctx_jsd_bits": 0.1652,
+      "action_mix_jsd_bits": 0.0164
     },
     "noncombat-v2.5b/sc-v3": {
-      "wave_id": "W15-v3.5",
-      "gate_id": "gate-20261231-0445-noncombat",
+      "wave_id": "W16-v3.6",
+      "gate_id": "gate-20261231-0849-noncombat",
       "status": "passed",
       "scorecard_version": "v3-d3-d6",
       "suite_id": "noncombat-v2.5b",
       "split_provenance": "noncombat",
-      "nc25_01_score": 73.3,
-      "nc25_02_score": 65.3
+      "nc25_01_score": 76.7,
+      "nc25_02_score": 70.0
     },
     "blind-v5/sc-v3": {
-      "wave_id": "W15-v3.5",
-      "gate_id": "gate-20261231-0445-blind5",
+      "wave_id": "W16-v3.6",
+      "gate_id": "gate-20261231-0849-blind5",
       "status": "passed",
       "scorecard_version": "v3-d3-d6",
       "suite_id": "blind-v5",
       "split_provenance": "test",
-      "wins": 8,
-      "losses": 15,
-      "draws": 1,
-      "trade_net": -4900.0,
-      "per_ctx_jsd_bits": 0.1593,
-      "action_mix_jsd_bits": 0.0172,
+      "wins": 10,
+      "losses": 11,
+      "draws": 3,
+      "trade_net": -1962.5,
+      "per_ctx_jsd_bits": 0.1495,
+      "action_mix_jsd_bits": 0.0107,
       "red_casters": 0
     },
     "blind-v6/sc-v3": {
-      "wave_id": "W15-v3.5",
-      "gate_id": "gate-20261231-0445-blind6",
+      "wave_id": "W16-v3.6",
+      "gate_id": "gate-20261231-0849-blind6",
       "status": "passed",
       "scorecard_version": "v3-d3-d6",
       "suite_id": "blind-v6",
@@ -187,18 +205,19 @@
       "wins": 6,
       "losses": 5,
       "draws": 1,
-      "trade_net": 950.0
+      "trade_net": 300.0,
+      "per_ctx_jsd_bits": 0.3428
     },
     "ladder18/sc-v3": {
-      "wave_id": "W15-v3.5",
-      "gate_id": "gate-20261231-0445-ladder18",
+      "wave_id": "W16-v3.6",
+      "gate_id": "gate-20261231-0849-ladder18",
       "status": "passed",
       "scorecard_version": "v3-d3-d6",
       "suite_id": "ladder18",
       "split_provenance": "ladder",
       "wins": 7,
-      "losses": 2,
-      "draws": 9
+      "losses": 3,
+      "draws": 8
     },
     "fortified-dev-v2.7/sc-v3": {
       "wave_id": "W08B-v2.8b",
@@ -269,7 +288,8 @@
     "dec-20261230-0912-01",
     "dec-20261230-0912-02",
     "dec-20261230-1748-02",
-    "dec-20261231-0445-01"
+    "dec-20261231-0445-01",
+    "dec-20261231-0849-02"
   ],
   "active_directive_ids": [
     "dir-20261227-2000-01",
@@ -283,6 +303,7 @@
     "dec-20261229-1234-01",
     "dec-20261230-0110-01",
     "dec-20261230-0545-01",
-    "dec-20261230-1748-01"
+    "dec-20261230-1748-01",
+    "dec-20261231-0849-01"
   ]
 }

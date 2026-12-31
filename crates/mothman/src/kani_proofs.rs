@@ -7,6 +7,10 @@ use crate::{
     defense::pro_policy::{BatchOrder, deterministic_sample},
     economy::{Escrow, Resources},
     ids::{AbilityId, FiniteCamera, FinitePoint, UnitTag, ValidatedAction, ValidatedTarget},
+    local::{
+        macro_meta::{phase_norm_main_staleness, soft_spend_utility},
+        map_graph::{canonical_node_type_onehot, canonical_runby_exposure},
+    },
     world::{Order, OrderTarget},
 };
 
@@ -307,4 +311,69 @@ fn verify_pro_policy_deterministic_sample_always_in_bounds() {
 
     let idx = deterministic_sample(&logits, temperature, seed, tick, tag);
     assert!(idx < logits.len());
+}
+
+#[kani::proof]
+fn verify_map_graph_canonical_onehot_and_runby_bounds() {
+    let is_choke: bool = kani::any();
+    let own_base_here: bool = kani::any();
+    let seen_enemy_base_here: bool = kani::any();
+    let oh = canonical_node_type_onehot(is_choke, own_base_here, seen_enemy_base_here);
+
+    // Exactly one of [own_base, enemy_base, neutral_exp, watchtower_choke] is 1.0, others 0.0.
+    let mut ones = 0u8;
+    for v in oh {
+        assert!(v == 0.0 || v == 1.0);
+        if v == 1.0 {
+            ones += 1;
+        }
+    }
+    assert_eq!(ones, 1);
+    if is_choke {
+        assert_eq!(oh[3], 1.0);
+    } else if own_base_here {
+        assert_eq!(oh[0], 1.0);
+    } else if seen_enemy_base_here {
+        assert_eq!(oh[1], 1.0);
+    } else {
+        assert_eq!(oh[2], 1.0);
+    }
+
+    let dist_e: f32 = kani::any();
+    let main_d: f32 = kani::any();
+    let workers: f32 = kani::any();
+    let stat_n: f32 = kani::any();
+    let army_n: f32 = kani::any();
+    let exp = canonical_runby_exposure(oh, dist_e, main_d, workers, stat_n, army_n);
+    assert!(exp.is_finite());
+    assert!((0.0..=2.0).contains(&exp));
+    if oh[0] > 0.5 {
+        assert_eq!(exp, 0.0);
+    }
+}
+
+#[kani::proof]
+fn verify_macro_meta_v5_phase_staleness_and_soft_utility_bounds() {
+    let fresh: f32 = kani::any();
+    let tick: u32 = kani::any();
+    let st = phase_norm_main_staleness(fresh, tick);
+    assert!(st.is_finite());
+    assert!((0.0..=1.0).contains(&st));
+    if tick == 0 || (fresh.is_finite() && fresh >= 1.0) {
+        assert_eq!(st, 0.0);
+    }
+
+    let prob: f32 = kani::any();
+    let existing: f32 = kani::any();
+    let scale: f32 = kani::any();
+    let bank_m: u32 = u32::from(kani::any::<u16>());
+    let bank_g: u32 = u32::from(kani::any::<u16>());
+    let cost_m: u32 = u32::from(kani::any::<u16>());
+    let cost_g: u32 = u32::from(kani::any::<u16>());
+    let u = soft_spend_utility(prob, existing, scale, bank_m, bank_g, cost_m, cost_g);
+    assert!(u.is_finite());
+    assert!((0.0..=1.20).contains(&u));
+    if !prob.is_finite() || prob <= 0.0 {
+        assert_eq!(u, 0.0);
+    }
 }
