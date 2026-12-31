@@ -2194,11 +2194,15 @@ pub fn play(
                     }
                     if let Some(lib) = support_tech::Plan::observe_liberator(&world, &data) {
                         let existing = lib.unit.total_units() as f32;
+                        let lib_p = macro_meta.calibrated_comp_prob(
+                            mm::COMP_LIBERATOR,
+                            meta_adv.comp_probs[mm::COMP_LIBERATOR],
+                        );
                         let (p, scale) = terran_liberator_comp_params(
                             world.tick,
                             resolved_opponent,
                             meta_adv.active,
-                            meta_adv.comp_probs[mm::COMP_LIBERATOR],
+                            lib_p,
                             meta_adv.endgame_probs[mm::EG_STARVE_MAP_SPLIT],
                             meta_adv.endgame_probs[mm::EG_TECH_SWITCH],
                         );
@@ -2818,13 +2822,17 @@ pub fn play(
                         && let Some(col) = support_tech::Plan::observe_colossus(&world, &data)
                     {
                         let existing = col.unit.total_units() as f32;
+                        let col_p = macro_meta.calibrated_comp_prob(
+                            mm::COMP_COLOSSUS,
+                            meta_adv.comp_probs[mm::COMP_COLOSSUS],
+                        );
                         let (p, col_scale) = protoss_colossus_comp_params(
                             has_robo_bay,
                             existing,
                             enemy_pure_air,
                             frame.core_army_prob,
                             meta_adv.active,
-                            meta_adv.comp_probs[mm::COMP_COLOSSUS],
+                            col_p,
                             meta_adv.research_probs[mm::RES_SPLASH_TECH],
                             meta_adv.intent_probs[mm::INTENT_TECH_UPG],
                         );
@@ -2872,7 +2880,12 @@ pub fn play(
                                 0.0
                             };
                         let p = if meta_adv.active {
+                            let ht_cal = macro_meta.calibrated_comp_prob(
+                                mm::COMP_HT_STORM_ARCHON,
+                                meta_adv.comp_probs[mm::COMP_HT_STORM_ARCHON],
+                            );
                             (meta_adv.comp_probs[mm::COMP_HT_STORM_ARCHON] * 1.25)
+                                .max(ht_cal)
                                 .min(0.95)
                                 .max(meta_adv.research_probs[mm::RES_SPLASH_TECH] * 0.85)
                                 .max(pvz_archon_floor)
@@ -2960,7 +2973,10 @@ pub fn play(
                     {
                         let existing = dis.unit.total_units() as f32;
                         let p = if meta_adv.active {
-                            meta_adv.comp_probs[mm::COMP_DISRUPTOR]
+                            macro_meta.calibrated_comp_prob(
+                                mm::COMP_DISRUPTOR,
+                                meta_adv.comp_probs[mm::COMP_DISRUPTOR],
+                            )
                         } else {
                             0.0
                         };
@@ -3694,18 +3710,28 @@ pub fn play(
                 if has_lair && let Some(cor) = support_tech::Plan::observe_corruptor(&world, &data)
                 {
                     let existing = cor.unit.total_units() as f32;
+                    let cor_cal = macro_meta.calibrated_comp_prob(
+                        mm::COMP_CORRUPTOR_AA,
+                        meta_adv.comp_probs[mm::COMP_CORRUPTOR_AA],
+                    );
+                    let cor_thr = macro_meta.comp_threshold_or(mm::COMP_CORRUPTOR_AA, 0.72);
                     let meta_aa = if meta_adv.active {
-                        meta_adv.comp_probs[mm::COMP_CORRUPTOR_AA]
+                        cor_cal
                             .max(meta_adv.air_tech_prob)
                             .max(meta_adv.research_probs[mm::RES_AIR_AA_TECH])
                     } else {
                         0.0
                     };
+                    let v6_cor_signal = macro_meta.schema() == Some(mm::MACRO_META_SCHEMA_V6)
+                        && meta_adv.active
+                        && meta_adv.comp_probs[mm::COMP_CORRUPTOR_AA] >= cor_thr;
                     let (p, scale) = if enemy_air_cnt > 0 {
                         (
                             meta_aa.max(0.88),
                             (enemy_air_cnt as f32 * 1.0).clamp(1.0, 4.0),
                         )
+                    } else if v6_cor_signal {
+                        (cor_cal.max(0.60), 1.5)
                     } else if meta_aa >= 0.72 {
                         (meta_aa * 0.65, 1.0)
                     } else {
@@ -3768,15 +3794,20 @@ pub fn play(
                         macro_plan::SoftMacroAction::Support(inf),
                     );
                 }
+                let bl_thr = macro_meta.comp_threshold_or(mm::COMP_BROODLORD, 0.28);
                 if has_hive
-                    && meta_adv.comp_probs[mm::COMP_BROODLORD] >= 0.28
+                    && meta_adv.comp_probs[mm::COMP_BROODLORD] >= bl_thr
                     && let Some(bl) = support_tech::Plan::observe_brood_lord(&world, &data)
                 {
                     let existing = bl.unit.total_units() as f32;
+                    let bl_p = macro_meta.calibrated_comp_prob(
+                        mm::COMP_BROODLORD,
+                        meta_adv.comp_probs[mm::COMP_BROODLORD],
+                    );
                     push_soft(
                         &mut frame,
                         "z_broodlord",
-                        meta_adv.comp_probs[mm::COMP_BROODLORD],
+                        bl_p,
                         existing,
                         2.0,
                         false,

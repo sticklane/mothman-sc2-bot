@@ -1220,6 +1220,36 @@ pub struct MacroMetaAdvice {
     pub want_starve_map_split: bool,
 }
 
+/// Map a calibrated `MacroMeta v6` rare-tech probability `raw_p` using its learned
+/// `base_rate` and `cal_thresh` into the `[0, 1]` soft-utility probability scale (#693):
+/// - Below `cal_thresh`: stays strictly at `raw_p` (no false-positive spam when model is quiet).
+/// - At/above `cal_thresh`: smoothly maps `[cal_thresh, 1.0]` onto `[0.55, 0.95]` weighted by
+///   calibrated lift `raw_p / base_rate` so rare late-game techs (BroodLord, Disruptor,
+///   Colossus, Liberator, HighTemplar, Corruptor) can compete cleanly against core army utility.
+pub fn calibrated_comp_signal(raw_p: f32, base_rate: f32, cal_thresh: f32) -> f32 {
+    if !raw_p.is_finite() || raw_p <= 0.0 {
+        return 0.0;
+    }
+    let p = raw_p.clamp(0.0, 1.0);
+    let tau = if cal_thresh.is_finite() {
+        cal_thresh.clamp(0.05, 0.95)
+    } else {
+        0.35
+    };
+    let br = if base_rate.is_finite() {
+        base_rate.clamp(0.01, 0.95)
+    } else {
+        0.15
+    };
+    if p < tau {
+        return p;
+    }
+    let above = ((p - tau) / (1.0 - tau).max(0.05)).clamp(0.0, 1.0);
+    let lift = (p / br).clamp(1.0, 12.0);
+    let lift_bonus = ((lift.ln() / 12.0_f32.ln()) * 0.12).clamp(0.0, 0.12);
+    (0.55 + 0.30 * above + lift_bonus).max(p).clamp(0.0, 0.95)
+}
+
 /// General economic-physics soft-utility scorer for post-5:00 macro/tech/unit allocation (#424).
 /// Maps a calibrated learned probability `model_prob` into a comparable spend utility using ONLY
 /// universal economic physics (zero hardcoded priority ladders or magic supply cutoffs):
@@ -1329,6 +1359,47 @@ impl MacroMetaController {
         self.model
             .as_ref()
             .and_then(|m| m.calibration.comp_calibrated_thresholds.as_deref())
+    }
+
+    pub fn comp_base_rates(&self) -> Option<&[f32]> {
+        self.model
+            .as_ref()
+            .and_then(|m| m.calibration.comp_base_rates.as_deref())
+    }
+
+    /// Calibrated rare late-game tech probability for `comp_idx`, strictly gated on `schema == 6`.
+    /// Returns `raw_p` bit-identically for `schema <= 5` or when no model is loaded (#693).
+    pub fn calibrated_comp_prob(&self, comp_idx: usize, raw_p: f32) -> f32 {
+        if self.schema() != Some(MACRO_META_SCHEMA_V6) {
+            return raw_p;
+        }
+        let Some(br) = self
+            .comp_base_rates()
+            .and_then(|v| v.get(comp_idx))
+            .copied()
+        else {
+            return raw_p;
+        };
+        let Some(tau) = self
+            .comp_calibrated_thresholds()
+            .and_then(|v| v.get(comp_idx))
+            .copied()
+        else {
+            return raw_p;
+        };
+        calibrated_comp_signal(raw_p, br, tau)
+    }
+
+    /// Calibrated activation threshold for `comp_idx`, strictly gated on `schema == 6`.
+    /// Returns `v5_fallback` unchanged for `schema <= 5` or when no model is loaded (#693).
+    pub fn comp_threshold_or(&self, comp_idx: usize, v5_fallback: f32) -> f32 {
+        if self.schema() != Some(MACRO_META_SCHEMA_V6) {
+            return v5_fallback;
+        }
+        self.comp_calibrated_thresholds()
+            .and_then(|v| v.get(comp_idx))
+            .copied()
+            .unwrap_or(v5_fallback)
     }
 
     pub fn weights_sha256(&self) -> Option<&str> {
@@ -4240,5 +4311,166 @@ mod tests {
             assert_eq!(sha.len(), 64);
             assert!(ctrl.has_model());
         }
+    }
+
+    #[test]
+    fn w24_calibrated_comp_lift_strictly_gated_on_v6_with_zero_v5_drift() {
+        // 1. Pure calibrated_comp_signal behavior on actual trained W22 v6 priors/thresholds:
+        //    below threshold -> stays raw (zero false triggers); at/above threshold -> lifted
+        //    into [0.55, 0.95] monotonically with rare-tech lift bonus.
+        let bl_low = calibrated_comp_signal(0.10, 0.0454, 0.2268);
+        assert!((bl_low - 0.10).abs() < 1e-6);
+        let bl_mid = calibrated_comp_signal(0.28, 0.0454, 0.2268);
+        let bl_hi = calibrated_comp_signal(0.60, 0.0454, 0.2268);
+        assert!(
+            bl_mid > 0.62 && bl_hi > bl_mid && bl_hi <= 0.95,
+            "BroodLord v6 lift must map [0.28, 0.60] monotonically above 0.62: mid={bl_mid} hi={bl_hi}"
+        );
+        let dis_mid = calibrated_comp_signal(0.30, 0.0591, 0.2390);
+        assert!(
+            dis_mid > 0.62,
+            "Disruptor 5x lift must clear 0.62: {dis_mid}"
+        );
+        let cor_low = calibrated_comp_signal(0.25, 0.0875, 0.4051);
+        let cor_hi = calibrated_comp_signal(0.45, 0.0875, 0.4051);
+        assert!((cor_low - 0.25).abs() < 1e-6 && cor_hi > 0.62);
+        assert_eq!(calibrated_comp_signal(f32::NAN, 0.05, 0.25), 0.0);
+
+        // 2. Controller with NO model (or schema <= 5) is bit-exact pass-through (zero v5 drift!).
+        let empty = MacroMetaController::default();
+        assert_eq!(empty.calibrated_comp_prob(COMP_BROODLORD, 0.30), 0.30);
+        assert_eq!(empty.comp_threshold_or(COMP_BROODLORD, 0.28), 0.28);
+
+        let v5_ctrl = MacroMetaController::load_default().expect("load_default");
+        if v5_ctrl.schema() == Some(MACRO_META_SCHEMA_V5) {
+            for idx in [
+                COMP_COLOSSUS,
+                COMP_LIBERATOR,
+                COMP_DISRUPTOR,
+                COMP_BROODLORD,
+                COMP_HT_STORM_ARCHON,
+                COMP_CORRUPTOR_AA,
+            ] {
+                assert_eq!(
+                    v5_ctrl.calibrated_comp_prob(idx, 0.33),
+                    0.33,
+                    "schema=5 must have bit-exact zero drift on comp_idx={idx}"
+                );
+                assert_eq!(v5_ctrl.comp_threshold_or(idx, 0.28), 0.28);
+            }
+        }
+
+        // 3. Controller with schema == 6 activates calibrated lift & thresholds cleanly.
+        let d = 8;
+        let sh = 6;
+        let z_dim = d + NUM_POSTURES + NUM_THREATS;
+        let lin = |out: usize, inp: usize| LinearLayer {
+            w: vec![vec![0.0; inp]; out],
+            b: vec![0.0; out],
+        };
+        let ln = |dim: usize| LayerNormParams {
+            w: vec![1.0; dim],
+            b: vec![0.0; dim],
+        };
+        let mut br = vec![0.15; NUM_COMP_V5];
+        let mut tau = vec![0.35; NUM_COMP_V5];
+        br[COMP_BROODLORD] = 0.0454;
+        tau[COMP_BROODLORD] = 0.2268;
+        br[COMP_DISRUPTOR] = 0.0591;
+        tau[COMP_DISRUPTOR] = 0.2390;
+        let v6_bundle = MacroMetaBundle {
+            schema: MACRO_META_SCHEMA_V6,
+            name: MACRO_META_NAME_V6.into(),
+            step_loops: MACRO_META_STEP_LOOPS,
+            feature_dim: MACRO_META_V6_FEAT_DIM,
+            feature_names: MACRO_FEATURE_NAMES_V6
+                .iter()
+                .map(|&s| s.to_owned())
+                .collect(),
+            posture_names: vec![],
+            threat_names: vec![],
+            intent_names: vec![],
+            intel_names: vec![],
+            eco_target_names: vec![],
+            dims: MacroMetaDims {
+                d,
+                loop_mid_dim: 12,
+                max_loops: 3,
+                pol_h: 4,
+                strat_h: Some(sh),
+                crit_h: 4,
+                num_research: Some(NUM_RESEARCH_V5),
+                num_comp: Some(NUM_COMP_V5),
+                num_intel: Some(NUM_INTEL_V5),
+                num_eco_targets: Some(NUM_ECO_TARGETS),
+            },
+            adaptive_exit: AdaptiveExitConfig {
+                kl_thresh: 0.0,
+                min_loops: 2,
+                fixedpt_eps: 0.01,
+            },
+            norm: NormParams {
+                mean: vec![0.0; MACRO_META_V6_FEAT_DIM],
+                inv_std: vec![1.0; MACRO_META_V6_FEAT_DIM],
+            },
+            weights: MacroMetaWeights {
+                pre_fc: lin(d, MACRO_META_V6_FEAT_DIM),
+                pre_ln: ln(d),
+                core_ln: ln(d),
+                core_fc1: lin(12, d),
+                core_fc2: lin(d, 12),
+                step_emb: Some(vec![vec![0.0; d]; 3]),
+                posture_head: lin(NUM_POSTURES, d),
+                threat_head: lin(NUM_THREATS, d),
+                policy_fc: lin(4, z_dim),
+                policy_ln: ln(4),
+                intent_head: lin(NUM_INTENTS, 4),
+                strat_fc: Some(lin(sh, z_dim)),
+                strat_ln: Some(ln(sh)),
+                research_head: Some(lin(NUM_RESEARCH_V5, sh)),
+                comp_head: Some(lin(NUM_COMP_V5, sh)),
+                endgame_head: Some(lin(NUM_ENDGAME, sh)),
+                intel_head: Some(lin(NUM_INTEL_V5, sh)),
+                eco_head: Some(lin(NUM_ECO_TARGETS, sh)),
+                critic_fc: lin(4, z_dim),
+                critic_ln: ln(4),
+                q_head: lin(NUM_INTENTS, 4),
+                v_head: lin(1, 4),
+            },
+            calibration: MacroMetaCalibration {
+                posture_temp: 1.0,
+                threat_temps: [1.0, 1.0],
+                intent_temp: 1.0,
+                research_temps: Some(vec![1.0; NUM_RESEARCH_V5]),
+                comp_temps: Some(vec![1.0; NUM_COMP_V5]),
+                endgame_temps: Some([1.0; NUM_ENDGAME]),
+                intel_temps: Some(vec![1.0; NUM_INTEL_V5]),
+                phase_posture_temps: Some(vec![1.0; NUM_PHASE_BUCKETS]),
+                phase_intent_temps: Some(vec![1.0; NUM_PHASE_BUCKETS]),
+                phase_threat_temps: Some(vec![vec![1.0; NUM_THREATS]; NUM_PHASE_BUCKETS]),
+                phase_research_temps: Some(vec![vec![1.0; NUM_RESEARCH_V5]; NUM_PHASE_BUCKETS]),
+                phase_research_biases: Some(vec![vec![0.0; NUM_RESEARCH_V5]; NUM_PHASE_BUCKETS]),
+                phase_comp_temps: Some(vec![vec![1.0; NUM_COMP_V5]; NUM_PHASE_BUCKETS]),
+                phase_comp_biases: Some(vec![vec![0.0; NUM_COMP_V5]; NUM_PHASE_BUCKETS]),
+                phase_endgame_temps: Some(vec![vec![1.0; NUM_ENDGAME]; NUM_PHASE_BUCKETS]),
+                phase_endgame_biases: Some(vec![vec![0.0; NUM_ENDGAME]; NUM_PHASE_BUCKETS]),
+                phase_intel_temps: Some(vec![vec![1.0; NUM_INTEL_V5]; NUM_PHASE_BUCKETS]),
+                phase_intel_biases: Some(vec![vec![0.0; NUM_INTEL_V5]; NUM_PHASE_BUCKETS]),
+                comp_base_rates: Some(br),
+                comp_calibrated_thresholds: Some(tau),
+                threat_base_rates: Some(vec![0.15; NUM_THREATS]),
+            },
+            q_rerank: MacroMetaQRerank {
+                beta: 0.5,
+                min_pro_prob: 0.03,
+                q_clip: 1.0,
+            },
+        };
+        v6_bundle.validate().expect("v6 test bundle valid");
+        let v6_ctrl = MacroMetaController::from_bundle(Arc::new(v6_bundle), "v6test".into());
+        assert!((v6_ctrl.comp_threshold_or(COMP_BROODLORD, 0.28) - 0.2268).abs() < 1e-6);
+        assert!(v6_ctrl.calibrated_comp_prob(COMP_BROODLORD, 0.25) > 0.62);
+        assert!(v6_ctrl.calibrated_comp_prob(COMP_DISRUPTOR, 0.28) > 0.62);
+        assert!((v6_ctrl.calibrated_comp_prob(COMP_DISRUPTOR, 0.15) - 0.15).abs() < 1e-6);
     }
 }
