@@ -4878,10 +4878,15 @@ impl ProPolicyState {
                     // when an equivalent MOVE is already running or on escape cooldown so (4a)/(4b)
                     // melee/short-range commitment rules never snap retreating Zealots/Roaches
                     // back into enemy fire 0.2s later (#605 Target #1 / #5257866 / #5259333).
+                    // Skip when a slow ground unit is already caught by strictly faster pursuers
+                    // it can shoot back (e.g. off-creep Roaches vs Stalkers, #694/#695).
+                    let caught_by_faster =
+                        crate::perception::caught_by_faster_pursuer(world, data, unit, 4.0);
                     let mut crushed_disengaging = false;
                     if let Some((hx, hy)) = front_crushed_home
                         && !defending_workers
                         && !just_blinked
+                        && !caught_by_faster
                     {
                         let start = xy(unit);
                         let retreat_angle = direction(start, (f64::from(hx), f64::from(hy)));
@@ -4925,6 +4930,16 @@ impl ProPolicyState {
                         && hp_frac >= 0.35
                         && nearest_dist <= 12.0
                         && matches!(chosen, 5..=8)
+                    {
+                        chosen = 1;
+                    }
+                    // (3c) Slow-unit pursuit-suicide guard: a slow ground unit caught near
+                    // range of strictly faster pursuers it can shoot cannot escape on foot.
+                    // Override full MoveBackRetreat (6) and ready-weapon KiteBack (5) to
+                    // stand and trade instead of dying in the back over a full-map chase (#694).
+                    if !crushed_disengaging
+                        && caught_by_faster
+                        && (chosen == 6 || (chosen == 5 && unit.cooldown <= 0.5))
                     {
                         chosen = 1;
                     }
@@ -17576,5 +17591,104 @@ mod tests {
         let mut st = ProPolicyState::default();
         st.rejected(24_956, 396, 68, &[700]);
         assert_eq!(st.tracks.get(&700).unwrap().unload_cooldown_until, 25_020);
+    }
+
+    #[test]
+    fn w24_slow_off_creep_roach_fights_faster_stalker_instead_of_fleeing() {
+        let mut data = UnitData::default();
+        data.units.insert(
+            86,
+            UnitType {
+                race: 2,
+                structure: true,
+                ..Default::default()
+            },
+        ); // Hatchery
+        data.units.insert(
+            104,
+            UnitType {
+                race: 2,
+                movement_speed: 2.8125,
+                food_required: 1.0,
+                ..Default::default()
+            },
+        ); // Drone
+        data.units.insert(
+            110,
+            UnitType {
+                race: 2,
+                ground_range: 4.0,
+                movement_speed: 3.15,
+                food_required: 2.0,
+                ..Default::default()
+            },
+        ); // Roach
+        data.units.insert(
+            74,
+            UnitType {
+                race: 3,
+                ground_range: 6.0,
+                air_range: 6.0,
+                movement_speed: 4.13,
+                food_required: 2.0,
+                ..Default::default()
+            },
+        ); // Stalker
+
+        let mut bytes = vec![
+            0x4a, 0xb1, 2, 0x22, 0xae, 2, 0x12, 0xab, 2, 8, 1, 0x12, 4, 8, 48, 16, 48, 0x1a, 0xa0,
+            2,
+        ];
+        bytes.extend(std::iter::repeat_n(0xffu8, 48 * 6));
+        let mut map = MapInfo::decode(&bytes).unwrap();
+        map.start_locations = vec![(4.0, 8.0)];
+
+        // Neural policy strongly prefers MoveBackRetreat (6).
+        let mut retreat_bias = [-10.0_f32; NUM_ACTIONS];
+        retreat_bias[6] = 6.0;
+        let st = state_with_synthetic_bundle(CombatPolicy::ProHybrid, 1, None, retreat_bias, None);
+
+        let mut w = World {
+            tick: 9_000,
+            ..Default::default()
+        };
+        let mut hatch = unit(1, 86, 4.0, 8.0);
+        hatch.progress = 1.0;
+        w.allies.insert(1, hatch);
+        for t in 10..22 {
+            w.allies
+                .insert(t, unit(t, 104, 5.0 + (t - 10) as f32 * 0.1, 8.0));
+        }
+        // >= 8 supply home reinforcements to arm `front_crushed_home`.
+        for t in 30..35 {
+            w.allies
+                .insert(t, unit(t, 110, 8.0, 8.0 + (t - 30) as f32 * 0.3));
+        }
+        // Injured off-creep Roach (35% HP, cd=0) far from home chased by 6 Stalkers at 6.0t.
+        let mut roach = unit(50, 110, 36.0, 8.0);
+        roach.health = 50.0;
+        roach.health_max = 145.0;
+        roach.cooldown = 0.0;
+        roach.radius = 0.5;
+        w.allies.insert(50, roach);
+        for t in 100..106 {
+            let mut stalker = unit(t, 74, 42.0, 8.0 + (t - 100) as f32 * 0.3);
+            stalker.radius = 0.625;
+            w.enemies.insert(t, stalker);
+        }
+
+        let props = st.plan_front(&FramePerception::new(&w), &data, &map, &[50], &[], true);
+        assert!(
+            props
+                .iter()
+                .any(|p| p.tags.contains(&50) && p.order.ability == ATTACK),
+            "slow off-creep Roach caught by faster Stalkers must stand and ATTACK, not flee: {props:?}"
+        );
+        assert!(
+            !props
+                .iter()
+                .any(|p| p.tags.contains(&50) && p.order.ability == MOVE),
+            "slow off-creep Roach must not emit MoveBackRetreat when caught by faster Stalkers: {props:?}"
+        );
     }
 }

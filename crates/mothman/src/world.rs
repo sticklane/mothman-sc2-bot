@@ -749,6 +749,19 @@ pub struct CreepMap {
 }
 
 impl CreepMap {
+    /// Construct a validated 8-bit creep map (`0` = no creep, non-zero = creep).
+    pub fn from_pixels(width: usize, height: usize, pixels: Vec<u8>) -> Option<Self> {
+        if width == 0 || height == 0 || width.checked_mul(height)? != pixels.len() {
+            return None;
+        }
+        Some(Self {
+            width,
+            height,
+            packed: false,
+            pixels,
+        })
+    }
+
     fn from_wire(image: wire::Image) -> Option<Self> {
         let size = image.size?;
         let width = usize::try_from(size.width).ok()?;

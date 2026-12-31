@@ -566,6 +566,8 @@ pub fn play(
         std::collections::BTreeMap::new();
     let mut recent_enemy_air_peak: usize = 0;
     let mut last_enemy_air_tick: u32 = 0;
+    let mut seen_enemy_capital_air: std::collections::BTreeSet<u64> =
+        std::collections::BTreeSet::new();
     let mut recent_enemy_roach_peak: usize = 0;
     let mut last_enemy_roach_tick: u32 = 0;
     let mut recent_enemy_armored_peak: usize = 0;
@@ -1134,6 +1136,16 @@ pub fn play(
             food_ceiling = None;
         }
         larva_reject_cooldown.retain(|_, &mut until| world.tick < until);
+        seen_enemy_capital_air.retain(|t| !world.dead_units.contains(t));
+        for e in world.enemies.values() {
+            if e.health > 0.0
+                && !e.hallucination
+                && !world.dead_units.contains(&e.tag)
+                && matches!(e.kind, 57 | 79 | 496 | 114)
+            {
+                seen_enemy_capital_air.insert(e.tag);
+            }
+        }
         let early_post_opening = is_post_opening(
             world.tick,
             auto_pro_book,
@@ -3602,7 +3614,31 @@ pub fn play(
                             )
                     })
                     .count();
-                let enemy_colossus_or_air = enemy_air_cnt > 0;
+                let mut enemy_air_combat_val = 0.0_f32;
+                let mut enemy_ground_combat_val = 0.0_f32;
+                for e in world.enemies.values() {
+                    if e.health <= 0.0 || e.hallucination || world.dead_units.contains(&e.tag) {
+                        continue;
+                    }
+                    if let Some(k) = data.units.get(&e.kind)
+                        && !k.structure
+                        && !mothman::perception::worker(e)
+                        && (k.ground_range > 0.0 || k.air_range > 0.0)
+                    {
+                        let val = (k.mineral_cost + k.vespene_cost) as f32;
+                        if e.flying {
+                            enemy_air_combat_val += val;
+                        } else {
+                            enemy_ground_combat_val += val;
+                        }
+                    }
+                }
+                let heavy_air_threat = zerg_heavy_air_threat(
+                    seen_enemy_capital_air.len(),
+                    enemy_air_combat_val,
+                    enemy_ground_combat_val,
+                );
+                let enemy_colossus_or_air = enemy_air_cnt > 0 || heavy_air_threat;
                 let roach_cnt = world
                     .allies
                     .values()
@@ -3657,14 +3693,18 @@ pub fn play(
                     && let Some(hydra) = support_tech::Plan::observe_hydralisk(&world, &data)
                 {
                     hydra_total = hydra.unit.total_units();
-                    let hydra_scale = (roach_cnt as f32 * 0.85).clamp(4.0, 10.0);
-                    let p = zerg_hydralisk_comp_prob(
+                    let mut hydra_scale = (roach_cnt as f32 * 0.85).clamp(4.0, 10.0);
+                    let mut p = zerg_hydralisk_comp_prob(
                         meta_adv.active,
                         meta_adv.comp_probs[mm::COMP_HYDRALISK],
                         meta_adv.research_probs[mm::RES_CORE_UNIT],
                         meta_adv.intent_probs[mm::INTENT_ARMY_DEF],
                         meta_adv.air_tech_prob,
                     );
+                    if heavy_air_threat {
+                        p = p.max(0.86);
+                        hydra_scale = hydra_scale.max(8.0);
+                    }
                     push_soft(
                         &mut frame,
                         "z_hydralisk",
@@ -3725,18 +3765,13 @@ pub fn play(
                     let v6_cor_signal = macro_meta.schema() == Some(mm::MACRO_META_SCHEMA_V6)
                         && meta_adv.active
                         && meta_adv.comp_probs[mm::COMP_CORRUPTOR_AA] >= cor_thr;
-                    let (p, scale) = if enemy_air_cnt > 0 {
-                        (
-                            meta_aa.max(0.88),
-                            (enemy_air_cnt as f32 * 1.0).clamp(1.0, 4.0),
-                        )
-                    } else if v6_cor_signal {
-                        (cor_cal.max(0.60), 1.5)
-                    } else if meta_aa >= 0.72 {
-                        (meta_aa * 0.65, 1.0)
-                    } else {
-                        (0.0, 1.0)
-                    };
+                    let (p, scale) = zerg_corruptor_comp_params(
+                        heavy_air_threat,
+                        enemy_air_cnt.max(seen_enemy_capital_air.len()),
+                        meta_aa,
+                        v6_cor_signal,
+                        cor_cal,
+                    );
                     push_soft(
                         &mut frame,
                         "z_corruptor",
@@ -3760,14 +3795,14 @@ pub fn play(
                     } else {
                         0.0
                     };
-                    let p = if meta_adv.active {
-                        meta_adv.comp_probs[mm::COMP_LURKER]
-                            .max(meta_adv.research_probs[mm::RES_SPLASH_TECH] * 0.85)
-                            .max(meta_adv.intent_probs[mm::INTENT_TECH_UPG] * 0.65)
-                            .max(zvp_lurker_floor)
-                    } else {
-                        0.62_f32.max(zvp_lurker_floor)
-                    };
+                    let p = zerg_lurker_comp_prob(
+                        heavy_air_threat,
+                        meta_adv.active,
+                        meta_adv.comp_probs[mm::COMP_LURKER],
+                        meta_adv.research_probs[mm::RES_SPLASH_TECH],
+                        meta_adv.intent_probs[mm::INTENT_TECH_UPG],
+                        zvp_lurker_floor,
+                    );
                     push_soft(
                         &mut frame,
                         "z_lurker",
@@ -4004,7 +4039,8 @@ pub fn play(
                             },
                         ),
                         research::LURKER_RANGE | research::ADAPTIVE_TALONS => (
-                            has_hive
+                            !heavy_air_threat
+                                && has_hive
                                 && world.allies.values().any(|u| {
                                     u.kind == 504
                                         && u.progress >= 1.
@@ -5691,6 +5727,11 @@ pub fn play(
                                 let Some(u) = world.allies.get(tag) else {
                                     return false;
                                 };
+                                if mothman::perception::caught_by_faster_pursuer(
+                                    &world, &data, u, 4.5,
+                                ) {
+                                    return false;
+                                }
                                 let nearest_enemy = world
                                     .enemies
                                     .values()
@@ -5752,6 +5793,8 @@ pub fn play(
                             siege.rejected(world.tick, action);
                         } else if *ability == 2544 && result.0 == 6 {
                             squad_mgr.note_adept_shade_cast(world.tick, tags);
+                        } else if matches!(*ability, 1694 | 1733) && result.0 == 208 {
+                            creep.rejected(world.tick, action);
                         }
                         if result.0 == 2 {
                             rejected_ability_cooldown
@@ -6686,6 +6729,72 @@ fn zerg_hydralisk_comp_prob(
             .max(0.66)
     } else {
         0.72
+    }
+}
+
+/// True when the opponent has committed to heavy capital air (>= 2 live seen Battlecruisers,
+/// Carriers, Tempests, or Brood Lords) or a predominantly air army (>= 55% of >= 400 visible
+/// combat value), where morphing ground-only Lurkers throws anti-air Hydralisks away (#694).
+fn zerg_heavy_air_threat(
+    seen_capital_air: usize,
+    visible_air_combat_val: f32,
+    visible_ground_combat_val: f32,
+) -> bool {
+    if seen_capital_air >= 2 {
+        return true;
+    }
+    let total = visible_air_combat_val + visible_ground_combat_val;
+    total >= 400.0 && visible_air_combat_val / total >= 0.55
+}
+
+/// Zerg Lurker utility probability: completely suppressed (`0.0`) against heavy capital/pure
+/// air so Zerg never sacrifices Hydralisks into ground-only Lurkers vs Battlecruisers/Carriers.
+fn zerg_lurker_comp_prob(
+    heavy_air_threat: bool,
+    meta_active: bool,
+    comp_lurker: f32,
+    res_splash: f32,
+    intent_tech: f32,
+    zvp_lurker_floor: f32,
+) -> f32 {
+    if heavy_air_threat {
+        return 0.0;
+    }
+    if meta_active {
+        comp_lurker
+            .max(res_splash * 0.85)
+            .max(intent_tech * 0.65)
+            .max(zvp_lurker_floor)
+    } else {
+        0.62_f32.max(zvp_lurker_floor)
+    }
+}
+
+/// Zerg Spire + Corruptor priority parameters: scales up to a full anti-air fleet (scale up
+/// to 12.0, prob >= 0.95) against heavy capital/pure air threats (#694).
+fn zerg_corruptor_comp_params(
+    heavy_air_threat: bool,
+    eff_air_cnt: usize,
+    meta_aa: f32,
+    v6_cor_signal: bool,
+    cor_cal: f32,
+) -> (f32, f32) {
+    if heavy_air_threat {
+        (
+            meta_aa.max(0.95),
+            (eff_air_cnt as f32 * 2.0).clamp(4.0, 12.0),
+        )
+    } else if eff_air_cnt > 0 {
+        (
+            meta_aa.max(0.88),
+            (eff_air_cnt as f32 * 1.0).clamp(1.0, 4.0),
+        )
+    } else if v6_cor_signal {
+        (cor_cal.max(0.60), 1.5)
+    } else if meta_aa >= 0.72 {
+        (meta_aa * 0.65, 1.0)
+    } else {
+        (0.0, 1.0)
     }
 }
 
@@ -8316,5 +8425,28 @@ mod rejection_tests {
             true,
             Some((2_900, "pressure"))
         ));
+    }
+
+    #[test]
+    fn w24_zerg_suppresses_lurkers_and_boosts_aa_against_heavy_capital_or_pure_air() {
+        // 1. >= 2 seen capital air units (Battlecruisers/Carriers/Tempests/BroodLords) trigger
+        // heavy_air_threat even while out of vision (e.g. Tactical Jump into fog).
+        assert!(zerg_heavy_air_threat(2, 0.0, 600.0));
+        assert_eq!(
+            zerg_lurker_comp_prob(true, true, 0.90, 0.85, 0.80, 0.72),
+            0.0,
+            "z_lurker must drop to 0.0 against heavy capital air (#5264889)"
+        );
+        let (cor_p, cor_scale) = zerg_corruptor_comp_params(true, 10, 0.40, false, 0.30);
+        assert!(cor_p >= 0.95 && cor_scale >= 12.0 - 1e-6);
+
+        // 2. Predominantly air army (>= 55% of >= 400 visible combat value) also triggers.
+        assert!(zerg_heavy_air_threat(0, 600.0, 400.0));
+        assert!(!zerg_heavy_air_threat(0, 200.0, 100.0)); // below 400 value floor
+        assert!(!zerg_heavy_air_threat(1, 200.0, 1200.0)); // 1 capital air + heavy ground
+
+        // 3. Normal ground-heavy ZvP keeps z_lurker active cleanly.
+        let p_ground = zerg_lurker_comp_prob(false, true, 0.40, 0.50, 0.30, 0.72);
+        assert!((p_ground - 0.72).abs() < 1e-6);
     }
 }

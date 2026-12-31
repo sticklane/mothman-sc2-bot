@@ -344,6 +344,98 @@ pub fn returning_minerals(unit: &Unit) -> bool {
         && unit.buffs.iter().any(|buff| matches!(buff, 271 | 272))
 }
 
+/// Effective ground movement speed accounting for observable buffs (Stimpack),
+/// researched friendly Zerg speed upgrades, and SC2 Zerg creep bonus.
+pub fn effective_ground_speed(world: &World, data: &UnitData, unit: &Unit, is_ally: bool) -> f32 {
+    let Some(kind) = data.units.get(&unit.kind) else {
+        return 0.0;
+    };
+    let mut speed = kind.movement_speed;
+    if speed <= 0.0 || unit.flying {
+        return speed;
+    }
+    if unit.buffs.iter().any(|b| matches!(*b, 24 | 27)) {
+        speed *= 1.50;
+    }
+    if is_ally {
+        match unit.kind {
+            110 if world.upgrades.contains(&2) => speed *= 1.3333, // Roach Glial Reconstitution
+            105 if world.upgrades.contains(&66) => speed *= 1.593, // Zergling Metabolic Boost
+            9 if world.upgrades.contains(&75) => speed *= 1.18,    // Baneling Centrifugal Hooks
+            107 if world.upgrades.contains(&135) => speed *= 1.25, // Hydralisk Muscular Augments
+            109 if world.upgrades.contains(&88) => speed *= 1.20,  // Ultralisk Anabolic Synthesis
+            _ => {}
+        }
+    }
+    if kind.race == 2 && world.on_creep(unit.x, unit.y) {
+        speed *= if unit.kind == 126 { 2.667 } else { 1.30 };
+    }
+    speed
+}
+
+/// True when a live armed non-flying combat unit cannot outrun at least one visible
+/// pursuing enemy that it can actually shoot back (e.g. off-creep Roaches at 3.15
+/// being chased by Stalkers at 4.13 or stimmed Marines at 4.72). Turning to run across
+/// the map in this state causes free pursuit casualties; standing and trading is strictly
+/// better than dying in the back (#694, #695).
+pub fn caught_by_faster_pursuer(
+    world: &World,
+    data: &UnitData,
+    unit: &Unit,
+    extra_margin: f32,
+) -> bool {
+    if unit.flying || worker(unit) || unit.health <= 0.0 || unit.hallucination {
+        return false;
+    }
+    let Some(own_kind) = data.units.get(&unit.kind) else {
+        return false;
+    };
+    if own_kind.structure || own_kind.movement_speed <= 0.0 {
+        return false;
+    }
+    let own_speed = effective_ground_speed(world, data, unit, true);
+    if own_speed <= 0.0 {
+        return false;
+    }
+    world.enemies.values().any(|enemy| {
+        if enemy.health <= 0.0
+            || enemy.hallucination
+            || world.dead_units.contains(&enemy.tag)
+            || !enemy_visible(world, enemy)
+        {
+            return false;
+        }
+        let Some(enemy_kind) = data.units.get(&enemy.kind) else {
+            return false;
+        };
+        if enemy_kind.structure || enemy_kind.movement_speed <= 0.0 {
+            return false;
+        }
+        let own_range = if enemy.flying {
+            own_kind.air_range
+        } else {
+            ground_range(unit, own_kind)
+        };
+        if own_range <= 0.0 {
+            return false;
+        }
+        let enemy_range = ground_range(enemy, enemy_kind);
+        if enemy_range <= 0.0 {
+            return false;
+        }
+        let enemy_speed = effective_ground_speed(world, data, enemy, false);
+        if enemy_speed <= own_speed * 1.06 {
+            return false;
+        }
+        let engage_dist = if own_range >= 2.0 {
+            (enemy_range + unit.radius + enemy.radius + extra_margin).clamp(6.5, 12.5)
+        } else {
+            (enemy_range + unit.radius + enemy.radius + 1.5).clamp(4.0, 6.5)
+        };
+        (enemy.x - unit.x).hypot(enemy.y - unit.y) <= engage_dist
+    })
+}
+
 pub fn worker(unit: &Unit) -> bool {
     matches!(unit.kind, 45 | 84 | 104 | 268) && unit.health > 0.0 && !unit.hallucination
 }
@@ -483,5 +575,146 @@ mod combat_unit_tests {
         assert_eq!(field_army(&world, &data), vec![1]);
         assert_eq!(combat_units(&world, &data), vec![1, 2, 3, 4, 5, 10]);
         assert!(in_stasis(&world.allies[&12]));
+    }
+
+    #[test]
+    fn w24_slow_ground_unit_detects_faster_pursuer_unless_on_creep_or_speed_upgraded() {
+        let mut data = UnitData::default();
+        data.units.insert(
+            110,
+            UnitType {
+                race: 2,
+                movement_speed: 3.15,
+                ground_range: 4.0,
+                food_required: 2.0,
+                ..Default::default()
+            },
+        ); // Roach
+        data.units.insert(
+            74,
+            UnitType {
+                race: 3,
+                movement_speed: 4.13,
+                ground_range: 6.0,
+                air_range: 6.0,
+                food_required: 2.0,
+                ..Default::default()
+            },
+        ); // Stalker
+        data.units.insert(
+            48,
+            UnitType {
+                race: 1,
+                movement_speed: 3.15,
+                ground_range: 5.0,
+                air_range: 5.0,
+                food_required: 1.0,
+                ..Default::default()
+            },
+        ); // Marine
+        data.units.insert(
+            55,
+            UnitType {
+                race: 1,
+                movement_speed: 3.85,
+                ground_range: 6.0,
+                food_required: 3.0,
+                ..Default::default()
+            },
+        ); // Banshee
+        data.units.insert(
+            66,
+            UnitType {
+                race: 3,
+                movement_speed: 0.0,
+                ground_range: 7.0,
+                structure: true,
+                ..Default::default()
+            },
+        ); // Photon Cannon
+
+        let roach = Unit {
+            tag: 1,
+            kind: 110,
+            x: 10.0,
+            y: 10.0,
+            radius: 0.5,
+            health: 100.0,
+            progress: 1.0,
+            ..Default::default()
+        };
+        let stalker = Unit {
+            tag: 2,
+            kind: 74,
+            x: 18.0,
+            y: 10.0,
+            radius: 0.625,
+            health: 160.0,
+            progress: 1.0,
+            ..Default::default()
+        };
+        let mut world = World::default();
+        world.allies.insert(1, roach.clone());
+        world.enemies.insert(2, stalker);
+
+        // 1. Off-creep Roach (3.15) chased by Stalker (4.13) at 8.0t -> cannot outrun.
+        assert!(caught_by_faster_pursuer(&world, &data, &roach, 4.0));
+
+        // 2. With Glial Reconstitution (upgrade 2 -> 4.20), Roach outruns Stalker -> can flee.
+        world.upgrades.push(2);
+        assert!(!caught_by_faster_pursuer(&world, &data, &roach, 4.0));
+        world.upgrades.clear();
+
+        // 3. On creep (3.15 * 1.30 = 4.095 vs 4.13 <= 1.06x), Roach can disengage cleanly.
+        world.creep_map = crate::world::CreepMap::from_pixels(32, 32, vec![1u8; 32 * 32]);
+        assert!(!caught_by_faster_pursuer(&world, &data, &roach, 4.0));
+        world.creep_map = None;
+
+        // 4. Equal-speed un-stimmed Marine (3.15) does not trigger; Stimmed Marine (4.725) does.
+        world.enemies.clear();
+        let mut marine = Unit {
+            tag: 3,
+            kind: 48,
+            x: 16.0,
+            y: 10.0,
+            radius: 0.375,
+            health: 45.0,
+            progress: 1.0,
+            ..Default::default()
+        };
+        world.enemies.insert(3, marine.clone());
+        assert!(!caught_by_faster_pursuer(&world, &data, &roach, 4.0));
+        marine.buffs.push(27);
+        world.enemies.insert(3, marine);
+        assert!(caught_by_faster_pursuer(&world, &data, &roach, 4.0));
+
+        // 5. Air unit Roach cannot shoot (Banshee) and static defense (Cannon) never block retreat.
+        world.enemies.clear();
+        world.enemies.insert(
+            4,
+            Unit {
+                tag: 4,
+                kind: 55,
+                x: 15.0,
+                y: 10.0,
+                flying: true,
+                health: 140.0,
+                progress: 1.0,
+                ..Default::default()
+            },
+        );
+        world.enemies.insert(
+            5,
+            Unit {
+                tag: 5,
+                kind: 66,
+                x: 15.0,
+                y: 11.0,
+                health: 300.0,
+                progress: 1.0,
+                ..Default::default()
+            },
+        );
+        assert!(!caught_by_faster_pursuer(&world, &data, &roach, 4.0));
     }
 }

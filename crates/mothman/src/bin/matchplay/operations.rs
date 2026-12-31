@@ -648,12 +648,16 @@ impl Operations {
                     return true;
                 };
                 let at_hub = hub.is_some_and(|h| distance(xy(u), h) <= ASSEMBLY_RADIUS);
-                if mothman::arbitration::retreat_hysteresis_active(
-                    world.tick,
-                    hold_until,
-                    base_under_attack,
-                    at_hub,
-                ) {
+                let chased_by_faster =
+                    mothman::perception::caught_by_faster_pursuer(world, data, u, 4.5);
+                if !chased_by_faster
+                    && mothman::arbitration::retreat_hysteresis_active(
+                        world.tick,
+                        hold_until,
+                        base_under_attack,
+                        at_hub,
+                    )
+                {
                     if u.orders.is_empty() && hub.is_some() {
                         regroup_move.push(u.tag);
                     }
@@ -4346,6 +4350,88 @@ mod tests {
         assert!(
             timing_ops.first_departed,
             "completing Stim/Blink/RoachSpeed must release the --timing-attack main push"
+        );
+    }
+
+    #[test]
+    fn w24_pro_retreat_hysteresis_aborts_when_slow_roach_chased_by_faster_stalker() {
+        let mut bytes = vec![
+            0x4a, 0xb1, 2, 0x22, 0xae, 2, 0x12, 0xab, 2, 8, 1, 0x12, 4, 8, 48, 16, 48, 0x1a, 0xa0,
+            2,
+        ];
+        bytes.extend(std::iter::repeat_n(0xffu8, 48 * 6));
+        let mut map = MapInfo::decode(&bytes).unwrap();
+        map.start_locations = vec![(6.0, 6.0), (42.0, 42.0)];
+
+        let mut data = UnitData::default();
+        data.units.insert(
+            86,
+            UnitType {
+                race: 2,
+                structure: true,
+                ..Default::default()
+            },
+        );
+        data.units.insert(
+            110,
+            UnitType {
+                race: 2,
+                ground_range: 4.0,
+                movement_speed: 3.15,
+                food_required: 2.0,
+                ..Default::default()
+            },
+        );
+        data.units.insert(
+            74,
+            UnitType {
+                race: 3,
+                ground_range: 6.0,
+                air_range: 6.0,
+                movement_speed: 4.13,
+                food_required: 2.0,
+                ..Default::default()
+            },
+        );
+
+        let mut world = World {
+            tick: 8_500,
+            food_used: 80,
+            ..Default::default()
+        };
+        world.allies.insert(1, unit(1, 86, 6.0, 6.0));
+        let mut roach = unit(2, 110, 30.0, 30.0);
+        roach.radius = 0.5;
+        world.allies.insert(2, roach);
+        let mut stalker = unit(100, 74, 37.0, 30.0);
+        stalker.radius = 0.625;
+        world.enemies.insert(100, stalker);
+
+        let mut ops = Operations {
+            first_departed: true,
+            departed: true,
+            ..Default::default()
+        };
+        ops.set_ops_context(
+            squads::OpsDirectives {
+                rally_hub: Some((14.0, 14.0)),
+                ..Default::default()
+            },
+            30.0,
+        );
+        ops.note_pro_retreat(8_490, &[2]);
+
+        let mut orders = Vec::new();
+        ops.plan(&world, &data, &map, &[2], &mut orders);
+        assert!(
+            !ops.disengage_until.contains_key(&2),
+            "slow off-creep Roach chased by faster Stalker must expire disengage_until immediately"
+        );
+        assert!(
+            !orders
+                .iter()
+                .any(|c| c.ability == 16 && c.tags.contains(&2)),
+            "Operations must not issue a full-map MOVE to rally_hub while faster Stalker chases Roach: {orders:?}"
         );
     }
 }

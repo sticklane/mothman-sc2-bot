@@ -1,6 +1,6 @@
 //! Place directional creep using observed ability and placement results.
 use mothman::{
-    actions::Target,
+    actions::{Action, Target},
     arbitration::Intent,
     defense::pro_policy::{QUEEN_TUMOR_ABILITY, SPREAD_TUMOR_ABILITY},
     local::{building, income::BASE_RESOURCE_RADIUS},
@@ -8,7 +8,11 @@ use mothman::{
     transport::game::LocalGame,
     world::{MapInfo, Unit, UnitData, World},
 };
-use std::{collections::BTreeSet, error::Error, num::NonZeroU32};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    error::Error,
+    num::NonZeroU32,
+};
 
 type Point = (f32, f32);
 type Tile = (i32, i32);
@@ -23,6 +27,7 @@ const INJECT_RESERVE: f32 = 25.;
 const QUEEN_REACH: f32 = 6.5;
 const TUMOR_REACH: f32 = 9.;
 const HALL_AND_TUMOR_HALF_WIDTHS: f32 = 3.;
+const REJECT_BACKOFF_LOOPS: u32 = 112;
 
 #[derive(Default)]
 pub(super) struct Creep {
@@ -30,6 +35,9 @@ pub(super) struct Creep {
     // The scheduler may decline an offer. Give a different tile a chance
     // instead of repeating the same order or assuming a proposal succeeded.
     offered: BTreeSet<(u64, Tile)>,
+    // Per-caster cooldown after CouldntReachTarget (208) so a blocked Queen
+    // does not hammer adjacent unreachable tiles behind minerals/cliffs (#694).
+    backoff_until: BTreeMap<u64, u32>,
 }
 
 fn point(unit: &Unit) -> Point {
@@ -84,6 +92,69 @@ fn blocks_tile(unit: &Unit, site: Point) -> bool {
     (unit.x - site.0).abs().max((unit.y - site.1).abs()) < unit.radius + 0.5
 }
 
+fn neutral_obstacle(unit: &Unit) -> bool {
+    unit.health > 0. || unit.mineral_contents > 0 || unit.vespene_contents > 0
+}
+
+// Verify the Queen has a clear walkable corridor to `site` without crossing a
+// cliff jump, unpathable gap, mineral/geyser wall, or friendly structure so
+// QUEEN_TUMOR_ABILITY (1694) does not fail with CouldntReachTarget (208).
+fn walkable_queen_approach(
+    world: &World,
+    data: &UnitData,
+    map: &MapInfo,
+    unit: &Unit,
+    site: Point,
+) -> bool {
+    if !map.buildable_or_pathable(site.0, site.1) {
+        return false;
+    }
+    if world
+        .neutral
+        .values()
+        .any(|n| neutral_obstacle(n) && blocks_tile(n, site))
+        || world.enemies.values().any(|e| {
+            e.health > 0. && !e.flying && !world.dead_units.contains(&e.tag) && blocks_tile(e, site)
+        })
+    {
+        return false;
+    }
+    let origin = point(unit);
+    let dist = distance(origin, site);
+    let steps = (dist / 0.5).ceil().max(1.0) as u32;
+    let mut prev_elev = map.elevation(origin.0, origin.1);
+    for i in 1..=steps {
+        let t = i as f32 / steps as f32;
+        let sx = origin.0 + (site.0 - origin.0) * t;
+        let sy = origin.1 + (site.1 - origin.1) * t;
+        if !map.pathable(sx, sy) {
+            return false;
+        }
+        if let (Some(pe), Some(ce)) = (prev_elev, map.elevation(sx, sy)) {
+            if pe.abs_diff(ce) > 12 {
+                return false;
+            }
+            prev_elev = Some(ce);
+        }
+        if world
+            .neutral
+            .values()
+            .any(|n| neutral_obstacle(n) && distance(point(n), (sx, sy)) < n.radius.max(0.5) + 0.35)
+        {
+            return false;
+        }
+        if world.allies.values().any(|other| {
+            other.tag != unit.tag
+                && alive(world, other)
+                && data.units.get(&other.kind).is_some_and(|k| k.structure)
+                && distance(point(other), (sx, sy)) < other.radius.max(0.5) + 0.35
+        }) {
+            return false;
+        }
+    }
+    true
+}
+
 fn candidates(origin: Point, goal: Point, reach: f32) -> Vec<(Tile, Point)> {
     let radius = reach.ceil() as i32;
     let (x, y) = (origin.0.floor() as i32, origin.1.floor() as i32);
@@ -107,6 +178,26 @@ fn candidates(origin: Point, goal: Point, reach: f32) -> Vec<(Tile, Point)> {
 }
 
 impl Creep {
+    pub(super) fn rejected(&mut self, tick: u32, action: &Action) {
+        if let Action::UnitCommand {
+            tags,
+            ability,
+            target,
+            ..
+        } = action
+            && matches!(*ability, QUEEN_TUMOR | SPREAD_TUMOR)
+        {
+            let until = tick.saturating_add(REJECT_BACKOFF_LOOPS);
+            for &tag in tags {
+                self.backoff_until.insert(tag, until);
+                if let Target::Point { x, y } = *target {
+                    self.offered
+                        .insert((tag, (x.floor() as i32, y.floor() as i32)));
+                }
+            }
+        }
+    }
+
     pub(super) fn propose(
         &mut self,
         game: &mut LocalGame,
@@ -121,6 +212,8 @@ impl Creep {
         };
         self.offered
             .retain(|(tag, _)| world.allies.contains_key(tag));
+        self.backoff_until
+            .retain(|tag, until| world.tick < *until && world.allies.contains_key(tag));
         let claimed: BTreeSet<_> = external
             .iter()
             .flat_map(|order| order.tags.iter())
@@ -129,7 +222,13 @@ impl Creep {
         let mut actors: Vec<_> = world
             .allies
             .values()
-            .filter(|unit| !claimed.contains(&unit.tag))
+            .filter(|unit| {
+                !claimed.contains(&unit.tag)
+                    && self
+                        .backoff_until
+                        .get(&unit.tag)
+                        .is_none_or(|&until| world.tick >= until)
+            })
             .filter_map(|unit| {
                 ability(world, data, unit, threatened).map(|ability| (unit, ability))
             })
@@ -185,6 +284,8 @@ impl Creep {
                 .filter(|&(tile, (x, y))| {
                     !self.offered.contains(&(unit.tag, tile))
                         && map.pathable(x, y)
+                        && (cast != QUEEN_TUMOR
+                            || walkable_queen_approach(world, data, map, unit, (x, y)))
                         && !matches!(world.visibility(x, y), Some(0 | 1))
                         && !hostile_ground_near(world, data, (x, y), 0.)
                         && lines.iter().all(|&(hx, hy)| {
@@ -279,5 +380,86 @@ mod tests {
                 .windows(2)
                 .all(|pair| distance(pair[0].1, goal) <= distance(pair[1].1, goal))
         );
+    }
+
+    #[test]
+    fn w24_queen_approach_rejects_unpathable_gap_and_mineral_wall_and_sets_208_backoff() {
+        // 16x16 map with an unpathable vertical cliff strip at x == 6 (bit 6 cleared in each row).
+        let mut pixels = vec![0xffu8; 32];
+        for row in 0..16 {
+            pixels[row * 2] &= !(1u8 << 1); // MSB-first bit 6 in 16-wide row -> col 6
+        }
+        let mut bytes = vec![
+            0x4a, 0x2e, 0x22, 0x2c, 0x12, 0x2a, 8, 1, 0x12, 4, 8, 16, 16, 16, 0x1a, 32,
+        ];
+        bytes.extend_from_slice(&pixels);
+        let map = MapInfo::decode(&bytes).unwrap();
+        let data = UnitData::default();
+        let mut world = World::default();
+        let queen = Unit {
+            tag: 7,
+            kind: QUEEN,
+            x: 3.5,
+            y: 8.5,
+            radius: 0.875,
+            health: 175.,
+            progress: 1.,
+            ..Default::default()
+        };
+        world.allies.insert(7, queen.clone());
+
+        // Clear tile on same side of cliff passes.
+        assert!(walkable_queen_approach(
+            &world,
+            &data,
+            &map,
+            &queen,
+            (5.5, 8.5)
+        ));
+        // Tile across unpathable cliff strip at x=6 is rejected even though (8.5, 8.5) is pathable.
+        assert!(map.pathable(8.5, 8.5));
+        assert!(!walkable_queen_approach(
+            &world,
+            &data,
+            &map,
+            &queen,
+            (8.5, 8.5)
+        ));
+
+        // Neutral mineral blocking the corridor between Queen (3.5, 8.5) and (3.5, 12.5) rejects.
+        world.neutral.insert(
+            99,
+            Unit {
+                tag: 99,
+                kind: 341,
+                x: 3.5,
+                y: 10.5,
+                radius: 0.75,
+                mineral_contents: 900,
+                ..Default::default()
+            },
+        );
+        assert!(!walkable_queen_approach(
+            &world,
+            &data,
+            &map,
+            &queen,
+            (3.5, 12.5)
+        ));
+
+        // ActionResult(208) rejection sets 112-loop backoff and blacklists the rejected tile.
+        let mut creep = Creep::default();
+        let rejected_action = Action::UnitCommand {
+            tags: vec![7],
+            ability: QUEEN_TUMOR,
+            target: Target::Point { x: 5.5, y: 8.5 },
+            queue: false,
+        };
+        creep.rejected(5_000, &rejected_action);
+        assert_eq!(
+            creep.backoff_until.get(&7),
+            Some(&(5_000 + REJECT_BACKOFF_LOOPS))
+        );
+        assert!(creep.offered.contains(&(7, (5, 8))));
     }
 }
