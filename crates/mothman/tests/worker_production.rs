@@ -52,6 +52,7 @@ fn data(worker: u32, ability: u32, minerals: u32, gas: u32, supply: f32) -> Unit
             },
         )]
         .into(),
+        ..UnitData::default()
     }
 }
 

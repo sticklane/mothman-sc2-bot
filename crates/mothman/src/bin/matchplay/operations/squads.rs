@@ -1296,8 +1296,12 @@ impl SquadManager {
         }
 
         // (c) Protoss Nexus Battery Overcharge (4107) on friendly Shield Battery under combat!
-        // Global Nexus cooldown is 60s (1344L); skip batteries already buffed (301) to avoid 4107/2 (#475).
-        if self.last_overcharge_tick == 0 || now.saturating_sub(self.last_overcharge_tick) >= 1344 {
+        // Global Nexus cooldown is 60s (1344L); skip batteries already buffed (301) and require
+        // ResponseData.abilities availability so Base75689 never rejects 4107/2 NotSupported (#629).
+        if data.ability_available(BATTERY_OVERCHARGE)
+            && (self.last_overcharge_tick == 0
+                || now.saturating_sub(self.last_overcharge_tick) >= 1344)
+        {
             let ready_nexus = world
                 .allies
                 .values()
@@ -2264,6 +2268,85 @@ mod tests {
                     .iter()
                     .any(|c| c.ability == MORPH_ARCHON && c.tags == vec![20, 21]),
             "Fresh 50e HT pairs without Psi Storm must morph into Archon immediately"
+        );
+    }
+
+    #[test]
+    fn battery_overcharge_gated_on_response_data_availability() {
+        let mut world = World {
+            tick: 7000,
+            ..Default::default()
+        };
+        let mut nexus = unit(1, 59, 20.0, 20.0);
+        nexus.energy = 80.0;
+        let mut bat = unit(2, 1910, 26.0, 20.0);
+        bat.powered = true;
+        let mut stalker = unit(3, 74, 28.0, 20.0);
+        stalker.shield = 20.0;
+        stalker.shield_max = 80.0;
+        world.allies.insert(1, nexus);
+        world.allies.insert(2, bat);
+        world.allies.insert(3, stalker);
+        world.enemies.insert(99, unit(99, 48, 31.0, 20.0));
+
+        let mut data = UnitData::default();
+        data.units.insert(
+            48,
+            UnitType {
+                structure: false,
+                ..Default::default()
+            },
+        );
+        data.abilities.insert(
+            BATTERY_OVERCHARGE,
+            mothman::world::AbilityInfo {
+                link_name: "BatteryOvercharge".to_owned(),
+                link_index: 0,
+                available: false,
+            },
+        );
+        let mut raw = vec![
+            0x4a, 46, 0x22, 44, 0x12, 42, 0x08, 1, 0x12, 4, 0x08, 16, 0x10, 16, 0x1a, 32,
+        ];
+        raw.extend([0xff; 32]);
+        let map = MapInfo::decode(&raw).unwrap();
+        let mut mgr = SquadManager::default();
+        let mut ext = Vec::new();
+        mgr.plan(
+            &world,
+            &data,
+            &map,
+            Some((20.0, 20.0)),
+            &[3],
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            OpsDirectives::default(),
+            &mut ext,
+        );
+        assert!(
+            !ext.iter().any(|c| c.ability == BATTERY_OVERCHARGE),
+            "unavailable BatteryOvercharge (4107) must be suppressed"
+        );
+
+        data.abilities
+            .get_mut(&BATTERY_OVERCHARGE)
+            .unwrap()
+            .available = true;
+        ext.clear();
+        mgr.plan(
+            &world,
+            &data,
+            &map,
+            Some((20.0, 20.0)),
+            &[3],
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            OpsDirectives::default(),
+            &mut ext,
+        );
+        assert!(
+            ext.iter().any(|c| c.ability == BATTERY_OVERCHARGE),
+            "available BatteryOvercharge (4107) must still fire when Nexus+Battery+combat match"
         );
     }
 }

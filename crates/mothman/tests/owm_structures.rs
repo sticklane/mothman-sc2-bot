@@ -26,6 +26,7 @@ fn data() -> UnitData {
                 )
             })
             .collect(),
+        ..UnitData::default()
     }
 }
 

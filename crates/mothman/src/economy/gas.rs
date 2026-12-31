@@ -394,7 +394,10 @@ mod tests {
                 },
             )])
             .collect();
-        UnitData { units }
+        UnitData {
+            units,
+            ..UnitData::default()
+        }
     }
 
     #[test]

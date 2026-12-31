@@ -430,6 +430,9 @@ impl ProductionBuilding {
             OpeningBuilding::Factory | OpeningBuilding::Starport
         )
     }
+    pub(crate) fn prefers_addon_space(&self) -> bool {
+        matches!(self.building, OpeningBuilding::Barracks)
+    }
     pub fn trigger_supply(&self) -> u32 {
         self.building.trigger_supply()
     }

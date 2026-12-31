@@ -304,7 +304,21 @@ pub(super) struct Upgrade {
 }
 
 #[derive(Message)]
+pub(super) struct AbilityData {
+    #[prost(uint32, tag = "1")]
+    pub ability_id: u32,
+    #[prost(string, tag = "2")]
+    pub link_name: String,
+    #[prost(uint32, tag = "3")]
+    pub link_index: u32,
+    #[prost(bool, tag = "8")]
+    pub available: bool,
+}
+
+#[derive(Message)]
 pub(super) struct ResponseData {
+    #[prost(message, repeated, tag = "1")]
+    pub abilities: Vec<AbilityData>,
     #[prost(message, repeated, tag = "3")]
     pub upgrades: Vec<Upgrade>,
     #[prost(message, repeated, tag = "2")]

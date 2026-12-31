@@ -37,6 +37,7 @@ fn catalog() -> UnitData {
                 )
             })
             .collect(),
+        ..UnitData::default()
     }
 }
 

@@ -14,6 +14,7 @@ pub(super) struct Plan {
     pub building: ProductionBuilding,
     lab: Option<CombatProduction>,
     pub unit: CombatProduction,
+    factory_blocked_by_reactor: bool,
 }
 
 pub fn save_for_support(basic: bool, advanced: bool, threatened: bool) -> bool {
@@ -59,6 +60,7 @@ impl Plan {
             building,
             lab: None,
             unit: product,
+            factory_blocked_by_reactor: false,
         })
     }
 
@@ -126,11 +128,15 @@ impl Plan {
                 && factories == factories_with_other_addon
                 && !has_or_building_factory_techlab
         };
-        let goal = if matches!(race, WorkerRace::Terran | WorkerRace::Protoss)
+        let goal = if factory_blocked_by_reactor {
+            // Unblock FactoryTechLab / Siege Tanks unconditionally whenever Factory #1
+            // carries a Reactor, regardless of concurrent SCV placements or momentary
+            // < 100g dips, so Factory #2 stays active for gas escrow (#619/#620).
+            2
+        } else if matches!(race, WorkerRace::Terran | WorkerRace::Protoss)
             && !worker_placing
             && ((unit.completed_units() >= 2 && world.minerals >= 1000 && world.vespene >= 350)
-                || (has_robo_bay && world.minerals >= 600 && world.vespene >= 250)
-                || (factory_blocked_by_reactor && world.minerals >= 150 && world.vespene >= 100))
+                || (has_robo_bay && world.minerals >= 600 && world.vespene >= 250))
         {
             2
         } else {
@@ -146,97 +152,113 @@ impl Plan {
             lab,
             building,
             unit,
+            factory_blocked_by_reactor,
         })
+    }
+
+    fn plain(
+        kind: OpeningBuilding,
+        lab: Option<CombatProduction>,
+        building: ProductionBuilding,
+        unit: CombatProduction,
+    ) -> Self {
+        Self {
+            kind,
+            lab,
+            building,
+            unit,
+            factory_blocked_by_reactor: false,
+        }
     }
 
     pub fn observe_medivac(world: &World, data: &UnitData) -> Option<Self> {
-        Some(Self {
-            kind: OpeningBuilding::Starport,
-            lab: None,
-            building: ProductionBuilding::observe(world, data, OpeningBuilding::Starport)?,
-            unit: CombatProduction::observe_medivac(world, data)?,
-        })
+        Some(Self::plain(
+            OpeningBuilding::Starport,
+            None,
+            ProductionBuilding::observe(world, data, OpeningBuilding::Starport)?,
+            CombatProduction::observe_medivac(world, data)?,
+        ))
     }
 
     pub fn observe_hydralisk(world: &World, data: &UnitData) -> Option<Self> {
-        Some(Self {
-            kind: OpeningBuilding::HydraliskDen,
-            lab: None,
-            building: ProductionBuilding::observe(world, data, OpeningBuilding::HydraliskDen)?,
-            unit: CombatProduction::observe_hydralisk(world, data)?,
-        })
+        Some(Self::plain(
+            OpeningBuilding::HydraliskDen,
+            None,
+            ProductionBuilding::observe(world, data, OpeningBuilding::HydraliskDen)?,
+            CombatProduction::observe_hydralisk(world, data)?,
+        ))
     }
 
     pub fn observe_colossus(world: &World, data: &UnitData) -> Option<Self> {
-        Some(Self {
-            kind: OpeningBuilding::RoboticsBay,
-            lab: None,
-            building: ProductionBuilding::observe(world, data, OpeningBuilding::RoboticsBay)?,
-            unit: CombatProduction::observe_colossus(world, data)?,
-        })
+        Some(Self::plain(
+            OpeningBuilding::RoboticsBay,
+            None,
+            ProductionBuilding::observe(world, data, OpeningBuilding::RoboticsBay)?,
+            CombatProduction::observe_colossus(world, data)?,
+        ))
     }
 
     pub fn observe_lurker(world: &World, data: &UnitData) -> Option<Self> {
-        Some(Self {
-            kind: OpeningBuilding::LurkerDen,
-            lab: None,
-            building: ProductionBuilding::observe(world, data, OpeningBuilding::LurkerDen)?,
-            unit: CombatProduction::observe_lurker_morph(world, data)?,
-        })
+        Some(Self::plain(
+            OpeningBuilding::LurkerDen,
+            None,
+            ProductionBuilding::observe(world, data, OpeningBuilding::LurkerDen)?,
+            CombatProduction::observe_lurker_morph(world, data)?,
+        ))
     }
 
     pub fn observe_ghost(world: &World, data: &UnitData) -> Option<Self> {
-        Some(Self {
-            kind: OpeningBuilding::GhostAcademy,
-            lab: None,
-            building: ProductionBuilding::observe(world, data, OpeningBuilding::GhostAcademy)?,
-            unit: CombatProduction::observe_ghost(world, data)?,
-        })
+        Some(Self::plain(
+            OpeningBuilding::GhostAcademy,
+            None,
+            ProductionBuilding::observe(world, data, OpeningBuilding::GhostAcademy)?,
+            CombatProduction::observe_ghost(world, data)?,
+        ))
     }
 
     pub fn observe_viking(world: &World, data: &UnitData) -> Option<Self> {
-        Some(Self {
-            kind: OpeningBuilding::Starport,
-            lab: None,
-            building: ProductionBuilding::observe(world, data, OpeningBuilding::Starport)?,
-            unit: CombatProduction::observe_viking(world, data)?,
-        })
+        Some(Self::plain(
+            OpeningBuilding::Starport,
+            None,
+            ProductionBuilding::observe(world, data, OpeningBuilding::Starport)?,
+            CombatProduction::observe_viking(world, data)?,
+        ))
     }
 
     pub fn observe_widow_mine(world: &World, data: &UnitData) -> Option<Self> {
-        Some(Self {
-            kind: OpeningBuilding::Factory,
-            lab: None,
-            building: ProductionBuilding::observe(world, data, OpeningBuilding::Factory)?,
-            unit: CombatProduction::observe_widow_mine(world, data)?,
-        })
+        Some(Self::plain(
+            OpeningBuilding::Factory,
+            None,
+            ProductionBuilding::observe(world, data, OpeningBuilding::Factory)?,
+            CombatProduction::observe_widow_mine(world, data)?,
+        ))
     }
 
     pub fn observe_hellion(world: &World, data: &UnitData) -> Option<Self> {
-        Some(Self {
-            kind: OpeningBuilding::Factory,
-            lab: None,
-            building: ProductionBuilding::observe(world, data, OpeningBuilding::Factory)?,
-            unit: CombatProduction::observe_hellion(world, data)?,
-        })
+        Some(Self::plain(
+            OpeningBuilding::Factory,
+            None,
+            ProductionBuilding::observe(world, data, OpeningBuilding::Factory)?,
+            CombatProduction::observe_hellion(world, data)?,
+        ))
     }
 
     pub fn observe_cyclone(world: &World, data: &UnitData) -> Option<Self> {
-        Some(Self {
-            kind: OpeningBuilding::Factory,
-            lab: None,
-            building: ProductionBuilding::observe(world, data, OpeningBuilding::Factory)?,
-            unit: CombatProduction::observe_cyclone(world, data)?,
-        })
+        Some(Self::plain(
+            OpeningBuilding::Factory,
+            None,
+            ProductionBuilding::observe(world, data, OpeningBuilding::Factory)?,
+            CombatProduction::observe_cyclone(world, data)?,
+        ))
     }
 
     pub fn observe_liberator(world: &World, data: &UnitData) -> Option<Self> {
-        Some(Self {
-            kind: OpeningBuilding::Starport,
-            lab: None,
-            building: ProductionBuilding::observe(world, data, OpeningBuilding::Starport)?,
-            unit: CombatProduction::observe_liberator(world, data)?,
-        })
+        Some(Self::plain(
+            OpeningBuilding::Starport,
+            None,
+            ProductionBuilding::observe(world, data, OpeningBuilding::Starport)?,
+            CombatProduction::observe_liberator(world, data)?,
+        ))
     }
 
     pub fn observe_raven(world: &World, data: &UnitData) -> Option<Self> {
@@ -279,171 +301,179 @@ impl Plan {
         } else {
             ProductionBuilding::observe(world, data, OpeningBuilding::Starport)?
         };
-        Some(Self {
-            kind: OpeningBuilding::Starport,
-            lab: starport_lab,
+        Some(Self::plain(
+            OpeningBuilding::Starport,
+            starport_lab,
             building,
-            unit: CombatProduction::observe_raven(world, data)?,
-        })
+            CombatProduction::observe_raven(world, data)?,
+        ))
     }
 
     pub fn observe_battlecruiser(world: &World, data: &UnitData) -> Option<Self> {
         let starport_lab = CombatProduction::observe_starport_lab(world, data)
             .filter(|lab| lab.completed_units() == 0 && !lab.observed_pending());
-        Some(Self {
-            kind: OpeningBuilding::FusionCore,
-            lab: starport_lab,
-            building: ProductionBuilding::observe(world, data, OpeningBuilding::FusionCore)?,
-            unit: CombatProduction::observe_battlecruiser(world, data)?,
-        })
+        Some(Self::plain(
+            OpeningBuilding::FusionCore,
+            starport_lab,
+            ProductionBuilding::observe(world, data, OpeningBuilding::FusionCore)?,
+            CombatProduction::observe_battlecruiser(world, data)?,
+        ))
     }
 
     pub fn observe_high_templar(world: &World, data: &UnitData) -> Option<Self> {
-        Some(Self {
-            kind: OpeningBuilding::TemplarArchive,
-            lab: None,
-            building: ProductionBuilding::observe(world, data, OpeningBuilding::TemplarArchive)?,
-            unit: CombatProduction::observe_high_templar(world, data)?,
-        })
+        Some(Self::plain(
+            OpeningBuilding::TemplarArchive,
+            None,
+            ProductionBuilding::observe(world, data, OpeningBuilding::TemplarArchive)?,
+            CombatProduction::observe_high_templar(world, data)?,
+        ))
     }
 
     pub fn observe_dark_templar(world: &World, data: &UnitData) -> Option<Self> {
-        Some(Self {
-            kind: OpeningBuilding::DarkShrine,
-            lab: None,
-            building: ProductionBuilding::observe(world, data, OpeningBuilding::DarkShrine)?,
-            unit: CombatProduction::observe_dark_templar(world, data)?,
-        })
+        Some(Self::plain(
+            OpeningBuilding::DarkShrine,
+            None,
+            ProductionBuilding::observe(world, data, OpeningBuilding::DarkShrine)?,
+            CombatProduction::observe_dark_templar(world, data)?,
+        ))
     }
 
     pub fn observe_sentry(world: &World, data: &UnitData) -> Option<Self> {
-        Some(Self {
-            kind: OpeningBuilding::CyberneticsCore,
-            lab: None,
-            building: ProductionBuilding::observe(world, data, OpeningBuilding::CyberneticsCore)?,
-            unit: CombatProduction::observe_sentry(world, data)?,
-        })
+        Some(Self::plain(
+            OpeningBuilding::CyberneticsCore,
+            None,
+            ProductionBuilding::observe(world, data, OpeningBuilding::CyberneticsCore)?,
+            CombatProduction::observe_sentry(world, data)?,
+        ))
     }
 
     pub fn observe_oracle(world: &World, data: &UnitData) -> Option<Self> {
-        Some(Self {
-            kind: OpeningBuilding::Stargate,
-            lab: None,
-            building: ProductionBuilding::observe(world, data, OpeningBuilding::Stargate)?,
-            unit: CombatProduction::observe_oracle(world, data)?,
-        })
+        Some(Self::plain(
+            OpeningBuilding::Stargate,
+            None,
+            ProductionBuilding::observe(world, data, OpeningBuilding::Stargate)?,
+            CombatProduction::observe_oracle(world, data)?,
+        ))
     }
 
     pub fn observe_phoenix(world: &World, data: &UnitData) -> Option<Self> {
-        Some(Self {
-            kind: OpeningBuilding::Stargate,
-            lab: None,
-            building: ProductionBuilding::observe(world, data, OpeningBuilding::Stargate)?,
-            unit: CombatProduction::observe_phoenix(world, data)?,
-        })
+        Some(Self::plain(
+            OpeningBuilding::Stargate,
+            None,
+            ProductionBuilding::observe(world, data, OpeningBuilding::Stargate)?,
+            CombatProduction::observe_phoenix(world, data)?,
+        ))
     }
 
     pub fn observe_disruptor(world: &World, data: &UnitData) -> Option<Self> {
-        Some(Self {
-            kind: OpeningBuilding::RoboticsBay,
-            lab: None,
-            building: ProductionBuilding::observe(world, data, OpeningBuilding::RoboticsBay)?,
-            unit: CombatProduction::observe_disruptor(world, data)?,
-        })
+        Some(Self::plain(
+            OpeningBuilding::RoboticsBay,
+            None,
+            ProductionBuilding::observe(world, data, OpeningBuilding::RoboticsBay)?,
+            CombatProduction::observe_disruptor(world, data)?,
+        ))
     }
 
     pub fn observe_tempest(world: &World, data: &UnitData) -> Option<Self> {
-        Some(Self {
-            kind: OpeningBuilding::FleetBeacon,
-            lab: None,
-            building: ProductionBuilding::observe(world, data, OpeningBuilding::FleetBeacon)?,
-            unit: CombatProduction::observe_tempest(world, data)?,
-        })
+        Some(Self::plain(
+            OpeningBuilding::FleetBeacon,
+            None,
+            ProductionBuilding::observe(world, data, OpeningBuilding::FleetBeacon)?,
+            CombatProduction::observe_tempest(world, data)?,
+        ))
     }
 
     pub fn observe_carrier(world: &World, data: &UnitData) -> Option<Self> {
-        Some(Self {
-            kind: OpeningBuilding::FleetBeacon,
-            lab: None,
-            building: ProductionBuilding::observe(world, data, OpeningBuilding::FleetBeacon)?,
-            unit: CombatProduction::observe_carrier(world, data)?,
-        })
+        Some(Self::plain(
+            OpeningBuilding::FleetBeacon,
+            None,
+            ProductionBuilding::observe(world, data, OpeningBuilding::FleetBeacon)?,
+            CombatProduction::observe_carrier(world, data)?,
+        ))
     }
 
     pub fn observe_overlord_transport(world: &World, data: &UnitData) -> Option<Self> {
-        Some(Self {
-            kind: OpeningBuilding::Hatchery,
-            lab: None,
-            building: ProductionBuilding::observe(world, data, OpeningBuilding::Hatchery)?,
-            unit: CombatProduction::observe_overlord_transport(world, data)?,
-        })
+        Some(Self::plain(
+            OpeningBuilding::Hatchery,
+            None,
+            ProductionBuilding::observe(world, data, OpeningBuilding::Hatchery)?,
+            CombatProduction::observe_overlord_transport(world, data)?,
+        ))
     }
 
     pub fn observe_warp_prism(world: &World, data: &UnitData) -> Option<Self> {
-        Some(Self {
-            kind: OpeningBuilding::RoboticsFacility,
-            lab: None,
-            building: ProductionBuilding::observe(world, data, OpeningBuilding::RoboticsFacility)?,
-            unit: CombatProduction::observe_warp_prism(world, data)?,
-        })
+        Some(Self::plain(
+            OpeningBuilding::RoboticsFacility,
+            None,
+            ProductionBuilding::observe(world, data, OpeningBuilding::RoboticsFacility)?,
+            CombatProduction::observe_warp_prism(world, data)?,
+        ))
     }
 
     pub fn observe_baneling(world: &World, data: &UnitData) -> Option<Self> {
-        Some(Self {
-            kind: OpeningBuilding::BanelingNest,
-            lab: None,
-            building: ProductionBuilding::observe(world, data, OpeningBuilding::BanelingNest)?,
-            unit: CombatProduction::observe_baneling_morph(world, data)?,
-        })
+        Some(Self::plain(
+            OpeningBuilding::BanelingNest,
+            None,
+            ProductionBuilding::observe(world, data, OpeningBuilding::BanelingNest)?,
+            CombatProduction::observe_baneling_morph(world, data)?,
+        ))
     }
 
     pub fn observe_corruptor(world: &World, data: &UnitData) -> Option<Self> {
-        Some(Self {
-            kind: OpeningBuilding::Spire,
-            lab: None,
-            building: ProductionBuilding::observe(world, data, OpeningBuilding::Spire)?,
-            unit: CombatProduction::observe_corruptor(world, data)?,
-        })
+        Some(Self::plain(
+            OpeningBuilding::Spire,
+            None,
+            ProductionBuilding::observe(world, data, OpeningBuilding::Spire)?,
+            CombatProduction::observe_corruptor(world, data)?,
+        ))
     }
 
     pub fn observe_ultralisk(world: &World, data: &UnitData) -> Option<Self> {
-        Some(Self {
-            kind: OpeningBuilding::UltraliskCavern,
-            lab: None,
-            building: ProductionBuilding::observe(world, data, OpeningBuilding::UltraliskCavern)?,
-            unit: CombatProduction::observe_ultralisk(world, data)?,
-        })
+        Some(Self::plain(
+            OpeningBuilding::UltraliskCavern,
+            None,
+            ProductionBuilding::observe(world, data, OpeningBuilding::UltraliskCavern)?,
+            CombatProduction::observe_ultralisk(world, data)?,
+        ))
     }
 
     pub fn observe_viper(world: &World, data: &UnitData) -> Option<Self> {
-        Some(Self {
-            kind: OpeningBuilding::InfestationPit,
-            lab: None,
-            building: ProductionBuilding::observe(world, data, OpeningBuilding::InfestationPit)?,
-            unit: CombatProduction::observe_viper(world, data)?,
-        })
+        Some(Self::plain(
+            OpeningBuilding::InfestationPit,
+            None,
+            ProductionBuilding::observe(world, data, OpeningBuilding::InfestationPit)?,
+            CombatProduction::observe_viper(world, data)?,
+        ))
     }
 
     pub fn observe_infestor(world: &World, data: &UnitData) -> Option<Self> {
-        Some(Self {
-            kind: OpeningBuilding::InfestationPit,
-            lab: None,
-            building: ProductionBuilding::observe(world, data, OpeningBuilding::InfestationPit)?,
-            unit: CombatProduction::observe_infestor(world, data)?,
-        })
+        Some(Self::plain(
+            OpeningBuilding::InfestationPit,
+            None,
+            ProductionBuilding::observe(world, data, OpeningBuilding::InfestationPit)?,
+            CombatProduction::observe_infestor(world, data)?,
+        ))
     }
 
     pub fn observe_brood_lord(world: &World, data: &UnitData) -> Option<Self> {
-        Some(Self {
-            kind: OpeningBuilding::Spire,
-            lab: CombatProduction::observe_greater_spire_morph(world, data),
-            building: ProductionBuilding::observe(world, data, OpeningBuilding::Spire)?,
-            unit: CombatProduction::observe_brood_lord_morph(world, data)?,
-        })
+        Some(Self::plain(
+            OpeningBuilding::Spire,
+            CombatProduction::observe_greater_spire_morph(world, data),
+            ProductionBuilding::observe(world, data, OpeningBuilding::Spire)?,
+            CombatProduction::observe_brood_lord_morph(world, data)?,
+        ))
     }
 
     pub fn kind(&self) -> OpeningBuilding {
         self.kind
+    }
+
+    /// True when Terran's Factory #1 carries a Reactor and no FactoryTechLab exists yet,
+    /// so Factory #2 is required to unblock Siege Tanks (#619/#620).
+    pub fn needs_unblocking_factory(&self) -> bool {
+        self.factory_blocked_by_reactor
+            && !self.building.goal_already_complete()
+            && !self.building.observed_pending()
     }
 
     pub fn committed(&self) -> bool {
@@ -653,6 +683,31 @@ mod tests {
         assert!(
             !plan.building.goal_already_complete(),
             "Factory #1 with a Reactor must expand Factory goal to 2 so TechLab/Tanks are never deadlocked"
+        );
+        assert!(plan.needs_unblocking_factory());
+
+        // Regression test (#619/#620): even while another SCV is actively en route to place
+        // a Supply Depot (`worker_placing == true`) AND bank is momentarily below 150m/100g,
+        // Factory #2 must remain active (`goal = 2`) so gas escrow protects 100g and starts it.
+        data.units.insert(
+            19,
+            UnitType {
+                ability: 319,
+                mineral_cost: 100,
+                structure: true,
+                ..Default::default()
+            },
+        );
+        let mut scv_placing = unit(4, 45);
+        scv_placing.orders.push(Order::point(319, 25.0, 25.0));
+        w.allies.insert(4, scv_placing);
+        w.minerals = 110;
+        w.vespene = 65;
+
+        let plan_busy = Plan::observe(&w, &data, WorkerRace::Terran).unwrap();
+        assert!(
+            !plan_busy.building.goal_already_complete() && plan_busy.needs_unblocking_factory(),
+            "Factory #2 must not cancel when another SCV is placing a building or gas < 100"
         );
     }
 

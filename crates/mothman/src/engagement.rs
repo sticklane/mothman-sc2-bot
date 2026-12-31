@@ -447,6 +447,7 @@ mod tests {
         };
         UnitData {
             units: [(1, fighter), (2, armored)].into(),
+            ..UnitData::default()
         }
     }
     #[test]

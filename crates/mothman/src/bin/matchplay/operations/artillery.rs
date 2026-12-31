@@ -164,6 +164,7 @@ mod tests {
         let mut ops = Operations::default();
         let data = UnitData {
             units: [(48, weapon(4., 10.)), (SIEGED_TANK, weapon(10., 30.))].into(),
+            ..UnitData::default()
         };
         let mut world = World::default();
         let gun = Unit {

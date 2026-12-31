@@ -758,6 +758,7 @@ mod tests {
                 },
             )
             .collect(),
+            ..UnitData::default()
         };
         let mut build =
             BuildOrder::new(&world, &data, WorkerRace::Zerg, 12, Goal::SecondArmy, false).unwrap();

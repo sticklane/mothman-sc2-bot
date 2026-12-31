@@ -986,6 +986,7 @@ mod tests {
                 },
             )]
             .into(),
+            ..UnitData::default()
         };
         let threat = u(7, 49, -2.0);
         let mut worker = u(2, 84, 0.0);

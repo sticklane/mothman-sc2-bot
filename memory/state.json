@@ -1,13 +1,13 @@
 {
   "schema": "mothman-state/v1",
-  "rebuilt_at": "2026-12-31T12:46:10Z",
+  "rebuilt_at": "2026-12-31T15:57:35Z",
   "record_counts": {
-    "decisions": 39,
-    "waves": 140
+    "decisions": 40,
+    "waves": 147
   },
   "head_record_ids": {
-    "decisions": "dec-20261231-1216-01",
-    "waves": "wav-20261231-1246-01"
+    "decisions": "dec-20261231-1557-01",
+    "waves": "film-20261231-1557-01"
   },
   "live_production": {
     "wave_id": "W17-v3.7",
@@ -40,7 +40,24 @@
       "Mothman-ZR": "3ac73a1aed3a0133a06096539d249480"
     }
   },
-  "active_wave": null,
+  "active_wave": {
+    "wave_id": "W18-v3.8",
+    "parent_wave_id": "W17-v3.7",
+    "runtime_root": null,
+    "status": "in_progress",
+    "scorecard_version": "v3-d3-d6",
+    "opened_at": "2026-12-31T13:15:00Z",
+    "owners": {},
+    "gates": {
+      "ladder18": "passed",
+      "dev27-v2.5b": "passed",
+      "noncombat-v2.5b": "passed",
+      "blind-v5": "passed",
+      "blind-v6": "passed",
+      "film": "passed"
+    },
+    "summary": "Open W18-v3.8: Fix W16 dead-fallback Colossi/Hydras, Battery/Blink/Storm/Hellion overspend, TvZ Tanks & Rax addon-pad, 0:45 scout, dynamic MorphToBaneling 4119/4121."
+  },
   "sealed_budgets": {
     "hsc28_virgin_2026": {
       "initial": 124,
@@ -139,63 +156,69 @@
       "ability_rejects": 0
     },
     "dev27-v2.5b/sc-v3": {
-      "wave_id": "W17-v3.7",
-      "gate_id": "gate-20261231-1216-dev27",
+      "wave_id": "W18-v3.8",
+      "gate_id": "gate-20261231-1557-dev27",
       "status": "passed",
       "scorecard_version": "v3-d3-d6",
       "suite_id": "dev27-v2.5b",
       "split_provenance": "validation",
-      "wins": 25,
-      "losses": 27,
-      "draws": 2,
-      "trade_net": -1362.5,
+      "wins": 27,
+      "losses": 24,
+      "draws": 3,
+      "trade_net": 212.5,
       "active_engaged_pct": 100.0,
-      "per_ctx_jsd_bits": 0.1766,
+      "per_ctx_jsd_bits": 0.1615,
+      "action_mix_jsd_bits": 0.0167,
       "red_casters": 0
     },
     "noncombat-v2.5b/sc-v3": {
-      "wave_id": "W17-v3.7",
-      "gate_id": "gate-20261231-1216-noncombat",
+      "wave_id": "W18-v3.8",
+      "gate_id": "gate-20261231-1557-noncombat",
       "status": "passed",
       "scorecard_version": "v3-d3-d6",
       "suite_id": "noncombat-v2.5b",
       "split_provenance": "noncombat",
-      "nc25_01_score": 76.7,
-      "nc25_02_score": 68.2
+      "nc25_01_score": 73.3,
+      "nc25_02_score": 70.3
     },
     "blind-v5/sc-v3": {
-      "wave_id": "W17-v3.7",
-      "gate_id": "gate-20261231-1216-blind5",
+      "wave_id": "W18-v3.8",
+      "gate_id": "gate-20261231-1557-blind5",
       "status": "passed",
       "scorecard_version": "v3-d3-d6",
       "suite_id": "blind-v5",
       "split_provenance": "test",
-      "trade_net": -1325.0,
+      "wins": 10,
+      "losses": 14,
+      "draws": 0,
+      "trade_net": -2450.0,
+      "active_engaged_pct": 100.0,
       "red_casters": 0
     },
     "blind-v6/sc-v3": {
-      "wave_id": "W17-v3.7",
-      "gate_id": "gate-20261231-1216-blind6",
+      "wave_id": "W18-v3.8",
+      "gate_id": "gate-20261231-1557-blind6",
       "status": "passed",
       "scorecard_version": "v3-d3-d6",
       "suite_id": "blind-v6",
       "split_provenance": "test",
-      "trade_net": 50.0,
+      "wins": 5,
+      "losses": 6,
+      "draws": 1,
+      "trade_net": 300.0,
       "active_engaged_pct": 100.0,
-      "per_ctx_jsd_bits": 0.3293,
-      "action_mix_jsd_bits": 0.0475,
       "red_casters": 0
     },
     "ladder18/sc-v3": {
-      "wave_id": "W17-v3.7",
-      "gate_id": "gate-20261231-1216-ladder18",
+      "wave_id": "W18-v3.8",
+      "gate_id": "gate-20261231-1557-ladder18",
       "status": "passed",
       "scorecard_version": "v3-d3-d6",
       "suite_id": "ladder18",
       "split_provenance": "ladder",
-      "wins": 6,
+      "wins": 5,
       "losses": 3,
-      "draws": 9
+      "draws": 10
     },
     "fortified-dev-v2.7/sc-v3": {
       "wave_id": "W08B-v2.8b",
@@ -268,7 +291,8 @@
     "dec-20261230-1748-02",
     "dec-20261231-0445-01",
     "dec-20261231-0849-02",
-    "dec-20261231-1216-01"
+    "dec-20261231-1216-01",
+    "dec-20261231-1557-01"
   ],
   "active_directive_ids": [
     "dir-20261227-2000-01",

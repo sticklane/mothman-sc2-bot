@@ -562,6 +562,10 @@ pub fn play(
         std::collections::BTreeMap::new();
     let mut recent_enemy_air_peak: usize = 0;
     let mut last_enemy_air_tick: u32 = 0;
+    let mut recent_enemy_roach_peak: usize = 0;
+    let mut last_enemy_roach_tick: u32 = 0;
+    let mut recent_enemy_armored_peak: usize = 0;
+    let mut last_enemy_armored_tick: u32 = 0;
     let mut food_ceiling: Option<(u32, u32)> = None;
     let mut building_placement_cooldown_until: u32 = 0;
     let mut blocked_expansion_pads: Vec<((f32, f32), u32)> = Vec::new();
@@ -823,13 +827,8 @@ pub fn play(
             macro_tracker = Some(tracker);
             map_graph = Some(mg);
             rush = rush_goal.then(|| rush::State::new(own));
-            is_tactical_drill = world.tick <= 700
-                && shadow_book.is_none()
-                && ((world.tick > 0 && world.food_used == 0)
-                    || world.food_used > 20
-                    || world.minerals > 400
-                    || world.vespene > 100
-                    || !world.enemies.is_empty());
+            is_tactical_drill =
+                shadow_book.is_none() && detect_tactical_drill(&world, &data, home_pos);
             if shadow_book.is_none()
                 && !is_tactical_drill
                 && !maxout
@@ -878,20 +877,15 @@ pub fn play(
         }
         world.wall.clone_from(&stats.wall);
         let race = race.ok_or("missing initial race")?;
-        if !is_tactical_drill
-            && world.tick <= 700
-            && shadow_book.is_none()
-            && ((world.tick > 0 && world.food_used == 0)
-                || world.food_used > 20
-                || world.minerals > 400
-                || world.vespene > 100
-                || !world.enemies.is_empty())
-        {
-            is_tactical_drill = true;
-            if auto_pro_book {
-                auto_pro_book = false;
-                play_book = false;
-                script.force_release(world.tick, "drill_spawn");
+        if !is_tactical_drill && shadow_book.is_none() {
+            let cur_home = mothman::local::building::home_hall(&world).map(|h| (h.x, h.y));
+            if detect_tactical_drill(&world, &data, cur_home) {
+                is_tactical_drill = true;
+                if auto_pro_book {
+                    auto_pro_book = false;
+                    play_book = false;
+                    script.force_release(world.tick, "drill_spawn");
+                }
             }
         }
         if resolved_opponent.is_none()
@@ -1132,7 +1126,8 @@ pub fn play(
         frame.pair_budget = pair_budget && matches!(advanced_orders, 1 | 3);
         frame.pair_due = early_pair && first_pair.len() < 2;
         let danger = if let Some(trace) = &mut books {
-            let (danger, scouts) = threats::signals(&world, &data, &map.start_locations);
+            let (danger, scouts) =
+                threats::signals_with_history(&world, &data, &map.start_locations, &structures);
             if world.tick < limit && script.release.is_none() {
                 trace.observe(
                     &world,
@@ -1150,7 +1145,7 @@ pub fn play(
             }
             danger
         } else {
-            threats::observe(&world, &data, &map)
+            threats::observe_with_history(&world, &data, &map, &structures)
         };
         frame.worker_raid = danger.workers;
         frame.observe_pull(&world, &mut pull_income);
@@ -1339,10 +1334,11 @@ pub fn play(
             let base_p = meta_adv.intent_probs[mothman::local::macro_meta::INTENT_ARMY_DEF]
                 .max(meta_adv.intent_probs[mothman::local::macro_meta::INTENT_TIMING_PUSH])
                 .max(0.45);
-            if race == WorkerRace::Protoss
-                && meta_adv.comp_probs[mothman::local::macro_meta::COMP_STALKER] > 0.0
-            {
-                base_p.max(meta_adv.comp_probs[mothman::local::macro_meta::COMP_STALKER] * 0.85)
+            if race == WorkerRace::Protoss {
+                base_p.max(
+                    (meta_adv.comp_probs[mothman::local::macro_meta::COMP_STALKER] * 0.72)
+                        .min(0.62),
+                )
             } else {
                 base_p
             }
@@ -1452,7 +1448,7 @@ pub fn play(
                 &world,
                 &data,
                 project.goal,
-                threats::observe(&world, &data, &map),
+                threats::observe_with_history(&world, &data, &map, &structures),
                 stats.lair_order,
             );
         }
@@ -1760,6 +1756,64 @@ pub fn play(
                     } else {
                         enemy_air_cnt
                     };
+                    let enemy_roach_cnt = world
+                        .enemies
+                        .values()
+                        .filter(|e| {
+                            !e.hallucination
+                                && !world.dead_units.contains(&e.tag)
+                                && matches!(e.kind, 110 | 118)
+                        })
+                        .count();
+                    if enemy_roach_cnt > 0 {
+                        recent_enemy_roach_peak = recent_enemy_roach_peak.max(enemy_roach_cnt);
+                        last_enemy_roach_tick = world.tick;
+                    } else if world.tick.saturating_sub(last_enemy_roach_tick) > 2688 {
+                        recent_enemy_roach_peak = 0;
+                    }
+                    let eff_enemy_roaches =
+                        if world.tick.saturating_sub(last_enemy_roach_tick) <= 2688 {
+                            enemy_roach_cnt.max(recent_enemy_roach_peak)
+                        } else {
+                            enemy_roach_cnt
+                        };
+                    let enemy_armored_ground = world
+                        .enemies
+                        .values()
+                        .filter(|e| {
+                            !e.hallucination
+                                && !world.dead_units.contains(&e.tag)
+                                && matches!(
+                                    e.kind,
+                                    4 | 32
+                                        | 33
+                                        | 51
+                                        | 52
+                                        | 74
+                                        | 83
+                                        | 109
+                                        | 110
+                                        | 118
+                                        | 141
+                                        | 502
+                                        | 503
+                                        | 688
+                                )
+                        })
+                        .count();
+                    if enemy_armored_ground > 0 {
+                        recent_enemy_armored_peak =
+                            recent_enemy_armored_peak.max(enemy_armored_ground);
+                        last_enemy_armored_tick = world.tick;
+                    } else if world.tick.saturating_sub(last_enemy_armored_tick) > 2688 {
+                        recent_enemy_armored_peak = 0;
+                    }
+                    let eff_enemy_armored =
+                        if world.tick.saturating_sub(last_enemy_armored_tick) <= 2688 {
+                            enemy_armored_ground.max(recent_enemy_armored_peak)
+                        } else {
+                            enemy_armored_ground
+                        };
                     let enemy_colossus_or_heavy_air = eff_enemy_air > 0;
                     let bio_count = world
                         .allies
@@ -1885,10 +1939,15 @@ pub fn play(
                         && cyc.unit.total_units() < 3
                     {
                         let existing = cyc.unit.total_units() as f32;
-                        let p = if meta_adv.active && meta_adv.comp_probs[mm::COMP_CYCLONE] > 0.0 {
-                            meta_adv.comp_probs[mm::COMP_CYCLONE]
-                        } else if meta_adv.active {
-                            meta_adv.intent_probs[mm::INTENT_ARMY_DEF].max(0.50)
+                        let p = if meta_adv.active {
+                            if resolved_opponent == Some(mothman::transport::game::Sc2Race::Terran)
+                            {
+                                meta_adv.comp_probs[mm::COMP_CYCLONE]
+                                    .max(meta_adv.intent_probs[mm::INTENT_ARMY_DEF] * 0.85)
+                                    .max(0.52)
+                            } else {
+                                meta_adv.comp_probs[mm::COMP_CYCLONE]
+                            }
                         } else {
                             0.50
                         };
@@ -1902,21 +1961,37 @@ pub fn play(
                             macro_plan::SoftMacroAction::Support(cyc),
                         );
                     }
-                    if meta_adv.active
-                        && meta_adv.comp_probs[mm::COMP_HELLION] >= 0.35
-                        && let Some(hel) = support_tech::Plan::observe_hellion(&world, &data)
-                    {
-                        let existing = hel.unit.total_units() as f32;
-                        let hel_scale = (bio_count / 10.0).clamp(1.5, 4.0);
-                        push_soft(
-                            &mut frame,
-                            "t_hellion",
+                    if let Some(hel) = support_tech::Plan::observe_hellion(&world, &data) {
+                        let hellbat_cnt = world
+                            .allies
+                            .values()
+                            .filter(|u| {
+                                u.kind == 484
+                                    && u.health > 0.
+                                    && !u.hallucination
+                                    && !world.dead_units.contains(&u.tag)
+                            })
+                            .count() as u32;
+                        let existing_hellions = hel.unit.total_units().saturating_add(hellbat_cnt);
+                        if let Some((p, hel_scale, allow_threat)) = terran_hellion_comp_params(
+                            world.tick,
+                            existing_hellions,
+                            bio_count,
+                            eff_enemy_roaches,
+                            eff_enemy_armored,
+                            meta_adv.active,
                             meta_adv.comp_probs[mm::COMP_HELLION],
-                            existing,
-                            hel_scale,
-                            true,
-                            macro_plan::SoftMacroAction::Support(hel),
-                        );
+                        ) {
+                            push_soft(
+                                &mut frame,
+                                "t_hellion",
+                                p,
+                                existing_hellions as f32,
+                                hel_scale,
+                                allow_threat,
+                                macro_plan::SoftMacroAction::Support(hel),
+                            );
+                        }
                     }
                     if meta_adv.active
                         && meta_adv.comp_probs[mm::COMP_MARAUDER] >= 0.40
@@ -2370,18 +2445,6 @@ pub fn play(
                                     || (u.kind == 21 && u.orders.iter().any(|o| o.ability == 421)))
                         })
                         .count();
-                    let enemy_armored_ground = world
-                        .enemies
-                        .values()
-                        .filter(|e| {
-                            !e.hallucination
-                                && !world.dead_units.contains(&e.tag)
-                                && matches!(
-                                    e.kind,
-                                    4 | 32 | 33 | 51 | 74 | 83 | 109 | 110 | 141 | 688
-                                )
-                        })
-                        .count();
                     let meta_lab_p = if meta_adv.active {
                         meta_adv.comp_probs[mm::COMP_MARAUDER]
                             .max(meta_adv.endgame_probs[mm::EG_REMAX_INFRA])
@@ -2393,7 +2456,7 @@ pub fn play(
                         rax_total,
                         rax_labs,
                         resolved_opponent,
-                        enemy_armored_ground,
+                        eff_enemy_armored,
                         meta_lab_p,
                     ) && let Some(lab) =
                         mothman::economy::CombatProduction::observe_barracks_lab(&world, &data)
@@ -2473,6 +2536,51 @@ pub fn play(
                             && !u.hallucination
                             && !world.dead_units.contains(&u.tag)
                     });
+                    let base_count = world
+                        .allies
+                        .values()
+                        .filter(|u| {
+                            u.kind == 59
+                                && u.health > 0.
+                                && !u.hallucination
+                                && !world.dead_units.contains(&u.tag)
+                        })
+                        .count();
+                    let gate_count = world
+                        .allies
+                        .values()
+                        .filter(|u| {
+                            matches!(u.kind, 62 | 133)
+                                && u.health > 0.
+                                && !u.hallucination
+                                && !world.dead_units.contains(&u.tag)
+                        })
+                        .count();
+                    let enemy_air_combat = world
+                        .enemies
+                        .values()
+                        .filter(|e| {
+                            e.flying
+                                && e.health > 0.
+                                && !e.hallucination
+                                && !world.dead_units.contains(&e.tag)
+                                && !matches!(e.kind, 54 | 82 | 106 | 129 | 136)
+                                && data.units.get(&e.kind).is_none_or(|k| !k.structure)
+                        })
+                        .count();
+                    let enemy_ground_combat = world
+                        .enemies
+                        .values()
+                        .filter(|e| {
+                            !e.flying
+                                && e.health > 0.
+                                && !e.hallucination
+                                && !world.dead_units.contains(&e.tag)
+                                && !matches!(e.kind, 45 | 84 | 104)
+                                && data.units.get(&e.kind).is_none_or(|k| !k.structure)
+                        })
+                        .count();
+                    let enemy_pure_air = enemy_air_combat >= 4 && enemy_ground_combat == 0;
                     let ground_invest: u32 = world
                         .allies
                         .values()
@@ -2567,22 +2675,22 @@ pub fn play(
                         && let Some(col) = support_tech::Plan::observe_colossus(&world, &data)
                     {
                         let existing = col.unit.total_units() as f32;
-                        let p = if meta_adv.active && meta_adv.comp_probs[mm::COMP_COLOSSUS] > 0.0 {
-                            meta_adv.comp_probs[mm::COMP_COLOSSUS]
-                                .max(meta_adv.research_probs[mm::RES_SPLASH_TECH] * 0.70)
-                        } else if meta_adv.active {
-                            meta_adv.research_probs[mm::RES_SPLASH_TECH]
-                                .max(meta_adv.intent_probs[mm::INTENT_TECH_UPG] * 0.85)
-                                .max(0.72)
-                        } else {
-                            0.72
-                        };
+                        let (p, col_scale) = protoss_colossus_comp_params(
+                            has_robo_bay,
+                            existing,
+                            enemy_pure_air,
+                            frame.core_army_prob,
+                            meta_adv.active,
+                            meta_adv.comp_probs[mm::COMP_COLOSSUS],
+                            meta_adv.research_probs[mm::RES_SPLASH_TECH],
+                            meta_adv.intent_probs[mm::INTENT_TECH_UPG],
+                        );
                         push_soft(
                             &mut frame,
                             "p_colossus",
                             p,
                             existing,
-                            2.5,
+                            col_scale,
                             true,
                             macro_plan::SoftMacroAction::Support(col),
                         );
@@ -2879,7 +2987,15 @@ pub fn play(
                         }
                     }
                     if has_twilight {
-                        if let Some(project) = blink.as_mut()
+                        let is_blink_book = books.as_ref().is_some_and(|trace| {
+                            matches!(
+                                trace.initial_id(),
+                                "PvT-19-NEXUS-BLINK-COLOSSUS" | "PvP-2GATE-EXPAND-BLINK-IMMORTAL"
+                            )
+                        });
+                        let min_blink_stalkers = if is_blink_book { 2 } else { 4 };
+                        if stalker_or_pending(&world, &data) >= min_blink_stalkers
+                            && let Some(project) = blink.as_mut()
                             && project.observe(&world, &mut stats) == research::Status::Available
                             && let Some(step) = research::Step::observe_investment(
                                 project.goal,
@@ -2888,12 +3004,13 @@ pub fn play(
                                 ground_invest.max(300),
                             )
                         {
+                            let blink_floor = if gate_count < 4 { 0.66 } else { 0.76 };
                             let p = if meta_adv.active {
                                 meta_adv.research_probs[mm::RES_CORE_UNIT]
                                     .max(meta_adv.comp_probs[mm::COMP_STALKER] * 0.90)
-                                    .max(0.76)
+                                    .max(blink_floor)
                             } else {
-                                0.76
+                                blink_floor
                             };
                             push_soft(
                                 &mut frame,
@@ -2946,7 +3063,7 @@ pub fn play(
                                 },
                             ),
                             research::PSI_STORM => (
-                                has_templar_arch,
+                                has_templar_arch && high_templar_or_pending(&world, &data),
                                 "p_storm",
                                 if meta_adv.active {
                                     meta_adv.comp_probs[mm::COMP_HT_STORM_ARCHON]
@@ -2984,23 +3101,17 @@ pub fn play(
                             u.kind == 1910 && u.health > 0. && !world.dead_units.contains(&u.tag)
                         })
                         .count() as f32;
-                    let bat_per_base = if threatened
-                        || (meta_adv.active
-                            && (meta_adv.endgame_probs[mm::EG_STATIC_ANCHOR] >= 0.45
-                                || meta_adv.intent_probs[mm::INTENT_ARMY_DEF] >= 0.45))
+                    if let Some((bat_per_base, bat_cap, bat_scale)) =
+                        protoss_shield_battery_plan(threatened, base_count, gate_count, bat_cnt)
+                        && let Some(bat) = air_site::Plan::observe_anchor(
+                            &world,
+                            &data,
+                            OpeningBuilding::ShieldBattery,
+                            bat_per_base,
+                            bat_cap,
+                            !threatened,
+                        )
                     {
-                        2
-                    } else {
-                        1
-                    };
-                    if let Some(bat) = air_site::Plan::observe_anchor(
-                        &world,
-                        &data,
-                        OpeningBuilding::ShieldBattery,
-                        bat_per_base,
-                        5,
-                        !threatened,
-                    ) {
                         let p = protoss_shield_battery_prob(
                             threatened,
                             meta_adv.active,
@@ -3012,7 +3123,7 @@ pub fn play(
                             "p_battery",
                             p,
                             bat_cnt,
-                            2.5,
+                            bat_scale,
                             true,
                             macro_plan::SoftMacroAction::Anchor(bat),
                         );
@@ -3222,6 +3333,31 @@ pub fn play(
                         frame.ravager = Some(rav);
                     }
                 }
+                // Pre-handoff Ling/Bane defense (#5259379): once a Baneling Nest is already
+                // complete (e.g. ZvT-16-HATCH-MACRO) and we have >= 6 Zerglings + >= 50 gas,
+                // allow morphing up to 4 safety Banelings without blocking Metabolic Boost or Lair.
+                let live_lings_early = world
+                    .allies
+                    .values()
+                    .filter(|u| {
+                        u.kind == 105
+                            && u.health > 0.
+                            && u.progress >= 1.
+                            && !world.dead_units.contains(&u.tag)
+                    })
+                    .count();
+                if live_lings_early >= 6
+                    && world.vespene >= 50
+                    && frame.comp_unit.is_none()
+                    && frame.book_order.as_ref().is_none_or(|j| {
+                        !matches!(j.step.target_sym.as_str(), "metabolic-boost" | "lair")
+                    })
+                    && let Some(bane) = support_tech::Plan::observe_baneling(&world, &data)
+                    && bane.building.goal_already_complete()
+                    && bane.unit.total_units() < 4
+                {
+                    frame.comp_unit = Some(bane);
+                }
             } else {
                 // Unified Soft-Utility Zerg Allocator (>= 5:00, ZERO hardcoded tech ladders!):
                 // Banelings naturally win vs Ling/Marine while Hydras/Corruptors win vs Air/Roach!
@@ -3359,16 +3495,13 @@ pub fn play(
                 {
                     hydra_total = hydra.unit.total_units();
                     let hydra_scale = (roach_cnt as f32 * 0.85).clamp(4.0, 10.0);
-                    let p = if meta_adv.active && meta_adv.comp_probs[mm::COMP_HYDRALISK] > 0.0 {
-                        meta_adv.comp_probs[mm::COMP_HYDRALISK].max(meta_adv.air_tech_prob * 0.85)
-                    } else if meta_adv.active {
-                        meta_adv.research_probs[mm::RES_CORE_UNIT]
-                            .max(meta_adv.intent_probs[mm::INTENT_ARMY_DEF])
-                            .max(meta_adv.air_tech_prob * 0.85)
-                            .max(0.72)
-                    } else {
-                        0.72
-                    };
+                    let p = zerg_hydralisk_comp_prob(
+                        meta_adv.active,
+                        meta_adv.comp_probs[mm::COMP_HYDRALISK],
+                        meta_adv.research_probs[mm::RES_CORE_UNIT],
+                        meta_adv.intent_probs[mm::INTENT_ARMY_DEF],
+                        meta_adv.air_tech_prob,
+                    );
                     push_soft(
                         &mut frame,
                         "z_hydralisk",
@@ -3383,19 +3516,24 @@ pub fn play(
                 if live_lings >= 2
                     && let Some(bane) = support_tech::Plan::observe_baneling(&world, &data)
                 {
-                    // Anchor Baneling share to live Roach/Hydra backbone supply so Zerg
-                    // never morphs 190 Banelings when its ranged core is depleted (#430).
+                    // Anchor large Baneling counts to live Roach/Hydra backbone supply so Zerg
+                    // never morphs 190 Banelings when its ranged core is depleted (#430), while
+                    // letting Ling/Bane openings with a completed Baneling Nest morph 4-6
+                    // defensive Banelings even before Roaches/Hydras exist (#5259379).
                     let existing = bane.unit.total_units() as f32;
-                    let existing_eff =
-                        existing + 5.0 * (1.0 - (backbone_supply / 24.0).clamp(0.0, 1.0));
-                    let bane_scale = (backbone_supply / 6.0).clamp(1.2, 4.0);
-                    let p = if meta_adv.active {
-                        meta_adv.comp_probs[mm::COMP_BANELING]
-                    } else if resolved_opponent == Some(mothman::transport::game::Sc2Race::Terran) {
-                        0.45
-                    } else {
-                        0.20
-                    };
+                    let (p, existing_eff, bane_scale) = zerg_baneling_comp_params(
+                        bane.building.goal_already_complete(),
+                        existing,
+                        live_lings,
+                        backbone_supply,
+                        resolved_opponent,
+                        meta_adv.active,
+                        if meta_adv.active {
+                            meta_adv.comp_probs[mm::COMP_BANELING]
+                        } else {
+                            0.0
+                        },
+                    );
                     push_soft(
                         &mut frame,
                         "z_baneling",
@@ -3667,14 +3805,13 @@ pub fn play(
                         research::PNEUMATIZED_CARAPACE => (
                             has_lair || (world.tick >= 4032 && world.vespene >= 100),
                             "z_ol_speed",
-                            if meta_adv.active
-                                && meta_adv.research_probs[mm::RES_OVERLORD_SPEED] > 0.0
-                            {
-                                meta_adv.research_probs[mm::RES_OVERLORD_SPEED].max(
-                                    meta_adv.intel_probs[mm::INTEL_VISION_PERIMETER_SPREAD] * 0.70,
-                                )
-                            } else if meta_adv.active {
-                                meta_adv.intel_probs[mm::INTEL_VISION_PERIMETER_SPREAD].max(0.55)
+                            if meta_adv.active {
+                                meta_adv.research_probs[mm::RES_OVERLORD_SPEED]
+                                    .max(
+                                        meta_adv.intel_probs[mm::INTEL_VISION_PERIMETER_SPREAD]
+                                            * 0.85,
+                                    )
+                                    .max(0.45)
                             } else {
                                 0.55
                             },
@@ -4490,7 +4627,7 @@ pub fn play(
             } else {
                 std::collections::BTreeSet::new()
             };
-        let squad_owned =
+        let mut squad_owned =
             if active && world.tick >= mothman::local::ops_pointer::OPS_POINTER_MIN_TICK {
                 let squad_combat = if !all_combat_tags.is_empty() {
                     all_combat_tags.clone()
@@ -4520,6 +4657,30 @@ pub fn play(
             } else {
                 std::collections::BTreeSet::new()
             };
+        if active
+            && !is_tactical_drill
+            && race == WorkerRace::Terran
+            && world.tick < mothman::local::ops_pointer::OPS_POINTER_MIN_TICK
+        {
+            let loaded = propose_early_bunker_garrison(
+                &world,
+                &data,
+                &slots,
+                &transport_owned,
+                &squad_owned,
+                &mut external,
+            );
+            if !loaded.is_empty() {
+                for tag in &loaded {
+                    active_front_tags.remove(tag);
+                    squad_owned.insert(*tag);
+                }
+                for c in &mut front_clusters {
+                    c.tags.retain(|t| !loaded.contains(t));
+                }
+                front_clusters.retain(|c| !c.tags.is_empty());
+            }
+        }
         let mut excluded_from_legacy = active_front_tags.clone();
         excluded_from_legacy.extend(&transport_owned);
         excluded_from_legacy.extend(&squad_owned);
@@ -5618,6 +5779,172 @@ fn terminal_clock_valid(tick: u32, expected: u32) -> bool {
     tick <= expected.saturating_add(4) && tick >= expected.saturating_sub(4)
 }
 
+/// Detect whether the current match is an arena tactical drill (unit-spawned skirmish) rather
+/// than a normal ladder game starting from 12 workers and 50 minerals.
+///
+/// Must NEVER false-trigger when an early worker scout reaches the opponent's main at 0:20-0:31
+/// (`#5259372` Random reveal at 22.9s / tick 512) or when an enemy worker scout arrives early.
+fn detect_tactical_drill(world: &World, data: &UnitData, home: Option<(f32, f32)>) -> bool {
+    if world.tick > 700 {
+        return false;
+    }
+    if (world.tick > 0 && world.food_used == 0)
+        || world.food_used > 22
+        || world.minerals > 500
+        || (world.tick <= 250 && world.minerals > 300)
+        || world.vespene > 100
+    {
+        return true;
+    }
+    let is_combat_unit = |u: &mothman::world::Unit| -> bool {
+        u.health > 0.0
+            && !u.hallucination
+            && !world.dead_units.contains(&u.tag)
+            && !matches!(u.kind, 45 | 84 | 104 | 103 | 106 | 151)
+            && data.units.get(&u.kind).is_some_and(|k| {
+                !k.structure && (k.ground_range > 0.0 || k.air_range > 0.0 || k.food_required > 0.0)
+            })
+    };
+    if world.allies.values().any(is_combat_unit) || world.enemies.values().any(is_combat_unit) {
+        return true;
+    }
+    // Worker-rush drills spawn 15+ enemy workers right beside our home hall before tick 500
+    // (physically impossible on any ladder map before ~0:28).
+    if world.tick <= 500
+        && let Some((hx, hy)) = home
+    {
+        let close_enemies = world
+            .enemies
+            .values()
+            .filter(|e| {
+                e.health > 0.0
+                    && !e.hallucination
+                    && !world.dead_units.contains(&e.tag)
+                    && (e.x - hx).hypot(e.y - hy) <= 24.0
+            })
+            .count();
+        if close_enemies >= 5 {
+            return true;
+        }
+    }
+    false
+}
+
+/// Compute `(prob, existing_eff, scale)` for Zerg Baneling morphing in the post-opening
+/// soft-utility allocator. Preserves the anti-190-Baneling cap above 6 when ranged Roach/Hydra
+/// backbone is depleted (`#430`), while allowing Ling/Bane openings with a completed Baneling
+/// Nest (`#5259379`) to morph 4-6 Banelings even when `backbone_supply == 0`.
+fn zerg_baneling_comp_params(
+    nest_complete: bool,
+    existing: f32,
+    live_lings: usize,
+    backbone_supply: f32,
+    resolved_opponent: Option<mothman::transport::game::Sc2Race>,
+    meta_active: bool,
+    meta_bane_p: f32,
+) -> (f32, f32, f32) {
+    let base_p = if meta_active {
+        meta_bane_p
+    } else if resolved_opponent == Some(mothman::transport::game::Sc2Race::Terran) {
+        0.45
+    } else {
+        0.20
+    };
+    if nest_complete && live_lings >= 4 && existing < 6.0 {
+        let ling_scale = (live_lings as f32 / 4.0).clamp(2.0, 4.5);
+        let scale = (backbone_supply / 6.0).max(ling_scale).clamp(2.0, 4.5);
+        let floor_p = if resolved_opponent == Some(mothman::transport::game::Sc2Race::Terran) {
+            0.68
+        } else {
+            0.52
+        };
+        return (base_p.max(floor_p), existing, scale);
+    }
+    let existing_eff = existing + 5.0 * (1.0 - (backbone_supply / 24.0).clamp(0.0, 1.0));
+    let bane_scale = (backbone_supply / 6.0).clamp(1.2, 4.0);
+    (base_p, existing_eff, bane_scale)
+}
+
+/// Pre-5:00 Terran Bunker auto-garrison for live ladder matches (`!is_tactical_drill`):
+/// load nearby defending Marines into a completed Bunker with open cargo slots whenever
+/// enemy combat units approach within 18 tiles (`TvX-ANTI-PROXY-BUNKER-TANK` / `TvP`).
+fn propose_early_bunker_garrison(
+    world: &World,
+    data: &UnitData,
+    slots: &[mothman::economy::ProductionSlot],
+    transport_owned: &std::collections::BTreeSet<u64>,
+    squad_owned: &std::collections::BTreeSet<u64>,
+    external: &mut Vec<Candidate>,
+) -> std::collections::BTreeSet<u64> {
+    let mut loaded = std::collections::BTreeSet::new();
+    let mut bunkers: Vec<&mothman::world::Unit> = world
+        .allies
+        .values()
+        .filter(|b| {
+            b.kind == 24
+                && b.health > 0.0
+                && b.progress >= 1.0
+                && !b.hallucination
+                && !world.dead_units.contains(&b.tag)
+                && b.cargo_space_taken < b.cargo_space_max.max(4)
+        })
+        .collect();
+    if bunkers.is_empty() {
+        return loaded;
+    }
+    bunkers.sort_unstable_by_key(|b| b.tag);
+    for bunker in bunkers {
+        let enemy_near = world.enemies.values().any(|e| {
+            e.health > 0.0
+                && !e.hallucination
+                && !world.dead_units.contains(&e.tag)
+                && (e.x - bunker.x).hypot(e.y - bunker.y) <= 18.0
+                && data.units.get(&e.kind).is_some_and(|k| !k.structure)
+        });
+        if !enemy_near {
+            continue;
+        }
+        let free_slots = (bunker.cargo_space_max.max(4) - bunker.cargo_space_taken) as usize;
+        let mut candidates: Vec<(f32, u64)> = world
+            .allies
+            .values()
+            .filter(|m| {
+                m.kind == 48
+                    && m.health > 0.0
+                    && m.progress >= 1.0
+                    && !m.hallucination
+                    && !world.dead_units.contains(&m.tag)
+                    && !slots.iter().any(|s| s.producer.0 == m.tag)
+                    && !transport_owned.contains(&m.tag)
+                    && !squad_owned.contains(&m.tag)
+                    && !loaded.contains(&m.tag)
+                    && (m.x - bunker.x).hypot(m.y - bunker.y) <= 9.0
+                    && m.orders.first().is_none_or(|o| !o.targets_unit(bunker.tag))
+            })
+            .map(|m| ((m.x - bunker.x).hypot(m.y - bunker.y), m.tag))
+            .collect();
+        candidates.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+        let loaders: Vec<u64> = candidates
+            .into_iter()
+            .take(free_slots)
+            .map(|(_, tag)| tag)
+            .collect();
+        if !loaders.is_empty() {
+            loaded.extend(loaders.iter().copied());
+            external.push(Candidate {
+                source: SUPPORT,
+                intent: mothman::arbitration::Intent::Routine,
+                ability: 1, // Smart -> board Bunker
+                tags: loaders,
+                target: Target::Unit(bunker.tag),
+                value: 2,
+                events: std::num::NonZeroU32::MIN,
+            });
+        }
+    }
+    loaded
+}
+
 /// Opt-in post-5:00 playstyle tilts for the 16-bot Rust AI Arena fleet (`--macro-greed` and
 /// `--timing-attack`). Strictly a zero-drift NO-OP when both flags are false or before 5:00
 /// (`MACRO_META_MIN_TICK`), preserving bit-exact `Standard` and `Cheese (--rush-goal)` play
@@ -5926,7 +6253,7 @@ fn terran_raven_comp_params(
 }
 
 /// Protoss post-5:00 defensive Shield Battery probability at natural/3rd (never starved to 0
-/// by high mineral-surplus scaling).
+/// by high mineral-surplus scaling, while avoiding calm multi-battery overspend).
 fn protoss_shield_battery_prob(
     threatened: bool,
     meta_active: bool,
@@ -5934,12 +6261,103 @@ fn protoss_shield_battery_prob(
     intent_army_def: f32,
 ) -> f32 {
     if threatened {
-        0.90
+        0.85
     } else if meta_active {
-        eg_static_anchor.max(intent_army_def * 0.90).max(0.78)
+        eg_static_anchor.max(intent_army_def * 0.85).max(0.62)
     } else {
-        0.78
+        0.62
     }
+}
+
+/// Cap Protoss Shield Batteries to 1/base (total cap 3; 2/base only under active threat on <= 2
+/// bases) and skip extra calm Batteries before 4 Gateways so midgame production ramps (#628).
+fn protoss_shield_battery_plan(
+    threatened: bool,
+    base_count: usize,
+    gate_count: usize,
+    bat_cnt: f32,
+) -> Option<(u32, u32, f32)> {
+    if !threatened && bat_cnt >= 1.0 && gate_count < 4 {
+        return None;
+    }
+    let per_base = if threatened && base_count <= 2 { 2 } else { 1 };
+    Some((per_base, 3, 1.5))
+}
+
+/// Protoss Colossus utility parameters: eliminates dead `> 0.0` sigmoid fallback and guarantees
+/// Colossi #1-#3 outscore `core_army_prob` once Robotics Bay is complete (except vs pure air).
+#[allow(clippy::too_many_arguments)]
+fn protoss_colossus_comp_params(
+    has_robo_bay: bool,
+    existing: f32,
+    enemy_pure_air: bool,
+    core_army_prob: f32,
+    meta_active: bool,
+    comp_colossus: f32,
+    res_splash: f32,
+    intent_tech: f32,
+) -> (f32, f32) {
+    if enemy_pure_air {
+        return (comp_colossus.min(0.35), 2.0);
+    }
+    let base_p = if meta_active {
+        comp_colossus
+            .max(res_splash)
+            .max(intent_tech * 0.85)
+            .max(0.72)
+    } else {
+        0.72
+    };
+    if has_robo_bay && existing < 3.0 {
+        let commit_p = base_p.max(0.82).max((core_army_prob + 0.22).min(0.95));
+        (commit_p, 5.0)
+    } else {
+        (base_p, 2.5)
+    }
+}
+
+/// Zerg Hydralisk utility probability: eliminates dead `> 0.0` sigmoid fallback so Hydralisks
+/// remain viable alongside Roaches even when `COMP_HYDRALISK` sigmoid outputs are low (#628).
+fn zerg_hydralisk_comp_prob(
+    meta_active: bool,
+    comp_hydra: f32,
+    res_core: f32,
+    intent_army_def: f32,
+    air_tech_prob: f32,
+) -> f32 {
+    if meta_active {
+        comp_hydra
+            .max(res_core.max(intent_army_def) * 0.85)
+            .max(air_tech_prob * 0.85)
+            .max(0.66)
+    } else {
+        0.72
+    }
+}
+
+/// Cap post-opening Terran Hellion production at 6 units, disallow threatened overrides past 5:00,
+/// and suppress Hellions past 6:00 or against enemy Roach/armored ground commitments (#628).
+fn terran_hellion_comp_params(
+    tick: u32,
+    existing_hellions: u32,
+    bio_count: f32,
+    eff_enemy_roaches: usize,
+    eff_enemy_armored: usize,
+    meta_active: bool,
+    comp_hellion: f32,
+) -> Option<(f32, f32, bool)> {
+    if !meta_active
+        || comp_hellion < 0.35
+        || existing_hellions >= 6
+        || tick >= 8064
+        || eff_enemy_roaches >= 4
+        || eff_enemy_armored >= 6
+    {
+        return None;
+    }
+    let scale = (bio_count / 12.0).clamp(1.2, 2.5);
+    let allow_when_threatened = tick < 6720;
+    Some((comp_hellion, scale, allow_when_threatened))
 }
 
 /// Zerg high-gas (>= 800) / low-mineral (< 400) spender boost so gas-heavy combat units,
@@ -6177,6 +6595,53 @@ fn colossus_or_pending(world: &World, data: &UnitData) -> bool {
                     && data.units.get(&4).is_some_and(|c| {
                         c.ability != 0 && u.orders.iter().any(|o| o.ability == c.ability)
                     })))
+    })
+}
+
+/// Count live Stalkers plus Gateways/WarpGates currently training or warping Stalkers
+/// (gates Blink research so Protoss never spends 150/150 on Blink with 0-1 Stalkers; #628).
+fn stalker_or_pending(world: &World, data: &UnitData) -> usize {
+    let train_ab = data
+        .units
+        .get(&74)
+        .map_or(917, |u| if u.ability != 0 { u.ability } else { 917 });
+    let warp_ab = mothman::books::symbols::warp_in_command("stalker").unwrap_or(1414);
+    world
+        .allies
+        .values()
+        .filter(|u| u.health > 0. && !u.hallucination && !world.dead_units.contains(&u.tag))
+        .map(|u| {
+            if u.kind == 74 {
+                1
+            } else if matches!(u.kind, 62 | 133) {
+                u.orders
+                    .iter()
+                    .filter(|o| o.ability == train_ab || o.ability == warp_ab)
+                    .count()
+            } else {
+                0
+            }
+        })
+        .sum()
+}
+
+/// Returns true iff Protoss has >= 1 live High Templar or a Gateway/WarpGate currently
+/// training or warping a High Templar (gates Psi Storm research; #628).
+fn high_templar_or_pending(world: &World, data: &UnitData) -> bool {
+    let train_ab = data
+        .units
+        .get(&75)
+        .map_or(919, |u| if u.ability != 0 { u.ability } else { 919 });
+    let warp_ab = mothman::books::symbols::warp_in_command("high-templar").unwrap_or(1416);
+    world.allies.values().any(|u| {
+        u.health > 0.
+            && !u.hallucination
+            && !world.dead_units.contains(&u.tag)
+            && (u.kind == 75
+                || (matches!(u.kind, 62 | 133)
+                    && u.orders
+                        .iter()
+                        .any(|o| o.ability == train_ab || o.ability == warp_ab)))
     })
 }
 
@@ -6732,5 +7197,327 @@ mod rejection_tests {
             p_after > 0.75 && scale_after >= 4.0 && allow_after,
             "completed GhostAcademy with 2099g must boost Ghost above 0.75 core floor, got ({p_after}, {scale_after}, {allow_after})"
         );
+    }
+
+    #[test]
+    fn detect_tactical_drill_ignores_random_worker_scout_at_23s_and_catches_real_drills() {
+        let mut data = UnitData::default();
+        for (kind, structure, food, range) in [
+            (18, true, 0.0, 0.0),   // CC
+            (19, true, 0.0, 0.0),   // Depot
+            (20, true, 0.0, 0.0),   // Refinery
+            (45, false, 1.0, 0.1),  // SCV
+            (48, false, 1.0, 5.0),  // Marine
+            (84, false, 1.0, 0.1),  // Probe
+            (86, true, 0.0, 0.0),   // Hatchery
+            (104, false, 1.0, 0.1), // Drone
+            (106, false, 0.0, 0.0), // Overlord
+            (126, false, 2.0, 5.0), // Queen
+        ] {
+            data.units.insert(
+                kind,
+                mothman::world::UnitType {
+                    structure,
+                    food_required: food,
+                    ground_range: range,
+                    ..Default::default()
+                },
+            );
+        }
+
+        // 1) Reproduces #5259372: Mothman-X ZvT vs Random Siriusly, Drone scout arrives at
+        // enemy main at 22.9s (tick 512) and spots enemy CC + Depot + Refinery + 12 SCVs.
+        let mut w_ladder = World {
+            tick: 512,
+            minerals: 140,
+            vespene: 0,
+            food_used: 15,
+            food_cap: 22,
+            ..Default::default()
+        };
+        w_ladder.allies.insert(
+            1,
+            Unit {
+                tag: 1,
+                kind: 86,
+                x: 20.0,
+                y: 20.0,
+                health: 1500.0,
+                progress: 1.0,
+                ..Default::default()
+            },
+        );
+        w_ladder.allies.insert(
+            2,
+            Unit {
+                tag: 2,
+                kind: 104,
+                x: 130.0,
+                y: 130.0,
+                health: 40.0,
+                progress: 1.0,
+                ..Default::default()
+            },
+        );
+        w_ladder.allies.insert(
+            3,
+            Unit {
+                tag: 3,
+                kind: 106,
+                x: 30.0,
+                y: 30.0,
+                health: 200.0,
+                progress: 1.0,
+                ..Default::default()
+            },
+        );
+        w_ladder.enemies.insert(
+            10,
+            Unit {
+                tag: 10,
+                kind: 18,
+                x: 135.0,
+                y: 135.0,
+                health: 1500.0,
+                progress: 1.0,
+                ..Default::default()
+            },
+        );
+        for tag in 11..=22 {
+            w_ladder.enemies.insert(
+                tag,
+                Unit {
+                    tag,
+                    kind: 45,
+                    x: 136.0,
+                    y: 135.0,
+                    health: 45.0,
+                    progress: 1.0,
+                    ..Default::default()
+                },
+            );
+        }
+        assert!(
+            !detect_tactical_drill(&w_ladder, &data, Some((20.0, 20.0))),
+            "22.9s Random worker scout spotting enemy main must NEVER trigger is_tactical_drill"
+        );
+
+        // 2) Clearing phase (tick > 0, food_used == 0) -> MUST trigger drill.
+        let w_clear = World {
+            tick: 12,
+            food_used: 0,
+            ..Default::default()
+        };
+        assert!(detect_tactical_drill(&w_clear, &data, Some((20.0, 20.0))));
+
+        // 3) Mineral-defense drill spawning a Queen at tick 64 -> MUST trigger drill.
+        let mut w_queen = w_ladder.clone();
+        w_queen.tick = 64;
+        w_queen.enemies.clear();
+        w_queen.allies.insert(
+            4,
+            Unit {
+                tag: 4,
+                kind: 126,
+                x: 24.0,
+                y: 20.0,
+                health: 175.0,
+                progress: 1.0,
+                ..Default::default()
+            },
+        );
+        assert!(detect_tactical_drill(&w_queen, &data, Some((20.0, 20.0))));
+
+        // 4) 15-Probe worker-rush drill at our home base at tick 64 -> MUST trigger drill.
+        let mut w_wrush = w_ladder.clone();
+        w_wrush.tick = 64;
+        w_wrush.enemies.clear();
+        for tag in 30..45 {
+            w_wrush.enemies.insert(
+                tag,
+                Unit {
+                    tag,
+                    kind: 84,
+                    x: 25.0,
+                    y: 20.0,
+                    health: 20.0,
+                    progress: 1.0,
+                    ..Default::default()
+                },
+            );
+        }
+        assert!(detect_tactical_drill(&w_wrush, &data, Some((20.0, 20.0))));
+    }
+
+    #[test]
+    fn zerg_baneling_comp_params_morphs_early_banelings_and_caps_runaway() {
+        use mothman::transport::game::Sc2Race;
+        // Completed Baneling Nest + 12 Lings + 0 Roaches in ZvT (#5259379):
+        // must outscore core_army_prob (~0.45) to morph defensive Banelings!
+        let (p0, eff0, scale0) =
+            zerg_baneling_comp_params(true, 0.0, 12, 0.0, Some(Sc2Race::Terran), true, 0.35);
+        let u0 = mothman::local::macro_meta::soft_spend_utility(p0, eff0, scale0, 200, 100, 25, 25);
+        assert!(
+            u0 > 0.50,
+            "completed BanelingNest with 12 Lings in ZvT must morph Banelings (u={u0:.3})"
+        );
+        // Above 6 Banelings with 0 Roach/Hydra backbone (#430): damper suppresses runaway morphs.
+        let (p8, eff8, scale8) =
+            zerg_baneling_comp_params(true, 8.0, 12, 0.0, Some(Sc2Race::Terran), true, 0.35);
+        let u8 = mothman::local::macro_meta::soft_spend_utility(p8, eff8, scale8, 200, 100, 25, 25);
+        assert!(
+            u8 < 0.15,
+            "zero-backbone Baneling morphing above 6 must stay damped (u={u8:.3})"
+        );
+    }
+
+    #[test]
+    fn protoss_colossus_outscores_core_army_with_low_sigmoid_when_robo_bay_ready() {
+        let core_army_prob = 0.62;
+        for existing in [0.0f32, 1.0, 2.0] {
+            let (p, scale) = protoss_colossus_comp_params(
+                true,
+                existing,
+                false,
+                core_army_prob,
+                true,
+                0.085,
+                0.20,
+                0.30,
+            );
+            let u = mothman::local::macro_meta::soft_spend_utility(
+                p, existing, scale, 400, 250, 300, 200,
+            );
+            assert!(
+                u >= core_army_prob,
+                "Colossus #{existing} with RoboticsBay must beat core_army_prob={core_army_prob} even at COMP_COLOSSUS=0.085 (u={u:.3})"
+            );
+        }
+        // Pure air enemy suppresses Colossus commitment.
+        let (p_air, _) =
+            protoss_colossus_comp_params(true, 0.0, true, core_army_prob, true, 0.085, 0.20, 0.30);
+        assert!(p_air <= 0.35);
+    }
+
+    #[test]
+    fn zerg_hydra_restores_non_air_floor_at_low_sigmoid() {
+        let p = zerg_hydralisk_comp_prob(true, 0.20, 0.30, 0.40, 0.10);
+        assert!(
+            p >= 0.66,
+            "Hydralisk floor must stay >= 0.66 when COMP_HYDRALISK sigmoid is 0.20 (got {p:.3})"
+        );
+        let p_high = zerg_hydralisk_comp_prob(true, 0.88, 0.30, 0.40, 0.10);
+        assert!((p_high - 0.88).abs() < 1e-6);
+    }
+
+    #[test]
+    fn protoss_battery_caps_and_blink_storm_require_units() {
+        // Calm 1st battery allowed with 1/base cap 3; 2nd battery suppressed before 4 Gateways.
+        assert_eq!(
+            protoss_shield_battery_plan(false, 2, 2, 0.0),
+            Some((1, 3, 1.5))
+        );
+        assert_eq!(protoss_shield_battery_plan(false, 2, 2, 1.0), None);
+        assert_eq!(
+            protoss_shield_battery_plan(false, 2, 4, 1.0),
+            Some((1, 3, 1.5))
+        );
+        // Threatened on <= 2 bases allows 2/base (still capped at 3 total); 3+ bases returns to 1/base.
+        assert_eq!(
+            protoss_shield_battery_plan(true, 2, 2, 1.0),
+            Some((2, 3, 1.5))
+        );
+        assert_eq!(
+            protoss_shield_battery_plan(true, 3, 4, 1.0),
+            Some((1, 3, 1.5))
+        );
+
+        let mut data = UnitData::default();
+        data.units.insert(
+            74,
+            UnitType {
+                ability: 917,
+                ..Default::default()
+            },
+        );
+        data.units.insert(
+            75,
+            UnitType {
+                ability: 919,
+                ..Default::default()
+            },
+        );
+        let mut w = World::default();
+        assert_eq!(stalker_or_pending(&w, &data), 0);
+        assert!(!high_templar_or_pending(&w, &data));
+
+        // 2 live Stalkers + 2 warping/training Stalkers -> 4 total; 1 pending HT unlocks Storm.
+        for tag in 1..=2 {
+            w.allies.insert(
+                tag,
+                Unit {
+                    tag,
+                    kind: 74,
+                    health: 80.0,
+                    progress: 1.0,
+                    ..Default::default()
+                },
+            );
+        }
+        w.allies.insert(
+            10,
+            Unit {
+                tag: 10,
+                kind: 62,
+                health: 500.0,
+                progress: 1.0,
+                orders: vec![mothman::world::Order {
+                    ability: 917,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        );
+        w.allies.insert(
+            11,
+            Unit {
+                tag: 11,
+                kind: 133,
+                health: 500.0,
+                progress: 1.0,
+                orders: vec![
+                    mothman::world::Order {
+                        ability: 1414,
+                        ..Default::default()
+                    },
+                    mothman::world::Order {
+                        ability: 1416,
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            },
+        );
+        assert_eq!(stalker_or_pending(&w, &data), 4);
+        assert!(high_templar_or_pending(&w, &data));
+    }
+
+    #[test]
+    fn terran_hellion_caps_at_six_and_stops_vs_roaches_or_post_6m() {
+        // Under 5:00 with < 6 Hellions and no Roaches -> allowed, threatened ok.
+        let early = terran_hellion_comp_params(6000, 2, 18.0, 0, 0, true, 0.55);
+        assert!(early.is_some());
+        assert!(early.unwrap().2);
+
+        // Past 5:00 (6720L) -> still allowed below 6:00, but allow_when_threatened == false.
+        let mid = terran_hellion_comp_params(7000, 4, 18.0, 0, 0, true, 0.55);
+        assert!(mid.is_some());
+        assert!(!mid.unwrap().2);
+
+        // Hard cap at 6 Hellions/Hellbats, past 6:00 (8064L), >= 4 Roaches, or >= 6 armored.
+        assert!(terran_hellion_comp_params(7000, 6, 18.0, 0, 0, true, 0.80).is_none());
+        assert!(terran_hellion_comp_params(8064, 2, 18.0, 0, 0, true, 0.80).is_none());
+        assert!(terran_hellion_comp_params(7000, 2, 18.0, 4, 4, true, 0.80).is_none());
+        assert!(terran_hellion_comp_params(7000, 2, 18.0, 0, 6, true, 0.80).is_none());
     }
 }

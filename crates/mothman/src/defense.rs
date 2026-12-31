@@ -3100,6 +3100,7 @@ mod assault_tests {
                 ),
             ]
             .into(),
+            ..UnitData::default()
         };
         let map = terrain(true);
         let responders = |world: &World, directive| {

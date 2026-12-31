@@ -846,13 +846,26 @@ impl Frame {
             if bank.gas < price.gas || bank.minerals < price.minerals {
                 return Ok(None);
             }
-            let mut other = FirstBuilding::default();
-            let placement = if kind == natural {
-                &mut *expansion
+            let site = if kind == OpeningBuilding::Bunker
+                && job.step.directives.placement == mothman::books::Placement::Natural
+            {
+                if let Some(anchor) =
+                    super::super::air_site::Plan::observe_anchor(world, data, kind, 1, 1, true)
+                    && let Some(nat_site) = anchor.target(game, world, data)?
+                {
+                    Some(nat_site)
+                } else {
+                    FirstBuilding::default().find_placement(game, world, data, plan, false)?
+                }
             } else {
-                &mut other
+                let mut other = FirstBuilding::default();
+                let placement = if kind == natural {
+                    &mut *expansion
+                } else {
+                    &mut other
+                };
+                placement.find_placement(game, world, data, plan, kind == natural)?
             };
-            let site = placement.find_placement(game, world, data, plan, kind == natural)?;
             return Ok(site.map(|s| Choice::Building(kind, plan, s)));
         }
         for plan in std::iter::once(&self.combat)

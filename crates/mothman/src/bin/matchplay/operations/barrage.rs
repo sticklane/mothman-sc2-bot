@@ -204,6 +204,7 @@ mod tests {
         };
         let data = UnitData {
             units: [(32, gun), (48, soldier)].into(),
+            ..UnitData::default()
         };
         (ops, data, [unit(50, 32, 60.), unit(51, 32, 62.)])
     }

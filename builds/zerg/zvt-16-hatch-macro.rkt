@@ -20,9 +20,12 @@
    [31  queen 3]
    [34  queen 4]
    [36  extractor #:total 2 #:resaturate-gas #t]      ; 3:18 Resaturate gas + Gas #2
-   [39  roach-warren]                                 ; 3:30 Safety Roach Warren (~3:25..3:35 vs Pro GM 3:36)
-   [@roach-warren roach 3]                            ; 3:55 Safety Roaches after 31+ Drones
-   [44  lair])
+   [38  baneling-nest]                                ; 3:45 Ling/Bane tech vs Terran bio
+   [38  zergling 12]                                  ; Safety Ling wave before Lair/Evo
+   [44  lair]
+   [45  evolution-chamber]                            ; Staggered Evo after Ling/Bane + Lair
+   [@evolution-chamber zerg-ground-armor-1]
+   [48  extractor #:total 3])
 
   #:energy
   (#:queen-policy inject-first-then-creep)

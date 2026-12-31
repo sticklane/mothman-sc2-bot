@@ -518,11 +518,11 @@ impl CombatProduction {
     }
 
     /// Morph a safe, completed Zergling (105) into a Baneling (9) once Baneling Nest (96) is
-    /// complete, using the exact morph delta cost (`25m / 25g / 0 supply`) and the real
-    /// Base75689 Zergling->Baneling morph ability (`4121`, NOT `data.pb`'s generic `80` which
-    /// SC2 rejects with `ActionResult(2) = NotSupported`).
+    /// complete, using the exact morph delta cost (`25m / 25g / 0 supply`) and the dynamic
+    /// `MorphToBaneling` ability from `ResponseData.abilities` (`4119` on AcropolisAIE, `4121`
+    /// on LeyLinesAIE_v3; fallback `4121` when unit-test catalogs omit `abilities`).
     pub fn observe_baneling_morph(world: &World, data: &UnitData) -> Option<Self> {
-        const MORPH_BANELING: u32 = 4121;
+        let morph_baneling = data.morph_baneling_ability();
         let bane = data.units.get(&BANELING)?;
         let ling = data.units.get(&ZERGLING)?;
         // Base75689 lists one Zergling at 25m / 0.5 supply (pair catalogs list 50m / 1.0 supply);
@@ -565,11 +565,12 @@ impl CombatProduction {
                 pending_count = pending_count.saturating_add(1);
             } else if unit.kind == ZERGLING && complete(unit) && !unit.is_burrowed && !unit.lifted()
             {
-                if unit
-                    .orders
-                    .iter()
-                    .any(|o| o.ability == MORPH_BANELING || o.ability == bane.ability)
-                {
+                if unit.orders.iter().any(|o| {
+                    o.ability == morph_baneling
+                        || o.ability == 4121
+                        || o.ability == 4119
+                        || o.ability == bane.ability
+                }) {
                     pending_count = pending_count.saturating_add(1);
                     occupied.push(ProducerTag(tag));
                 } else if unit.health >= unit.health_max * 0.70
@@ -592,7 +593,7 @@ impl CombatProduction {
         occupied.sort_unstable_by_key(|tag| tag.0);
         Some(Self {
             kind: BANELING,
-            ability: MORPH_BANELING,
+            ability: morph_baneling,
             price,
             prerequisites_ready,
             observed_pending: pending_count > 0,
@@ -1631,6 +1632,7 @@ mod tests {
                 ),
             ]
             .into(),
+            ..UnitData::default()
         };
         let mut world = World::default();
         world.allies.insert(1, unit(1, FACTORY));
@@ -1699,6 +1701,7 @@ mod tests {
                 },
             )]
             .into(),
+            ..UnitData::default()
         };
         let mut world = World::default();
         world.allies.insert(1, unit(1, ROBOTICS_FACILITY));
@@ -1728,6 +1731,7 @@ mod tests {
                 },
             )]
             .into(),
+            ..UnitData::default()
         };
         let mut world = World::default();
         world.allies.extend(
@@ -2222,5 +2226,68 @@ mod tests {
         assert_eq!(lurk.price().gas, 100);
         assert_eq!(lurk.price().supply_halves, 2);
         assert_eq!(lurk.open_slots().count(), 1);
+    }
+
+    #[test]
+    fn observe_baneling_morph_uses_dynamic_ability_id_from_response_data() {
+        let mut data = UnitData::default();
+        data.units.insert(
+            ZERGLING,
+            UnitType {
+                mineral_cost: 25,
+                vespene_cost: 0,
+                food_required: 0.5,
+                ability: 1343,
+                ..Default::default()
+            },
+        );
+        data.units.insert(
+            BANELING,
+            UnitType {
+                mineral_cost: 50,
+                vespene_cost: 25,
+                food_required: 0.5,
+                ability: 80,
+                ..Default::default()
+            },
+        );
+        let mut world = World::default();
+        world.allies.insert(
+            1,
+            Unit {
+                tag: 1,
+                kind: 96,
+                health: 850.0,
+                health_max: 850.0,
+                progress: 1.0,
+                ..Default::default()
+            },
+        );
+        world.allies.insert(
+            2,
+            Unit {
+                tag: 2,
+                kind: ZERGLING,
+                health: 35.0,
+                health_max: 35.0,
+                progress: 1.0,
+                ..Default::default()
+            },
+        );
+        // Synthetic catalog without abilities falls back to 4121.
+        let default_plan = CombatProduction::observe_baneling_morph(&world, &data).unwrap();
+        assert_eq!(default_plan.ability(), 4121);
+
+        // AcropolisAIE catalog maps MorphToBaneling -> 4119.
+        data.abilities.insert(
+            4119,
+            crate::world::AbilityInfo {
+                link_name: "MorphToBaneling".to_owned(),
+                link_index: 0,
+                available: true,
+            },
+        );
+        let acropolis_plan = CombatProduction::observe_baneling_morph(&world, &data).unwrap();
+        assert_eq!(acropolis_plan.ability(), 4119);
     }
 }

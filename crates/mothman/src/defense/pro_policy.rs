@@ -7097,6 +7097,7 @@ fn is_morphing(unit: &Unit) -> bool {
                 | 2708
                 | 3661
                 | 3662
+                | 4119
                 | 4121
                 | 1360
                 | 1362
@@ -8706,17 +8707,20 @@ fn spell_sanity_guard(
                 .count();
             far_endangered >= 4
         }
-        BATTERY_OVERCHARGE_ABILITY => world.allies.values().any(|b| {
-            b.kind == 1910
-                && b.health > 0.0
-                && b.progress >= 1.0
-                && b.powered
-                && !b.buffs.contains(&301)
-                && distance_sq(start, xy(b)) <= 144.0
-                && local_enemies
-                    .iter()
-                    .any(|e| distance_sq(xy(b), xy(e)) <= 121.0)
-        }),
+        BATTERY_OVERCHARGE_ABILITY => {
+            data.ability_available(BATTERY_OVERCHARGE_ABILITY)
+                && world.allies.values().any(|b| {
+                    b.kind == 1910
+                        && b.health > 0.0
+                        && b.progress >= 1.0
+                        && b.powered
+                        && !b.buffs.contains(&301)
+                        && distance_sq(start, xy(b)) <= 144.0
+                        && local_enemies
+                            .iter()
+                            .any(|e| distance_sq(xy(b), xy(e)) <= 121.0)
+                })
+        }
         VIPER_CONSUME_ABILITY => {
             unit.energy < 100.0
                 && nearest_dist >= 10.0
@@ -10060,21 +10064,26 @@ fn execute_action(
                                     .then(a.tag.cmp(&b.tag))
                             })?
                     }
-                    BATTERY_OVERCHARGE_ABILITY => world
-                        .allies
-                        .values()
-                        .filter(|b| {
-                            b.kind == 1910
-                                && b.health > 0.0
-                                && b.progress >= 1.0
-                                && b.powered
-                                && !b.buffs.contains(&301)
-                                && distance_sq(start, xy(b)) <= 144.0
-                                && local_enemies
-                                    .iter()
-                                    .any(|e| distance_sq(xy(b), xy(e)) <= 121.0)
-                        })
-                        .min_by_key(|b| b.tag)?,
+                    BATTERY_OVERCHARGE_ABILITY => {
+                        if !data.ability_available(BATTERY_OVERCHARGE_ABILITY) {
+                            return None;
+                        }
+                        world
+                            .allies
+                            .values()
+                            .filter(|b| {
+                                b.kind == 1910
+                                    && b.health > 0.0
+                                    && b.progress >= 1.0
+                                    && b.powered
+                                    && !b.buffs.contains(&301)
+                                    && distance_sq(start, xy(b)) <= 144.0
+                                    && local_enemies
+                                        .iter()
+                                        .any(|e| distance_sq(xy(b), xy(e)) <= 121.0)
+                            })
+                            .min_by_key(|b| b.tag)?
+                    }
                     VIPER_CONSUME_ABILITY => world
                         .allies
                         .values()

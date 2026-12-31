@@ -2281,6 +2281,54 @@ impl Frame {
         mothman::local::building::available_lab(game, world, candidate)
     }
 
+    fn defer_fallback_roach_warren(
+        &self,
+        world: &World,
+        tech: OpeningBuilding,
+        structure: &ProductionBuilding,
+        bank: Resources,
+    ) -> bool {
+        if tech != OpeningBuilding::RoachWarren {
+            return false;
+        }
+        // While an active opening book does not schedule Roach Warren (e.g. ZvT-16-HATCH-MACRO
+        // Ling/Bane), do not let fallback macro slam down an unwanted Roach Warren (#5259379).
+        if self
+            .book_order
+            .is_some_and(|job| !job.schedules(structure.ability()))
+        {
+            return true;
+        }
+        let has_bane_nest = world.allies.values().any(|u| {
+            u.kind == 96 && u.health > 0. && !u.hallucination && !world.dead_units.contains(&u.tag)
+        });
+        if !has_bane_nest {
+            return false;
+        }
+        let tech_busy = world.allies.values().any(|u| {
+            matches!(u.kind, 90 | 91 | 92 | 93 | 94 | 96 | 100 | 504)
+                && u.health > 0.
+                && u.progress < 1.0
+                && !world.dead_units.contains(&u.tag)
+        });
+        let ling_bane_count: usize = world
+            .allies
+            .values()
+            .filter(|u| {
+                u.health > 0.
+                    && u.progress >= 1.0
+                    && !u.hallucination
+                    && !world.dead_units.contains(&u.tag)
+            })
+            .map(|u| match u.kind {
+                105 => 1,
+                9 | 115 => 2,
+                _ => 0,
+            })
+            .sum();
+        tech_busy || ling_bane_count < 12 || (!self.early_midgame && bank.minerals < 350)
+    }
+
     pub fn reserve<'a>(
         &self,
         game: &mut LocalGame,
@@ -2532,6 +2580,7 @@ impl Frame {
             if self.opening.is_none()
                 && gas.completed()
                 && let Some((tech, structure)) = &self.research
+                && !self.defer_fallback_roach_warren(world, *tech, structure, bank)
                 && !structure.goal_already_complete()
                 && !structure.observed_pending()
                 && structure.prerequisites_ready()
@@ -2761,12 +2810,31 @@ impl Frame {
                 }
             }
             // A fallback add-on would permanently occupy the book's producer.
-            if plan
-                .products()
-                .find(|product| product.open_slots().next().is_some())
-                .is_none_or(|product| self.allows_fallback_addon(product))
+            // While an active opening book explicitly schedules Factory #2 later
+            // (e.g. TvZ-REAPER-FE-111-BIO-TANK step 18), let the book sequence
+            // Starport/Hellions/3rd CC first; once handed off, unblock Factory #2
+            // reliably with immediate gas escrow before soft_candidates (#619/#620).
+            let book_defers_unblock_factory = plan.needs_unblocking_factory()
+                && self
+                    .book_order
+                    .is_some_and(|job| job.schedules(plan.building.ability()));
+            let unblocking_factory =
+                plan.needs_unblocking_factory() && !book_defers_unblock_factory;
+            let unblocking_funded_under_threat = unblocking_factory
+                && self.threatened
+                && !self.shelter
+                && !self.worker_raid
+                && self.combat.completed_units() > 0
+                && bank.minerals >= plan.building.price().minerals
+                && bank.gas >= plan.building.price().gas;
+            if !book_defers_unblock_factory
+                && plan
+                    .products()
+                    .find(|product| product.open_slots().next().is_some())
+                    .is_none_or(|product| self.allows_fallback_addon(product))
             {
-                match plan.decide(game, world, data, bank, safe, self.shelter)? {
+                let decide_safe = safe || unblocking_funded_under_threat;
+                match plan.decide(game, world, data, bank, decide_safe, self.shelter)? {
                     Decision::Train(product) => {
                         return Ok(product.reserve_idle(ledger).map(PurchasePlan::Army));
                     }
@@ -2779,6 +2847,30 @@ impl Frame {
                     Decision::Save => return Ok(None),
                     Decision::Continue { gas_floor } => {
                         floor = floor.max(plan.gas_floor(gas_floor, self.threatened));
+                        let need_early_gas_escrow =
+                            if unblocking_factory && !self.shelter && !self.worker_raid {
+                                Some(plan.building.price().gas)
+                            } else if self.race == WorkerRace::Terran
+                                && !plan.committed()
+                                && (plan.building.goal_already_complete()
+                                    || plan.building.observed_pending())
+                                && !self.threatened
+                                && self.book_order.is_none()
+                                && floor > 0
+                            {
+                                Some(floor)
+                            } else {
+                                None
+                            };
+                        if let Some(escrow_gas) = need_early_gas_escrow
+                            && bank.gas < escrow_gas
+                            && income::observe(world, self.race).gas > 0.0
+                        {
+                            ledger.protect(Resources {
+                                gas: escrow_gas,
+                                ..Resources::default()
+                            });
+                        }
                     }
                 }
             }
@@ -2847,10 +2939,27 @@ impl Frame {
             }
         }
         let next_unit = self.next_defender(bank);
+        let protoss_early_gate_ramp = self.early_midgame
+            && self.race == WorkerRace::Protoss
+            && self.sites < 5
+            && !self.threatened
+            && self.incomplete_sites == 0;
         let protoss_midgame_gate_push = self.early_midgame
             && self.race == WorkerRace::Protoss
             && self.sites < 12
-            && bank.minerals >= if self.sites < 10 { 275 } else { 350 };
+            && bank.minerals
+                >= if protoss_early_gate_ramp {
+                    200
+                } else if self.sites < 10 {
+                    275
+                } else {
+                    350
+                };
+        let min_expand_minerals = if protoss_early_gate_ramp {
+            self.building.price().minerals + self.workers.price().minerals
+        } else {
+            self.building.price().minerals + next_unit.price().minerals
+        };
         let expand = build_natural != super::natural::Action::Save
             && !self.building_placement_blocked
             && !(self.pair_due && can_train_pair)
@@ -2860,7 +2969,7 @@ impl Frame {
             && (self.sites < 3
                 || ((self.combat.open_slots().next().is_none() || protoss_midgame_gate_push)
                     && self.can_grow_production(bank)))
-            && bank.minerals >= self.building.price().minerals + next_unit.price().minerals;
+            && bank.minerals >= min_expand_minerals;
         if has_home
             && (need_first || expand)
             && self.building.needs_site()
@@ -3796,6 +3905,7 @@ mod tests {
                 ),
             ]
             .into(),
+            ..UnitData::default()
         };
         let reserve = |world: &World| {
             let line = CombatProduction::observe_support(world, &data, WorkerRace::Terran).unwrap();
@@ -3969,6 +4079,7 @@ mod tests {
                 },
             )]
             .into(),
+            ..UnitData::default()
         };
         for (minerals, occupied, receipt, expected) in [
             (74, false, false, "unfunded"),
@@ -5081,5 +5192,275 @@ mod tests {
             action,
             mothman::actions::Action::UnitCommand { ability: 562, .. }
         ));
+    }
+
+    #[test]
+    fn unblocking_factory_escrows_gas_while_leaving_minerals_for_marines() {
+        let mut data = UnitData::default();
+        for (kind, ability, m, g, food, provided, structure) in [
+            (18, 318, 400, 0, 0.0, 15.0, true),
+            (19, 319, 100, 0, 0.0, 8.0, true),
+            (20, 320, 75, 0, 0.0, 0.0, true),
+            (21, 321, 150, 0, 0.0, 0.0, true),
+            (27, 328, 150, 100, 0.0, 0.0, true),
+            (39, 454, 50, 25, 0.0, 0.0, true),
+            (40, 455, 50, 50, 0.0, 0.0, true),
+            (33, 591, 150, 125, 3.0, 0.0, false),
+            (45, 524, 50, 0, 1.0, 0.0, false),
+            (48, 560, 50, 0, 1.0, 0.0, false),
+            (49, 561, 50, 50, 1.0, 0.0, false),
+            (51, 563, 100, 25, 2.0, 0.0, false),
+            (37, 421, 50, 25, 0.0, 0.0, true),
+        ] {
+            data.units.insert(
+                kind,
+                mothman::world::UnitType {
+                    ability,
+                    mineral_cost: m,
+                    vespene_cost: g,
+                    food_required: food,
+                    food_provided: provided,
+                    structure,
+                    ..Default::default()
+                },
+            );
+        }
+        let mut w = World {
+            tick: 7_000,
+            minerals: 180,
+            vespene: 75,
+            food_used: 50,
+            food_cap: 70,
+            ..Default::default()
+        };
+        w.allies.insert(
+            1,
+            Unit {
+                tag: 1,
+                kind: 18,
+                x: 10.0,
+                y: 10.0,
+                health: 1500.0,
+                progress: 1.0,
+                assigned_harvesters: 16,
+                ..Default::default()
+            },
+        );
+        w.allies.insert(
+            2,
+            Unit {
+                tag: 2,
+                kind: 20, // Refinery mining gas
+                x: 14.0,
+                y: 10.0,
+                health: 500.0,
+                progress: 1.0,
+                vespene_contents: 1500,
+                assigned_harvesters: 3,
+                ..Default::default()
+            },
+        );
+        w.allies.insert(
+            3,
+            Unit {
+                tag: 3,
+                kind: 21,
+                health: 1000.0,
+                progress: 1.0,
+                add_on_tag: 4,
+                ..Default::default()
+            },
+        );
+        w.allies.insert(
+            4,
+            Unit {
+                tag: 4,
+                kind: 37,
+                health: 400.0,
+                progress: 1.0,
+                ..Default::default()
+            },
+        );
+        w.allies.insert(
+            5,
+            Unit {
+                tag: 5,
+                kind: 27,
+                health: 1250.0,
+                progress: 1.0,
+                add_on_tag: 6,
+                ..Default::default()
+            },
+        );
+        w.allies.insert(
+            6,
+            Unit {
+                tag: 6,
+                kind: 40, // FactoryReactor blocking Factory #1
+                health: 400.0,
+                progress: 1.0,
+                ..Default::default()
+            },
+        );
+        // Another SCV is actively placing a Supply Depot (`worker_placing == true`).
+        w.allies.insert(
+            7,
+            Unit {
+                tag: 7,
+                kind: 45,
+                health: 45.0,
+                progress: 1.0,
+                orders: vec![mothman::world::Order::point(319, 20.0, 20.0)],
+                ..Default::default()
+            },
+        );
+        w.allies.insert(
+            8,
+            Unit {
+                tag: 8,
+                kind: 45,
+                health: 45.0,
+                progress: 1.0,
+                ..Default::default()
+            },
+        );
+        let structures = mothman::owm::EnemyStructureHistory::default();
+        let mut frame =
+            Frame::observe(&w, &data, WorkerRace::Terran, true, true, 0, &structures).unwrap();
+        let support =
+            super::super::support_tech::Plan::observe(&w, &data, WorkerRace::Terran).unwrap();
+        assert!(
+            support.needs_unblocking_factory(),
+            "Factory #1 with Reactor must stay unblocking even with worker_placing && gas < 100"
+        );
+        assert_eq!(support.building.price().gas, 100);
+        frame.support = Some(support);
+
+        let mut ledger = frame.ledger(&w);
+        assert!(income::observe(&w, WorkerRace::Terran).gas > 0.0);
+        // Protecting Factory #2's 100g gas blocks a 25g Marauder from sniping gas while keeping
+        // all 180 minerals free for a 50m Marine!
+        ledger.protect(Resources {
+            gas: 100,
+            ..Resources::default()
+        });
+        assert_eq!(ledger.available().gas, 0);
+        assert_eq!(ledger.available().minerals, 180);
+        let marauder = CombatProduction::observe_marauder(&w, &data).unwrap();
+        assert!(
+            marauder.reserve_idle(&mut ledger).is_none(),
+            "25g Marauder must not snipe Factory #2's 100g gas escrow"
+        );
+        assert!(
+            frame.combat.reserve_idle(&mut ledger).is_some(),
+            "0g Marine must stay trainable while Factory #2 escrows gas"
+        );
+    }
+
+    #[test]
+    fn zvt_baneling_opening_defers_redundant_roach_warren_fallback() {
+        let mut data = UnitData::default();
+        for (kind, ability, m, g, food, provided, structure) in [
+            (86, 1152, 350, 0, 0.0, 6.0, true),
+            (88, 1154, 75, 0, 0.0, 0.0, true),
+            (89, 1155, 250, 0, 0.0, 0.0, true),
+            (96, 1162, 150, 50, 0.0, 0.0, true),
+            (97, 1165, 200, 0, 0.0, 0.0, true),
+            (104, 1342, 50, 0, 1.0, 0.0, false),
+            (105, 1343, 50, 0, 1.0, 0.0, false),
+            (106, 1344, 100, 0, 0.0, 8.0, false),
+            (110, 1351, 75, 25, 2.0, 0.0, false),
+            (126, 1632, 150, 0, 2.0, 0.0, false),
+            (151, 0, 0, 0, 0.0, 0.0, false),
+        ] {
+            data.units.insert(
+                kind,
+                mothman::world::UnitType {
+                    ability,
+                    mineral_cost: m,
+                    vespene_cost: g,
+                    food_required: food,
+                    food_provided: provided,
+                    structure,
+                    ..Default::default()
+                },
+            );
+        }
+        let mut w = World {
+            tick: 5_100, // 3:48 Faster (#5259379)
+            minerals: 220,
+            vespene: 100,
+            food_used: 38,
+            food_cap: 46,
+            ..Default::default()
+        };
+        w.allies.insert(
+            1,
+            Unit {
+                tag: 1,
+                kind: 86,
+                health: 1500.0,
+                progress: 1.0,
+                ..Default::default()
+            },
+        );
+        w.allies.insert(
+            2,
+            Unit {
+                tag: 2,
+                kind: 89,
+                health: 1000.0,
+                progress: 1.0,
+                ..Default::default()
+            },
+        );
+        w.allies.insert(
+            3,
+            Unit {
+                tag: 3,
+                kind: 96, // BanelingNest building
+                health: 850.0,
+                progress: 0.4,
+                ..Default::default()
+            },
+        );
+        w.allies.insert(
+            4,
+            Unit {
+                tag: 4,
+                kind: 104,
+                health: 40.0,
+                progress: 1.0,
+                ..Default::default()
+            },
+        );
+        let structures = mothman::owm::EnemyStructureHistory::default();
+        let mut frame =
+            Frame::observe(&w, &data, WorkerRace::Zerg, true, true, 0, &structures).unwrap();
+        let (tech, rw) = frame.research.as_ref().expect("Zerg RoachWarren slot");
+        let bank = Resources {
+            minerals: 220,
+            gas: 100,
+            supply_halves: 16,
+        };
+        // 1) During ZvT-16-HATCH-MACRO (no RoachWarren in book): must defer!
+        let book = mothman::books::catalog()
+            .lookup("ZvT-16-HATCH-MACRO")
+            .unwrap();
+        frame.book_order = Some(book_order::Job {
+            step: &book.steps[12],
+            following: &book.steps[13..],
+            triggered: true,
+            ready: true,
+        });
+        assert!(frame.defer_fallback_roach_warren(&w, *tech, rw, bank));
+
+        // 2) Even after book release, while BanelingNest is building and army < 12 Lings: defer!
+        frame.book_order = None;
+        assert!(frame.defer_fallback_roach_warren(&w, *tech, rw, bank));
+
+        // 3) Without a BanelingNest (normal non-book Zerg / ZvP Roach): must NOT defer!
+        w.allies.remove(&3);
+        assert!(!frame.defer_fallback_roach_warren(&w, *tech, rw, bank));
     }
 }

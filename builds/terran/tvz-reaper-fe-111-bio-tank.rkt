@@ -24,9 +24,12 @@
    [@fac factory-reactor     #:when (>= total-bases 2)] ; 2:38 Reactor on Factory #1
    [@fac starport            #:when (>= total-bases 2)] ; 2:42 1-1-1 Starport
    [@factory-reactor hellion 4]                       ; 3:00 4 Reactor Hellions for map control
+   [32  expand #:placement in-main-safe]              ; 3:45 3rd Command Center (#3 before 3-Rax)
    [34  barracks +2]                                  ; Converge to 3-Rax Bio
    [36  barracks-reactor]
-   [40  expand #:placement in-main-safe]              ; 4:17 3rd Command Center (#3)
+   [38  factory #:total 2]                            ; Factory #2 for TechLab + Siege Tanks
+   [39  factory-techlab]
+   [@factory-techlab siege-tank 1]
    [46  engineering-bay +2])                          ; 4:50 Double E-Bay for +1/+1
 
   #:energy

@@ -1296,6 +1296,7 @@ mod tests {
                 ),
             ]
             .into(),
+            ..UnitData::default()
         };
         (world, data, test_map([0xff; 32]))
     }

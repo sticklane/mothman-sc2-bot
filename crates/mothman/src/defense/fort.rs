@@ -210,6 +210,7 @@ mod tests {
                 },
             )]
             .into(),
+            ..UnitData::default()
         };
         let mut site = Unit {
             kind: SHIELD_BATTERY,

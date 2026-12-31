@@ -84,6 +84,7 @@ fn larva_supply_and_drone_production_use_the_same_physical_slot_and_bank() {
             ),
         ]
         .into(),
+        ..UnitData::default()
     };
     let supply = SupplyProduction::observe(&world, &data, WorkerRace::Zerg).unwrap();
     let drones = WorkerProduction::observe(
@@ -156,6 +157,7 @@ fn ground_supply_needs_a_live_known_builder_and_a_finite_validated_point() {
         world.dead_units = vec![4];
         let data = UnitData {
             units: [(kind, provider(ability, 125))].into(),
+            ..UnitData::default()
         };
         let supply = SupplyProduction::observe(&world, &data, race).unwrap();
         assert_eq!(supply.kind(), kind);
@@ -244,6 +246,7 @@ fn observed_egg_foundation_or_builder_order_prevents_duplicate_supply() {
         let world = world([pending, unit(2, producer_kind)]);
         let data = UnitData {
             units: [(kind, provider(ability, 100))].into(),
+            ..UnitData::default()
         };
         let supply = SupplyProduction::observe(&world, &data, race).unwrap();
         assert!(supply.observed_pending());
@@ -258,6 +261,7 @@ fn stale_slot_and_unaffordable_price_cannot_fund_a_provider() {
     let world = world([unit(1, 151)]);
     let data = UnitData {
         units: [(106, provider(1344, 100))].into(),
+        ..UnitData::default()
     };
     let supply = SupplyProduction::observe(&world, &data, WorkerRace::Zerg).unwrap();
     let mut ledger = ResourceLedger::new(
@@ -278,6 +282,7 @@ fn stale_slot_and_unaffordable_price_cannot_fund_a_provider() {
 fn concurrent_supply_waits_for_distinct_foundations_and_uses_one_receipt() {
     let data = UnitData {
         units: [(60, provider(881, 100))].into(),
+        ..UnitData::default()
     };
     let foundation = Unit {
         progress: 0.5,
@@ -322,6 +327,7 @@ fn concurrent_supply_waits_for_distinct_foundations_and_uses_one_receipt() {
 fn count_only_eggs_morphing_into_supply() {
     let data = UnitData {
         units: [(106, provider(1344, 100))].into(),
+        ..UnitData::default()
     };
     let mut seen = world([
         Unit {
@@ -357,6 +363,7 @@ fn count_only_eggs_morphing_into_supply() {
 fn builder_and_foundation_are_one_commitment_only_at_the_same_site() {
     let data = UnitData {
         units: [(19, provider(319, 100))].into(),
+        ..UnitData::default()
     };
     let foundation = Unit {
         x: 148.,

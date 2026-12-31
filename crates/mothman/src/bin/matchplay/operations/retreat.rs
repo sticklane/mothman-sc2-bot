@@ -196,6 +196,7 @@ mod tests {
         };
         UnitData {
             units: [(48, kind)].into(),
+            ..UnitData::default()
         }
     }
     #[test]

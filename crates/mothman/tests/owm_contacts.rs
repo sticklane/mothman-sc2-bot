@@ -36,6 +36,7 @@ fn marine_data(vespene_cost: u32) -> UnitData {
             },
         )]
         .into(),
+        ..UnitData::default()
     }
 }
 
@@ -99,6 +100,7 @@ fn tracks_military_sightings_separately_from_valuation_and_empty_frames() {
                 )
             })
             .collect(),
+        ..UnitData::default()
     };
     assert_eq!(history.staleness_seconds(), None);
     history.observe(&world(8, &[999_999]), &data);

@@ -26,6 +26,7 @@ fn data(entries: &[(u32, u32, u32, bool)]) -> UnitData {
                 )
             })
             .collect(),
+        ..UnitData::default()
     }
 }
 

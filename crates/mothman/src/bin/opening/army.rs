@@ -178,6 +178,7 @@ mod tests {
                 },
             )]
             .into(),
+            ..UnitData::default()
         }
     }
 

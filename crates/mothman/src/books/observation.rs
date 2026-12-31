@@ -406,6 +406,7 @@ mod tests {
                     )
                 })
                 .collect(),
+            ..UnitData::default()
         }
     }
 

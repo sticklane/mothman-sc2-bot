@@ -14,18 +14,21 @@
    [@rax reaper]                                      ; 1:27 Scouting Reaper
    [@rax orbital-command]                             ; 1:28 Orbital Command #1
    [@started:orbital-command expand]                  ; 1:41 Natural Command Center (#2)
-   [19  refinery #:total 2]                           ; 1:47 Refinery #2 before 2:00
-   [20  factory]                                      ; 1:56 Factory
+   [19  factory              #:when (>= total-bases 2)] ; 1:52 Factory (strictly after Natural CC started)
    [21  supply-depot]
+   [22  refinery #:total 2   #:when (>= total-bases 2)] ; 2:05 Refinery #2 after CC #2 + Depot #2
    [22  barracks-techlab]                             ; 2:06 TechLab on Barracks #1 for ~265s Stim
    [@barracks-techlab stimpack]                       ; 2:26 Stimpack start -> ~265s completion
    [@command-center orbital-command #:total 2]
    [@fac starport]                                    ; 2:39 Starport
    [@fac factory-techlab]                             ; 2:45 Cyclone / Tank safety vs Blink/Prism
+   [26  bunker #:placement natural #:when (>= total-bases 2)] ; 2:55 Natural safety Bunker vs Adepts/Stalkers
    [32  barracks +2]                                  ; 3-Rax Bio convergence
    [34  barracks-reactor]
+   [36  marauder 2]
+   [38  expand #:placement in-main-safe]              ; 4:00 3rd Command Center (#3 for 50+ SCVs @6:00)
+   [40  concussive-shells]
    [42  engineering-bay]                              ; 4:35 +1 Infantry Weapons & Turret unlock
-   [44  expand #:placement in-main-safe]              ; 4:45 3rd Command Center (#3 on Pro GM timing)
    [46  refinery #:total 3])                          ; 4:50 Gas #3 into 5-Rax Bio/Medivac handoff
 
   #:energy

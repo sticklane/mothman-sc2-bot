@@ -372,6 +372,7 @@ fn attack_frame(rt: &mut Runtime, w: &World, commands: &[Candidate]) -> (Batch, 
             ),
         ]
         .into(),
+        ..UnitData::default()
     };
     rt.step_traced(FrameInput {
         world: w,

@@ -906,9 +906,17 @@ impl Weapon {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AbilityInfo {
+    pub link_name: String,
+    pub link_index: u32,
+    pub available: bool,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct UnitData {
     pub units: HashMap<u32, UnitType>,
+    pub abilities: HashMap<u32, AbilityInfo>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -991,7 +999,47 @@ impl UnitData {
                 (unit.id, entry)
             })
             .collect();
-        Ok(Self { units })
+        let abilities = data
+            .abilities
+            .into_iter()
+            .filter(|a| a.ability_id != 0)
+            .map(|a| {
+                (
+                    a.ability_id,
+                    AbilityInfo {
+                        link_name: a.link_name,
+                        link_index: a.link_index,
+                        available: a.available,
+                    },
+                )
+            })
+            .collect();
+        Ok(Self { units, abilities })
+    }
+
+    /// Dynamic Zergling -> Baneling morph ability ID from `ResponseData.abilities`.
+    /// SC2 map mods shift this ID (e.g. `4119` on AcropolisAIE vs `4121` on LeyLinesAIE_v3);
+    /// falls back to `4121` when unit-test fixtures omit `abilities`.
+    pub fn morph_baneling_ability(&self) -> u32 {
+        self.abilities
+            .iter()
+            .filter(|(_, a)| a.available && a.link_name == "MorphToBaneling" && a.link_index == 0)
+            .map(|(&id, _)| id)
+            .min()
+            .or_else(|| {
+                self.abilities
+                    .iter()
+                    .filter(|(_, a)| a.available && a.link_name == "MorphToBaneling")
+                    .map(|(&id, _)| id)
+                    .min()
+            })
+            .unwrap_or(4121)
+    }
+
+    /// True when `ability_id` is marked `available` in `ResponseData.abilities`
+    /// (defaults to `true` when synthetic unit-test catalogs omit `abilities`).
+    pub fn ability_available(&self, ability_id: u32) -> bool {
+        self.abilities.is_empty() || self.abilities.get(&ability_id).is_some_and(|a| a.available)
     }
 }
 
@@ -1634,5 +1682,64 @@ mod tests {
         let mut pts = vec![(20.0, 20.0), (21.0, 20.0), (24.0, 20.0)];
         pf.exclude_warp_in(&mut pts);
         assert_eq!(pts, vec![(24.0, 20.0)]);
+    }
+
+    #[test]
+    fn unit_data_decodes_dynamic_baneling_morph_and_ability_availability() {
+        use prost::Message as _;
+        let acropolis_resp = wire::Response {
+            data: Some(wire::ResponseData {
+                abilities: vec![
+                    wire::AbilityData {
+                        ability_id: 4119,
+                        link_name: "MorphToBaneling".to_owned(),
+                        link_index: 0,
+                        available: true,
+                    },
+                    wire::AbilityData {
+                        ability_id: 4107,
+                        link_name: "BatteryOvercharge".to_owned(),
+                        link_index: 0,
+                        available: false,
+                    },
+                ],
+                units: vec![],
+                upgrades: vec![],
+            }),
+            ..wire::Response::default()
+        };
+        let acropolis = UnitData::decode(&acropolis_resp.encode_to_vec()).unwrap();
+        assert_eq!(acropolis.morph_baneling_ability(), 4119);
+        assert!(!acropolis.ability_available(4107));
+        assert!(acropolis.ability_available(4119));
+
+        let leylines_resp = wire::Response {
+            data: Some(wire::ResponseData {
+                abilities: vec![
+                    wire::AbilityData {
+                        ability_id: 4121,
+                        link_name: "MorphToBaneling".to_owned(),
+                        link_index: 0,
+                        available: true,
+                    },
+                    wire::AbilityData {
+                        ability_id: 4107,
+                        link_name: "BatteryOvercharge".to_owned(),
+                        link_index: 0,
+                        available: true,
+                    },
+                ],
+                units: vec![],
+                upgrades: vec![],
+            }),
+            ..wire::Response::default()
+        };
+        let leylines = UnitData::decode(&leylines_resp.encode_to_vec()).unwrap();
+        assert_eq!(leylines.morph_baneling_ability(), 4121);
+        assert!(leylines.ability_available(4107));
+
+        let synthetic = UnitData::default();
+        assert_eq!(synthetic.morph_baneling_ability(), 4121);
+        assert!(synthetic.ability_available(4107));
     }
 }

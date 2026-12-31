@@ -388,7 +388,7 @@ impl FirstBuilding {
             building.ability(),
             builder,
             &points,
-            building.needs_addon_space(),
+            AddonSpace::for_building(building),
             &mut self.placements_checked,
         )?;
         if let Some(search) = &mut self.search
@@ -544,7 +544,7 @@ impl FirstBuilding {
                 building.ability(),
                 builder,
                 &points,
-                false,
+                AddonSpace::None,
                 &mut self.placements_checked,
             )?;
             world.placement_failures.filter_placements(
@@ -602,7 +602,7 @@ impl FirstBuilding {
                 game,
                 world,
                 data,
-                building.needs_addon_space(),
+                AddonSpace::for_building(building),
                 &mut self.placements_checked,
             )? {
                 SiteChoice::Unthreatened => {
@@ -647,7 +647,7 @@ impl SiteRequest {
         data: &UnitData,
         checked: &mut usize,
     ) -> Result<SiteChoice, Box<dyn Error>> {
-        self.choose_with_addon_space(game, world, data, false, checked)
+        self.choose_with_addon_space(game, world, data, AddonSpace::None, checked)
     }
 
     fn choose_with_addon_space(
@@ -655,7 +655,7 @@ impl SiteRequest {
         game: &mut LocalGame,
         world: &World,
         data: &UnitData,
-        needs_addon_space: bool,
+        addon_space: AddonSpace,
         checked: &mut usize,
     ) -> Result<SiteChoice, Box<dyn Error>> {
         let mut sites = self.sites;
@@ -709,7 +709,7 @@ impl SiteRequest {
             self.ability,
             builder,
             &candidates,
-            needs_addon_space,
+            addon_space,
             checked,
         )?;
         Ok(SiteChoice::Exposed(ranked_placement(
@@ -792,9 +792,10 @@ fn addon_pad((x, y): (f32, f32)) -> (f32, f32) {
     (x + 2.5, y - 0.5)
 }
 
-// SC2 allows a depot on an empty Tech Lab pad. Preserve the pad from
-// the worker's build order through construction, including between frames
-// when the finished Factory has yet to issue its first add-on order.
+// SC2 allows a depot or structure on an empty Tech Lab / Reactor pad. Preserve
+// the southeast pad for Terran Barracks, Factories, and Starports without an
+// attached add-on from the worker's build order through construction so a Depot
+// or Factory never blocks Barracks #1's Tech Lab (#619/#620).
 pub(super) fn factory_pads(world: &World) -> impl Iterator<Item = (f32, f32)> + '_ {
     world
         .allies
@@ -803,13 +804,14 @@ pub(super) fn factory_pads(world: &World) -> impl Iterator<Item = (f32, f32)> + 
             u.health > 0. && !u.flying && !u.hallucination && !world.dead_units.contains(&u.tag)
         })
         .flat_map(|u| {
-            let factory = (u.kind == 27).then_some((u.x, u.y));
+            let producer =
+                (matches!(u.kind, 21 | 27 | 28) && u.add_on_tag == 0).then_some((u.x, u.y));
             let planned = u
                 .orders
                 .iter()
-                .filter(|o| u.kind == 45 && o.ability == 328)
+                .filter(|o| u.kind == 45 && matches!(o.ability, 318 | 328 | 329))
                 .filter_map(|o| o.point_xy());
-            factory.into_iter().chain(planned).map(addon_pad)
+            producer.into_iter().chain(planned).map(addon_pad)
         })
 }
 
@@ -819,28 +821,53 @@ pub(super) fn clear_of_pads((x, y): (f32, f32), half_width: f32, pads: &[(f32, f
         .all(|&(px, py)| (x - px).abs() >= edge || (y - py).abs() >= edge)
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum AddonSpace {
+    None,
+    Prefer,
+    Required,
+}
+
+impl AddonSpace {
+    fn for_building(building: &ProductionBuilding) -> Self {
+        if building.needs_addon_space() {
+            Self::Required
+        } else if building.prefers_addon_space() {
+            Self::Prefer
+        } else {
+            Self::None
+        }
+    }
+}
+
 fn check_placements(
     game: &mut LocalGame,
     ability: u32,
     builder: ProducerTag,
     points: &[(f32, f32)],
-    needs_addon_space: bool,
+    addon_space: AddonSpace,
     checked: &mut usize,
 ) -> Result<Vec<bool>, Box<dyn Error>> {
     let mut legal = game.placements(ability, builder.0, points)?;
     *checked += points.len();
-    if needs_addon_space {
-        // A depot has the same 2×2 footprint as the add-on. Query its
-        // placement at the Factory's fixed southeast pad without building it.
+    if addon_space != AddonSpace::None {
+        // A depot has the same 2x2 footprint as the add-on. Query its
+        // placement at the producer's fixed southeast pad without building it.
+        // Factories/Starports require add-on space strictly; Barracks prefer it
+        // whenever any legal site has room and fall back only on cramped bases.
         let pads: Vec<_> = points
             .iter()
             .zip(&legal)
             .filter_map(|(&(x, y), &ok)| ok.then_some(addon_pad((x, y))))
             .collect();
-        let pad_legal = game.placements(BUILD_SUPPLY_DEPOT, builder.0, &pads)?;
-        *checked += pads.len();
-        for (site_legal, pad_legal) in legal.iter_mut().filter(|ok| **ok).zip(pad_legal) {
-            *site_legal = pad_legal;
+        if !pads.is_empty() {
+            let pad_legal = game.placements(BUILD_SUPPLY_DEPOT, builder.0, &pads)?;
+            *checked += pads.len();
+            if addon_space == AddonSpace::Required || pad_legal.iter().any(|&ok| ok) {
+                for (site_legal, pad_ok) in legal.iter_mut().filter(|ok| **ok).zip(pad_legal) {
+                    *site_legal = pad_ok;
+                }
+            }
         }
     }
     Ok(legal)
@@ -1760,6 +1787,56 @@ mod tests {
         w.allies.get_mut(&1).unwrap().flying = false;
         w.dead_units.push(1);
         assert!(factory_pads(&w).next().is_none());
+    }
+
+    #[test]
+    fn barracks_and_starport_preserve_empty_addon_pads_until_attached() {
+        let mut w = World::default();
+        // SCV walking to build Barracks (318) at (39.0, 44.0) reserves (41.5, 43.5).
+        w.allies.insert(
+            1,
+            Unit {
+                tag: 1,
+                kind: 45,
+                health: 45.,
+                orders: vec![crate::world::Order::point(318, 39.0, 44.0)],
+                ..Default::default()
+            },
+        );
+        assert_eq!(factory_pads(&w).collect::<Vec<_>>(), vec![(41.5, 43.5)]);
+        // Completed bare Barracks (21) keeps reserving its southeast pad so Factory (42.0, 45.0)
+        // cannot land on top of it (reproduces #5259369 Ley Lines AIE BarracksTechLab stall).
+        w.allies.insert(
+            1,
+            Unit {
+                tag: 1,
+                kind: 21,
+                health: 1000.,
+                x: 39.0,
+                y: 44.0,
+                progress: 1.0,
+                ..Default::default()
+            },
+        );
+        let pads = factory_pads(&w).collect::<Vec<_>>();
+        assert!(!clear_of_pads((42.0, 45.0), 1.5, &pads));
+        // Once an add-on attaches, no extra empty pad reservation is needed.
+        w.allies.get_mut(&1).unwrap().add_on_tag = 99;
+        assert!(factory_pads(&w).next().is_none());
+        // Starport (28) without add-on also protects its southeast pad.
+        w.allies.insert(
+            2,
+            Unit {
+                tag: 2,
+                kind: 28,
+                health: 1300.,
+                x: 37.0,
+                y: 47.0,
+                progress: 1.0,
+                ..Default::default()
+            },
+        );
+        assert_eq!(factory_pads(&w).collect::<Vec<_>>(), vec![(39.5, 46.5)]);
     }
 
     #[test]

@@ -137,6 +137,7 @@ fn compare(row: Row) {
             },
         )]
         .into(),
+        ..UnitData::default()
     };
     let workers = WorkerProduction::observe(
         &world,

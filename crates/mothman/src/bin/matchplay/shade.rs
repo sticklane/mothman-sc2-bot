@@ -453,6 +453,7 @@ mod tests {
                 ),
             ]
             .into(),
+            ..UnitData::default()
         };
         let mut world = World::default();
         world.allies.insert(1, unit(1, ADEPT, 10., 4.));

@@ -508,6 +508,7 @@ mod tests {
                 },
             )]
             .into(),
+            ..UnitData::default()
         };
         let goal = Goal {
             facility: Site::Structure(OpeningBuilding::TwilightCouncil),

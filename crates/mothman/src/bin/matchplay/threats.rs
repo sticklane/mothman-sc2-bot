@@ -12,7 +12,8 @@ const EARLY_POOL_END: u32 = 3_800;
 const TWO_BASE_EARLY_POOL_END: u32 = 2_800;
 const EARLY_RUSH_UNITS_END: u32 = 5_040;
 const EARLY_ATTACK_END: u32 = 5_376;
-const ONE_BASE_PRODUCTION_START: u32 = 2_240;
+const ONE_BASE_PRODUCTION_START: u32 = 1_008;
+const ONE_BASE_GASLESS_PROD_START: u32 = 1_568;
 const TWO_BASE_PRODUCTION_START: u32 = 2_576;
 const EARLY_THREE_PRODUCERS_END: u32 = 3_920;
 const EARLY_FOUR_PRODUCERS_END: u32 = 5_152;
@@ -176,17 +177,34 @@ pub struct Threats {
     pub rush: bool,
 }
 
-/// Visible parts of frame-perception.rkt and bo-executor.rkt. The raw frame
-/// does not establish that an unseen main or expansion is empty.
-pub fn observe(world: &World, data: &UnitData, map: &MapInfo) -> Threats {
-    observe_visible(world, data, &map.start_locations)
+/// Observe player-visible threats combined with fog-retained `EnemyStructureHistory`
+/// so early scouted production structures remain active after the worker scout leaves or dies.
+pub fn observe_with_history(
+    world: &World,
+    data: &UnitData,
+    map: &MapInfo,
+    history: &mothman::owm::EnemyStructureHistory,
+) -> Threats {
+    signals_with_history(world, data, &map.start_locations, history).0
 }
 
+#[cfg(test)]
 fn observe_visible(world: &World, data: &UnitData, starts: &[Point]) -> Threats {
-    signals(world, data, starts).0
+    signals_with_history(
+        world,
+        data,
+        starts,
+        &mothman::owm::EnemyStructureHistory::default(),
+    )
+    .0
 }
 
-pub fn signals(world: &World, data: &UnitData, starts: &[Point]) -> (Threats, ScoutSignals) {
+pub fn signals_with_history(
+    world: &World,
+    data: &UnitData,
+    starts: &[Point],
+    history: &mothman::owm::EnemyStructureHistory,
+) -> (Threats, ScoutSignals) {
     let mut halls: Vec<_> = world
         .allies
         .values()
@@ -217,7 +235,11 @@ pub fn signals(world: &World, data: &UnitData, starts: &[Point]) -> (Threats, Sc
     let mut home_combat_value = 0;
     let mut natural_contested = false;
     let mut enemy_halls = 0;
+    let mut enemy_main_hall: Option<Point> = None;
     let mut production = 0;
+    let mut early_basic_production = 0;
+    let mut enemy_gas = 0;
+    let mut enemy_cyber_or_addon = false;
     let mut proxy = false;
     let mut zealots = 0;
     let mut crossed_zealots = 0;
@@ -227,11 +249,13 @@ pub fn signals(world: &World, data: &UnitData, starts: &[Point]) -> (Threats, Sc
     let mut reapers = 0;
     let mut early_unit = false;
     let mut crossed_value = 0;
+    let mut counted_tags = std::collections::HashSet::new();
 
     for (&tag, enemy) in &world.enemies {
         if tag != enemy.tag || !live(world, enemy) || !enemy_visible(world, enemy) {
             continue;
         }
+        counted_tags.insert(tag);
         let kind = enemy.kind;
         let near = closest_sq(point(enemy), &halls);
         let inner = closest_sq(point(enemy), &inner_halls);
@@ -249,9 +273,15 @@ pub fn signals(world: &World, data: &UnitData, starts: &[Point]) -> (Threats, Sc
             && near <= 38.0f32.powi(2);
 
         let hall = !enemy.flying && town_hall(kind);
-        enemy_halls += usize::from(hall);
+        if hall {
+            enemy_halls += 1;
+            enemy_main_hall.get_or_insert_with(|| point(enemy));
+        }
         let produces = !enemy.flying && production_structure(kind);
         production += usize::from(produces);
+        early_basic_production += usize::from(!enemy.flying && matches!(kind, 21 | 62 | 133));
+        enemy_gas += usize::from(gas_structure(kind));
+        enemy_cyber_or_addon |= !enemy.flying && matches!(kind, 37 | 38 | 72);
         proxy |= !enemy.flying
             && (produces
                 || matches!(
@@ -300,6 +330,40 @@ pub fn signals(world: &World, data: &UnitData, starts: &[Point]) -> (Threats, Sc
         early_unit |= (kind == MARAUDER && crossed) || matches!(kind, 32 | 33 | 688 | 690 | 692);
     }
 
+    // Merge fog-retained enemy structures from `EnemyStructureHistory` so early scouted
+    // 1-base production rushes (e.g. 3-Gate at 0:51 in #5259351) persist after the worker
+    // scout leaves vision or dies.
+    for rec in history.records() {
+        if rec.visible
+            || rec.flying
+            || counted_tags.contains(&rec.tag)
+            || world.dead_units.contains(&rec.tag)
+        {
+            continue;
+        }
+        let kind = rec.kind;
+        let pt = (rec.x, rec.y);
+        let near = closest_sq(pt, &halls);
+        cannons |= matches!(kind, PHOTON_CANNON | BUNKER | SPINE_CRAWLER | PYLON | FORGE)
+            && near <= 38.0f32.powi(2);
+        let hall = town_hall(kind);
+        if hall {
+            enemy_halls += 1;
+            enemy_main_hall.get_or_insert(pt);
+        }
+        let produces = production_structure(kind);
+        production += usize::from(produces);
+        early_basic_production += usize::from(matches!(kind, 21 | 62 | 133));
+        enemy_gas += usize::from(gas_structure(kind));
+        enemy_cyber_or_addon |= matches!(kind, 37 | 38 | 72);
+        proxy |= (produces
+            || matches!(
+                kind,
+                23 | BUNKER | PYLON | FORGE | PHOTON_CANNON | 72 | SPINE_CRAWLER | 99 | 1910
+            ))
+            && near <= 36.0f32.powi(2);
+    }
+
     let worker_contact = world.tick < WORKER_RUSH_END
         && close_workers >= 5
         && local_combat_supply <= 4.0
@@ -317,8 +381,31 @@ pub fn signals(world: &World, data: &UnitData, starts: &[Point]) -> (Threats, Sc
     let unit_signature = world.tick <= EARLY_RUSH_UNITS_END
         && (early_unit || crossed_zealots >= 2 || zealots >= 3 || roaches >= 4 || reapers >= 2);
     let early_attack = world.tick <= EARLY_ATTACK_END && crossed_value >= EARLY_ATTACK_VALUE;
+    let geysers_checked = enemy_main_hall.is_some_and(|main_pt| {
+        world
+            .neutral
+            .values()
+            .filter(|n| {
+                n.vespene_contents > 0
+                    && !world.dead_units.contains(&n.tag)
+                    && distance_sq(point(n), main_pt) <= 12.0_f32.powi(2)
+            })
+            .all(|g| world.visibility(g.x, g.y).is_none_or(|v| v >= 1))
+    });
+    let early_gasless_two_prod = enemy_halls == 1
+        && world.tick >= ONE_BASE_GASLESS_PROD_START
+        && world.tick <= EARLY_THREE_PRODUCERS_END
+        && early_basic_production >= 2
+        && enemy_gas == 0
+        && !enemy_cyber_or_addon
+        && geysers_checked;
     let mass_production =
         (enemy_halls == 1 && world.tick >= ONE_BASE_PRODUCTION_START && production >= 3)
+            || (enemy_halls == 0
+                && world.tick >= ONE_BASE_PRODUCTION_START
+                && world.tick <= EARLY_THREE_PRODUCERS_END
+                && production >= 3)
+            || early_gasless_two_prod
             || (enemy_halls == 2
                 && world.tick >= TWO_BASE_PRODUCTION_START
                 && ((world.tick <= EARLY_THREE_PRODUCERS_END && production >= 3)
@@ -371,6 +458,10 @@ fn production_structure(kind: u32) -> bool {
         kind,
         21 | 27 | 28 | 62 | 67 | 71 | 91 | 92 | 96 | 97 | 102 | 133
     )
+}
+
+fn gas_structure(kind: u32) -> bool {
+    matches!(kind, 20 | 61 | 88 | 1943 | 1994 | 1995)
 }
 
 fn combat_type(data: &UnitData, kind: u32) -> Option<&UnitType> {
@@ -653,5 +744,125 @@ mod tests {
             radius: 5.0,
         });
         assert_eq!(unseen_mineral_line_attack(&before, &now_hz, &data), None);
+    }
+
+    #[test]
+    fn early_three_gateways_at_51s_triggers_allin_and_persists_in_fog_via_history() {
+        let mut data = UnitData::default();
+        for kind in [18, 21, 59, 61, 62, 72] {
+            data.units.insert(
+                kind,
+                UnitType {
+                    structure: true,
+                    ..Default::default()
+                },
+            );
+        }
+        let mut world = World {
+            tick: 1_142, // 0:51 Faster (#5259351 scout arrival)
+            ..World::default()
+        };
+        world.allies.insert(1, unit(1, 18, 10.0, 10.0));
+        // Enemy Protoss main far away with 1 Nexus + 3 Gateways, 0 gas, 0 nat.
+        world.enemies.insert(10, unit(10, 59, 120.0, 120.0));
+        world.enemies.insert(11, unit(11, 62, 114.0, 120.0));
+        world.enemies.insert(12, unit(12, 62, 114.0, 116.0));
+        world.enemies.insert(13, unit(13, 62, 114.0, 112.0));
+
+        let mut history = mothman::owm::EnemyStructureHistory::default();
+        history.observe(&world, &data);
+        let (threats, scouts) = signals_with_history(&world, &data, &[(120.0, 120.0)], &history);
+        assert!(
+            threats.rush && scouts.enemy_one_base_allin,
+            "3 Gateways on 1 base at 0:51 must trigger immediate 1-base all-in/rush"
+        );
+
+        // Worker scout leaves vision / dies -> world.enemies is now empty, yet history retains it!
+        world.enemies.clear();
+        world.tick = 1_320;
+        history.observe(&world, &data);
+        let (fog_threats, fog_scouts) =
+            signals_with_history(&world, &data, &[(120.0, 120.0)], &history);
+        assert!(
+            fog_threats.rush && fog_scouts.enemy_one_base_allin,
+            "remembered 3 Gateways in EnemyStructureHistory must persist after scout leaves vision"
+        );
+
+        // If enemy expands to a 2nd Nexus, 1-base all-in clears cleanly.
+        world.enemies.insert(14, unit(14, 59, 105.0, 100.0));
+        world.tick = 1_400;
+        history.observe(&world, &data);
+        let (_, exp_scouts) = signals_with_history(&world, &data, &[(120.0, 120.0)], &history);
+        assert!(
+            !exp_scouts.enemy_one_base_allin,
+            "expanding to 2 bases must clear enemy_one_base_allin"
+        );
+    }
+
+    #[test]
+    fn early_two_gateways_zero_gas_triggers_without_false_triggering_macro_openings() {
+        let mut data = UnitData::default();
+        for kind in [18, 20, 21, 59, 61, 62, 72] {
+            data.units.insert(
+                kind,
+                UnitType {
+                    structure: true,
+                    ..Default::default()
+                },
+            );
+        }
+        let mut history = mothman::owm::EnemyStructureHistory::default();
+
+        // 1) Normal 1-Gate FE at 1:15 (1 Nexus, 1 Gateway, 1 Assimilator) -> ZERO false trigger!
+        let mut w_1gate = World {
+            tick: 1_680,
+            ..World::default()
+        };
+        w_1gate.allies.insert(1, unit(1, 18, 10.0, 10.0));
+        w_1gate.enemies.insert(10, unit(10, 59, 120.0, 120.0));
+        w_1gate.enemies.insert(11, unit(11, 62, 114.0, 120.0));
+        w_1gate.enemies.insert(12, unit(12, 61, 126.0, 120.0));
+        history.observe(&w_1gate, &data);
+        let (t1, s1) = signals_with_history(&w_1gate, &data, &[(120.0, 120.0)], &history);
+        assert!(!t1.rush && !s1.enemy_one_base_allin);
+
+        // 2) Normal 1-Rax FE at 1:15 (1 CC, 1 Barracks, 1 Refinery) -> ZERO false trigger!
+        let mut w_1rax = World {
+            tick: 1_680,
+            ..World::default()
+        };
+        w_1rax.allies.insert(1, unit(1, 59, 10.0, 10.0));
+        w_1rax.enemies.insert(20, unit(20, 18, 120.0, 120.0));
+        w_1rax.enemies.insert(21, unit(21, 21, 114.0, 120.0));
+        w_1rax.enemies.insert(22, unit(22, 20, 126.0, 120.0));
+        let mut h_rax = mothman::owm::EnemyStructureHistory::default();
+        h_rax.observe(&w_1rax, &data);
+        let (t2, s2) = signals_with_history(&w_1rax, &data, &[(120.0, 120.0)], &h_rax);
+        assert!(!t2.rush && !s2.enemy_one_base_allin);
+
+        // 3) Normal PvP 2-Gate Cyber Expand (2 Gateways + 1 Assimilator) -> ZERO false trigger!
+        let mut w_2gate_gas = w_1gate.clone();
+        w_2gate_gas.enemies.insert(13, unit(13, 62, 114.0, 116.0));
+        let mut h_2gg = mothman::owm::EnemyStructureHistory::default();
+        h_2gg.observe(&w_2gate_gas, &data);
+        let (t3, s3) = signals_with_history(&w_2gate_gas, &data, &[(120.0, 120.0)], &h_2gg);
+        assert!(!t3.rush && !s3.enemy_one_base_allin);
+
+        // 4) 2-Gate Zealot Rush at 1:10 (2 Gateways, 0 Gas, 0 Nat) -> MUST trigger!
+        let mut w_2gate_rush = World {
+            tick: 1_568,
+            ..World::default()
+        };
+        w_2gate_rush.allies.insert(1, unit(1, 18, 10.0, 10.0));
+        w_2gate_rush.enemies.insert(30, unit(30, 59, 120.0, 120.0));
+        w_2gate_rush.enemies.insert(31, unit(31, 62, 114.0, 120.0));
+        w_2gate_rush.enemies.insert(32, unit(32, 62, 114.0, 116.0));
+        let mut h_rush = mothman::owm::EnemyStructureHistory::default();
+        h_rush.observe(&w_2gate_rush, &data);
+        let (t4, s4) = signals_with_history(&w_2gate_rush, &data, &[(120.0, 120.0)], &h_rush);
+        assert!(
+            t4.rush && s4.enemy_one_base_allin,
+            "2 Gateways with 0 gas and 0 nat at 1:10 must trigger 1-base rush"
+        );
     }
 }
