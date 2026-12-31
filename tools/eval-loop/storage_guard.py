@@ -1,10 +1,11 @@
-"""Pause arena writers below 96 GiB free and resume them at 128 GiB."""
+"""Pause arena writers on low free space or Btrfs metadata/unallocated pressure."""
 
 import argparse
 import errno
 import fcntl
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -14,6 +15,10 @@ ARENA = Path.home() / "sc2-local-arena"
 GIB = 1024**3
 PAUSE_GIB = 96
 RESUME_GIB = 128
+PAUSE_UNALLOC_GIB = 10
+RESUME_UNALLOC_GIB = 16
+PAUSE_META_GIB = 2
+RESUME_META_GIB = 4
 WRITERS = (
     "mothman-archive-vision.service",
     "mothman-air-contacts.service",
@@ -92,6 +97,72 @@ def reconcile(path, state):
     return int(failed)
 
 
+def _unescape_mount(raw):
+    return re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), raw)
+
+
+def btrfs_headroom(
+    path,
+    mountinfo=Path("/proc/self/mountinfo"),
+    sysfs=Path("/sys/fs/btrfs"),
+):
+    """Return (unallocated_bytes, usable_metadata_free_bytes) for a Btrfs mount, else None."""
+    try:
+        target = Path(path).resolve()
+        best = None
+        for line in Path(mountinfo).read_text().splitlines():
+            left, sep, right = line.partition(" - ")
+            if not sep:
+                continue
+            lfields = left.split()
+            rfields = right.split()
+            if len(lfields) < 5 or len(rfields) < 2:
+                continue
+            mount_point = Path(_unescape_mount(lfields[4]))
+            if target == mount_point or mount_point in target.parents:
+                depth = len(mount_point.parts)
+                if best is None or depth > best[0]:
+                    best = (depth, rfields[0], _unescape_mount(rfields[1]))
+        if not best or best[1] != "btrfs":
+            return None
+        dev_name = Path(best[2]).resolve().name
+        uuid_dir = None
+        for candidate in Path(sysfs).iterdir():
+            if (candidate / "devices" / dev_name).exists():
+                uuid_dir = candidate
+                break
+        if uuid_dir is None:
+            return None
+        dev_total = sum(
+            int((dev / "size").read_text()) * 512
+            for dev in (uuid_dir / "devices").iterdir()
+        )
+        alloc = uuid_dir / "allocation"
+        disk_alloc = sum(
+            int((alloc / space / "disk_total").read_text())
+            for space in ("data", "metadata", "system")
+        )
+        unallocated = max(0, dev_total - disk_alloc)
+        meta_total = int((alloc / "metadata" / "total_bytes").read_text())
+        meta_used = int((alloc / "metadata" / "bytes_used").read_text())
+        global_rsv = int((alloc / "global_rsv_size").read_text())
+        meta_free = max(0, meta_total - meta_used - global_rsv)
+        return unallocated, meta_free
+    except (OSError, ValueError):
+        return None
+
+
+def should_pause(free, paused, btrfs=None):
+    data_low = free < (RESUME_GIB if paused else PAUSE_GIB) * GIB
+    meta_low = False
+    if btrfs is not None:
+        unalloc, meta_free = btrfs
+        unalloc_floor = (RESUME_UNALLOC_GIB if paused else PAUSE_UNALLOC_GIB) * GIB
+        meta_floor = (RESUME_META_GIB if paused else PAUSE_META_GIB) * GIB
+        meta_low = unalloc < unalloc_floor and meta_free < meta_floor
+    return data_low or meta_low
+
+
 def check(root, condition=False):
     # The user runtime directory stays writable if the arena volume fills.
     root.mkdir(mode=0o700, exist_ok=True)
@@ -104,11 +175,18 @@ def check(root, condition=False):
             else {"paused": False, "owned": {}}
         )
         free = shutil.disk_usage(ARENA).free
-        paused = free < (RESUME_GIB if state["paused"] else PAUSE_GIB) * GIB
+        btrfs = btrfs_headroom(ARENA)
+        paused = should_pause(free, state["paused"], btrfs)
         if paused != state["paused"]:
             state["paused"] = paused
             save(path, state)
-            print(f"Arena has {free / GIB:.2f} GiB free, paused={paused}")
+            detail = f"Arena has {free / GIB:.2f} GiB free"
+            if btrfs is not None:
+                detail += (
+                    f", btrfs unallocated {btrfs[0] / GIB:.2f} GiB"
+                    f", usable metadata {btrfs[1] / GIB:.2f} GiB"
+                )
+            print(f"{detail}, paused={paused}")
         if condition:
             return int(paused)
         return reconcile(path, state)
