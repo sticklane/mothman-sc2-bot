@@ -531,6 +531,7 @@ pub fn play(
     let mut battery_order = None;
     let mut battery_order_ticks: Vec<u32> = Vec::new();
     let mut seen_own_hellions: std::collections::HashSet<u64> = std::collections::HashSet::new();
+    let mut accepted_hellion_orders: u32 = 0;
     let mut first_supply_at_expansion = None;
     let mut chrono = chrono::Chrono::default();
     let mut rallies = rally::Rallies::default();
@@ -1111,6 +1112,17 @@ pub fn play(
         }
         if let Some(mg) = map_graph.as_mut() {
             mg.observe(&world, &data, &structures);
+        }
+        if race == WorkerRace::Terran {
+            for u in world.allies.values() {
+                if matches!(u.kind, 53 | 484)
+                    && u.health > 0.
+                    && !u.hallucination
+                    && !world.dead_units.contains(&u.tag)
+                {
+                    seen_own_hellions.insert(u.tag);
+                }
+            }
         }
         if observer.is_some() || race != WorkerRace::Protoss {
             contacts.observe(&world, &data);
@@ -2071,6 +2083,7 @@ pub fn play(
                         let existing_hellions = hel.unit.total_units().saturating_add(hellbat_cnt);
                         let cumulative_hellions = (seen_own_hellions.len() as u32)
                             .saturating_add(hel.unit.pending_count())
+                            .max(accepted_hellion_orders)
                             .max(existing_hellions)
                             .max(
                                 stats.army_by_kind.get(&53).copied().unwrap_or(0)
@@ -5682,6 +5695,10 @@ pub fn play(
                             nuke_armed_academies.clear();
                         } else if *ability == 2544 {
                             squad_mgr.note_adept_shade_cast(world.tick, tags);
+                        } else if *ability == 595 {
+                            let n = tags.len() as u32;
+                            accepted_hellion_orders = accepted_hellion_orders.saturating_add(n);
+                            script.note_hellion_order(n);
                         }
                     }
                 }

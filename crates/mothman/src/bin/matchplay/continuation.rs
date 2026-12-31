@@ -2,11 +2,16 @@
 //! real roster. SC2 determines which of its orders are currently legal.
 use super::*;
 use mothman::books::{Playbook, StepKind, symbols};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Default)]
 pub(super) struct Goals {
     remaining: BTreeMap<String, u32>,
+    /// Cumulative unique Hellion/Hellbat unit tags seen during the opening continuation
+    /// plus accepted `595` TrainHellion orders so early Hellion casualties or Reactor
+    /// double-queueing never overshoot the 6-Hellion TvZ cap (#688/#693).
+    seen_hellions: BTreeSet<u64>,
+    accepted_hellion_orders: u32,
 }
 
 impl Goals {
@@ -19,7 +24,13 @@ impl Goals {
                 .expect("embedded opening continuations");
         Self {
             remaining: goals.remove(&book.id).unwrap_or_default(),
+            seen_hellions: BTreeSet::new(),
+            accepted_hellion_orders: 0,
         }
+    }
+
+    pub(super) fn note_hellion_order(&mut self, count: u32) {
+        self.accepted_hellion_orders = self.accepted_hellion_orders.saturating_add(count);
     }
 
     pub(super) fn stop(&mut self) {
@@ -41,8 +52,17 @@ impl Goals {
                     "hellbat" => "hellion",
                     _ => mothman::books::observation::unit_symbol(name),
                 };
+                if name == "hellion" {
+                    self.seen_hellions.insert(unit.tag);
+                }
                 *counts.entry(name).or_insert(0u32) += 1;
             }
+        }
+        let cumulative_hellions = (self.seen_hellions.len() as u32)
+            .max(self.accepted_hellion_orders)
+            .max(counts.get("hellion").copied().unwrap_or_default());
+        if cumulative_hellions > 0 {
+            counts.insert("hellion", cumulative_hellions);
         }
         self.remaining
             .retain(|name, goal| counts.get(name.as_str()).copied().unwrap_or_default() < *goal);
@@ -75,10 +95,14 @@ impl Goals {
         if self.remaining.is_empty() || frame.shelter || frame.worker_raid || frame.threatened {
             return Ok(());
         }
-        let needs = self.outstanding(world);
+        let needs: Vec<(u32, String)> = self
+            .outstanding(world)
+            .into_iter()
+            .map(|(goal, name)| (goal, name.to_owned()))
+            .collect();
         frame.orbital_goal = needs
             .iter()
-            .find(|(_, name)| *name == "orbital-command")
+            .find(|(_, name)| name == "orbital-command")
             .map(|(n, _)| *n);
         if needs.len() == usize::from(frame.orbital_goal.is_some()) {
             return Ok(());
@@ -104,7 +128,8 @@ impl Goals {
         // Warp cooldown and placement are checked by prepare_warps.
         let ready = game.available_abilities(&tags, true)?;
         for (goal, name) in needs {
-            let (Some(kind), Some(ability)) = (symbols::kind(name), symbols::command(name)) else {
+            let (Some(kind), Some(ability)) = (symbols::kind(&name), symbols::command(&name))
+            else {
                 continue;
             };
             if !matches!(
@@ -113,7 +138,7 @@ impl Goals {
             ) {
                 continue;
             }
-            let warp = symbols::warp_in_command(name);
+            let warp = symbols::warp_in_command(&name);
             let Some(&tag) = tags.iter().find(|t| {
                 ready
                     .get(t)
@@ -132,10 +157,16 @@ impl Goals {
             else {
                 continue;
             };
+            let hellion_capped = name == "hellion"
+                && (self.seen_hellions.len() as u32)
+                    .saturating_add(plan.pending_count())
+                    .max(self.accepted_hellion_orders)
+                    >= goal;
             if plan.ability() != ability
                 || !plan.prerequisites_ready()
                 || plan.completed_units() >= goal
                 || plan.observed_pending()
+                || hellion_capped
             {
                 continue;
             }
@@ -195,6 +226,7 @@ mod tests {
                 ("siege-tank".to_string(), 1),
                 ("banshee".to_string(), 1),
             ]),
+            ..Goals::default()
         };
         let mut world = World::default();
         for (tag, kind) in [(1, 484), (2, 32), (3, 55), (4, 55)] {
@@ -219,5 +251,55 @@ mod tests {
         assert_eq!(goals.outstanding(&world).len(), 2);
         goals.stop();
         assert!(goals.outstanding(&world).is_empty());
+    }
+
+    #[test]
+    fn w24_hellion_continuation_caps_at_six_cumulative_despite_casualties() {
+        let book = mothman::books::catalog()
+            .lookup("TvZ-REAPER-FE-111-BIO-TANK")
+            .expect("TvZ book");
+        let mut goals = Goals::new(Some(book));
+        let mk_hel = |tag: u64| Unit {
+            tag,
+            kind: 53,
+            health: 90.0,
+            progress: 1.0,
+            ..Unit::default()
+        };
+        let mut world = World::default();
+        // 4 opening Hellions spawn; 2 then die before #5 and #6 spawn.
+        for t in 1..=4 {
+            world.allies.insert(t, mk_hel(t));
+        }
+        assert!(
+            goals
+                .outstanding(&world)
+                .iter()
+                .any(|&(_, n)| n == "hellion"),
+            "with 4 cumulative Hellions, goal=6 stays active"
+        );
+        world.allies.remove(&1);
+        world.allies.remove(&2);
+        world.allies.insert(5, mk_hel(5));
+        world.allies.insert(6, mk_hel(6));
+        // Only 4 live, but 6 unique tags seen -> "hellion" continuation must retire cleanly!
+        assert!(
+            !goals
+                .outstanding(&world)
+                .iter()
+                .any(|&(_, n)| n == "hellion"),
+            "after 6 cumulative Hellions (4 live + 2 dead), continuation must stop queuing #7/#8/#9"
+        );
+
+        // Accepted Reactor double-queue orders also retire the goal before units even spawn.
+        let mut goals2 = Goals::new(Some(book));
+        goals2.note_hellion_order(6);
+        assert!(
+            !goals2
+                .outstanding(&World::default())
+                .iter()
+                .any(|&(_, n)| n == "hellion"),
+            "6 accepted 595 orders must cap Hellion continuation immediately"
+        );
     }
 }

@@ -1,4 +1,6 @@
-//! Embedded build-order instructions exported from the Racket playbook registry.
+//! Embedded build-order catalog (`crates/mothman/src/books.json`), the single
+//! authoritative source of truth for all opening, macro, anti-cheese, and cheese
+//! playbooks in Rust (retiring legacy `.rkt` book drift).
 
 use crate::economy::WorkerRace;
 use serde::Deserialize;
@@ -667,5 +669,140 @@ mod tests {
                 && s.trigger.milestone_sym.as_deref() == Some("twilight-council")),
             "PvP-2GATE-EXPAND-BLINK-IMMORTAL must research Blink @ twilight-council (#679)"
         );
+    }
+
+    #[test]
+    fn w24_books_json_single_source_of_truth_full_catalog_invariants() {
+        let cat = catalog();
+        assert!(!cat.books().is_empty());
+        assert!(!cat.followups().is_empty());
+        for book in cat.books().iter().chain(cat.followups().iter()) {
+            assert!(!book.steps.is_empty(), "{}: empty steps", book.id);
+            let mut seen_upgrades = HashSet::new();
+            let mut prev_supply: Option<(usize, f64, &str)> = None;
+            for (idx, step) in book.steps.iter().enumerate() {
+                assert_eq!(
+                    step.index as usize, idx,
+                    "{}: non-sequential index at {idx}",
+                    book.id
+                );
+                assert!(
+                    step.target_count > 0,
+                    "{} step {idx}: zero target_count",
+                    book.id
+                );
+                assert!(
+                    symbols::command(&step.target_sym).is_some(),
+                    "{} step {idx}: unknown command symbol {:?}",
+                    book.id,
+                    step.target_sym
+                );
+                if step.kind != StepKind::Research {
+                    assert!(
+                        symbols::kind(&step.target_sym).is_some(),
+                        "{} step {idx}: non-research target {:?} missing unit/building kind",
+                        book.id,
+                        step.target_sym
+                    );
+                } else {
+                    assert!(
+                        seen_upgrades.insert(step.target_sym.as_str()),
+                        "{}: duplicate research upgrade {:?}",
+                        book.id,
+                        step.target_sym
+                    );
+                }
+                for prereq in &step.prereqs {
+                    assert!(
+                        symbols::kind(prereq).is_some() || symbols::command(prereq).is_some(),
+                        "{} step {idx}: unknown prereq {:?}",
+                        book.id,
+                        prereq
+                    );
+                }
+                if let Some(ms) = &step.trigger.milestone_sym {
+                    assert!(
+                        symbols::kind(ms).is_some() || symbols::command(ms).is_some(),
+                        "{} step {idx}: unknown milestone {:?}",
+                        book.id,
+                        ms
+                    );
+                }
+                assert!(
+                    matches!(step.producer_slot.as_str(), "worker" | "townhall" | "larva")
+                        || symbols::kind(&step.producer_slot).is_some(),
+                    "{} step {idx}: unknown producer_slot {:?}",
+                    book.id,
+                    step.producer_slot
+                );
+                if step.trigger.kind == TriggerKind::Supply {
+                    if let Some((pidx, psup, psym)) = prev_supply {
+                        let allowed_dip = (book.race == WorkerRace::Zerg
+                            && psup - step.trigger.threshold <= 1.0)
+                            || (book.id == "PvZ-19-NEXUS-STARGATE-ORACLE-ARCHON"
+                                && psym == "assimilator"
+                                && step.target_sym == "gateway"
+                                && psup == 38.0
+                                && step.trigger.threshold == 33.0);
+                        assert!(
+                            step.trigger.threshold >= psup || allowed_dip,
+                            "{}: non-monotonic supply trigger step {pidx} ({psym}@{psup}) -> step {idx} ({}@{})",
+                            book.id,
+                            step.target_sym,
+                            step.trigger.threshold
+                        );
+                    }
+                    prev_supply = Some((idx, step.trigger.threshold, step.target_sym.as_str()));
+                }
+            }
+            assert!(
+                !book.handoff.base_comp.is_empty(),
+                "{}: empty handoff.base_comp",
+                book.id
+            );
+            let mut weight_sum = 0.0_f64;
+            for (unit_sym, &weight) in &book.handoff.base_comp {
+                assert!(
+                    symbols::kind(unit_sym).is_some(),
+                    "{}: unknown handoff.base_comp unit {:?}",
+                    book.id,
+                    unit_sym
+                );
+                assert!(
+                    weight > 0.0 && weight <= 1.0,
+                    "{}: invalid handoff weight {weight} for {unit_sym}",
+                    book.id
+                );
+                weight_sum += weight;
+            }
+            assert!(
+                (0.95..=1.05).contains(&weight_sum),
+                "{}: handoff.base_comp weights sum to {weight_sum:.3}, expected ~1.0",
+                book.id
+            );
+            for sym in book
+                .handoff
+                .tech_chain
+                .iter()
+                .chain(book.handoff.upgrade_chain.iter())
+            {
+                assert!(
+                    symbols::command(sym).is_some() || symbols::kind(sym).is_some(),
+                    "{}: unknown handoff chain symbol {:?}",
+                    book.id,
+                    sym
+                );
+            }
+            for dest in book.destinations() {
+                let target = cat
+                    .lookup(dest)
+                    .unwrap_or_else(|| panic!("{}: unresolved branch/followup {dest:?}", book.id));
+                assert_eq!(
+                    target.race, book.race,
+                    "{}: cross-race branch to {}",
+                    book.id, target.id
+                );
+            }
+        }
     }
 }

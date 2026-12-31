@@ -239,6 +239,10 @@ pub struct MapGraph {
     own_main: (f32, f32),
     enemy_main: (f32, f32),
     nodes: Vec<MapNode>,
+    /// Unbounded progressive late-game cleanup sweep sites: ALL mineral-cluster expansions
+    /// (including far corners dropped by `MAX_MAP_NODES = 16` on 16+ base maps like
+    /// `MagannathaAIE_v2`, #689/#693) plus inset playable map corners (`(pos, last_scouted, is_corner)`).
+    sweep_sites: Vec<((f32, f32), Option<u32>, bool)>,
     init_total_patches: u32,
     alive_total_patches: u32,
     seen_enemies: HashMap<u64, SeenEnemy>,
@@ -724,6 +728,35 @@ impl MapGraph {
         for t in towers {
             push_node(&mut nodes, NodeKind::CenterOrTower, true, t, 0);
         }
+        // Build unbounded progressive cleanup sweep list BEFORE truncating `nodes` to
+        // `MAX_MAP_NODES = 16`, so far-corner bases (e.g. `(27, 27)` on 16-base maps) are
+        // never permanently dropped from late-game victory cleanup (#689/#693).
+        let mut sweep_sites: Vec<((f32, f32), Option<u32>, bool)> = Vec::new();
+        let push_sweep =
+            |sites: &mut Vec<((f32, f32), Option<u32>, bool)>, pt: (f32, f32), is_corner: bool| {
+                if sites.iter().all(|&(p, _, _)| dist(p, pt) >= 14.0) {
+                    sites.push((pt, None, is_corner));
+                }
+            };
+        push_sweep(&mut sweep_sites, enemy_main, false);
+        push_sweep(&mut sweep_sites, enemy_nat_c.0, false);
+        for &(p, _) in &clusters {
+            push_sweep(&mut sweep_sites, p, false);
+        }
+        let ((px0, py0), (px1, py1)) = map.playable;
+        let x_lo = (px0 as f32 + 12.0).min((px1 as f32 - 4.0).max(0.0));
+        let x_hi = (px1 as f32 - 12.0).max(px0 as f32 + 4.0);
+        let y_lo = (py0 as f32 + 12.0).min((py1 as f32 - 4.0).max(0.0));
+        let y_hi = (py1 as f32 - 12.0).max(py0 as f32 + 4.0);
+        for corner in [(x_lo, y_lo), (x_hi, y_lo), (x_lo, y_hi), (x_hi, y_hi)] {
+            if dist(corner, own_main) >= 16.0
+                && dist(corner, own_nat_c.0) >= 16.0
+                && map.pathable(corner.0, corner.1)
+            {
+                push_sweep(&mut sweep_sites, corner, true);
+            }
+        }
+
         // Remaining slots up to 16: other expansion clusters
         for (p, cnt) in clusters {
             if nodes.len() >= MAX_MAP_NODES {
@@ -738,6 +771,7 @@ impl MapGraph {
             own_main,
             enemy_main,
             nodes,
+            sweep_sites,
             init_total_patches: init_total_patches.max(1),
             alive_total_patches: init_total_patches,
             seen_enemies: HashMap::new(),
@@ -851,6 +885,25 @@ impl MapGraph {
             });
             if scanned || world.visibility(node.pos.0, node.pos.1) == Some(2) {
                 node.last_scouted_tick = Some(now);
+            }
+        }
+        for (pos, last_scouted, _) in &mut self.sweep_sites {
+            let scanned = world.effects.iter().any(|ef| {
+                ef.id == 6
+                    && ef.alliance == 1
+                    && ef
+                        .positions
+                        .iter()
+                        .any(|&(sx, sy)| dist((sx, sy), *pos) <= 13.0)
+            });
+            let own_base_here = world.allies.values().any(|u| {
+                is_townhall(u.kind)
+                    && u.health > 0.0
+                    && !world.dead_units.contains(&u.tag)
+                    && dist((u.x, u.y), *pos) <= NODE_RADIUS
+            });
+            if scanned || own_base_here || world.visibility(pos.0, pos.1) == Some(2) {
+                *last_scouted = Some(now);
             }
         }
 
@@ -1670,6 +1723,47 @@ impl MapGraph {
             true
         };
 
+        // Collect unscouted / stale non-owned expansion & corner sweep sites across the FULL
+        // map (`self.sweep_sites`, unbounded by `MAX_MAP_NODES = 16`).
+        let mut stale_sites: Vec<_> = self
+            .sweep_sites
+            .iter()
+            .filter(|&&(pos, last_scouted, _)| {
+                let is_own = self.nodes.iter().any(|n| {
+                    nf[n.index][NF_NODE_TYPE_OWN_BASE] > 0.5 && dist(n.pos, pos) <= NODE_RADIUS
+                });
+                !is_own && last_scouted.is_none_or(|t| now.saturating_sub(t) >= 336)
+            })
+            .map(|&(pos, last_scouted, is_corner)| {
+                (
+                    is_corner,
+                    last_scouted.is_some(),
+                    last_scouted.unwrap_or(0),
+                    dist(pos, self.enemy_main),
+                    pos,
+                )
+            })
+            .collect();
+        stale_sites.sort_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then(a.1.cmp(&b.1))
+                .then(a.2.cmp(&b.2))
+                .then_with(|| a.3.total_cmp(&b.3))
+                .then_with(|| a.4.0.total_cmp(&b.4.0))
+                .then_with(|| a.4.1.total_cmp(&b.4.1))
+        });
+        // Reserve 1 slot (when `max_targets >= 3`) for any never-scouted or >= 2:00-stale
+        // expansion/corner so endlessly rebuilt mid-map Hatcheries can never starve corner
+        // cleanup squads (`end#05` 25m Tie at 9,000 vs 400 on `MagannathaAIE_v2`, #689/#693).
+        let urgent_stale = stale_sites
+            .first()
+            .is_some_and(|&(_, seen, ts, _, _)| !seen || now.saturating_sub(ts) >= 2688);
+        let p12_cap = if max_targets >= 3 && urgent_stale {
+            max_targets - 1
+        } else {
+            max_targets
+        };
+
         // 1) Remembered grounded enemy structures (skip Creep Tumors 87/137/138).
         let mut remembered: Vec<(bool, f32, u64, (f32, f32))> = structures
             .records()
@@ -1686,10 +1780,10 @@ impl MapGraph {
                 .then(a.2.cmp(&b.2))
         });
         for (_, _, _, pt) in remembered {
-            push_distinct(&mut out, pt);
-            if out.len() >= max_targets {
-                return out;
+            if out.len() >= p12_cap {
+                break;
             }
+            push_distinct(&mut out, pt);
         }
 
         // 2) Enemy-base MapGraph nodes not already covered.
@@ -1704,13 +1798,21 @@ impl MapGraph {
                 .then(a.index.cmp(&b.index))
         });
         for n in enemy_nodes {
+            if out.len() >= p12_cap {
+                break;
+            }
             push_distinct(&mut out, n.pos);
+        }
+
+        // 3) Unscouted / stalest non-owned expansion & corner sites across the ENTIRE map
+        //    (including sites beyond `MAX_MAP_NODES = 16`).
+        for (_, _, _, _, pt) in stale_sites {
+            push_distinct(&mut out, pt);
             if out.len() >= max_targets {
                 return out;
             }
         }
-
-        // 3) Unscouted / stalest non-owned expansion and enemy-main nodes.
+        // Fallback: any remaining stale `self.nodes` expansion/enemy-main not yet covered.
         let mut stale_nodes: Vec<&MapNode> = self
             .nodes
             .iter()
@@ -2587,5 +2689,143 @@ mod tests {
         assert_eq!(nf[2][NF_ISOLATED_ENEMY_STRUCT_FLAG], 1.0);
         assert!(nf[0][NF_PREV_10S_OWN_ARMY_CENTROID_DIST_NORM].is_finite());
         assert!(edges[0][2][EF_DIST_IJ_NORM] > 0.5);
+    }
+
+    #[test]
+    fn w24_cleanup_sweep_covers_far_corner_expansions_beyond_16_map_nodes() {
+        // Reproduce `end#05` (`MagannathaAIE_v2`): 16+ mineral-cluster bases (plus center +
+        // 2 watchtowers) overflow `MAX_MAP_NODES = 16`, dropping the far bottom-left corner base
+        // `(27, 27)`. Meanwhile 4 remembered mid-map Hatcheries must NOT starve that unvisited
+        // corner base out of `cleanup_sweep_targets(..., 4)` (#689/#693).
+        let mut map = open_map();
+        map.start_locations = vec![(27.0, 138.0), (141.0, 38.0)];
+        let mut data = UnitData::default();
+        data.units.insert(
+            86,
+            UnitType {
+                structure: true,
+                ..Default::default()
+            },
+        );
+        let mut w = World {
+            tick: 22_000,
+            ..Default::default()
+        };
+        w.allies.insert(
+            1,
+            Unit {
+                tag: 1,
+                kind: 86,
+                x: 27.0,
+                y: 138.0,
+                health: 1500.0,
+                progress: 1.0,
+                ..Default::default()
+            },
+        );
+        let mut ntag = 100u64;
+        for &(tx, ty) in &[(60.0_f32, 85.0_f32), (108.0, 85.0)] {
+            w.neutral.insert(
+                ntag,
+                Unit {
+                    tag: ntag,
+                    kind: 149,
+                    x: tx,
+                    y: ty,
+                    health: 1000.0,
+                    progress: 1.0,
+                    ..Default::default()
+                },
+            );
+            ntag += 1;
+        }
+        let base_sites = [
+            (27.0_f32, 138.0_f32),
+            (55.0, 132.0),
+            (141.0, 38.0),
+            (113.0, 44.0),
+            (32.0, 108.0),
+            (60.0, 110.0),
+            (84.0, 136.0),
+            (112.0, 136.0),
+            (136.0, 112.0),
+            (138.0, 85.0),
+            (110.0, 68.0),
+            (84.0, 40.0),
+            (56.0, 42.0),
+            (54.0, 74.0),
+            (112.0, 102.0),
+            (27.0, 27.0), // 16th base: farthest corner -> overflows MAX_MAP_NODES = 16!
+        ];
+        for &(bx, by) in &base_sites {
+            for k in 0..5 {
+                w.neutral.insert(
+                    ntag,
+                    Unit {
+                        tag: ntag,
+                        kind: 341,
+                        x: bx + (k as f32 - 2.0) * 1.1,
+                        y: by,
+                        mineral_contents: 1500,
+                        health: 1000.0,
+                        progress: 1.0,
+                        ..Default::default()
+                    },
+                );
+                ntag += 1;
+            }
+        }
+        let mut mg = MapGraph::from_initial_world(
+            crate::economy::WorkerRace::Zerg,
+            Some(crate::transport::game::Sc2Race::Zerg),
+            &w,
+            &map,
+        );
+        assert_eq!(mg.nodes().len(), MAX_MAP_NODES);
+        assert!(
+            !mg.nodes()
+                .iter()
+                .any(|n| (n.pos.0 - 27.0).hypot(n.pos.1 - 27.0) < 8.0)
+        );
+
+        let mut history = EnemyStructureHistory::default();
+        for (i, &(hx, hy)) in [
+            (88.0_f32, 80.0_f32),
+            (83.0, 62.0),
+            (117.0, 28.0),
+            (86.0, 27.0),
+        ]
+        .iter()
+        .enumerate()
+        {
+            w.enemies.insert(
+                500 + i as u64,
+                Unit {
+                    tag: 500 + i as u64,
+                    kind: 86,
+                    x: hx,
+                    y: hy,
+                    health: 1500.0,
+                    progress: 1.0,
+                    ..Default::default()
+                },
+            );
+        }
+        history.observe(&w, &data);
+        w.enemies.clear();
+        for (pos, scouted, _) in &mut mg.sweep_sites {
+            if (pos.0 - 27.0).hypot(pos.1 - 27.0) >= 8.0 {
+                *scouted = Some(w.tick);
+            }
+        }
+        let (nf, _, _) = mg.extract_ops_features_v3(&w, &data, &history);
+        let targets = mg.cleanup_sweep_targets(&nf, w.tick, &history, 4);
+        assert_eq!(targets.len(), 4);
+        assert!(
+            targets
+                .iter()
+                .any(|&(x, y)| (x - 27.0).hypot(y - 27.0) < 5.0),
+            "unvisited corner expansion (27, 27) must NOT be starved by 4 rebuilt mid-map Hatcheries: {targets:?}"
+        );
     }
 }

@@ -248,6 +248,10 @@ impl Opening {
         self.release.get_or_insert((tick, reason));
     }
 
+    pub fn note_hellion_order(&mut self, count: u32) {
+        self.goals.note_hellion_order(count);
+    }
+
     pub fn observe(&mut self, world: &World, job: Option<Job>, danger: bool) -> Option<Job> {
         if danger {
             self.goals.stop();

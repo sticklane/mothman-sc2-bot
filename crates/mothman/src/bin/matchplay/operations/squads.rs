@@ -293,7 +293,7 @@ impl SquadManager {
                                     && !world.dead_units.contains(&e.tag)
                                     && dist((e.x, e.y), sq.goal) <= 14.0
                             });
-                        !cleared && now.saturating_sub(sq.created_tick) <= 1120
+                        !cleared && now.saturating_sub(sq.created_tick) <= 1568
                     }
                     _ => true,
                 }
