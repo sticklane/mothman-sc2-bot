@@ -1,13 +1,13 @@
 {
   "schema": "mothman-state/v1",
-  "rebuilt_at": "2026-12-31T16:16:10Z",
+  "rebuilt_at": "2026-12-31T16:45:15Z",
   "record_counts": {
-    "decisions": 40,
-    "waves": 150
+    "decisions": 41,
+    "waves": 153
   },
   "head_record_ids": {
-    "decisions": "dec-20261231-1557-01",
-    "waves": "wav-20261231-1616-01"
+    "decisions": "dec-20261231-1645-01",
+    "waves": "wav-20261231-1645-02"
   },
   "live_production": {
     "wave_id": "W18-v3.8",
@@ -290,6 +290,7 @@
     "dec-20261230-0110-01",
     "dec-20261230-0545-01",
     "dec-20261230-1748-01",
-    "dec-20261231-0849-01"
+    "dec-20261231-0849-01",
+    "dec-20261231-1645-01"
   ]
 }
