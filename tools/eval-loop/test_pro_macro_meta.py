@@ -980,6 +980,131 @@ class TestProMacroMeta(unittest.TestCase):
             self.assertLessEqual(ev["parity"]["max_abs_diff"], 1e-4)
             self.assertEqual(len(ev["overall"]["eco"]["per_head"]), DEFAULT_NUM_ECO_TARGETS_V7)
 
+    def test_v9_matchup_onehot_and_per_matchup_calibration_roundtrip(self) -> None:
+        import pro_macro_audit as PMA
+        import pro_macro_extract as PME
+        from train_pro_macro_meta import (
+            FEATURE_DIM_V8,
+            FEATURE_DIM_V9,
+            MATCHUP_COL_END_V9,
+            MATCHUP_COL_START_V9,
+            MATCHUP_NAMES_V9,
+            SCHEMA_NAME_V9,
+            SCHEMA_VERSION_V9,
+            reference_macro_forward,
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            tdir = Path(td)
+            npz_v4 = tdir / "v4.npz"
+            _write_synthetic_v4_dataset(npz_v4, n_train=240, n_val=120)
+            raw = np.load(npz_v4, allow_pickle=False)
+            d8 = {k: raw[k] for k in raw.files}
+            rng = np.random.default_rng(109)
+            n_all = len(d8["X"])
+            x8 = np.zeros((n_all, FEATURE_DIM_V8), dtype=np.float32)
+            x8[:, : d8["X"].shape[1]] = d8["X"]
+            x8[:, 88] = 1.0  # enemy_race_known_flag
+            # Ensure all 9 matchups exist cleanly across rows
+            own_r = np.arange(n_all) % 3
+            en_r = (np.arange(n_all) // 3) % 3
+            x8[:, 0:6] = 0.0
+            x8[np.arange(n_all), own_r] = 1.0
+            x8[np.arange(n_all), 3 + en_r] = 1.0
+            d8["X"] = x8
+            d8["feature_names"] = np.asarray(PME.MACRO_FEATURE_NAMES_V8)
+            d8["y_research"] = rng.integers(0, 2, (n_all, 8)).astype(np.float32)
+            d8["y_research_mask"] = np.ones((n_all, 8), dtype=np.bool_)
+            d8["research_names"] = np.asarray(PME.RESEARCH_NAMES_V5)
+            d8["y_comp"] = rng.integers(0, 2, (n_all, 25)).astype(np.float32)
+            d8["y_comp_mask"] = np.ones((n_all, 25), dtype=np.bool_)
+            d8["comp_names"] = np.asarray(PME.COMP_COUNTER_NAMES_V5)
+            d8["y_intel"] = rng.integers(0, 2, (n_all, 9)).astype(np.float32)
+            d8["y_intel_mask"] = np.ones((n_all, 9), dtype=np.bool_)
+            d8["intel_names"] = np.asarray(PME.INTEL_NAMES_V5)
+            d8["y_eco_targets"] = rng.uniform(0.1, 1.0, (n_all, 7)).astype(np.float32)
+            d8["y_eco_target_mask"] = np.ones((n_all, 7), dtype=np.bool_)
+            d8["eco_target_names"] = np.asarray(PME.ECO_TARGET_NAMES_V7)
+            d8["tick"] = (np.arange(n_all, dtype=np.int32) % 30) * 112 + 224
+            d8["matchup_id"] = (own_r * 3 + en_r).astype(np.int8)
+            d8["matchup_names"] = np.asarray(PME.MATCHUP_NAMES)
+
+            npz_v8 = tdir / "macro_meta_v8.npz"
+            np.savez_compressed(npz_v8, **d8)
+            sum_v8 = tdir / "macro_meta_v8_summary.json"
+            sum_v8.write_text(
+                json.dumps(
+                    {
+                        "feature_dim": FEATURE_DIM_V8,
+                        "total_rows": n_all,
+                        "finite_check": True,
+                        "leakage_audit": {
+                            "test_origins": 0,
+                            "reserved_origins": 0,
+                            "hsc28_origins": 0,
+                            "year_2026_plus": 0,
+                            "blind_origins": 0,
+                        },
+                    }
+                )
+            )
+            npz_v9 = tdir / "macro_meta_v9.npz"
+            sum_v9 = tdir / "macro_meta_v9_summary.json"
+            PME.upgrade_macro_v8_to_v9_npz(npz_v8, npz_v9, v8_summary=sum_v8, v9_summary=sum_v9)
+
+            out_dir = tdir / "exported_v9"
+            report = train_and_export(
+                npz_v9,
+                out_dir,
+                summary_path=sum_v9,
+                d=16,
+                loop_mid_dim=12,
+                max_loops=4,
+                pol_h=8,
+                strat_h=12,
+                crit_h=8,
+                use_step_emb=True,
+                belief_epochs=4,
+                critic_epochs=1,
+                awr_epochs=0,
+                distill_epochs=1,
+                batch_size=64,
+                device_str="cpu",
+                cpu_threads=2,
+            )
+            bundle_path = out_dir / "macro_meta_v9.json"
+            bundle = json.loads(bundle_path.read_text())
+            validate_macro_bundle(bundle)
+            self.assertEqual(bundle["schema"], SCHEMA_VERSION_V9)
+            self.assertEqual(bundle["name"], SCHEMA_NAME_V9)
+            self.assertEqual(bundle["feature_dim"], FEATURE_DIM_V9)
+            self.assertEqual(bundle["matchup_names"], list(MATCHUP_NAMES_V9))
+            self.assertEqual(bundle["norm"]["mean"][MATCHUP_COL_START_V9:MATCHUP_COL_END_V9], [0.0] * 9)
+            self.assertEqual(bundle["norm"]["inv_std"][MATCHUP_COL_START_V9:MATCHUP_COL_END_V9], [1.0] * 9)
+            cal = bundle["calibration"]
+            self.assertEqual(len(cal["matchup_posture_temps"]), 9)
+            self.assertEqual(np.asarray(cal["matchup_comp_temps"]).shape, (9, 25))
+            self.assertEqual(np.asarray(cal["matchup_comp_biases"]).shape, (9, 25))
+            self.assertEqual(np.asarray(cal["matchup_comp_base_rates"]).shape, (9, 25))
+            self.assertEqual(np.asarray(cal["matchup_comp_calibrated_thresholds"]).shape, (9, 25))
+            self.assertLess(report["golden_parity_max_abs_diff"], 1e-4)
+
+            gdoc = json.loads((out_dir / "golden_vectors.json").read_text())
+            unk_cases = [c for c in gdoc["cases"] if c.get("source") == "random_unrevealed"]
+            self.assertGreaterEqual(len(unk_cases), 1)
+            self.assertEqual(sum(abs(v) for v in unk_cases[0]["x"][MATCHUP_COL_START_V9:MATCHUP_COL_END_V9]), 0.0)
+            ref_u = reference_macro_forward(bundle, unk_cases[0]["x"], adaptive=True)
+            self.assertLess(
+                float(np.max(np.abs(np.asarray(ref_u["comp_probs"]) - np.asarray(unk_cases[0]["expected_adaptive"]["comp_probs"])))),
+                1e-5,
+            )
+
+            ev = PMA.evaluate_macro_bundle(bundle_path, npz_v9, summary_json=sum_v9)
+            self.assertTrue(ev["all_finite"])
+            self.assertTrue(ev["leakage"]["passed"])
+            self.assertEqual(ev["parity"]["checked_golden_vectors"], len(gdoc["cases"]))
+            self.assertLessEqual(ev["parity"]["max_abs_diff"], 1e-4)
+
 
 def _write_synthetic_v4_dataset(
     path: Path,

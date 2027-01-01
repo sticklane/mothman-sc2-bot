@@ -215,32 +215,53 @@ def _predict_ops_batched(
     reinf_logits = np.concatenate(rl_list, axis=0)
 
     bidx = _bucket_indices(ticks)
+    mu_idx = TOP._matchup_indices_from_gf(gf_clean) if int(bundle.get("schema", 0)) >= 6 else None
     cal = bundle["calibration"]
     num_tasks = node_logits.shape[1]
     node_probs = np.zeros_like(node_logits, dtype=np.float32)
     valid = nm_clean > 0.5
 
+    m_pt_arr = (
+        np.asarray(cal["matchup_pointer_temps"], dtype=np.float32)
+        if (mu_idx is not None and cal.get("matchup_pointer_temps") is not None)
+        else None
+    )
     if "phase_pointer_temps" in cal and cal["phase_pointer_temps"] is not None:
         p_temps = np.asarray(cal["phase_pointer_temps"], dtype=np.float32)  # [4, T]
         for t in range(num_tasks):
-            t_row = np.maximum(p_temps[np.clip(bidx, 0, p_temps.shape[0] - 1), t], 1e-4)[:, None]
-            scaled = np.where(valid, node_logits[:, t, :] / t_row, -1e9)
+            t_row = np.maximum(p_temps[np.clip(bidx, 0, p_temps.shape[0] - 1), t], 1e-4)
+            if m_pt_arr is not None and mu_idx is not None:
+                known = (mu_idx >= 0) & (mu_idx < m_pt_arr.shape[0])
+                if known.any():
+                    t_row = t_row.copy()
+                    t_row[known] = t_row[known] * np.maximum(m_pt_arr[mu_idx[known], t], 1e-4)
+            scaled = np.where(valid, node_logits[:, t, :] / t_row[:, None], -1e9)
             pt = _np_softmax_2d(scaled)
             node_probs[:, t, :] = np.where(valid, pt, 0.0)
     else:
         p_temps = [max(1e-4, float(v)) for v in cal["pointer_temps"]]
         for t in range(num_tasks):
-            scaled = np.where(valid, node_logits[:, t, :] / p_temps[t], -1e9)
+            t_row = np.full((len(node_logits),), p_temps[t], dtype=np.float32)
+            if m_pt_arr is not None and mu_idx is not None:
+                known = (mu_idx >= 0) & (mu_idx < m_pt_arr.shape[0])
+                if known.any():
+                    t_row[known] = t_row[known] * np.maximum(m_pt_arr[mu_idx[known], t], 1e-4)
+            scaled = np.where(valid, node_logits[:, t, :] / t_row[:, None], -1e9)
             pt = _np_softmax_2d(scaled)
             node_probs[:, t, :] = np.where(valid, pt, 0.0)
 
     if "phase_reinforce_temps" in cal and cal["phase_reinforce_temps"] is not None:
         r_temps = np.asarray(cal["phase_reinforce_temps"], dtype=np.float32)
-        rt_row = np.maximum(r_temps[np.clip(bidx, 0, len(r_temps) - 1)], 1e-4)[:, None]
-        reinf_probs = _np_softmax_2d(reinf_logits / rt_row)
+        rt_row = np.maximum(r_temps[np.clip(bidx, 0, len(r_temps) - 1)], 1e-4)
     else:
-        r_temp = max(1e-4, float(cal["reinforce_temp"]))
-        reinf_probs = _np_softmax_2d(reinf_logits / r_temp)
+        rt_row = np.full((len(reinf_logits),), max(1e-4, float(cal["reinforce_temp"])), dtype=np.float32)
+    if mu_idx is not None and cal.get("matchup_reinforce_temps") is not None:
+        m_rt = np.asarray(cal["matchup_reinforce_temps"], dtype=np.float32)
+        known = (mu_idx >= 0) & (mu_idx < len(m_rt))
+        if known.any():
+            rt_row = rt_row.copy()
+            rt_row[known] = rt_row[known] * np.maximum(m_rt[mu_idx[known]], 1e-4)
+    reinf_probs = _np_softmax_2d(reinf_logits / rt_row[:, None])
 
     return {
         "node_logits": node_logits,

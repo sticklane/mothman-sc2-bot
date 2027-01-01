@@ -215,6 +215,97 @@ V8_EXTRA_FEATURE_NAMES: tuple[str, ...] = (
 MACRO_FEATURE_NAMES_V8: tuple[str, ...] = MACRO_FEATURE_NAMES_V7 + V8_EXTRA_FEATURE_NAMES
 assert len(MACRO_FEATURE_NAMES_V8) == 114
 
+MATCHUP_CANONICAL_NAMES_V9: tuple[str, ...] = (
+    "TvT",
+    "TvP",
+    "TvZ",
+    "PvT",
+    "PvP",
+    "PvZ",
+    "ZvT",
+    "ZvP",
+    "ZvZ",
+)
+V9_EXTRA_FEATURE_NAMES: tuple[str, ...] = (
+    "matchup_tvt",
+    "matchup_tvp",
+    "matchup_tvz",
+    "matchup_pvt",
+    "matchup_pvp",
+    "matchup_pvz",
+    "matchup_zvt",
+    "matchup_zvp",
+    "matchup_zvz",
+)
+MACRO_FEATURE_NAMES_V9: tuple[str, ...] = MACRO_FEATURE_NAMES_V8 + V9_EXTRA_FEATURE_NAMES
+assert len(MACRO_FEATURE_NAMES_V9) == 123
+
+
+def matchup_onehot_9(own_r: str, opp_r: str, *, enemy_race_known: bool = True) -> list[float]:
+    """Canonical 9-way matchup one-hot (TvT..ZvZ); all-zero when Random opponent is unrevealed."""
+    out = [0.0] * 9
+    if not enemy_race_known:
+        return out
+    tpz = {"T": 0, "P": 1, "Z": 2}
+    oi = tpz.get(own_r, -1)
+    ei = tpz.get(opp_r, -1)
+    if oi >= 0 and ei >= 0:
+        out[oi * 3 + ei] = 1.0
+    return out
+
+
+def append_macro_v9_matchup_features(x_v8: np.ndarray) -> np.ndarray:
+    """Deterministically append canonical 9-way matchup one-hot cols (114..122) to v8 X [N,114]."""
+    x = np.asarray(x_v8, dtype=np.float32)
+    if x.ndim != 2 or x.shape[1] != len(MACRO_FEATURE_NAMES_V8):
+        raise ValueError(f"Expected v8 X shape [N, 114], got {x.shape}")
+    own_tpz = np.where(x[:, 1] > 0.5, 0, np.where(x[:, 0] > 0.5, 1, np.where(x[:, 2] > 0.5, 2, -1)))
+    en_known = x[:, 88] > 0.5
+    en_tpz = np.where(
+        en_known & (x[:, 4] > 0.5),
+        0,
+        np.where(en_known & (x[:, 3] > 0.5), 1, np.where(en_known & (x[:, 5] > 0.5), 2, -1)),
+    )
+    mu_oh = np.zeros((len(x), 9), dtype=np.float32)
+    valid = (own_tpz >= 0) & (en_tpz >= 0)
+    if valid.any():
+        mu_oh[valid, own_tpz[valid] * 3 + en_tpz[valid]] = 1.0
+    return np.concatenate([x, mu_oh], axis=1)
+
+
+def upgrade_macro_v8_to_v9_npz(
+    v8_npz: Path,
+    v9_npz: Path,
+    *,
+    v8_summary: Path | None = None,
+    v9_summary: Path | None = None,
+) -> dict[str, Any]:
+    """Deterministically upgrade a verified zero-leakage v8 macro NPZ to v9 (123d) with 0 leakage."""
+    src_sum = v8_summary if v8_summary is not None else v8_npz.with_name(f"{v8_npz.stem}_summary.json")
+    sdoc: dict[str, Any] = {}
+    if src_sum.is_file():
+        sdoc = json.loads(src_sum.read_text(encoding="utf-8"))
+        la = sdoc.get("leakage_audit") or {}
+        for k in ("test_origins", "reserved_origins", "hsc28_origins", "year_2026_plus", "blind_origins"):
+            if int(la.get(k, 0)) != 0:
+                raise ValueError(f"Refusing to upgrade leaked v8 dataset: {la}")
+    raw = np.load(v8_npz, allow_pickle=False)
+    save_kwargs = {k: raw[k] for k in raw.files}
+    save_kwargs["X"] = append_macro_v9_matchup_features(raw["X"])
+    save_kwargs["feature_names"] = np.asarray(MACRO_FEATURE_NAMES_V9)
+    v9_npz.parent.mkdir(parents=True, exist_ok=True)
+    np.savez_compressed(v9_npz, **save_kwargs)
+    out_sum = dict(sdoc)
+    out_sum["schema_version"] = 9
+    out_sum["feature_dim"] = len(MACRO_FEATURE_NAMES_V9)
+    out_sum["matchup_canonical_names"] = list(MATCHUP_CANONICAL_NAMES_V9)
+    out_sum["upgraded_from"] = str(v8_npz)
+    out_sum["finite_check"] = bool(np.isfinite(save_kwargs["X"]).all())
+    dst_sum = v9_summary if v9_summary is not None else v9_npz.with_name(f"{v9_npz.stem}_summary.json")
+    dst_sum.parent.mkdir(parents=True, exist_ok=True)
+    dst_sum.write_text(json.dumps(out_sum, indent=2) + "\n", encoding="utf-8")
+    return out_sum
+
 ECO_PROD_LOOKAHEAD_120S_LOOPS = 2688  # 120s at 22.4 loops/s (24 steps of 112L)
 FRONT_ENEMY_WINDOW_RADIUS = 28.0
 CREEP_REACH_CORRIDOR_STEPS = 16
@@ -1362,21 +1453,25 @@ def _extract_perspective_rows(
     """
     opp_side = 3 - our_side
     feat_dim = (
-        len(MACRO_FEATURE_NAMES_V8)
-        if schema_version >= 8
+        len(MACRO_FEATURE_NAMES_V9)
+        if schema_version >= 9
         else (
-            len(MACRO_FEATURE_NAMES_V7)
-            if schema_version >= 7
+            len(MACRO_FEATURE_NAMES_V8)
+            if schema_version >= 8
             else (
-                len(MACRO_FEATURE_NAMES_V6)
-                if schema_version >= 6
+                len(MACRO_FEATURE_NAMES_V7)
+                if schema_version >= 7
                 else (
-                    len(MACRO_FEATURE_NAMES_V5)
-                    if schema_version >= 5
+                    len(MACRO_FEATURE_NAMES_V6)
+                    if schema_version >= 6
                     else (
-                        len(MACRO_FEATURE_NAMES_V4)
-                        if schema_version >= 4
-                        else (len(MACRO_FEATURE_NAMES_V3) if schema_version >= 3 else len(MACRO_FEATURE_NAMES))
+                        len(MACRO_FEATURE_NAMES_V5)
+                        if schema_version >= 5
+                        else (
+                            len(MACRO_FEATURE_NAMES_V4)
+                            if schema_version >= 4
+                            else (len(MACRO_FEATURE_NAMES_V3) if schema_version >= 3 else len(MACRO_FEATURE_NAMES))
+                        )
                     )
                 )
             )
@@ -2753,6 +2848,8 @@ def _extract_perspective_rows(
                             seen_enemy_creep_reach,
                             front_hg_adv,
                         ])
+                    if schema_version >= 9:
+                        row.extend(matchup_onehot_9(own_r, opp_r, enemy_race_known=True))
 
                     m_bits = 0
                     if own_bases_ready == 2:
@@ -3485,21 +3582,25 @@ def _collect_macro_parts(
     source_id: int,
 ) -> dict[str, Any]:
     feat_dim = (
-        len(MACRO_FEATURE_NAMES_V8)
-        if schema_version >= 8
+        len(MACRO_FEATURE_NAMES_V9)
+        if schema_version >= 9
         else (
-            len(MACRO_FEATURE_NAMES_V7)
-            if schema_version >= 7
+            len(MACRO_FEATURE_NAMES_V8)
+            if schema_version >= 8
             else (
-                len(MACRO_FEATURE_NAMES_V6)
-                if schema_version >= 6
+                len(MACRO_FEATURE_NAMES_V7)
+                if schema_version >= 7
                 else (
-                    len(MACRO_FEATURE_NAMES_V5)
-                    if schema_version >= 5
+                    len(MACRO_FEATURE_NAMES_V6)
+                    if schema_version >= 6
                     else (
-                        len(MACRO_FEATURE_NAMES_V4)
-                        if schema_version >= 4
-                        else (len(MACRO_FEATURE_NAMES_V3) if schema_version >= 3 else len(MACRO_FEATURE_NAMES))
+                        len(MACRO_FEATURE_NAMES_V5)
+                        if schema_version >= 5
+                        else (
+                            len(MACRO_FEATURE_NAMES_V4)
+                            if schema_version >= 4
+                            else (len(MACRO_FEATURE_NAMES_V3) if schema_version >= 3 else len(MACRO_FEATURE_NAMES))
+                        )
                     )
                 )
             )
@@ -3662,21 +3763,25 @@ def extract_aiarena_macro(
 ) -> dict[str, Any]:
     """Extract 5s macro transitions from labeled external AI Arena replays."""
     feat_dim = (
-        len(MACRO_FEATURE_NAMES_V8)
-        if schema_version >= 8
+        len(MACRO_FEATURE_NAMES_V9)
+        if schema_version >= 9
         else (
-            len(MACRO_FEATURE_NAMES_V7)
-            if schema_version >= 7
+            len(MACRO_FEATURE_NAMES_V8)
+            if schema_version >= 8
             else (
-                len(MACRO_FEATURE_NAMES_V6)
-                if schema_version >= 6
+                len(MACRO_FEATURE_NAMES_V7)
+                if schema_version >= 7
                 else (
-                    len(MACRO_FEATURE_NAMES_V5)
-                    if schema_version >= 5
+                    len(MACRO_FEATURE_NAMES_V6)
+                    if schema_version >= 6
                     else (
-                        len(MACRO_FEATURE_NAMES_V4)
-                        if schema_version >= 4
-                        else (len(MACRO_FEATURE_NAMES_V3) if schema_version >= 3 else len(MACRO_FEATURE_NAMES))
+                        len(MACRO_FEATURE_NAMES_V5)
+                        if schema_version >= 5
+                        else (
+                            len(MACRO_FEATURE_NAMES_V4)
+                            if schema_version >= 4
+                            else (len(MACRO_FEATURE_NAMES_V3) if schema_version >= 3 else len(MACRO_FEATURE_NAMES))
+                        )
                     )
                 )
             )
@@ -3884,21 +3989,25 @@ def build_macro_dataset(
             raise ValueError(f"Split leakage detected on pro origin {sha}: {sp}")
 
     feat_names = (
-        MACRO_FEATURE_NAMES_V8
-        if schema_version >= 8
+        MACRO_FEATURE_NAMES_V9
+        if schema_version >= 9
         else (
-            MACRO_FEATURE_NAMES_V7
-            if schema_version >= 7
+            MACRO_FEATURE_NAMES_V8
+            if schema_version >= 8
             else (
-                MACRO_FEATURE_NAMES_V6
-                if schema_version >= 6
+                MACRO_FEATURE_NAMES_V7
+                if schema_version >= 7
                 else (
-                    MACRO_FEATURE_NAMES_V5
-                    if schema_version >= 5
+                    MACRO_FEATURE_NAMES_V6
+                    if schema_version >= 6
                     else (
-                        MACRO_FEATURE_NAMES_V4
-                        if schema_version >= 4
-                        else (MACRO_FEATURE_NAMES_V3 if schema_version >= 3 else MACRO_FEATURE_NAMES)
+                        MACRO_FEATURE_NAMES_V5
+                        if schema_version >= 5
+                        else (
+                            MACRO_FEATURE_NAMES_V4
+                            if schema_version >= 4
+                            else (MACRO_FEATURE_NAMES_V3 if schema_version >= 3 else MACRO_FEATURE_NAMES)
+                        )
                     )
                 )
             )
@@ -4110,7 +4219,7 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--orders", type=Path, default=None, help="Path to verified orders.gz (fallback if no --pro-manifest)")
     ap.add_argument("--pro-manifest", type=Path, default=None, help="Path to professional.jsonl (preferred for schema v3..v8)")
-    ap.add_argument("--schema-version", type=int, choices=(2, 3, 4, 5, 6, 7, 8), default=2, help="Dataset feature/head schema version")
+    ap.add_argument("--schema-version", type=int, choices=(2, 3, 4, 5, 6, 7, 8, 9), default=2, help="Dataset feature/head schema version")
     ap.add_argument("--terrain-cache-dir", type=Path, default=None, help="Optional MapTerrainCache directory for schema v8")
     ap.add_argument("--battles", type=Path, required=True, help="Path to battles.json")
     ap.add_argument("--splits", type=Path, required=True, help="Path to splits.json")

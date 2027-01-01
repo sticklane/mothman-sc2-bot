@@ -209,13 +209,21 @@ def _apply_phase_or_global_multiclass(
     *,
     global_key: str,
     phase_key: str,
+    matchup_idx: np.ndarray | None = None,
+    matchup_key: str | None = None,
 ) -> np.ndarray:
     if phase_key in cal and cal[phase_key] is not None:
         temps = np.asarray(cal[phase_key], dtype=np.float32)
-        t_row = temps[np.clip(bucket_idx, 0, len(temps) - 1)][:, None]
-        return _np_softmax_2d(logits / np.maximum(t_row, 1e-4))
-    temp = max(1e-4, float(cal[global_key]))
-    return _np_softmax_2d(logits / temp)
+        t_row = np.maximum(temps[np.clip(bucket_idx, 0, len(temps) - 1)], 1e-4)
+    else:
+        t_row = np.full((len(logits),), max(1e-4, float(cal[global_key])), dtype=np.float32)
+    if matchup_idx is not None and matchup_key and cal.get(matchup_key) is not None:
+        m_temps = np.asarray(cal[matchup_key], dtype=np.float32)
+        known = (matchup_idx >= 0) & (matchup_idx < len(m_temps))
+        if known.any():
+            t_row = t_row.copy()
+            t_row[known] = t_row[known] * np.maximum(m_temps[matchup_idx[known]], 1e-4)
+    return _np_softmax_2d(logits / t_row[:, None])
 
 
 def _apply_phase_or_global_multilabel(
@@ -226,6 +234,9 @@ def _apply_phase_or_global_multilabel(
     global_key: str,
     phase_temp_key: str,
     phase_bias_key: str | None = None,
+    matchup_idx: np.ndarray | None = None,
+    matchup_temp_key: str | None = None,
+    matchup_bias_key: str | None = None,
 ) -> np.ndarray:
     if phase_temp_key in cal and cal[phase_temp_key] is not None:
         temps = np.asarray(cal[phase_temp_key], dtype=np.float32)
@@ -234,9 +245,20 @@ def _apply_phase_or_global_multilabel(
         if phase_bias_key and phase_bias_key in cal and cal[phase_bias_key] is not None:
             biases = np.asarray(cal[phase_bias_key], dtype=np.float32)
             scaled = scaled + biases[idx]
-        return _np_sigmoid(scaled)
-    temps = np.asarray(cal[global_key], dtype=np.float32)
-    return _np_sigmoid(logits / np.maximum(temps[None, :], 1e-4))
+    else:
+        temps = np.asarray(cal[global_key], dtype=np.float32)
+        scaled = logits / np.maximum(temps[None, :], 1e-4)
+    if matchup_idx is not None and matchup_temp_key and cal.get(matchup_temp_key) is not None:
+        m_temps = np.asarray(cal[matchup_temp_key], dtype=np.float32)
+        known = (matchup_idx >= 0) & (matchup_idx < m_temps.shape[0])
+        if known.any():
+            scaled = scaled.copy()
+            mk = matchup_idx[known]
+            scaled[known] = scaled[known] / np.maximum(m_temps[mk], 1e-4)
+            if matchup_bias_key and cal.get(matchup_bias_key) is not None:
+                m_biases = np.asarray(cal[matchup_bias_key], dtype=np.float32)
+                scaled[known] = scaled[known] + m_biases[mk]
+    return _np_sigmoid(scaled)
 
 
 @torch.no_grad()
@@ -318,19 +340,38 @@ def _predict_macro_batched(
     loops_all = np.concatenate(loops_list, axis=0)
 
     bidx = _bucket_indices(ticks)
+    mu_idx = TMM._matchup_indices_from_x(x_clean) if int(bundle.get("schema", 0)) >= 9 else None
     cal = bundle["calibration"]
     out: dict[str, np.ndarray] = {
         "posture_logits": pl_all,
         "threat_logits": tl_all,
         "intent_logits": il_all,
         "posture_probs": _apply_phase_or_global_multiclass(
-            pl_all, bidx, cal, global_key="posture_temp", phase_key="phase_posture_temps"
+            pl_all,
+            bidx,
+            cal,
+            global_key="posture_temp",
+            phase_key="phase_posture_temps",
+            matchup_idx=mu_idx,
+            matchup_key="matchup_posture_temps",
         ),
         "threat_probs": _apply_phase_or_global_multilabel(
-            tl_all, bidx, cal, global_key="threat_temps", phase_temp_key="phase_threat_temps"
+            tl_all,
+            bidx,
+            cal,
+            global_key="threat_temps",
+            phase_temp_key="phase_threat_temps",
+            matchup_idx=mu_idx,
+            matchup_temp_key="matchup_threat_temps",
         ),
         "intent_probs": _apply_phase_or_global_multiclass(
-            il_all, bidx, cal, global_key="intent_temp", phase_key="phase_intent_temps"
+            il_all,
+            bidx,
+            cal,
+            global_key="intent_temp",
+            phase_key="phase_intent_temps",
+            matchup_idx=mu_idx,
+            matchup_key="matchup_intent_temps",
         ),
         "q_values": q_all,
         "v_values": v_all,
@@ -350,6 +391,9 @@ def _predict_macro_batched(
             global_key="research_temps",
             phase_temp_key="phase_research_temps",
             phase_bias_key="phase_research_biases",
+            matchup_idx=mu_idx,
+            matchup_temp_key="matchup_research_temps",
+            matchup_bias_key="matchup_research_biases",
         )
         out["comp_probs"] = _apply_phase_or_global_multilabel(
             cl_all,
@@ -358,6 +402,9 @@ def _predict_macro_batched(
             global_key="comp_temps",
             phase_temp_key="phase_comp_temps",
             phase_bias_key="phase_comp_biases",
+            matchup_idx=mu_idx,
+            matchup_temp_key="matchup_comp_temps",
+            matchup_bias_key="matchup_comp_biases",
         )
         out["endgame_probs"] = _apply_phase_or_global_multilabel(
             el_all,
@@ -366,6 +413,9 @@ def _predict_macro_batched(
             global_key="endgame_temps",
             phase_temp_key="phase_endgame_temps",
             phase_bias_key="phase_endgame_biases",
+            matchup_idx=mu_idx,
+            matchup_temp_key="matchup_endgame_temps",
+            matchup_bias_key="matchup_endgame_biases",
         )
     if has_v4:
         itl_all = np.concatenate(itl_list, axis=0)
@@ -378,6 +428,9 @@ def _predict_macro_batched(
             global_key="intel_temps",
             phase_temp_key="phase_intel_temps",
             phase_bias_key="phase_intel_biases",
+            matchup_idx=mu_idx,
+            matchup_temp_key="matchup_intel_temps",
+            matchup_bias_key="matchup_intel_biases",
         )
         out["eco_targets"] = eco_all
     return out

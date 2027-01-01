@@ -64,12 +64,51 @@ SCHEMA_VERSION_V8 = 8
 SCHEMA_NAME_V8 = "pro-macro-meta-v8"
 FEATURE_DIM_V8 = 114
 
+SCHEMA_VERSION_V9 = 9
+SCHEMA_NAME_V9 = "pro-macro-meta-v9"
+FEATURE_DIM_V9 = 123
+
+NUM_MATCHUPS = 9
+MATCHUP_NAMES_V9: tuple[str, ...] = (
+    "TvT",
+    "TvP",
+    "TvZ",
+    "PvT",
+    "PvP",
+    "PvZ",
+    "ZvT",
+    "ZvP",
+    "ZvZ",
+)
+MATCHUP_COL_START_V9 = 114
+MATCHUP_COL_END_V9 = 123
+
 POSTURE_BRANCH_LAG_LOOPS = 336
 POSTURE_DWELL_SCALE_LOOPS = 4032.0
 PREV_POSTURE_COL_START = 103
 PREV_POSTURE_COL_END = 109
 V8_FIGHT_COND_COL_START = 109
 V8_FIGHT_COND_COL_END = 114
+
+
+def _matchup_idx_from_x_row(x: np.ndarray) -> int:
+    """Return canonical matchup index 0..8 (TvT..ZvZ) from v9 cols 114..122, or -1 if unrevealed."""
+    if len(x) < MATCHUP_COL_END_V9:
+        return -1
+    sl = x[MATCHUP_COL_START_V9:MATCHUP_COL_END_V9]
+    idx = int(np.argmax(sl))
+    return idx if float(sl[idx]) > 0.5 else -1
+
+
+def _matchup_indices_from_x(x_all: np.ndarray) -> np.ndarray:
+    """Vectorized canonical matchup index 0..8 (TvT..ZvZ) from v9 cols 114..122, or -1 if unrevealed."""
+    n = len(x_all)
+    if x_all.ndim != 2 or x_all.shape[1] < MATCHUP_COL_END_V9:
+        return np.full((n,), -1, dtype=np.int64)
+    sl = x_all[:, MATCHUP_COL_START_V9:MATCHUP_COL_END_V9]
+    idx = np.argmax(sl, axis=1).astype(np.int64)
+    mx = np.max(sl, axis=1)
+    return np.where(mx > 0.5, idx, -1).astype(np.int64)
 
 NUM_PHASE_BUCKETS = 4
 PHASE_BUCKET_BOUNDS: tuple[tuple[int, int], ...] = (
@@ -682,8 +721,18 @@ def validate_macro_bundle(bundle: dict[str, Any]) -> None:
         has_v4_heads = True
         is_v5 = True
         is_v6 = True
+    elif schema == SCHEMA_VERSION_V9 and name == SCHEMA_NAME_V9:
+        exp_dim = FEATURE_DIM_V9
+        has_strat = True
+        has_v4_heads = True
+        is_v5 = True
+        is_v6 = True
     else:
         raise ValueError(f"unexpected macro_meta schema={schema!r} name={name!r}")
+    is_v9 = schema == SCHEMA_VERSION_V9
+    if is_v9:
+        if list(bundle.get("matchup_names", ())) != list(MATCHUP_NAMES_V9):
+            raise ValueError(f"schema=9 requires canonical matchup_names={list(MATCHUP_NAMES_V9)}")
 
     if int(bundle.get("step_loops", 0)) != STEP_LOOPS:
         raise ValueError(f"step_loops must be {STEP_LOOPS}")
@@ -838,6 +887,42 @@ def validate_macro_bundle(bundle: dict[str, Any]) -> None:
             vals = cal.get(ck, ())
             if len(vals) != exp_n or any(not (0.0 <= float(v) <= 1.0) for v in vals):
                 raise ValueError(f"invalid calibration.{ck}: {vals}")
+    if is_v9:
+        for mk in ("matchup_posture_temps", "matchup_intent_temps"):
+            mvals = cal.get(mk, ())
+            if len(mvals) != NUM_MATCHUPS or any(float(t) <= 0.0 for t in mvals):
+                raise ValueError(f"invalid calibration.{mk}: {mvals}")
+        for mk, ncols in (
+            ("matchup_threat_temps", NUM_THREATS),
+            ("matchup_research_temps", num_research),
+            ("matchup_comp_temps", num_comp),
+            ("matchup_endgame_temps", NUM_ENDGAME),
+            ("matchup_intel_temps", num_intel),
+        ):
+            arr = np.asarray(cal.get(mk, ()), dtype=np.float32)
+            if arr.shape != (NUM_MATCHUPS, ncols) or bool((arr <= 0.0).any()) or not bool(np.isfinite(arr).all()):
+                raise ValueError(f"invalid calibration.{mk} shape={arr.shape}")
+        for bk, ncols in (
+            ("matchup_research_biases", num_research),
+            ("matchup_comp_biases", num_comp),
+            ("matchup_endgame_biases", NUM_ENDGAME),
+            ("matchup_intel_biases", num_intel),
+        ):
+            arr = np.asarray(cal.get(bk, ()), dtype=np.float32)
+            if arr.shape != (NUM_MATCHUPS, ncols) or not bool(np.isfinite(arr).all()):
+                raise ValueError(f"invalid calibration.{bk} shape={arr.shape}")
+        for rk, ncols in (
+            ("matchup_comp_base_rates", num_comp),
+            ("matchup_comp_calibrated_thresholds", num_comp),
+            ("matchup_threat_base_rates", NUM_THREATS),
+        ):
+            arr = np.asarray(cal.get(rk, ()), dtype=np.float32)
+            if (
+                arr.shape != (NUM_MATCHUPS, ncols)
+                or not bool(np.isfinite(arr).all())
+                or bool(((arr < 0.0) | (arr > 1.0)).any())
+            ):
+                raise ValueError(f"invalid calibration.{rk} shape={arr.shape}")
 
     qr = bundle["q_rerank"]
     if float(qr["beta"]) < 0.0 or not (0.0 <= float(qr["min_pro_prob"]) <= 1.0) or float(qr["q_clip"]) <= 0.0:
@@ -857,6 +942,7 @@ def load_macro_net_from_bundle(bundle: dict[str, Any]) -> LoopedMacroMetaNet:
         SCHEMA_VERSION_V6,
         SCHEMA_VERSION_V7,
         SCHEMA_VERSION_V8,
+        SCHEMA_VERSION_V9,
     )
     has_v4_heads = schema in (
         SCHEMA_VERSION_V4,
@@ -864,6 +950,7 @@ def load_macro_net_from_bundle(bundle: dict[str, Any]) -> LoopedMacroMetaNet:
         SCHEMA_VERSION_V6,
         SCHEMA_VERSION_V7,
         SCHEMA_VERSION_V8,
+        SCHEMA_VERSION_V9,
     )
     has_se = w.get("step_emb") is not None
     net = LoopedMacroMetaNet(
@@ -928,6 +1015,7 @@ def reference_macro_forward(
         SCHEMA_VERSION_V6,
         SCHEMA_VERSION_V7,
         SCHEMA_VERSION_V8,
+        SCHEMA_VERSION_V9,
     )
     has_v4_heads = schema in (
         SCHEMA_VERSION_V4,
@@ -935,6 +1023,7 @@ def reference_macro_forward(
         SCHEMA_VERSION_V6,
         SCHEMA_VERSION_V7,
         SCHEMA_VERSION_V8,
+        SCHEMA_VERSION_V9,
     )
     x = np.asarray(x_raw, dtype=np.float32)
     x = np.where(np.isfinite(x), x, 0.0)
@@ -997,23 +1086,30 @@ def reference_macro_forward(
 
     cal = bundle["calibration"]
     pb = _phase_bucket_from_log_tick(float(x[7]))
+    mu = _matchup_idx_from_x_row(x) if schema >= SCHEMA_VERSION_V9 else -1
     post_t = (
         float(cal["phase_posture_temps"][pb])
         if cal.get("phase_posture_temps") is not None
         else float(cal["posture_temp"])
     )
+    if mu >= 0 and cal.get("matchup_posture_temps") is not None:
+        post_t *= float(cal["matchup_posture_temps"][mu])
     post_probs_cal = _np_softmax(post_logits / post_t)
     thr_temps = (
         np.asarray(cal["phase_threat_temps"][pb], dtype=np.float32)
         if cal.get("phase_threat_temps") is not None
         else np.asarray(cal["threat_temps"], dtype=np.float32)
     )
+    if mu >= 0 and cal.get("matchup_threat_temps") is not None:
+        thr_temps = thr_temps * np.asarray(cal["matchup_threat_temps"][mu], dtype=np.float32)
     thr_probs_cal = _np_sigmoid(thr_logits / thr_temps)
     int_t = (
         float(cal["phase_intent_temps"][pb])
         if cal.get("phase_intent_temps") is not None
         else float(cal["intent_temp"])
     )
+    if mu >= 0 and cal.get("matchup_intent_temps") is not None:
+        int_t *= float(cal["matchup_intent_temps"][mu])
     int_logits_cal = int_logits / int_t
     int_probs_cal = _np_softmax(int_logits_cal)
 
@@ -1061,14 +1157,27 @@ def reference_macro_forward(
             cmp_biases = np.zeros_like(cmp_temps)
             end_temps = np.asarray(cal["endgame_temps"], dtype=np.float32)
             end_biases = np.zeros_like(end_temps)
+        res_z = res_logits / res_temps + res_biases
+        cmp_z = cmp_logits / cmp_temps + cmp_biases
+        end_z = end_logits / end_temps + end_biases
+        if mu >= 0 and cal.get("matchup_research_temps") is not None:
+            res_z = res_z / np.asarray(cal["matchup_research_temps"][mu], dtype=np.float32) + np.asarray(
+                cal["matchup_research_biases"][mu], dtype=np.float32
+            )
+            cmp_z = cmp_z / np.asarray(cal["matchup_comp_temps"][mu], dtype=np.float32) + np.asarray(
+                cal["matchup_comp_biases"][mu], dtype=np.float32
+            )
+            end_z = end_z / np.asarray(cal["matchup_endgame_temps"][mu], dtype=np.float32) + np.asarray(
+                cal["matchup_endgame_biases"][mu], dtype=np.float32
+            )
         out.update(
             {
                 "research_logits": [round(float(v), 6) for v in res_logits],
                 "comp_logits": [round(float(v), 6) for v in cmp_logits],
                 "endgame_logits": [round(float(v), 6) for v in end_logits],
-                "research_probs": [round(float(v), 6) for v in _np_sigmoid(res_logits / res_temps + res_biases)],
-                "comp_probs": [round(float(v), 6) for v in _np_sigmoid(cmp_logits / cmp_temps + cmp_biases)],
-                "endgame_probs": [round(float(v), 6) for v in _np_sigmoid(end_logits / end_temps + end_biases)],
+                "research_probs": [round(float(v), 6) for v in _np_sigmoid(res_z)],
+                "comp_probs": [round(float(v), 6) for v in _np_sigmoid(cmp_z)],
+                "endgame_probs": [round(float(v), 6) for v in _np_sigmoid(end_z)],
             }
         )
         if has_v4_heads:
@@ -1079,12 +1188,17 @@ def reference_macro_forward(
             else:
                 int_h_temps = np.asarray(cal["intel_temps"], dtype=np.float32)
                 int_h_biases = np.zeros_like(int_h_temps)
+            int_h_z = int_h_logits / int_h_temps + int_h_biases
+            if mu >= 0 and cal.get("matchup_intel_temps") is not None:
+                int_h_z = int_h_z / np.asarray(cal["matchup_intel_temps"][mu], dtype=np.float32) + np.asarray(
+                    cal["matchup_intel_biases"][mu], dtype=np.float32
+                )
             eco_raw = np.clip(_np_linear(hs, w["eco_head"]), 0.0, ECO_TARGET_CLAMP_MAX)
             out.update(
                 {
                     "intel_logits": [round(float(v), 6) for v in int_h_logits],
                     "intel_probs": [
-                        round(float(v), 6) for v in _np_sigmoid(int_h_logits / int_h_temps + int_h_biases)
+                        round(float(v), 6) for v in _np_sigmoid(int_h_z)
                     ],
                     "eco_targets": [round(float(v), 6) for v in eco_raw],
                 }
@@ -1758,6 +1872,7 @@ def train_and_export(
         for name in (
             dataset_path.with_suffix(".summary.json"),
             dataset_path.with_name(f"{dataset_path.stem}_summary.json"),
+            dataset_path.parent / "macro_meta_v9_summary.json",
             dataset_path.parent / "macro_meta_v8_summary.json",
             dataset_path.parent / "macro_meta_v7_summary.json",
             dataset_path.parent / "macro_meta_v6_summary.json",
@@ -1790,9 +1905,11 @@ def train_and_export(
     raw = np.load(dataset_path, allow_pickle=False)
     x_all = raw["X"].astype(np.float32)
     feat_dim = int(x_all.shape[1])
-    is_v8 = feat_dim == FEATURE_DIM_V8
-    is_v7 = (not is_v8) and (feat_dim == FEATURE_DIM_V7)
-    is_v7_plus = is_v7 or is_v8
+    is_v9 = feat_dim == FEATURE_DIM_V9
+    is_v8 = (not is_v9) and (feat_dim == FEATURE_DIM_V8)
+    is_v8_plus = is_v8 or is_v9
+    is_v7 = (not is_v8_plus) and (feat_dim == FEATURE_DIM_V7)
+    is_v7_plus = is_v7 or is_v8_plus
     is_v6 = (not is_v7_plus) and (feat_dim == FEATURE_DIM_V6)
     is_v6_plus = is_v6 or is_v7_plus
     is_v5 = (not is_v6_plus) and ((feat_dim == FEATURE_DIM_V5) or ("y_research_mask" in raw.files))
@@ -1801,6 +1918,8 @@ def train_and_export(
     is_v3 = (not is_v5_plus) and (not is_v4) and ((feat_dim == FEATURE_DIM_V3) or ("y_research" in raw.files))
     has_v4_heads = is_v4 or is_v5_plus
     has_strat = is_v3 or has_v4_heads
+    if is_v9 and feat_dim != FEATURE_DIM_V9:
+        raise ValueError(f"v9 macro dataset expected X dim {FEATURE_DIM_V9}, got {x_all.shape}")
     if is_v8 and feat_dim != FEATURE_DIM_V8:
         raise ValueError(f"v8 macro dataset expected X dim {FEATURE_DIM_V8}, got {x_all.shape}")
     if is_v7 and feat_dim != FEATURE_DIM_V7:
@@ -1819,35 +1938,43 @@ def train_and_export(
         raise ValueError("Non-finite values in macro dataset X")
 
     schema_ver = (
-        SCHEMA_VERSION_V8
-        if is_v8
+        SCHEMA_VERSION_V9
+        if is_v9
         else (
-            SCHEMA_VERSION_V7
-            if is_v7
+            SCHEMA_VERSION_V8
+            if is_v8
             else (
-                SCHEMA_VERSION_V6
-                if is_v6
+                SCHEMA_VERSION_V7
+                if is_v7
                 else (
-                    SCHEMA_VERSION_V5
-                    if is_v5
-                    else (SCHEMA_VERSION_V4 if is_v4 else (SCHEMA_VERSION_V3 if is_v3 else SCHEMA_VERSION_V1))
+                    SCHEMA_VERSION_V6
+                    if is_v6
+                    else (
+                        SCHEMA_VERSION_V5
+                        if is_v5
+                        else (SCHEMA_VERSION_V4 if is_v4 else (SCHEMA_VERSION_V3 if is_v3 else SCHEMA_VERSION_V1))
+                    )
                 )
             )
         )
     )
     schema_name = (
-        SCHEMA_NAME_V8
-        if is_v8
+        SCHEMA_NAME_V9
+        if is_v9
         else (
-            SCHEMA_NAME_V7
-            if is_v7
+            SCHEMA_NAME_V8
+            if is_v8
             else (
-                SCHEMA_NAME_V6
-                if is_v6
+                SCHEMA_NAME_V7
+                if is_v7
                 else (
-                    SCHEMA_NAME_V5
-                    if is_v5
-                    else (SCHEMA_NAME_V4 if is_v4 else (SCHEMA_NAME_V3 if is_v3 else SCHEMA_NAME_V1))
+                    SCHEMA_NAME_V6
+                    if is_v6
+                    else (
+                        SCHEMA_NAME_V5
+                        if is_v5
+                        else (SCHEMA_NAME_V4 if is_v4 else (SCHEMA_NAME_V3 if is_v3 else SCHEMA_NAME_V1))
+                    )
                 )
             )
         )
@@ -2002,6 +2129,10 @@ def train_and_export(
         # Exact identity scaling on stateful one-hot prev_posture[0..5] and [0,1] dwell time
         mean[PREV_POSTURE_COL_START:PREV_POSTURE_COL_END] = 0.0
         inv_std[PREV_POSTURE_COL_START:PREV_POSTURE_COL_END] = 1.0
+    if is_v9:
+        # Exact identity scaling on canonical 9-way matchup one-hot (all-0 when Random unrevealed)
+        mean[MATCHUP_COL_START_V9:MATCHUP_COL_END_V9] = 0.0
+        inv_std[MATCHUP_COL_START_V9:MATCHUP_COL_END_V9] = 1.0
     x_norm_all = ((x_all - mean) * inv_std).astype(np.float32)
 
     phase_all = _phase_buckets_array(tick_all, x_all)
@@ -2033,7 +2164,9 @@ def train_and_export(
         device=device,
     )
     race_cols_use = (
-        (*ENEMY_RACE_COLS, ENEMY_RACE_KNOWN_COL_V5) if is_v5_plus else ENEMY_RACE_COLS
+        (*ENEMY_RACE_COLS, ENEMY_RACE_KNOWN_COL_V5, *range(MATCHUP_COL_START_V9, MATCHUP_COL_END_V9))
+        if is_v9
+        else ((*ENEMY_RACE_COLS, ENEMY_RACE_KNOWN_COL_V5) if is_v5_plus else ENEMY_RACE_COLS)
     )
     race_cols_t = torch.tensor(race_cols_use, dtype=torch.long, device=device)
     race_zero_n = torch.tensor(
@@ -2151,7 +2284,7 @@ def train_and_export(
     # hardcoded matchup names): avoids multiplying an already-high matchup prior (e.g. 14%
     # defensive-anti-allin in mirror openings) by a 5.8x global rare-class weight (#738).
     pw_row_d: torch.Tensor | None = None
-    if is_v8 and matchup_id_all is not None:
+    if is_v8_plus and matchup_id_all is not None:
         base_pw_norm = (pw_np / pw_np.mean()).astype(np.float32)
         pw_row_np = base_pw_norm[yp].copy()
         for mu_val in np.unique(matchup_id_all[tr_m]):
@@ -2302,7 +2435,7 @@ def train_and_export(
                 # Scheduled self-forcing dropout: cold-start zero + wrong-prior perturbation so
                 # model never collapses to identity copy or locks in noisy 0-5m early-game errors.
                 u_pf = torch.rand((len(b),), device=device)
-                if is_v8:
+                if is_v8_plus:
                     zero_cut = torch.where(early_0_5m_d[b], 0.50, 0.35)
                     pert_cut = torch.where(early_0_5m_d[b], 0.65, 0.50)
                     m_zero = u_pf < zero_cut
@@ -2407,7 +2540,7 @@ def train_and_export(
                                 bsw,
                                 late_15m_d[b],
                                 beta=0.05,
-                                under_pen_prod=(0.25 if is_v8 else 0.0),
+                                under_pen_prod=(0.25 if is_v8_plus else 0.0),
                             )
                         else:
                             l_eco = _weighted_smooth_l1(
@@ -3161,6 +3294,180 @@ def train_and_export(
                     "threat_base_rates": threat_base_rates,
                 }
             )
+            if is_v9:
+                mu_va = _matchup_indices_from_x(x_all[va_m])
+                p_post_arr = np.asarray(phase_post_temps, dtype=np.float32)
+                p_int_arr = np.asarray(phase_int_temps, dtype=np.float32)
+                p_thr_arr = np.asarray(phase_thr_temps, dtype=np.float32)
+                p_res_t_arr = np.asarray(phase_res_t, dtype=np.float32)
+                p_res_b_arr = np.asarray(phase_res_b, dtype=np.float32)
+                p_end_t_arr = np.asarray(phase_end_t, dtype=np.float32)
+                p_end_b_arr = np.asarray(phase_end_b, dtype=np.float32)
+                p_itl_t_arr = np.asarray(phase_itl_t, dtype=np.float32)
+                p_itl_b_arr = np.asarray(phase_itl_b, dtype=np.float32)
+
+                pl_pb = pl_vn / np.maximum(p_post_arr[pb_va][:, None], 1e-4)
+                il_pb = il_vn / np.maximum(p_int_arr[pb_va][:, None], 1e-4)
+                tl_pb = tl_vn / np.maximum(p_thr_arr[pb_va], 1e-4)
+                rl_pb = rl_vn / np.maximum(p_res_t_arr[pb_va], 1e-4) + p_res_b_arr[pb_va]
+                cl_pb = cl_vn / np.maximum(cmp_t_arr[pb_va], 1e-4) + cmp_b_arr[pb_va]
+                el_pb = el_vn / np.maximum(p_end_t_arr[pb_va], 1e-4) + p_end_b_arr[pb_va]
+                assert inl_vn is not None and y_intel is not None and y_intel_m is not None
+                inl_pb = inl_vn / np.maximum(p_itl_t_arr[pb_va], 1e-4) + p_itl_b_arr[pb_va]
+
+                mu_post_t: list[float] = []
+                mu_int_t: list[float] = []
+                mu_thr_t: list[list[float]] = []
+                mu_thr_br: list[list[float]] = []
+                mu_res_t: list[list[float]] = []
+                mu_res_b: list[list[float]] = []
+                mu_cmp_t: list[list[float]] = []
+                mu_cmp_b: list[list[float]] = []
+                mu_end_t: list[list[float]] = []
+                mu_end_b: list[list[float]] = []
+                mu_itl_t: list[list[float]] = []
+                mu_itl_b: list[list[float]] = []
+
+                late_va = pb_va == (NUM_PHASE_BUCKETS - 1)
+
+                def _fit_resid_tb(z_col: np.ndarray, y_col: np.ndarray, is_late: np.ndarray) -> tuple[float, float]:
+                    if len(y_col) < 100:
+                        return 1.0, 0.0
+                    pos = int((y_col > 0.5).sum())
+                    if pos < 25 or pos > len(y_col) - 25:
+                        return 1.0, 0.0
+                    tf, _ = fit_phase_temp_and_bias_binary(z_col, y_col, fallback_t=1.0, fallback_b=0.0)
+                    tf_c = float(np.clip(tf, 0.75, 1.45))
+                    lg_0 = np.asarray(z_col, dtype=np.float64)
+                    yt_c = np.asarray(y_col, dtype=np.float64)
+                    lg_c = lg_0 / tf_c
+                    p_bar = float(np.clip(yt_c.mean(), 1e-5, 1.0 - 1e-5))
+                    b_c = float(np.clip(math.log(p_bar / (1.0 - p_bar)) - float(lg_c.mean()), -0.85, 0.85))
+                    for _ in range(8):
+                        pp = _np_sigmoid(lg_c + b_c)
+                        grad = float(pp.mean() - p_bar)
+                        hess = float(max(float((pp * (1.0 - pp)).mean()), 1e-5))
+                        b_c = float(np.clip(b_c - grad / hess, -0.85, 0.85))
+                    p0 = _np_sigmoid(lg_0)
+                    ece_all_0 = float(binary_ece(yt_c, p0))
+                    has_late = int(is_late.sum()) >= 30 and 0 < int((yt_c[is_late] > 0.5).sum()) < int(is_late.sum())
+                    ece_late_0 = float(binary_ece(yt_c[is_late], p0[is_late])) if has_late else 0.0
+                    # Damp residual (t, b) toward identity (1.0, 0.0) so it strictly improves matchup ECE
+                    # without degrading 15m+ late-game calibration.
+                    for alpha in (1.0, 0.65, 0.35, 0.15, 0.0):
+                        t_a = 1.0 + alpha * (tf_c - 1.0)
+                        b_a = alpha * b_c
+                        pa = _np_sigmoid(lg_0 / t_a + b_a)
+                        ece_all_a = float(binary_ece(yt_c, pa))
+                        ece_late_a = float(binary_ece(yt_c[is_late], pa[is_late])) if has_late else 0.0
+                        if alpha == 0.0 or (
+                            ece_all_a <= ece_all_0 + 1e-4
+                            and (not has_late or ece_late_a <= max(ece_late_0 + 0.002, 0.028))
+                        ):
+                            return round(t_a, 4), round(b_a, 4)
+                    return 1.0, 0.0
+
+                for m in range(NUM_MATCHUPS):
+                    mm = mu_va == m
+                    if int(mm.sum()) >= 30:
+                        mp_t = float(np.clip(fit_temperature_multiclass(pl_pb[mm], yp[va_m][mm]), 0.50, 2.50))
+                        mi_t = float(np.clip(fit_temperature_multiclass(il_pb[mm], yi[va_m][mm]), 0.50, 2.50))
+                        mt0 = float(np.clip(fit_temperature_binary(tl_pb[mm, 0], yt[va_m][mm, 0]), 0.50, 2.50))
+                        mt1 = float(np.clip(fit_temperature_binary(tl_pb[mm, 1], yt[va_m][mm, 1]), 0.50, 2.50))
+                        mu_post_t.append(round(mp_t, 4))
+                        mu_int_t.append(round(mi_t, 4))
+                        mu_thr_t.append([round(mt0, 4), round(mt1, 4)])
+                        mu_thr_br.append([round(float(yt[va_m][mm, 0].mean()), 5), round(float(yt[va_m][mm, 1].mean()), 5)])
+                    else:
+                        mu_post_t.append(1.0)
+                        mu_int_t.append(1.0)
+                        mu_thr_t.append([1.0, 1.0])
+                        mu_thr_br.append(list(threat_base_rates))
+
+                    rt_r, rb_r = [], []
+                    for c in range(num_research):
+                        mc = mm & (y_res_v[va_m, c] if y_res_v.ndim == 2 else y_res_v[va_m])
+                        tf, bf = _fit_resid_tb(rl_pb[mc, c], y_res[va_m][mc, c], late_va[mc])
+                        rt_r.append(tf)
+                        rb_r.append(bf)
+                    mu_res_t.append(rt_r)
+                    mu_res_b.append(rb_r)
+
+                    ct_r, cb_r = [], []
+                    for c in range(num_comp):
+                        mc = mm & y_cmp_m[va_m, c]
+                        tf, bf = _fit_resid_tb(cl_pb[mc, c], y_cmp[va_m][mc, c], late_va[mc])
+                        ct_r.append(tf)
+                        cb_r.append(bf)
+                    mu_cmp_t.append(ct_r)
+                    mu_cmp_b.append(cb_r)
+
+                    et_r, eb_r = [], []
+                    for c in range(NUM_ENDGAME):
+                        mc = mm & y_end_m[va_m]
+                        tf, bf = _fit_resid_tb(el_pb[mc, c], y_end[va_m][mc, c], late_va[mc])
+                        et_r.append(tf)
+                        eb_r.append(bf)
+                    mu_end_t.append(et_r)
+                    mu_end_b.append(eb_r)
+
+                    it_r, ib_r = [], []
+                    for c in range(num_intel):
+                        mc = mm & y_intel_m[va_m, c]
+                        tf, bf = _fit_resid_tb(inl_pb[mc, c], y_intel[va_m][mc, c], late_va[mc])
+                        it_r.append(tf)
+                        ib_r.append(bf)
+                    mu_itl_t.append(it_r)
+                    mu_itl_b.append(ib_r)
+
+                mu_cmp_t_arr = np.asarray(mu_cmp_t, dtype=np.float32)
+                mu_cmp_b_arr = np.asarray(mu_cmp_b, dtype=np.float32)
+                cl_final = cl_pb.copy()
+                known_va = (mu_va >= 0) & (mu_va < NUM_MATCHUPS)
+                if known_va.any():
+                    mk_va = mu_va[known_va]
+                    cl_final[known_va] = cl_final[known_va] / np.maximum(mu_cmp_t_arr[mk_va], 1e-4) + mu_cmp_b_arr[mk_va]
+                cmp_probs_va_final = _np_sigmoid(cl_final)
+
+                mu_cmp_br: list[list[float]] = []
+                mu_cmp_thr: list[list[float]] = []
+                for m in range(NUM_MATCHUPS):
+                    mm = mu_va == m
+                    br_r, thr_r = [], []
+                    for c in range(num_comp):
+                        mc = mm & y_cmp_m[va_m, c]
+                        if int(mc.sum()) >= 20:
+                            yc_m = y_cmp[va_m][mc, c]
+                            pos_m = int((yc_m > 0.5).sum())
+                            br_m, tau_m = _fit_calibrated_binary_threshold(cmp_probs_va_final[mc, c], yc_m)
+                            if pos_m < 10 or br_m < 0.005:
+                                tau_m = round(max(0.50, float(comp_cal_thresholds[c])), 4)
+                            br_r.append(br_m)
+                            thr_r.append(tau_m)
+                        else:
+                            br_r.append(0.0)
+                            thr_r.append(round(max(0.50, float(comp_cal_thresholds[c])), 4))
+                    mu_cmp_br.append(br_r)
+                    mu_cmp_thr.append(thr_r)
+
+                calibration.update(
+                    {
+                        "matchup_posture_temps": mu_post_t,
+                        "matchup_intent_temps": mu_int_t,
+                        "matchup_threat_temps": mu_thr_t,
+                        "matchup_research_temps": mu_res_t,
+                        "matchup_research_biases": mu_res_b,
+                        "matchup_comp_temps": mu_cmp_t,
+                        "matchup_comp_biases": mu_cmp_b,
+                        "matchup_endgame_temps": mu_end_t,
+                        "matchup_endgame_biases": mu_end_b,
+                        "matchup_intel_temps": mu_itl_t,
+                        "matchup_intel_biases": mu_itl_b,
+                        "matchup_comp_base_rates": mu_cmp_br,
+                        "matchup_comp_calibrated_thresholds": mu_cmp_thr,
+                        "matchup_threat_base_rates": mu_thr_br,
+                    }
+                )
 
     q_rerank_cfg = {
         "beta": float(rerank_beta),
@@ -3245,6 +3552,8 @@ def train_and_export(
     if has_v4_heads:
         extra_names["intel_names"] = intel_names
         extra_names["eco_target_names"] = eco_target_names
+    if is_v9:
+        extra_names["matchup_names"] = list(MATCHUP_NAMES_V9)
 
     bundle: dict[str, Any] = {
         "schema": schema_ver,
@@ -3270,18 +3579,22 @@ def train_and_export(
 
     out_dir.mkdir(parents=True, exist_ok=True)
     model_fname = (
-        "macro_meta_v8.json"
-        if is_v8
+        "macro_meta_v9.json"
+        if is_v9
         else (
-            "macro_meta_v7.json"
-            if is_v7
+            "macro_meta_v8.json"
+            if is_v8
             else (
-                "macro_meta_v6.json"
-                if is_v6
+                "macro_meta_v7.json"
+                if is_v7
                 else (
-                    "macro_meta_v5.json"
-                    if is_v5
-                    else ("macro_meta_v4.json" if is_v4 else ("macro_meta_v3.json" if is_v3 else "macro_meta_v1.json"))
+                    "macro_meta_v6.json"
+                    if is_v6
+                    else (
+                        "macro_meta_v5.json"
+                        if is_v5
+                        else ("macro_meta_v4.json" if is_v4 else ("macro_meta_v3.json" if is_v3 else "macro_meta_v1.json"))
+                    )
                 )
             )
         )
@@ -3364,13 +3677,20 @@ def train_and_export(
             if int(la[0].item()) != int(ref_adp["loops_used"]):
                 continue
             pb_g = _phase_bucket_from_log_tick(float(x_raw[7]))
+            mu_g = _matchup_idx_from_x_row(x_raw) if is_v9 else -1
             pt_g = float(calibration["phase_posture_temps"][pb_g]) if is_v6_plus else float(t_post)
+            if mu_g >= 0 and calibration.get("matchup_posture_temps") is not None:
+                pt_g *= float(calibration["matchup_posture_temps"][mu_g])
             th_t_g = (
                 torch.tensor(calibration["phase_threat_temps"][pb_g], dtype=torch.float32)
                 if is_v6_plus
                 else torch.tensor([t_cl, t_air], dtype=torch.float32)
             )
+            if mu_g >= 0 and calibration.get("matchup_threat_temps") is not None:
+                th_t_g = th_t_g * torch.tensor(calibration["matchup_threat_temps"][mu_g], dtype=torch.float32)
             it_g = float(calibration["phase_intent_temps"][pb_g]) if is_v6_plus else float(t_int)
+            if mu_g >= 0 and calibration.get("matchup_intent_temps") is not None:
+                it_g *= float(calibration["matchup_intent_temps"][mu_g])
             diffs = [
                 float(np.max(np.abs(np.asarray(ref_fix["posture_logits"]) - pl_f[0].numpy()))),
                 float(np.max(np.abs(np.asarray(ref_fix["threat_logits"]) - tl_f[0].numpy()))),
@@ -3422,6 +3742,19 @@ def train_and_export(
                     cb_t = torch.zeros_like(ct_t)
                     et_t = torch.tensor(calibration["endgame_temps"], dtype=torch.float32)
                     eb_t = torch.zeros_like(et_t)
+                res_za = rl_a[0] / rt_t + rb_t
+                cmp_za = cl_a[0] / ct_t + cb_t
+                end_za = el_a[0] / et_t + eb_t
+                if mu_g >= 0 and calibration.get("matchup_research_temps") is not None:
+                    res_za = res_za / torch.tensor(calibration["matchup_research_temps"][mu_g], dtype=torch.float32) + torch.tensor(
+                        calibration["matchup_research_biases"][mu_g], dtype=torch.float32
+                    )
+                    cmp_za = cmp_za / torch.tensor(calibration["matchup_comp_temps"][mu_g], dtype=torch.float32) + torch.tensor(
+                        calibration["matchup_comp_biases"][mu_g], dtype=torch.float32
+                    )
+                    end_za = end_za / torch.tensor(calibration["matchup_endgame_temps"][mu_g], dtype=torch.float32) + torch.tensor(
+                        calibration["matchup_endgame_biases"][mu_g], dtype=torch.float32
+                    )
                 diffs.extend(
                     [
                         float(np.max(np.abs(np.asarray(ref_fix["research_logits"]) - rl_f[0].numpy()))),
@@ -3431,7 +3764,7 @@ def train_and_export(
                             np.max(
                                 np.abs(
                                     np.asarray(ref_adp["research_probs"])
-                                    - torch.sigmoid(rl_a[0] / rt_t + rb_t).numpy()
+                                    - torch.sigmoid(res_za).numpy()
                                 )
                             )
                         ),
@@ -3439,7 +3772,7 @@ def train_and_export(
                             np.max(
                                 np.abs(
                                     np.asarray(ref_adp["comp_probs"])
-                                    - torch.sigmoid(cl_a[0] / ct_t + cb_t).numpy()
+                                    - torch.sigmoid(cmp_za).numpy()
                                 )
                             )
                         ),
@@ -3447,7 +3780,7 @@ def train_and_export(
                             np.max(
                                 np.abs(
                                     np.asarray(ref_adp["endgame_probs"])
-                                    - torch.sigmoid(el_a[0] / et_t + eb_t).numpy()
+                                    - torch.sigmoid(end_za).numpy()
                                 )
                             )
                         ),
@@ -3460,6 +3793,11 @@ def train_and_export(
                     else:
                         it_t = torch.tensor(calibration["intel_temps"], dtype=torch.float32)
                         ib_t = torch.zeros_like(it_t)
+                    int_za = inl_a[0] / it_t + ib_t
+                    if mu_g >= 0 and calibration.get("matchup_intel_temps") is not None:
+                        int_za = int_za / torch.tensor(calibration["matchup_intel_temps"][mu_g], dtype=torch.float32) + torch.tensor(
+                            calibration["matchup_intel_biases"][mu_g], dtype=torch.float32
+                        )
                     diffs.extend(
                         [
                             float(np.max(np.abs(np.asarray(ref_fix["intel_logits"]) - inl_f[0].numpy()))),
@@ -3467,7 +3805,7 @@ def train_and_export(
                                 np.max(
                                     np.abs(
                                         np.asarray(ref_adp["intel_probs"])
-                                        - torch.sigmoid(inl_a[0] / it_t + ib_t).numpy()
+                                        - torch.sigmoid(int_za).numpy()
                                     )
                                 )
                             ),
@@ -3536,6 +3874,57 @@ def train_and_export(
             )
             used_g.add(int(idx_g))
             picked += 1
+
+    # For schema=9, also include 2 unrevealed-Random fallback golden cases (all-0 matchup cols)
+    if is_v9 and len(golden_cases) >= 2:
+        for base_case in list(golden_cases[:2]):
+            x_unk = np.asarray(base_case["x"], dtype=np.float32).copy()
+            x_unk[3:6] = 0.0
+            x_unk[ENEMY_RACE_KNOWN_COL_V5] = 0.0
+            x_unk[MATCHUP_COL_START_V9:MATCHUP_COL_END_V9] = 0.0
+            ref_fix_u = reference_macro_forward(bundle, x_unk, adaptive=False)
+            ref_adp_u = reference_macro_forward(bundle, x_unk, adaptive=True)
+            if fixedpt_eps > 0.0 and any(
+                abs(rv - fixedpt_eps) <= 0.05 * fixedpt_eps for rv in ref_fix_u["step_rels"]
+            ):
+                continue
+            if fixedpt_eps <= 0.0 and kl_thresh > 0.0 and any(
+                abs(kv - kl_thresh) <= 0.05 * kl_thresh for kv in ref_fix_u["step_kls"]
+            ):
+                continue
+            with torch.no_grad():
+                xn_u = ((torch.from_numpy(x_unk) - norm_mean_t) * norm_inv_t).unsqueeze(0)
+                pl_au, tl_au, il_au, z_au, la_u = _infer_adaptive_batch(
+                    reloaded,
+                    xn_u,
+                    max_loops=max_loops,
+                    kl_thresh=kl_thresh,
+                    min_loops=min_loops,
+                    fixedpt_eps=fixedpt_eps,
+                )
+            if int(la_u[0].item()) != int(ref_adp_u["loops_used"]):
+                continue
+            pb_u = _phase_bucket_from_log_tick(float(x_unk[7]))
+            pt_u = float(calibration["phase_posture_temps"][pb_u])
+            max_diff = max(
+                max_diff,
+                float(
+                    np.max(
+                        np.abs(
+                            np.asarray(ref_adp_u["posture_probs"])
+                            - F.softmax(pl_au[0] / pt_u, dim=-1).numpy()
+                        )
+                    )
+                ),
+            )
+            golden_cases.append(
+                {
+                    "source": "random_unrevealed",
+                    "x": [round(float(v), 6) for v in x_unk],
+                    "expected_fixed_max": {k: ref_fix_u[k] for k in fix_keys},
+                    "expected_adaptive": {k: ref_adp_u[k] for k in adp_keys},
+                }
+            )
 
     if not golden_cases or max_diff > 1e-4:
         raise RuntimeError(f"Macro golden verification failed: cases={len(golden_cases)} max_diff={max_diff}")
@@ -3992,7 +4381,7 @@ def train_and_export(
                             float((p_hl[:, ci] - p_rc[:, ci]).mean()), 4
                         )
 
-        if is_v8:
+        if is_v8_plus:
             # v8 Probe 6: W29 fight-condition sensitivity (creep + high-ground -> timing_push & V)
             x_hg_hi = sub_x.clone()
             x_hg_hi[:, 113] = 0.5

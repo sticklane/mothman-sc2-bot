@@ -605,6 +605,148 @@ class TestProOpsPointer(unittest.TestCase):
             self.assertEqual(ev["parity"]["checked_golden_vectors"], 30)
             self.assertLessEqual(ev["parity"]["max_abs_diff"], 1e-4)
 
+    def test_v6_matchup_onehot_and_per_matchup_calibration_roundtrip(self) -> None:
+        import pro_ops_audit as POA
+        import pro_ops_extract as POE
+        from train_pro_ops_pointer import (
+            DEFAULT_EDGE_FEATURE_NAMES_V4,
+            EDGE_FEAT_DIM_V4,
+            GLOBAL_FEAT_DIM_V4,
+            GLOBAL_FEAT_DIM_V6,
+            MATCHUP_NAMES_V6,
+            NODE_FEAT_DIM_V6,
+            SCHEMA_NAME_V6,
+            SCHEMA_VERSION_V6,
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            rng = np.random.default_rng(606)
+            n_tr, n_va = 180, 108
+            total = n_tr + n_va
+            nf = rng.normal(0.0, 0.5, size=(total, MAX_NODES, NODE_FEAT_DIM_V6)).astype(np.float32)
+            nm = np.zeros((total, MAX_NODES), dtype=np.float32)
+            for i in range(total):
+                nm[i, : (8 + (i % 8))] = 1.0
+            gf = rng.normal(0.0, 0.5, size=(total, GLOBAL_FEAT_DIM_V4)).astype(np.float32)
+            gf[:, 0:6] = 0.0
+            for i in range(total):
+                gf[i, i % 3] = 1.0
+                gf[i, 3 + ((i // 3) % 3)] = 1.0
+            ticks = np.tile(np.array([2240, 9000, 16000, 23500], dtype=np.int32), total // 4)
+            gf[:, 6] = (np.log1p(ticks.astype(np.float64) / 1344.0) / 3.0).astype(np.float32)
+            gf[:, 16] = 1.0
+            n_graphs = 8
+            graph_edge_feats = rng.uniform(-0.5, 1.0, size=(n_graphs, MAX_NODES, MAX_NODES, EDGE_FEAT_DIM_V4)).astype(np.float32)
+            graph_id = np.arange(total, dtype=np.int32) % n_graphs
+            yt = np.zeros((total, 8), dtype=np.int64)
+            for i in range(total):
+                yt[i] = rng.integers(0, int(nm[i].sum()), size=(8,), dtype=np.int64)
+            yv = np.ones((total, 8), dtype=np.bool_)
+            yr = rng.integers(0, 3, size=(total,), dtype=np.int64)
+            yrv = np.ones((total,), dtype=np.bool_)
+            split = np.array([0] * n_tr + [1] * n_va, dtype=np.int8)
+
+            npz_v5 = td_p / "ops_pointer_v5.npz"
+            np.savez_compressed(
+                npz_v5,
+                node_feats=nf,
+                node_mask=nm,
+                global_feats=gf,
+                graph_edge_feats=graph_edge_feats,
+                graph_id=graph_id,
+                y_node_target=yt,
+                y_node_valid=yv,
+                y_reinforce_mode=yr,
+                y_reinforce_valid=yrv,
+                split=split,
+                tick=ticks,
+                matchup_id=(np.arange(total, dtype=np.int8) % 9),
+                own_strat_id=rng.integers(0, 3, size=(total,), dtype=np.int8),
+                opp_strat_id=rng.integers(0, 3, size=(total,), dtype=np.int8),
+                milestone_flags=np.zeros((total,), dtype=np.uint8),
+                strategy_names=np.asarray(["Unknown", "Stargate", "Ling-Bane-Hydra"]),
+                matchup_names=np.asarray(["PvP", "PvT", "PvZ", "TvP", "TvT", "TvZ", "ZvP", "ZvT", "ZvZ"]),
+                node_feature_names=np.asarray(POE.NODE_FEATURE_NAMES_V5),
+                global_feature_names=np.asarray(POE.GLOBAL_FEATURE_NAMES_V3),
+                edge_feature_names=np.asarray(DEFAULT_EDGE_FEATURE_NAMES_V4),
+                task_names=np.asarray(DEFAULT_TASK_NAMES_V2),
+                reinforce_names=np.asarray(DEFAULT_REINFORCE_NAMES),
+            )
+            summary_v5 = td_p / "ops_pointer_v5_summary.json"
+            summary_v5.write_text(
+                json.dumps(
+                    {
+                        "total_rows": total,
+                        "leakage_audit": {
+                            "test_origins": 0,
+                            "reserved_origins": 0,
+                            "hsc28_origins": 0,
+                            "year_2026_plus": 0,
+                            "blind_origins": 0,
+                        },
+                    }
+                )
+            )
+            npz_v6 = td_p / "ops_pointer_v6.npz"
+            sum_v6 = td_p / "ops_pointer_v6_summary.json"
+            POE.upgrade_ops_v5_to_v6_npz(npz_v5, npz_v6, v5_summary=summary_v5, v6_summary=sum_v6)
+
+            out_dir = td_p / "out_v6"
+            report = train_and_export(
+                npz_v6,
+                out_dir,
+                summary_path=sum_v6,
+                d=16,
+                n_heads=4,
+                ff_dim=16,
+                loop_steps=3,
+                reinforce_h=12,
+                edge_h=8,
+                use_step_emb=True,
+                epochs=1,
+                batch_size=64,
+                device_str="cpu",
+                cpu_threads=2,
+            )
+            bundle_path = out_dir / "ops_pointer_v6.json"
+            bundle = json.loads(bundle_path.read_text())
+            validate_ops_bundle(bundle)
+            self.assertEqual(bundle["schema"], SCHEMA_VERSION_V6)
+            self.assertEqual(bundle["name"], SCHEMA_NAME_V6)
+            self.assertEqual(bundle["node_feat_dim"], NODE_FEAT_DIM_V6)
+            self.assertEqual(bundle["global_feat_dim"], GLOBAL_FEAT_DIM_V6)
+            self.assertEqual(bundle["matchup_names"], list(MATCHUP_NAMES_V6))
+            cal = bundle["calibration"]
+            self.assertEqual(np.asarray(cal["matchup_pointer_temps"]).shape, (9, 8))
+            self.assertEqual(len(cal["matchup_reinforce_temps"]), 9)
+            self.assertEqual(np.asarray(cal["matchup_pointer_calibrated_thresholds"]).shape, (9, 8))
+            self.assertEqual(np.asarray(cal["matchup_reinforce_base_rates"]).shape, (9, 3))
+            self.assertLess(report["golden_parity_max_abs_diff"], 1e-4)
+
+            # Verify unrevealed Random (all-0 matchup cols) uses phase fallback cleanly
+            gdoc = json.loads((out_dir / "golden_vectors.json").read_text())
+            unk_cases = [c for c in gdoc["cases"] if c.get("source") == "random_unrevealed"]
+            self.assertEqual(len(unk_cases), 2)
+            self.assertEqual(sum(abs(v) for v in unk_cases[0]["global_feats"][22:31]), 0.0)
+            ref_u = reference_ops_forward(
+                bundle,
+                unk_cases[0]["node_feats"],
+                unk_cases[0]["global_feats"],
+                unk_cases[0]["node_mask"],
+                edge_feats_raw=unk_cases[0]["edge_feats"],
+            )
+            self.assertLess(
+                float(np.max(np.abs(np.asarray(ref_u["node_probs"]) - np.asarray(unk_cases[0]["expected"]["node_probs"])))),
+                1e-5,
+            )
+
+            ev = POA.evaluate_ops_bundle(bundle_path, npz_v6, summary_json=sum_v6)
+            self.assertTrue(ev["all_finite"])
+            self.assertTrue(ev["leakage"]["passed"])
+            self.assertEqual(ev["parity"]["checked_golden_vectors"], len(gdoc["cases"]))
+            self.assertLessEqual(ev["parity"]["max_abs_diff"], 1e-4)
+
 
 if __name__ == "__main__":
     unittest.main()

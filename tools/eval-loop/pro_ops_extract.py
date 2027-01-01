@@ -179,6 +179,87 @@ GLOBAL_FEATURE_NAMES_V3: tuple[str, ...] = (
 )
 GLOBAL_FEAT_DIM_V3: int = len(GLOBAL_FEATURE_NAMES_V3)
 assert GLOBAL_FEAT_DIM_V3 == 22
+MATCHUP_CANONICAL_NAMES_V6: tuple[str, ...] = (
+    "TvT",
+    "TvP",
+    "TvZ",
+    "PvT",
+    "PvP",
+    "PvZ",
+    "ZvT",
+    "ZvP",
+    "ZvZ",
+)
+GLOBAL_MATCHUP_NAMES_V6: tuple[str, ...] = (
+    "matchup_tvt",
+    "matchup_tvp",
+    "matchup_tvz",
+    "matchup_pvt",
+    "matchup_pvp",
+    "matchup_pvz",
+    "matchup_zvt",
+    "matchup_zvp",
+    "matchup_zvz",
+)
+GLOBAL_FEATURE_NAMES_V6: tuple[str, ...] = (
+    *GLOBAL_FEATURE_NAMES_V3,
+    *GLOBAL_MATCHUP_NAMES_V6,
+)
+GLOBAL_FEAT_DIM_V6: int = len(GLOBAL_FEATURE_NAMES_V6)
+assert GLOBAL_FEAT_DIM_V6 == 31
+
+
+def append_ops_v6_matchup_global_features(gf_v5: np.ndarray) -> np.ndarray:
+    """Deterministically append canonical 9-way matchup one-hot cols (22..30) to v5 global_feats [N,22]."""
+    g = np.asarray(gf_v5, dtype=np.float32)
+    if g.ndim != 2 or g.shape[1] != GLOBAL_FEAT_DIM_V3:
+        raise ValueError(f"Expected v5 global_feats shape [N, 22], got {g.shape}")
+    own_tpz = np.where(g[:, 1] > 0.5, 0, np.where(g[:, 0] > 0.5, 1, np.where(g[:, 2] > 0.5, 2, -1)))
+    en_known = g[:, 16] > 0.5
+    en_tpz = np.where(
+        en_known & (g[:, 4] > 0.5),
+        0,
+        np.where(en_known & (g[:, 3] > 0.5), 1, np.where(en_known & (g[:, 5] > 0.5), 2, -1)),
+    )
+    mu_oh = np.zeros((len(g), 9), dtype=np.float32)
+    valid = (own_tpz >= 0) & (en_tpz >= 0)
+    if valid.any():
+        mu_oh[valid, own_tpz[valid] * 3 + en_tpz[valid]] = 1.0
+    return np.concatenate([g, mu_oh], axis=1)
+
+
+def upgrade_ops_v5_to_v6_npz(
+    v5_npz: Path,
+    v6_npz: Path,
+    *,
+    v5_summary: Path | None = None,
+    v6_summary: Path | None = None,
+) -> dict[str, Any]:
+    """Deterministically upgrade a verified zero-leakage v5 ops_pointer NPZ to v6 (G=31) with 0 leakage."""
+    src_sum = v5_summary if v5_summary is not None else v5_npz.with_name(f"{v5_npz.stem}_summary.json")
+    sdoc: dict[str, Any] = {}
+    if src_sum.is_file():
+        sdoc = json.loads(src_sum.read_text(encoding="utf-8"))
+        la = sdoc.get("leakage_audit") or {}
+        for k in ("test_origins", "reserved_origins", "hsc28_origins", "year_2026_plus", "blind_origins"):
+            if int(la.get(k, 0)) != 0:
+                raise ValueError(f"Refusing to upgrade leaked v5 ops dataset: {la}")
+    raw = np.load(v5_npz, allow_pickle=False)
+    save_kwargs = {k: raw[k] for k in raw.files}
+    save_kwargs["global_feats"] = append_ops_v6_matchup_global_features(raw["global_feats"])
+    save_kwargs["global_feature_names"] = np.asarray(GLOBAL_FEATURE_NAMES_V6)
+    v6_npz.parent.mkdir(parents=True, exist_ok=True)
+    np.savez_compressed(v6_npz, **save_kwargs)
+    out_sum = dict(sdoc)
+    out_sum["schema_version"] = 6
+    out_sum["global_feat_dim"] = GLOBAL_FEAT_DIM_V6
+    out_sum["matchup_canonical_names"] = list(MATCHUP_CANONICAL_NAMES_V6)
+    out_sum["upgraded_from"] = str(v5_npz)
+    out_sum["finite_check"] = bool(np.isfinite(save_kwargs["global_feats"]).all())
+    dst_sum = v6_summary if v6_summary is not None else v6_npz.with_name(f"{v6_npz.stem}_summary.json")
+    dst_sum.parent.mkdir(parents=True, exist_ok=True)
+    dst_sum.write_text(json.dumps(out_sum, indent=2) + "\n", encoding="utf-8")
+    return out_sum
 
 MOBILE_HARASS_UNIT_TYPES: frozenset[str] = frozenset({
     "Zergling",
@@ -1389,6 +1470,8 @@ def _extract_ops_perspective(
                 min(1.0, e_mob_val / e_denom) if seen_e_army_val > 1e-6 else 0.0,
                 min(1.0, e_siege_val / e_denom) if seen_e_army_val > 1e-6 else 0.0,
             ])
+            if schema_version >= 6:
+                g_row.extend(PME.matchup_onehot_9(own_r, opp_r, enemy_race_known=True))
             m_bits = 0
             if own_bases_cnt == 2:
                 m_bits |= 1
@@ -1905,9 +1988,13 @@ def _empty_ops_arrays(
         )
     )
     gf_dim = (
-        GLOBAL_FEAT_DIM_V3
-        if schema_version >= 3
-        else (GLOBAL_FEAT_DIM_V2 if schema_version >= 2 else GLOBAL_FEAT_DIM)
+        GLOBAL_FEAT_DIM_V6
+        if schema_version >= 6
+        else (
+            GLOBAL_FEAT_DIM_V3
+            if schema_version >= 3
+            else (GLOBAL_FEAT_DIM_V2 if schema_version >= 2 else GLOBAL_FEAT_DIM)
+        )
     )
     n_tasks = NUM_TASKS_V2 if schema_version >= 2 else NUM_TASKS
     base = (
@@ -2128,9 +2215,13 @@ def build_ops_dataset(
         )
     )
     gf_names = (
-        GLOBAL_FEATURE_NAMES_V3
-        if schema_version >= 3
-        else (GLOBAL_FEATURE_NAMES_V2 if schema_version >= 2 else GLOBAL_FEATURE_NAMES)
+        GLOBAL_FEATURE_NAMES_V6
+        if schema_version >= 6
+        else (
+            GLOBAL_FEATURE_NAMES_V3
+            if schema_version >= 3
+            else (GLOBAL_FEATURE_NAMES_V2 if schema_version >= 2 else GLOBAL_FEATURE_NAMES)
+        )
     )
     t_names = TASK_NAMES_V2 if schema_version >= 2 else TASK_NAMES
     n_tasks = len(t_names)
@@ -2255,7 +2346,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--expansion-contacts", type=Path, required=True, help="Path to expansion_contacts.json")
     ap.add_argument("--out-npz", type=Path, required=True, help="Output compressed NPZ dataset path")
     ap.add_argument("--summary-out", type=Path, default=None, help="Optional JSON summary path")
-    ap.add_argument("--schema-version", type=int, choices=(1, 2, 3, 4, 5), default=1, help="OpsPointer schema version (1..5)")
+    ap.add_argument("--schema-version", type=int, choices=(1, 2, 3, 4, 5, 6), default=1, help="OpsPointer schema version (1..6)")
     ap.add_argument("--terrain-cache-dir", type=Path, default=None, help="Optional offline map terrain cache dir for schema v5")
     ap.add_argument("--max-pro-games", type=int, default=0, help="Optional cap on pro games (0 = all train/val)")
     ap.add_argument("--workers", type=int, default=8, help="Worker processes")

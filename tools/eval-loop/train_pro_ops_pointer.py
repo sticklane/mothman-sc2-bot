@@ -67,6 +67,71 @@ GLOBAL_FEAT_DIM_V5 = 22
 EDGE_FEAT_DIM_V5 = 6
 NUM_POINTER_TASKS_V5 = 8
 
+SCHEMA_VERSION_V6 = 6
+SCHEMA_NAME_V6 = "pro-ops-pointer-v6"
+NODE_FEAT_DIM_V6 = 38
+GLOBAL_FEAT_DIM_V6 = 31
+EDGE_FEAT_DIM_V6 = 6
+NUM_POINTER_TASKS_V6 = 8
+
+NUM_MATCHUPS = 9
+MATCHUP_NAMES_V6: tuple[str, ...] = (
+    "TvT",
+    "TvP",
+    "TvZ",
+    "PvT",
+    "PvP",
+    "PvZ",
+    "ZvT",
+    "ZvP",
+    "ZvZ",
+)
+MATCHUP_GLOBAL_COL_START_V6 = 22
+MATCHUP_GLOBAL_COL_END_V6 = 31
+
+
+def _matchup_idx_from_gf_row(gf: np.ndarray) -> int:
+    """Return canonical matchup index 0..8 (TvT..ZvZ) from v6 global cols 22..30, or -1 if unrevealed."""
+    if len(gf) < MATCHUP_GLOBAL_COL_END_V6:
+        return -1
+    sl = gf[MATCHUP_GLOBAL_COL_START_V6:MATCHUP_GLOBAL_COL_END_V6]
+    idx = int(np.argmax(sl))
+    return idx if float(sl[idx]) > 0.5 else -1
+
+
+def _matchup_indices_from_gf(gf_all: np.ndarray) -> np.ndarray:
+    """Vectorized canonical matchup index 0..8 (TvT..ZvZ) from v6 global cols 22..30, or -1 if unrevealed."""
+    n = len(gf_all)
+    if gf_all.ndim != 2 or gf_all.shape[1] < MATCHUP_GLOBAL_COL_END_V6:
+        return np.full((n,), -1, dtype=np.int64)
+    sl = gf_all[:, MATCHUP_GLOBAL_COL_START_V6:MATCHUP_GLOBAL_COL_END_V6]
+    idx = np.argmax(sl, axis=1).astype(np.int64)
+    mx = np.max(sl, axis=1)
+    return np.where(mx > 0.5, idx, -1).astype(np.int64)
+
+
+def _fit_calibrated_pointer_conf_threshold(probs: np.ndarray, targets: np.ndarray) -> float:
+    """Calibrated top-1 confidence cutoff maximizing Youden's J (correct vs wrong) on val."""
+    if len(targets) < 20:
+        return 0.45
+    pred = probs.argmax(axis=1)
+    conf = probs.max(axis=1)
+    ok = pred == targets
+    n_ok = int(ok.sum())
+    n_bad = int((~ok).sum())
+    if n_ok < 5 or n_bad < 5:
+        return round(float(np.clip(np.median(conf), 0.15, 0.90)), 4)
+    best_j = -2.0
+    best_tau = 0.45
+    for tau in np.linspace(0.15, 0.90, 31):
+        tpr = float((conf[ok] >= tau).mean())
+        fpr = float((conf[~ok] >= tau).mean())
+        j = tpr - fpr
+        if j > best_j:
+            best_j = j
+            best_tau = float(tau)
+    return round(best_tau, 4)
+
 NUM_PHASE_BUCKETS = 4
 PHASE_BUCKET_BOUNDS: tuple[tuple[int, int], ...] = (
     (0, 6720),
@@ -408,8 +473,19 @@ def validate_ops_bundle(bundle: dict[str, Any]) -> None:
         min_tasks = NUM_POINTER_TASKS_V1 + 1
         max_tasks = 10
         is_v4 = True
+    elif schema == SCHEMA_VERSION_V6 and name == SCHEMA_NAME_V6:
+        exp_ndim = NODE_FEAT_DIM_V6
+        exp_gdim = GLOBAL_FEAT_DIM_V6
+        exp_edim = EDGE_FEAT_DIM_V6
+        min_tasks = NUM_POINTER_TASKS_V1 + 1
+        max_tasks = 10
+        is_v4 = True
     else:
         raise ValueError(f"unexpected ops_pointer schema={schema!r} name={name!r}")
+    is_v6 = schema == SCHEMA_VERSION_V6
+    if is_v6:
+        if list(bundle.get("matchup_names", ())) != list(MATCHUP_NAMES_V6):
+            raise ValueError(f"schema=6 requires canonical matchup_names={list(MATCHUP_NAMES_V6)}")
     if int(bundle.get("step_loops", 0)) != STEP_LOOPS:
         raise ValueError(f"step_loops must be {STEP_LOOPS}")
     if int(bundle.get("max_nodes", 0)) != MAX_NODES:
@@ -489,6 +565,27 @@ def validate_ops_bundle(bundle: dict[str, Any]) -> None:
         rt_ph = cal.get("phase_reinforce_temps", ())
         if len(rt_ph) != NUM_PHASE_BUCKETS or any(float(t) <= 0.0 for t in rt_ph):
             raise ValueError(f"invalid calibration.phase_reinforce_temps: {rt_ph}")
+    if is_v6:
+        m_pt = np.asarray(cal.get("matchup_pointer_temps", ()), dtype=np.float32)
+        if m_pt.shape != (NUM_MATCHUPS, num_tasks) or bool((m_pt <= 0.0).any()) or not bool(np.isfinite(m_pt).all()):
+            raise ValueError(f"invalid calibration.matchup_pointer_temps shape={m_pt.shape}")
+        m_rt = cal.get("matchup_reinforce_temps", ())
+        if len(m_rt) != NUM_MATCHUPS or any(float(t) <= 0.0 for t in m_rt):
+            raise ValueError(f"invalid calibration.matchup_reinforce_temps: {m_rt}")
+        m_thr = np.asarray(cal.get("matchup_pointer_calibrated_thresholds", ()), dtype=np.float32)
+        if (
+            m_thr.shape != (NUM_MATCHUPS, num_tasks)
+            or not bool(np.isfinite(m_thr).all())
+            or bool(((m_thr < 0.0) | (m_thr > 1.0)).any())
+        ):
+            raise ValueError(f"invalid calibration.matchup_pointer_calibrated_thresholds shape={m_thr.shape}")
+        m_rb = np.asarray(cal.get("matchup_reinforce_base_rates", ()), dtype=np.float32)
+        if (
+            m_rb.shape != (NUM_MATCHUPS, NUM_REINFORCE_MODES)
+            or not bool(np.isfinite(m_rb).all())
+            or bool(((m_rb < 0.0) | (m_rb > 1.0)).any())
+        ):
+            raise ValueError(f"invalid calibration.matchup_reinforce_base_rates shape={m_rb.shape}")
 
 
 def load_ops_net_from_bundle(bundle: dict[str, Any]) -> LoopedOpsPointerNet:
@@ -639,10 +736,14 @@ def reference_ops_forward(
 
     cal = bundle["calibration"]
     pb = _phase_bucket_from_log_tick(float(gf[6]))
+    mu = _matchup_idx_from_gf_row(gf) if int(bundle.get("schema", 0)) >= SCHEMA_VERSION_V6 else -1
     if cal.get("phase_pointer_temps") is not None:
         p_temps = [float(t) for t in cal["phase_pointer_temps"][pb]]
     else:
         p_temps = [float(t) for t in cal["pointer_temps"]]
+    if mu >= 0 and cal.get("matchup_pointer_temps") is not None:
+        m_pt = cal["matchup_pointer_temps"][mu]
+        p_temps = [p_temps[t] * float(m_pt[t]) for t in range(num_tasks)]
     node_probs = np.zeros((num_tasks, MAX_NODES), dtype=np.float32)
     if has_any:
         for t in range(num_tasks):
@@ -666,6 +767,8 @@ def reference_ops_forward(
         if cal.get("phase_reinforce_temps") is not None
         else float(cal["reinforce_temp"])
     )
+    if mu >= 0 and cal.get("matchup_reinforce_temps") is not None:
+        r_temp *= float(cal["matchup_reinforce_temps"][mu])
     r_probs = _np_softmax(r_logits / r_temp)
 
     return {
@@ -782,6 +885,8 @@ def train_and_export(
         for name in (
             dataset_path.with_suffix(".summary.json"),
             dataset_path.with_name(f"{dataset_path.stem}_summary.json"),
+            dataset_path.parent / "ops_pointer_v6_summary.json",
+            dataset_path.parent / "ops_pointer_v5_summary.json",
             dataset_path.parent / "ops_pointer_v4_summary.json",
             dataset_path.parent / "ops_pointer_v3_summary.json",
             dataset_path.parent / "ops_pointer_v2_summary.json",
@@ -828,8 +933,9 @@ def train_and_export(
     n_dim = int(nf.shape[2])
     g_dim = int(gf.shape[1])
     num_tasks = int(y_node.shape[1])
-    is_v5 = n_dim == NODE_FEAT_DIM_V5
-    is_v4 = is_v5 or (n_dim == NODE_FEAT_DIM_V4) or ("graph_edge_feats" in raw.files) or ("edge_feats" in raw.files)
+    is_v6 = (n_dim == NODE_FEAT_DIM_V6) and (g_dim == GLOBAL_FEAT_DIM_V6)
+    is_v5 = (not is_v6) and (n_dim == NODE_FEAT_DIM_V5)
+    is_v4 = is_v6 or is_v5 or (n_dim == NODE_FEAT_DIM_V4) or ("graph_edge_feats" in raw.files) or ("edge_feats" in raw.files)
     is_v3 = (not is_v4) and ((n_dim == NODE_FEAT_DIM_V3) or (g_dim == GLOBAL_FEAT_DIM_V3))
     is_v3_plus = is_v3 or is_v4
     is_v2 = (not is_v3_plus) and (
@@ -839,39 +945,55 @@ def train_and_export(
     )
     has_v2_tasks = is_v2 or is_v3_plus
     schema_ver = (
-        SCHEMA_VERSION_V5
-        if is_v5
+        SCHEMA_VERSION_V6
+        if is_v6
         else (
-            SCHEMA_VERSION_V4
-            if is_v4
-            else (SCHEMA_VERSION_V3 if is_v3 else (SCHEMA_VERSION_V2 if is_v2 else SCHEMA_VERSION_V1))
+            SCHEMA_VERSION_V5
+            if is_v5
+            else (
+                SCHEMA_VERSION_V4
+                if is_v4
+                else (SCHEMA_VERSION_V3 if is_v3 else (SCHEMA_VERSION_V2 if is_v2 else SCHEMA_VERSION_V1))
+            )
         )
     )
     schema_name = (
-        SCHEMA_NAME_V5
-        if is_v5
+        SCHEMA_NAME_V6
+        if is_v6
         else (
-            SCHEMA_NAME_V4
-            if is_v4
-            else (SCHEMA_NAME_V3 if is_v3 else (SCHEMA_NAME_V2 if is_v2 else SCHEMA_NAME_V1))
+            SCHEMA_NAME_V5
+            if is_v5
+            else (
+                SCHEMA_NAME_V4
+                if is_v4
+                else (SCHEMA_NAME_V3 if is_v3 else (SCHEMA_NAME_V2 if is_v2 else SCHEMA_NAME_V1))
+            )
         )
     )
     exp_ndim = (
-        NODE_FEAT_DIM_V5
-        if is_v5
+        NODE_FEAT_DIM_V6
+        if is_v6
         else (
-            NODE_FEAT_DIM_V4
-            if is_v4
-            else (NODE_FEAT_DIM_V3 if is_v3 else (NODE_FEAT_DIM_V2 if is_v2 else NODE_FEAT_DIM_V1))
+            NODE_FEAT_DIM_V5
+            if is_v5
+            else (
+                NODE_FEAT_DIM_V4
+                if is_v4
+                else (NODE_FEAT_DIM_V3 if is_v3 else (NODE_FEAT_DIM_V2 if is_v2 else NODE_FEAT_DIM_V1))
+            )
         )
     )
     exp_gdim = (
-        GLOBAL_FEAT_DIM_V5
-        if is_v5
+        GLOBAL_FEAT_DIM_V6
+        if is_v6
         else (
-            GLOBAL_FEAT_DIM_V4
-            if is_v4
-            else (GLOBAL_FEAT_DIM_V3 if is_v3 else (GLOBAL_FEAT_DIM_V2 if is_v2 else GLOBAL_FEAT_DIM_V1))
+            GLOBAL_FEAT_DIM_V5
+            if is_v5
+            else (
+                GLOBAL_FEAT_DIM_V4
+                if is_v4
+                else (GLOBAL_FEAT_DIM_V3 if is_v3 else (GLOBAL_FEAT_DIM_V2 if is_v2 else GLOBAL_FEAT_DIM_V1))
+            )
         )
     )
     e_dim = EDGE_FEAT_DIM_V4 if is_v4 else 0
@@ -959,12 +1081,16 @@ def train_and_export(
     if is_v3_plus and erm_prob > 0.0:
         global_mean[ENEMY_RACE_KNOWN_GLOBAL_COL_V3] = 0.5
         global_inv_std[ENEMY_RACE_KNOWN_GLOBAL_COL_V3] = 2.0
+    if is_v6:
+        # Exact identity scaling on canonical 9-way matchup one-hot (all-0 when Random unrevealed)
+        global_mean[MATCHUP_GLOBAL_COL_START_V6:MATCHUP_GLOBAL_COL_END_V6] = 0.0
+        global_inv_std[MATCHUP_GLOBAL_COL_START_V6:MATCHUP_GLOBAL_COL_END_V6] = 1.0
 
     xn_all = (((nf - node_mean) * node_inv_std) * nm[:, :, None]).astype(np.float32)
     xg_all = ((gf - global_mean) * global_inv_std).astype(np.float32)
     phase_all = _phase_buckets_array(tick_all, gf)
     if is_v4:
-        phase_mult_ops = np.asarray([1.0, 1.05, 1.25, 1.35], dtype=np.float32)
+        phase_mult_ops = np.asarray([1.0, 1.05, 1.30 if is_v6 else 1.25, 1.45 if is_v6 else 1.35], dtype=np.float32)
         sw_v4 = phase_mult_ops[phase_all].copy()
         is_zerg = gf[:, 2] > 0.5
         sw_v4[is_zerg] *= 1.50
@@ -981,10 +1107,16 @@ def train_and_export(
         )
 
     race_cols_g = (
-        (*ENEMY_RACE_GLOBAL_COLS, ENEMY_RACE_KNOWN_GLOBAL_COL_V3)
-        if is_v3_plus
-        else ENEMY_RACE_GLOBAL_COLS
+        (*ENEMY_RACE_GLOBAL_COLS, ENEMY_RACE_KNOWN_GLOBAL_COL_V3, *range(MATCHUP_GLOBAL_COL_START_V6, MATCHUP_GLOBAL_COL_END_V6))
+        if is_v6
+        else ((*ENEMY_RACE_GLOBAL_COLS, ENEMY_RACE_KNOWN_GLOBAL_COL_V3) if is_v3_plus else ENEMY_RACE_GLOBAL_COLS)
     )
+    g_noise_mask_np = np.ones((g_dim,), dtype=np.float32)
+    if is_v6:
+        g_noise_mask_np[:6] = 0.0
+        g_noise_mask_np[ENEMY_RACE_KNOWN_GLOBAL_COL_V3] = 0.0
+        g_noise_mask_np[MATCHUP_GLOBAL_COL_START_V6:MATCHUP_GLOBAL_COL_END_V6] = 0.0
+    g_noise_mask_d = torch.from_numpy(g_noise_mask_np).to(device)
     race_cols_gt = torch.tensor(race_cols_g, dtype=torch.long, device=device)
     race_zero_gn = torch.tensor(
         [(0.0 - float(global_mean[c])) * float(global_inv_std[c]) for c in race_cols_g],
@@ -1060,7 +1192,7 @@ def train_and_export(
     step_w = [float(k + 1) / float(loop_steps * (loop_steps + 1) / 2) for k in range(loop_steps)]
     # Emphasize high-leverage rare tactical + info-gathering tasks evenly with main_push
     if is_v4:
-        base_tw = [1.0, 1.4, 1.4, 1.3, 1.2, 0.8, 1.1, 1.5]
+        base_tw = [1.0, 1.55 if is_v6 else 1.4, 1.50 if is_v6 else 1.4, 1.3, 1.2, 0.8, 1.1, 1.5]
         task_loss_w = tuple(base_tw[:num_tasks] + [1.3] * max(0, num_tasks - len(base_tw)))
     else:
         base_tw = [1.0, 1.2, 1.3, 1.0, 1.2, 0.8]
@@ -1085,7 +1217,7 @@ def train_and_export(
             b_ef = _batch_edges(bi)
             if is_v4:
                 b_xn = (b_xn + 0.035 * torch.randn_like(b_xn)) * b_nm.unsqueeze(-1)
-                b_xg = b_xg + 0.05 * torch.randn_like(b_xg)
+                b_xg = b_xg + (0.05 * torch.randn_like(b_xg)) * g_noise_mask_d
                 if b_ef is not None:
                     b_ef = b_ef + 0.06 * torch.randn_like(b_ef)
             if erm_prob > 0.0:
@@ -1254,6 +1386,57 @@ def train_and_export(
                 phase_reinforce_temps.append(reinforce_temp)
         calibration["phase_pointer_temps"] = phase_pointer_temps
         calibration["phase_reinforce_temps"] = phase_reinforce_temps
+        if is_v6:
+            mu_va = _matchup_indices_from_gf(gf[va_m])
+            pt_ph_arr = np.asarray(phase_pointer_temps, dtype=np.float32)
+            rt_ph_arr = np.asarray(phase_reinforce_temps, dtype=np.float32)
+            mu_ptr_t: list[list[float]] = []
+            mu_ptr_thr: list[list[float]] = []
+            mu_reinf_t: list[float] = []
+            mu_reinf_br: list[list[float]] = []
+            global_rb = (
+                [round(float((y_reinf[va_m][rm_va] == c).mean()), 5) for c in range(NUM_REINFORCE_MODES)]
+                if rm_va.any()
+                else [round(1.0 / NUM_REINFORCE_MODES, 5)] * NUM_REINFORCE_MODES
+            )
+            for m in range(NUM_MATCHUPS):
+                mm = mu_va == m
+                mt_row: list[float] = []
+                mthr_row: list[float] = []
+                for t in range(num_tasks):
+                    tm = mm & y_nval[va_m, t] & (y_node[va_m, t] >= 0)
+                    if int(tm.sum()) >= 25:
+                        nl_pb = nl_va[tm, t, :] / np.maximum(pt_ph_arr[pb_va[tm], t][:, None], 1e-4)
+                        mt = fit_temperature_masked_ce(
+                            nl_pb, y_node[va_m, t][tm], nm[va_m][tm], min_temp=0.50, max_temp=2.50
+                        )
+                        mt_row.append(mt)
+                        m_valid = nm[va_m][tm] > 0.5
+                        sc_fin = np.where(m_valid, nl_pb / max(mt, 1e-4), -1e9)
+                        pr_fin = _np_softmax(sc_fin)
+                        pr_fin = np.where(m_valid, pr_fin, 0.0)
+                        mthr_row.append(_fit_calibrated_pointer_conf_threshold(pr_fin, y_node[va_m, t][tm]))
+                    else:
+                        mt_row.append(1.0)
+                        mthr_row.append(0.45)
+                mu_ptr_t.append(mt_row)
+                mu_ptr_thr.append(mthr_row)
+                rm_m = mm & rm_va
+                if int(rm_m.sum()) >= 25:
+                    rl_pb = rl_va[rm_m] / np.maximum(rt_ph_arr[pb_va[rm_m]][:, None], 1e-4)
+                    mu_reinf_t.append(
+                        fit_temperature_masked_ce(rl_pb, y_reinf[va_m][rm_m], min_temp=0.50, max_temp=2.50)
+                    )
+                    mu_reinf_br.append(
+                        [round(float((y_reinf[va_m][rm_m] == c).mean()), 5) for c in range(NUM_REINFORCE_MODES)]
+                    )
+                else:
+                    mu_reinf_t.append(1.0)
+                    mu_reinf_br.append(list(global_rb))
+            calibration["matchup_pointer_temps"] = mu_ptr_t
+            calibration["matchup_reinforce_temps"] = mu_reinf_t
+            calibration["matchup_pointer_calibrated_thresholds"] = mu_ptr_thr
+            calibration["matchup_reinforce_base_rates"] = mu_reinf_br
 
     weights_doc: dict[str, Any] = {
         "node_fc": _export_linear(net.node_fc, 6),
@@ -1287,6 +1470,8 @@ def train_and_export(
         dims_doc["edge_h"] = net.edge_h
         extra_meta["edge_feat_dim"] = e_dim
         extra_meta["edge_feature_names"] = edge_feature_names
+    if is_v6:
+        extra_meta["matchup_names"] = list(MATCHUP_NAMES_V6)
 
     bundle: dict[str, Any] = {
         "schema": schema_ver,
@@ -1314,12 +1499,16 @@ def train_and_export(
 
     out_dir.mkdir(parents=True, exist_ok=True)
     model_path = out_dir / (
-        "ops_pointer_v5.json"
-        if is_v5
+        "ops_pointer_v6.json"
+        if is_v6
         else (
-            "ops_pointer_v4.json"
-            if is_v4
-            else ("ops_pointer_v3.json" if is_v3 else ("ops_pointer_v2.json" if is_v2 else "ops_pointer_v1.json"))
+            "ops_pointer_v5.json"
+            if is_v5
+            else (
+                "ops_pointer_v4.json"
+                if is_v4
+                else ("ops_pointer_v3.json" if is_v3 else ("ops_pointer_v2.json" if is_v2 else "ops_pointer_v1.json"))
+            )
         )
     )
     model_bytes = (
@@ -1373,16 +1562,21 @@ def train_and_export(
             nl_ref = np.asarray(ref["node_logits"], dtype=np.float32)
             np_ref = np.asarray(ref["node_probs"], dtype=np.float32)
             pb_g = _phase_bucket_from_log_tick(float(gf_i[6]))
+            mu_g = _matchup_idx_from_gf_row(gf_i) if is_v6 else -1
             pt_use = (
                 torch.tensor(calibration["phase_pointer_temps"][pb_g], dtype=torch.float32)
                 if is_v4
                 else pt_t
             )
+            if mu_g >= 0 and calibration.get("matchup_pointer_temps") is not None:
+                pt_use = pt_use * torch.tensor(calibration["matchup_pointer_temps"][mu_g], dtype=torch.float32)
             rt_use = (
                 float(calibration["phase_reinforce_temps"][pb_g])
                 if is_v4
                 else float(reinforce_temp)
             )
+            if mu_g >= 0 and calibration.get("matchup_reinforce_temps") is not None:
+                rt_use *= float(calibration["matchup_reinforce_temps"][mu_g])
             if valid_np.any():
                 d_nl = float(np.max(np.abs(nl_ref[:, valid_np] - nl_p[0, :, valid_np].numpy())))
                 scaled = (nl_p[0] / pt_use.unsqueeze(-1)).masked_fill(nm_t[0].unsqueeze(0) <= 0.5, -1e9)
@@ -1413,6 +1607,55 @@ def train_and_export(
         if ef_i is not None:
             g_case["edge_feats"] = _round_list(ef_i, 6)
         golden_cases.append(g_case)
+
+    # For schema=6, also include 2 unrevealed-Random fallback golden cases (all-0 matchup cols)
+    if is_v6 and len(chosen_g) >= 2:
+        for idx_g in chosen_g[:2]:
+            nf_i = nf[idx_g]
+            gf_u = gf[idx_g].copy()
+            gf_u[3:6] = 0.0
+            gf_u[ENEMY_RACE_KNOWN_GLOBAL_COL_V3] = 0.0
+            gf_u[MATCHUP_GLOBAL_COL_START_V6:MATCHUP_GLOBAL_COL_END_V6] = 0.0
+            nm_i = nm[idx_g]
+            ef_i = _row_edge_np(idx_g)
+            ref_u = reference_ops_forward(bundle, nf_i, gf_u, nm_i, edge_feats_raw=ef_i)
+            with torch.no_grad():
+                nm_t = torch.from_numpy(nm_i).unsqueeze(0)
+                xn_t = (((torch.from_numpy(nf_i) - n_mean_t) * n_inv_t) * nm_t[0].unsqueeze(-1)).unsqueeze(0)
+                xg_t = ((torch.from_numpy(gf_u) - g_mean_t) * g_inv_t).unsqueeze(0)
+                ef_t = torch.from_numpy(ef_i).unsqueeze(0) if ef_i is not None else None
+                nl_p, rl_p = reloaded(xn_t, xg_t, nm_t, edge_feats=ef_t)
+                valid_np = nm_i > 0.5
+                pb_u = _phase_bucket_from_log_tick(float(gf_u[6]))
+                pt_u = torch.tensor(calibration["phase_pointer_temps"][pb_u], dtype=torch.float32)
+                rt_u = float(calibration["phase_reinforce_temps"][pb_u])
+                if valid_np.any():
+                    scaled_u = (nl_p[0] / pt_u.unsqueeze(-1)).masked_fill(nm_t[0].unsqueeze(0) <= 0.5, -1e9)
+                    probs_pu = F.softmax(scaled_u, dim=-1).numpy()
+                    probs_pu[:, ~valid_np] = 0.0
+                    max_diff = max(max_diff, float(np.max(np.abs(np.asarray(ref_u["node_probs"], dtype=np.float32) - probs_pu))))
+                max_diff = max(
+                    max_diff,
+                    float(
+                        np.max(
+                            np.abs(
+                                np.asarray(ref_u["reinforce_probs"], dtype=np.float32)
+                                - F.softmax(rl_p[0] / rt_u, dim=-1).numpy()
+                            )
+                        )
+                    ),
+                )
+            gu_case: dict[str, Any] = {
+                "source": "random_unrevealed",
+                "active_nodes": int((nm_i > 0.5).sum()),
+                "node_feats": [[round(float(v), 6) for v in row] for row in nf_i],
+                "global_feats": [round(float(v), 6) for v in gf_u],
+                "node_mask": [round(float(v), 1) for v in nm_i],
+                "expected": ref_u,
+            }
+            if ef_i is not None:
+                gu_case["edge_feats"] = _round_list(ef_i, 6)
+            golden_cases.append(gu_case)
 
     if not golden_cases or max_diff > 1e-4:
         raise RuntimeError(
