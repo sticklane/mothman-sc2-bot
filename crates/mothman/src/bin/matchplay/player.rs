@@ -1322,7 +1322,30 @@ pub fn play(
                     && macro_meta.has_model()
                     && (threatened || !world.hidden_enemies.is_empty()))
             {
-                if macro_meta.schema() == Some(mothman::local::macro_meta::MACRO_META_SCHEMA_V8) {
+                if macro_meta.schema() == Some(mothman::local::macro_meta::MACRO_META_SCHEMA_V9) {
+                    let lagged = macro_meta.lagged_posture_state(world.tick);
+                    let feats = tracker.extract_features_v9(
+                        &world,
+                        &map,
+                        &data,
+                        &structures,
+                        rem_res_ratio,
+                        lagged,
+                    );
+                    if past_min {
+                        meta_adv = if early_meta_eligible {
+                            macro_meta.observe_v9_early(
+                                world.tick,
+                                threatened || feats[47] > 0.5,
+                                &feats,
+                            )
+                        } else {
+                            macro_meta.observe_v9(world.tick, threatened || feats[47] > 0.5, &feats)
+                        };
+                    }
+                } else if macro_meta.schema()
+                    == Some(mothman::local::macro_meta::MACRO_META_SCHEMA_V8)
+                {
                     let lagged = macro_meta.lagged_posture_state(world.tick);
                     let feats = tracker.extract_features_v8(
                         &world,
@@ -1414,6 +1437,24 @@ pub fn play(
             let ops_due = world.tick % mothman::local::ops_pointer::OPS_POINTER_STEP_LOOPS == 0;
             if ops_due || threatened {
                 let (nf, ops_adv) = if ops_pointer.schema()
+                    == Some(mothman::local::ops_pointer::OPS_POINTER_SCHEMA_V6)
+                {
+                    let (nf5, gf6, mask, ef) =
+                        mg.extract_ops_features_v6(&world, &map, &data, &structures);
+                    let adv = if early_meta_eligible {
+                        ops_pointer.observe_v6_early(world.tick, threatened, &nf5, &gf6, &mask, &ef)
+                    } else {
+                        ops_pointer.observe_v6(world.tick, threatened, &nf5, &gf6, &mask, &ef)
+                    };
+                    let mut nf3 = [[0.0_f32; mothman::local::map_graph::OPS_NODE_FEAT_DIM_V3];
+                        mothman::local::map_graph::MAX_MAP_NODES];
+                    for i in 0..mothman::local::map_graph::MAX_MAP_NODES {
+                        nf3[i].copy_from_slice(
+                            &nf5[i][..mothman::local::map_graph::OPS_NODE_FEAT_DIM_V3],
+                        );
+                    }
+                    (nf3, adv)
+                } else if ops_pointer.schema()
                     == Some(mothman::local::ops_pointer::OPS_POINTER_SCHEMA_V5)
                 {
                     let (nf5, gf, mask, ef) =
@@ -1460,8 +1501,35 @@ pub fn play(
                 };
                 let node_pos =
                     |opt: Option<usize>| opt.and_then(|i| mg.nodes().get(i)).map(|n| n.pos);
-                let next_expand_pt = node_pos(ops_adv.next_expand_node);
+                let next_expand_min = if ops_pointer
+                    .schema()
+                    .is_some_and(|s| s >= mothman::local::ops_pointer::OPS_POINTER_SCHEMA_V6)
+                {
+                    ops_pointer.pointer_threshold_or(
+                        mothman::local::ops_pointer::TASK_NEXT_EXPAND_OR_ANCHOR,
+                        0.15,
+                    ) * 0.50
+                } else {
+                    0.0
+                };
+                let next_expand_pt = (ops_adv.next_expand_prob >= next_expand_min)
+                    .then(|| node_pos(ops_adv.next_expand_node))
+                    .flatten();
                 expansion.set_preferred_expansion(next_expand_pt);
+                let active_recon_min = if ops_pointer
+                    .schema()
+                    .is_some_and(|s| s >= mothman::local::ops_pointer::OPS_POINTER_SCHEMA_V6)
+                {
+                    ops_pointer.pointer_threshold_or(
+                        mothman::local::ops_pointer::TASK_ACTIVE_RECON_TARGET,
+                        0.12,
+                    ) * 0.50
+                } else {
+                    0.0
+                };
+                let active_recon_pt = (ops_adv.active_recon_prob >= active_recon_min)
+                    .then(|| node_pos(ops_adv.active_recon_node))
+                    .flatten();
                 let sweep_pts = mg.cleanup_sweep_targets(&nf, world.tick, &structures, 4);
                 let mut cleanup_targets = [None; 4];
                 for (slot, pt) in cleanup_targets.iter_mut().zip(sweep_pts.iter().copied()) {
@@ -1494,7 +1562,7 @@ pub fn play(
                     } else {
                         0.0
                     },
-                    active_recon_target: node_pos(ops_adv.active_recon_node)
+                    active_recon_target: active_recon_pt
                         .or_else(|| mg.stalest_recon_node(&nf, world.tick).map(|(_, p)| p)),
                     p_active_recon: ops_adv.active_recon_prob,
                     cleanup_target: cleanup_targets[0],

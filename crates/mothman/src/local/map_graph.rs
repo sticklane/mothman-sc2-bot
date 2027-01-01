@@ -17,6 +17,7 @@ pub const OPS_NODE_FEAT_DIM_V2: usize = 27;
 pub const OPS_GLOBAL_FEAT_DIM_V2: usize = 14;
 pub const OPS_NODE_FEAT_DIM_V3: usize = 28;
 pub const OPS_GLOBAL_FEAT_DIM_V3: usize = 22;
+pub const OPS_GLOBAL_FEAT_DIM_V6: usize = 31;
 pub const OPS_NODE_FEAT_DIM_V4: usize = 32;
 pub const OPS_NODE_FEAT_DIM_V5: usize = 38;
 pub const OPS_EDGE_FEAT_DIM_V4: usize = 6;
@@ -208,6 +209,16 @@ pub const GF_OWN_MOBILE_HARASS_FRAC: usize = 18;
 pub const GF_OWN_SIEGE_HEAVY_FRAC: usize = 19;
 pub const GF_SEEN_ENEMY_MOBILE_HARASS_FRAC: usize = 20;
 pub const GF_SEEN_ENEMY_SIEGE_HEAVY_FRAC: usize = 21;
+// W32/W33 v6 appended canonical 9-way matchup one-hot slot indices (`22..30`).
+pub const GF_MATCHUP_TVT: usize = 22;
+pub const GF_MATCHUP_TVP: usize = 23;
+pub const GF_MATCHUP_TVZ: usize = 24;
+pub const GF_MATCHUP_PVT: usize = 25;
+pub const GF_MATCHUP_PVP: usize = 26;
+pub const GF_MATCHUP_PVZ: usize = 27;
+pub const GF_MATCHUP_ZVT: usize = 28;
+pub const GF_MATCHUP_ZVP: usize = 29;
+pub const GF_MATCHUP_ZVZ: usize = 30;
 
 pub const GLOBAL_FEATURE_NAMES_V3: [&str; OPS_GLOBAL_FEAT_DIM_V3] = [
     "own_protoss",
@@ -232,6 +243,40 @@ pub const GLOBAL_FEATURE_NAMES_V3: [&str; OPS_GLOBAL_FEAT_DIM_V3] = [
     "own_siege_heavy_frac",
     "seen_enemy_mobile_harass_frac",
     "seen_enemy_siege_heavy_frac",
+];
+
+pub const GLOBAL_FEATURE_NAMES_V6: [&str; OPS_GLOBAL_FEAT_DIM_V6] = [
+    "own_protoss",
+    "own_terran",
+    "own_zerg",
+    "enemy_protoss",
+    "enemy_terran",
+    "enemy_zerg",
+    "log_tick",
+    "own_army_val_k",
+    "seen_enemy_army_val_k",
+    "army_val_adv",
+    "home_threat_val_k",
+    "supply_used_frac",
+    "enemy_main_freshness",
+    "mean_enemy_exp_freshness",
+    "own_bases_norm",
+    "depleted_bases_frac",
+    "enemy_race_known_flag",
+    "phase_norm_main_staleness",
+    "own_mobile_harass_frac",
+    "own_siege_heavy_frac",
+    "seen_enemy_mobile_harass_frac",
+    "seen_enemy_siege_heavy_frac",
+    "matchup_tvt",
+    "matchup_tvp",
+    "matchup_tvz",
+    "matchup_pvt",
+    "matchup_pvp",
+    "matchup_pvz",
+    "matchup_zvt",
+    "matchup_zvp",
+    "matchup_zvz",
 ];
 
 pub type MapPoint = (f32, f32);
@@ -1679,6 +1724,34 @@ impl MapGraph {
             nf[i][NF_OWN_SIEGE_VAL_NEAR] = (own_siege_val / 1500.0).min(2.0);
         }
 
+        (nf, gf, mask, edges)
+    }
+
+    /// Emit exact canonical `pro_ops_extract.py` `OpsPointer v6` tensors
+    /// (`[16, 38]`, `[31]`, `[16]`, `[16, 16, 6]`), appending canonical 9-way matchup one-hot
+    /// (`TvT..ZvZ`) at `global_feats[22..30]` (`0.0` across all 9 cols when `enemy_race` is
+    /// unrevealed Random) (#794/#797).
+    #[allow(clippy::type_complexity)]
+    pub fn extract_ops_features_v6(
+        &self,
+        world: &World,
+        map: &MapInfo,
+        data: &UnitData,
+        structures: &EnemyStructureHistory,
+    ) -> (
+        [[f32; OPS_NODE_FEAT_DIM_V5]; MAX_MAP_NODES],
+        [f32; OPS_GLOBAL_FEAT_DIM_V6],
+        [f32; MAX_MAP_NODES],
+        [[[f32; OPS_EDGE_FEAT_DIM_V4]; MAX_MAP_NODES]; MAX_MAP_NODES],
+    ) {
+        let (nf, gf3, mask, edges) = self.extract_ops_features_v5(world, map, data, structures);
+        let mut gf = [0.0_f32; OPS_GLOBAL_FEAT_DIM_V6];
+        gf[..OPS_GLOBAL_FEAT_DIM_V3].copy_from_slice(&gf3);
+        if let Some(mu) =
+            crate::local::macro_meta::canonical_matchup_index(self.own_race, self.enemy_race)
+        {
+            gf[GF_MATCHUP_TVT + mu] = 1.0;
+        }
         (nf, gf, mask, edges)
     }
 
@@ -3209,5 +3282,24 @@ mod tests {
         assert!((nf5[2][NF_ENEMY_CREEP_COVERAGE_FRAC] - 1.0).abs() < 1e-4);
         assert!((nf5[2][NF_SEEN_ENEMY_SIEGE_VAL_NEAR] - (600.0 / 1500.0)).abs() < 1e-4);
         assert_eq!(nf5[2][NF_OWN_SIEGE_VAL_NEAR], 0.0);
+
+        // OpsPointer v6 global_feats[22..30]: TvZ -> GF_MATCHUP_TVZ == 1.0; unrevealed Random -> all 0.0.
+        let (_, gf6_tvz, _, _) = mg.extract_ops_features_v6(&w, &map, &data, &history);
+        assert_eq!(gf6_tvz[GF_MATCHUP_TVZ], 1.0);
+        assert_eq!(
+            gf6_tvz[GF_MATCHUP_TVT..OPS_GLOBAL_FEAT_DIM_V6]
+                .iter()
+                .sum::<f32>(),
+            1.0
+        );
+        let mg_rand =
+            MapGraph::from_initial_world(crate::economy::WorkerRace::Terran, None, &w, &map);
+        let (_, gf6_rand, _, _) = mg_rand.extract_ops_features_v6(&w, &map, &data, &history);
+        assert_eq!(
+            gf6_rand[GF_MATCHUP_TVT..OPS_GLOBAL_FEAT_DIM_V6]
+                .iter()
+                .sum::<f32>(),
+            0.0
+        );
     }
 }

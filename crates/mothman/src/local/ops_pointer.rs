@@ -5,11 +5,13 @@
 //! `pro_ops_extract.py` 1:1. Strict no-op before `OPS_POINTER_MIN_TICK` (6720 = 5:00) on
 //! explicit opening books, or `OPS_POINTER_EARLY_MIN_TICK_V3` (1344 = 1:00) for v3/v4 matchplay.
 
-use crate::local::macro_meta::{NUM_PHASE_BUCKETS, phase_bucket_from_log_tick};
+use crate::local::macro_meta::{
+    NUM_MATCHUPS, NUM_PHASE_BUCKETS, matchup_index_from_onehot, phase_bucket_from_log_tick,
+};
 use crate::local::map_graph::{
-    MAX_MAP_NODES, OPS_EDGE_FEAT_DIM_V4, OPS_GLOBAL_FEAT_DIM, OPS_GLOBAL_FEAT_DIM_V2,
-    OPS_GLOBAL_FEAT_DIM_V3, OPS_NODE_FEAT_DIM, OPS_NODE_FEAT_DIM_V2, OPS_NODE_FEAT_DIM_V3,
-    OPS_NODE_FEAT_DIM_V4, OPS_NODE_FEAT_DIM_V5,
+    GF_MATCHUP_TVT, MAX_MAP_NODES, OPS_EDGE_FEAT_DIM_V4, OPS_GLOBAL_FEAT_DIM,
+    OPS_GLOBAL_FEAT_DIM_V2, OPS_GLOBAL_FEAT_DIM_V3, OPS_GLOBAL_FEAT_DIM_V6, OPS_NODE_FEAT_DIM,
+    OPS_NODE_FEAT_DIM_V2, OPS_NODE_FEAT_DIM_V3, OPS_NODE_FEAT_DIM_V4, OPS_NODE_FEAT_DIM_V5,
 };
 use serde::Deserialize;
 use std::env;
@@ -22,11 +24,13 @@ pub const OPS_POINTER_SCHEMA_V2: u32 = 2;
 pub const OPS_POINTER_SCHEMA_V3: u32 = 3;
 pub const OPS_POINTER_SCHEMA_V4: u32 = 4;
 pub const OPS_POINTER_SCHEMA_V5: u32 = 5;
+pub const OPS_POINTER_SCHEMA_V6: u32 = 6;
 pub const OPS_POINTER_NAME: &str = "pro-ops-pointer-v1";
 pub const OPS_POINTER_NAME_V2: &str = "pro-ops-pointer-v2";
 pub const OPS_POINTER_NAME_V3: &str = "pro-ops-pointer-v3";
 pub const OPS_POINTER_NAME_V4: &str = "pro-ops-pointer-v4";
 pub const OPS_POINTER_NAME_V5: &str = "pro-ops-pointer-v5";
+pub const OPS_POINTER_NAME_V6: &str = "pro-ops-pointer-v6";
 pub const OPS_POINTER_STEP_LOOPS: u32 = 56;
 pub const OPS_POINTER_MIN_TICK: u32 = 6720; // 5:00 - strict opening guard
 pub const OPS_POINTER_EARLY_MIN_TICK: u32 = 2688; // 2:00 - exact v2 training start tick
@@ -143,6 +147,14 @@ pub struct OpsPointerCalibration {
     pub phase_pointer_temps: Option<Vec<Vec<f32>>>,
     #[serde(default)]
     pub phase_reinforce_temps: Option<Vec<f32>>,
+    #[serde(default)]
+    pub matchup_pointer_temps: Option<Vec<Vec<f32>>>,
+    #[serde(default)]
+    pub matchup_reinforce_temps: Option<Vec<f32>>,
+    #[serde(default)]
+    pub matchup_pointer_calibrated_thresholds: Option<Vec<Vec<f32>>>,
+    #[serde(default)]
+    pub matchup_reinforce_base_rates: Option<Vec<Vec<f32>>>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -165,6 +177,8 @@ pub struct OpsPointerBundle {
     pub task_names: Vec<String>,
     #[serde(default)]
     pub reinforce_names: Vec<String>,
+    #[serde(default)]
+    pub matchup_names: Vec<String>,
     pub dims: OpsPointerDims,
     pub norm: OpsPointerNorm,
     weights: OpsPointerWeights,
@@ -205,7 +219,8 @@ impl OpsPointerBundle {
             || (self.schema == OPS_POINTER_SCHEMA_V2 && self.name == OPS_POINTER_NAME_V2)
             || (self.schema == OPS_POINTER_SCHEMA_V3 && self.name == OPS_POINTER_NAME_V3)
             || (self.schema == OPS_POINTER_SCHEMA_V4 && self.name == OPS_POINTER_NAME_V4)
-            || (self.schema == OPS_POINTER_SCHEMA_V5 && self.name == OPS_POINTER_NAME_V5);
+            || (self.schema == OPS_POINTER_SCHEMA_V5 && self.name == OPS_POINTER_NAME_V5)
+            || (self.schema == OPS_POINTER_SCHEMA_V6 && self.name == OPS_POINTER_NAME_V6);
         if !valid_header {
             return Err(format!(
                 "unsupported ops_pointer schema={} name={}",
@@ -221,7 +236,7 @@ impl OpsPointerBundle {
         if self.node_feat_dim == 0
             || self.node_feat_dim > OPS_NODE_FEAT_DIM_V5
             || self.global_feat_dim == 0
-            || self.global_feat_dim > OPS_GLOBAL_FEAT_DIM_V3
+            || self.global_feat_dim > OPS_GLOBAL_FEAT_DIM_V6
         {
             return Err(format!(
                 "unsupported ops_pointer feat dims node={} global={}",
@@ -287,13 +302,18 @@ impl OpsPointerBundle {
             return Err("ops_pointer step_emb shape mismatch".into());
         }
         if self.schema >= OPS_POINTER_SCHEMA_V4 {
-            let expected_nf_dim = if self.schema == OPS_POINTER_SCHEMA_V5 {
+            let expected_nf_dim = if self.schema >= OPS_POINTER_SCHEMA_V5 {
                 OPS_NODE_FEAT_DIM_V5
             } else {
                 OPS_NODE_FEAT_DIM_V4
             };
+            let expected_gf_dim = if self.schema >= OPS_POINTER_SCHEMA_V6 {
+                OPS_GLOBAL_FEAT_DIM_V6
+            } else {
+                OPS_GLOBAL_FEAT_DIM_V3
+            };
             if self.node_feat_dim != expected_nf_dim
-                || self.global_feat_dim != OPS_GLOBAL_FEAT_DIM_V3
+                || self.global_feat_dim != expected_gf_dim
                 || self.edge_feat_dim != OPS_EDGE_FEAT_DIM_V4
                 || self.dims.edge_h == 0
             {
@@ -333,6 +353,38 @@ impl OpsPointerBundle {
                 });
             if !ok_pt || !ok_rt {
                 return Err("ops_pointer v4 phase calibration invalid".into());
+            }
+            if self.schema >= OPS_POINTER_SCHEMA_V6 {
+                let cal = &self.calibration;
+                let ok_mu_pt = cal.matchup_pointer_temps.as_ref().is_some_and(|m| {
+                    m.len() == NUM_MATCHUPS
+                        && m.iter().all(|r| {
+                            r.len() == expected_tasks && r.iter().all(|&t| t.is_finite() && t > 0.0)
+                        })
+                });
+                let ok_mu_rt = cal.matchup_reinforce_temps.as_ref().is_some_and(|v| {
+                    v.len() == NUM_MATCHUPS && v.iter().all(|&t| t.is_finite() && t > 0.0)
+                });
+                let ok_mu_thr = cal
+                    .matchup_pointer_calibrated_thresholds
+                    .as_ref()
+                    .is_some_and(|m| {
+                        m.len() == NUM_MATCHUPS
+                            && m.iter().all(|r| {
+                                r.len() == expected_tasks
+                                    && r.iter().all(|&x| x.is_finite() && (0.0..=1.0).contains(&x))
+                            })
+                    });
+                let ok_mu_rbr = cal.matchup_reinforce_base_rates.as_ref().is_some_and(|m| {
+                    m.len() == NUM_MATCHUPS
+                        && m.iter().all(|r| {
+                            r.len() == NUM_REINFORCE_MODES
+                                && r.iter().all(|&x| x.is_finite() && (0.0..=1.0).contains(&x))
+                        })
+                });
+                if !ok_mu_pt || !ok_mu_rt || !ok_mu_thr || !ok_mu_rbr {
+                    return Err("ops_pointer v6 matchup calibration metadata invalid".into());
+                }
             }
         }
         Ok(())
@@ -388,6 +440,18 @@ impl OpsPointerBundle {
         &self,
         node_feats: &[[f32; OPS_NODE_FEAT_DIM_V5]; MAX_MAP_NODES],
         global_feats: &[f32; OPS_GLOBAL_FEAT_DIM_V3],
+        node_mask: &[f32; MAX_MAP_NODES],
+        edge_feats: &[[[f32; OPS_EDGE_FEAT_DIM_V4]; MAX_MAP_NODES]; MAX_MAP_NODES],
+    ) -> OpsPointerOutput {
+        self.forward_generic(node_feats, global_feats, node_mask, Some(edge_feats))
+    }
+
+    /// Exact pure-Rust forward pass matching W32/W33 (`v6`, 38/31/8 + 6d pairwise spatial edge
+    /// bias + canonical 9-way matchup calibration; backward-compatible with `v1..v5` bundles).
+    pub fn forward_v6(
+        &self,
+        node_feats: &[[f32; OPS_NODE_FEAT_DIM_V5]; MAX_MAP_NODES],
+        global_feats: &[f32; OPS_GLOBAL_FEAT_DIM_V6],
         node_mask: &[f32; MAX_MAP_NODES],
         edge_feats: &[[[f32; OPS_EDGE_FEAT_DIM_V4]; MAX_MAP_NODES]; MAX_MAP_NODES],
     ) -> OpsPointerOutput {
@@ -580,6 +644,13 @@ impl OpsPointerBundle {
             }
         }
         let pb = phase_bucket_from_log_tick(global_feats.get(6).copied().unwrap_or(0.0));
+        let mu = if self.schema >= OPS_POINTER_SCHEMA_V6
+            && global_feats.len() >= OPS_GLOBAL_FEAT_DIM_V6
+        {
+            matchup_index_from_onehot(&global_feats[GF_MATCHUP_TVT..OPS_GLOBAL_FEAT_DIM_V6])
+        } else {
+            None
+        };
         let p_temps = self
             .calibration
             .phase_pointer_temps
@@ -587,7 +658,18 @@ impl OpsPointerBundle {
             .and_then(|m| m.get(pb))
             .unwrap_or(&self.calibration.pointer_temps);
         for t in 0..n_tasks {
-            let temp = p_temps[t].max(1e-4);
+            let mut temp = p_temps[t];
+            if let Some(m) = mu
+                && let Some(mt) = self
+                    .calibration
+                    .matchup_pointer_temps
+                    .as_ref()
+                    .and_then(|mat| mat.get(m))
+                    .and_then(|row| row.get(t).copied())
+            {
+                temp *= mt;
+            }
+            temp = temp.max(1e-4);
             let mut max_l = f32::NEG_INFINITY;
             for i in 0..MAX_MAP_NODES {
                 if valid[i] {
@@ -650,13 +732,22 @@ impl OpsPointerBundle {
         }
         let rl_vec = w.reinforce_head.apply(&hr);
         let reinforce_logits = [rl_vec[0], rl_vec[1], rl_vec[2]];
-        let r_temp = self
+        let mut r_temp = self
             .calibration
             .phase_reinforce_temps
             .as_ref()
             .and_then(|v| v.get(pb).copied())
-            .unwrap_or(self.calibration.reinforce_temp)
-            .max(1e-4);
+            .unwrap_or(self.calibration.reinforce_temp);
+        if let Some(m) = mu
+            && let Some(mt) = self
+                .calibration
+                .matchup_reinforce_temps
+                .as_ref()
+                .and_then(|v| v.get(m).copied())
+        {
+            r_temp *= mt;
+        }
+        r_temp = r_temp.max(1e-4);
         let max_r = reinforce_logits
             .iter()
             .copied()
@@ -709,6 +800,7 @@ pub struct OpsPointerController {
     model: Option<Arc<OpsPointerBundle>>,
     weights_sha256: Option<String>,
     last_eval_tick: Option<u32>,
+    active_matchup: Option<usize>,
     current: OpsPointerAdvice,
 }
 
@@ -758,6 +850,48 @@ impl OpsPointerController {
 
     pub fn schema(&self) -> Option<u32> {
         self.model.as_ref().map(|m| m.schema)
+    }
+
+    pub fn active_matchup(&self) -> Option<usize> {
+        self.active_matchup
+    }
+
+    /// Matchup-calibrated pointer confidence threshold for `task_idx`, strictly gated on
+    /// `schema >= 6` with a resolved matchup (`active_matchup == Some(mu)`). Returns `fallback`
+    /// unchanged for `schema <= 5` or unrevealed Random opponents (#797).
+    pub fn pointer_threshold_or(&self, task_idx: usize, fallback: f32) -> f32 {
+        let Some(model) = &self.model else {
+            return fallback;
+        };
+        if model.schema < OPS_POINTER_SCHEMA_V6 {
+            return fallback;
+        }
+        let Some(mu) = self.active_matchup else {
+            return fallback;
+        };
+        model
+            .calibration
+            .matchup_pointer_calibrated_thresholds
+            .as_ref()
+            .and_then(|mat| mat.get(mu))
+            .and_then(|row| row.get(task_idx).copied())
+            .unwrap_or(fallback)
+    }
+
+    /// Matchup-specific reinforce mode base rates `[stream, batch_hold, divert_home]` when
+    /// `schema >= 6` and the matchup is resolved, else `None`.
+    pub fn reinforce_base_rates(&self) -> Option<&[f32]> {
+        let model = self.model.as_ref()?;
+        if model.schema < OPS_POINTER_SCHEMA_V6 {
+            return None;
+        }
+        let mu = self.active_matchup?;
+        model
+            .calibration
+            .matchup_reinforce_base_rates
+            .as_ref()
+            .and_then(|mat| mat.get(mu))
+            .map(Vec::as_slice)
     }
 
     /// Early activation tick matching the loaded bundle's training horizon (`1:00` for v3,
@@ -1051,6 +1185,84 @@ impl OpsPointerController {
             return self.current;
         }
         let out = model.forward_v5(node_feats, global_feats, node_mask, edge_feats);
+        self.active_matchup = None;
+        self.apply_output(tick, home_threat, &out, node_mask)
+    }
+
+    /// Evaluate `OpsPointer v6` (`38d`/`31d` + `6d` pairwise edges + 9-way matchup calibration;
+    /// backward-compatible with `v1..v5`). Strict no-op before `OPS_POINTER_MIN_TICK` (5:00).
+    pub fn observe_v6(
+        &mut self,
+        tick: u32,
+        home_threat: bool,
+        node_feats: &[[f32; OPS_NODE_FEAT_DIM_V5]; MAX_MAP_NODES],
+        global_feats: &[f32; OPS_GLOBAL_FEAT_DIM_V6],
+        node_mask: &[f32; MAX_MAP_NODES],
+        edge_feats: &[[[f32; OPS_EDGE_FEAT_DIM_V4]; MAX_MAP_NODES]; MAX_MAP_NODES],
+    ) -> OpsPointerAdvice {
+        self.observe_v6_from(
+            tick,
+            OPS_POINTER_MIN_TICK,
+            home_threat,
+            node_feats,
+            global_feats,
+            node_mask,
+            edge_feats,
+        )
+    }
+
+    /// Evaluate `OpsPointer v6` from `early_min_tick()` (`1:00` for v3..v6, `2:00` for v2) onward.
+    pub fn observe_v6_early(
+        &mut self,
+        tick: u32,
+        home_threat: bool,
+        node_feats: &[[f32; OPS_NODE_FEAT_DIM_V5]; MAX_MAP_NODES],
+        global_feats: &[f32; OPS_GLOBAL_FEAT_DIM_V6],
+        node_mask: &[f32; MAX_MAP_NODES],
+        edge_feats: &[[[f32; OPS_EDGE_FEAT_DIM_V4]; MAX_MAP_NODES]; MAX_MAP_NODES],
+    ) -> OpsPointerAdvice {
+        let min_tick = self.early_min_tick();
+        self.observe_v6_from(
+            tick,
+            min_tick,
+            home_threat,
+            node_feats,
+            global_feats,
+            node_mask,
+            edge_feats,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn observe_v6_from(
+        &mut self,
+        tick: u32,
+        min_tick: u32,
+        home_threat: bool,
+        node_feats: &[[f32; OPS_NODE_FEAT_DIM_V5]; MAX_MAP_NODES],
+        global_feats: &[f32; OPS_GLOBAL_FEAT_DIM_V6],
+        node_mask: &[f32; MAX_MAP_NODES],
+        edge_feats: &[[[f32; OPS_EDGE_FEAT_DIM_V4]; MAX_MAP_NODES]; MAX_MAP_NODES],
+    ) -> OpsPointerAdvice {
+        let Some(model) = &self.model else {
+            return OpsPointerAdvice::default();
+        };
+        if tick < min_tick {
+            return OpsPointerAdvice::default();
+        }
+        let step = model.step_loops.max(1);
+        let due = self
+            .last_eval_tick
+            .is_none_or(|prev| tick.saturating_sub(prev) >= step);
+        if !due && !home_threat {
+            return self.current;
+        }
+        let out = model.forward_v6(node_feats, global_feats, node_mask, edge_feats);
+        self.active_matchup = if model.schema >= OPS_POINTER_SCHEMA_V6 {
+            matchup_index_from_onehot(&global_feats[GF_MATCHUP_TVT..OPS_GLOBAL_FEAT_DIM_V6])
+        } else {
+            None
+        };
         self.apply_output(tick, home_threat, &out, node_mask)
     }
 
@@ -1146,6 +1358,7 @@ impl OpsPointerController {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::local::macro_meta::MATCHUP_NAMES;
 
     fn synthetic_ops_bundle() -> OpsPointerBundle {
         let d = 8;
@@ -1174,6 +1387,7 @@ mod tests {
             edge_feature_names: vec![],
             task_names: vec![],
             reinforce_names: vec![],
+            matchup_names: vec![],
             dims: OpsPointerDims {
                 d,
                 n_heads: nh,
@@ -1273,6 +1487,7 @@ mod tests {
             edge_feature_names: vec![],
             task_names: vec![],
             reinforce_names: vec![],
+            matchup_names: vec![],
             dims: OpsPointerDims {
                 d,
                 n_heads: nh,
@@ -1375,6 +1590,7 @@ mod tests {
                 .collect(),
             task_names: vec![],
             reinforce_names: vec![],
+            matchup_names: vec![],
             dims: OpsPointerDims {
                 d,
                 n_heads: nh,
@@ -1416,6 +1632,7 @@ mod tests {
                     vec![2.5; NUM_OPS_TASKS_V2],
                 ]),
                 phase_reinforce_temps: Some(vec![0.5, 1.0, 2.0, 2.5]),
+                ..OpsPointerCalibration::default()
             },
         };
         bundle.validate().expect("valid v4 ops pointer bundle");
@@ -1497,7 +1714,9 @@ mod tests {
         let dir =
             env::var("MOTHMAN_OPS_POINTER_GOLDEN_DIR").expect("set MOTHMAN_OPS_POINTER_GOLDEN_DIR");
         let base = Path::new(&dir);
-        let model_path = if base.join("ops_pointer_v5.json").exists() {
+        let model_path = if base.join("ops_pointer_v6.json").exists() {
+            base.join("ops_pointer_v6.json")
+        } else if base.join("ops_pointer_v5.json").exists() {
             base.join("ops_pointer_v5.json")
         } else if base.join("ops_pointer_v4.json").exists() {
             base.join("ops_pointer_v4.json")
@@ -1510,7 +1729,25 @@ mod tests {
         };
         let (bundle, sha) =
             OpsPointerBundle::from_file(&model_path).expect("load ops_pointer json");
-        if bundle.schema == OPS_POINTER_SCHEMA_V5 {
+        if bundle.schema == OPS_POINTER_SCHEMA_V6 {
+            let expected_nf: Vec<String> = crate::local::map_graph::NODE_FEATURE_NAMES_V5
+                .iter()
+                .map(|&s| s.to_owned())
+                .collect();
+            let expected_gf: Vec<String> = crate::local::map_graph::GLOBAL_FEATURE_NAMES_V6
+                .iter()
+                .map(|&s| s.to_owned())
+                .collect();
+            let expected_ef: Vec<String> = crate::local::map_graph::EDGE_FEATURE_NAMES_V4
+                .iter()
+                .map(|&s| s.to_owned())
+                .collect();
+            let expected_mu: Vec<String> = MATCHUP_NAMES.iter().map(|&s| s.to_owned()).collect();
+            assert_eq!(bundle.node_feature_names, expected_nf);
+            assert_eq!(bundle.global_feature_names, expected_gf);
+            assert_eq!(bundle.edge_feature_names, expected_ef);
+            assert_eq!(bundle.matchup_names, expected_mu);
+        } else if bundle.schema == OPS_POINTER_SCHEMA_V5 {
             let expected_nf: Vec<String> = crate::local::map_graph::NODE_FEATURE_NAMES_V5
                 .iter()
                 .map(|&s| s.to_owned())
@@ -1593,12 +1830,12 @@ mod tests {
                     nf[i][k] = v;
                 }
             }
-            let mut gf = [0.0_f32; OPS_GLOBAL_FEAT_DIM_V3];
+            let mut gf = [0.0_f32; OPS_GLOBAL_FEAT_DIM_V6];
             for (k, &v) in case
                 .global_feats
                 .iter()
                 .enumerate()
-                .take(OPS_GLOBAL_FEAT_DIM_V3)
+                .take(OPS_GLOBAL_FEAT_DIM_V6)
             {
                 gf[k] = v;
             }
@@ -1616,7 +1853,7 @@ mod tests {
                     }
                 }
             }
-            let out = bundle.forward_v5(&nf, &gf, &mask, &ef);
+            let out = bundle.forward_v6(&nf, &gf, &mask, &ef);
             assert_eq!(out.node_logits.len(), n_tasks);
             for t in 0..n_tasks {
                 for (i, &m) in mask.iter().enumerate() {
@@ -1694,6 +1931,7 @@ mod tests {
                 "next_expand_or_anchor_target".into(),
             ],
             reinforce_names: vec!["stream".into(), "batch_hold".into(), "divert_home".into()],
+            matchup_names: vec![],
             dims: OpsPointerDims {
                 d,
                 n_heads: nh,
@@ -1730,6 +1968,7 @@ mod tests {
                 reinforce_temp: 1.0,
                 phase_pointer_temps: Some(vec![vec![1.0; NUM_OPS_TASKS_V2]; NUM_PHASE_BUCKETS]),
                 phase_reinforce_temps: Some(vec![1.0; NUM_PHASE_BUCKETS]),
+                ..OpsPointerCalibration::default()
             },
         };
         bundle.validate().expect("v5 ops_pointer bundle valid");
@@ -1766,5 +2005,260 @@ mod tests {
         assert!(early_noop.main_push_node.is_none());
         let active = ctrl.observe_v5_early(1344, false, &nf, &gf, &mask, &ef);
         assert!(active.main_push_node.is_some());
+    }
+
+    #[test]
+    fn ops_pointer_v6_schema_matchup_calibration_and_random_fallback() {
+        let d = 16usize;
+        let nh = 4usize;
+        let ff = 16usize;
+        let rh = 8usize;
+        let eh = 8usize;
+        let lin = |out: usize, inp: usize, val: f32| LinearLayer {
+            w: vec![vec![val; inp]; out],
+            b: (0..out).map(|i| i as f32 * 0.05).collect(),
+        };
+        let ln = |dim: usize| LayerNormParams {
+            w: vec![1.0; dim],
+            b: vec![0.0; dim],
+        };
+        let mut mu_pt = vec![vec![1.0; NUM_OPS_TASKS_V2]; NUM_MATCHUPS];
+        mu_pt[0][TASK_MAIN_PUSH] = 0.5;
+        mu_pt[8][TASK_MAIN_PUSH] = 2.0;
+        let mut mu_rt = vec![1.0; NUM_MATCHUPS];
+        mu_rt[0] = 0.5;
+        mu_rt[8] = 2.0;
+        let mut mu_thr = vec![vec![0.45; NUM_OPS_TASKS_V2]; NUM_MATCHUPS];
+        mu_thr[0][TASK_ACTIVE_RECON_TARGET] = 0.40;
+        mu_thr[8][TASK_ACTIVE_RECON_TARGET] = 0.20;
+        let mut mu_rbr = vec![vec![0.33; NUM_REINFORCE_MODES]; NUM_MATCHUPS];
+        mu_rbr[6] = vec![0.11, 0.29, 0.60];
+
+        let bundle = OpsPointerBundle {
+            schema: OPS_POINTER_SCHEMA_V6,
+            name: OPS_POINTER_NAME_V6.to_owned(),
+            step_loops: OPS_POINTER_STEP_LOOPS,
+            max_nodes: MAX_MAP_NODES,
+            node_feat_dim: OPS_NODE_FEAT_DIM_V5,
+            global_feat_dim: OPS_GLOBAL_FEAT_DIM_V6,
+            edge_feat_dim: OPS_EDGE_FEAT_DIM_V4,
+            node_feature_names: crate::local::map_graph::NODE_FEATURE_NAMES_V5
+                .iter()
+                .map(|&s| s.to_owned())
+                .collect(),
+            global_feature_names: crate::local::map_graph::GLOBAL_FEATURE_NAMES_V6
+                .iter()
+                .map(|&s| s.to_owned())
+                .collect(),
+            edge_feature_names: crate::local::map_graph::EDGE_FEATURE_NAMES_V4
+                .iter()
+                .map(|&s| s.to_owned())
+                .collect(),
+            task_names: vec![
+                "main_push".into(),
+                "flank_backstab".into(),
+                "runby_target".into(),
+                "rally_hub".into(),
+                "defend_anchor".into(),
+                "spot_target".into(),
+                "active_recon_target".into(),
+                "next_expand_or_anchor_target".into(),
+            ],
+            reinforce_names: vec!["stream".into(), "batch_hold".into(), "divert_home".into()],
+            matchup_names: MATCHUP_NAMES.iter().map(|&s| s.to_owned()).collect(),
+            dims: OpsPointerDims {
+                d,
+                n_heads: nh,
+                ff_dim: ff,
+                loop_steps: 2,
+                reinforce_h: rh,
+                edge_h: eh,
+            },
+            norm: OpsPointerNorm {
+                node_mean: vec![0.0; OPS_NODE_FEAT_DIM_V5],
+                node_inv_std: vec![1.0; OPS_NODE_FEAT_DIM_V5],
+                global_mean: vec![0.0; OPS_GLOBAL_FEAT_DIM_V6],
+                global_inv_std: vec![1.0; OPS_GLOBAL_FEAT_DIM_V6],
+            },
+            weights: OpsPointerWeights {
+                node_fc: lin(d, OPS_NODE_FEAT_DIM_V5 + OPS_GLOBAL_FEAT_DIM_V6, 0.02),
+                node_ln: ln(d),
+                attn_ln: ln(d),
+                attn_qkv: lin(3 * d, d, 0.01),
+                attn_proj: lin(d, d, 0.01),
+                ffn_ln: ln(d),
+                ffn_fc1: lin(ff, d, 0.01),
+                ffn_fc2: lin(d, ff, 0.01),
+                pointer_head: lin(NUM_OPS_TASKS_V2, 2 * d, 0.02),
+                reinforce_fc: lin(rh, 2 * d + OPS_GLOBAL_FEAT_DIM_V6, 0.02),
+                reinforce_ln: ln(rh),
+                reinforce_head: lin(NUM_REINFORCE_MODES, rh, 0.02),
+                step_emb: Some(vec![vec![0.01; d]; 2]),
+                edge_fc1: Some(lin(eh, OPS_EDGE_FEAT_DIM_V4, 0.05)),
+                edge_fc2: Some(lin(nh, eh, 0.05)),
+            },
+            calibration: OpsPointerCalibration {
+                pointer_temps: vec![1.0; NUM_OPS_TASKS_V2],
+                reinforce_temp: 1.0,
+                phase_pointer_temps: Some(vec![vec![1.0; NUM_OPS_TASKS_V2]; NUM_PHASE_BUCKETS]),
+                phase_reinforce_temps: Some(vec![1.0; NUM_PHASE_BUCKETS]),
+                matchup_pointer_temps: Some(mu_pt),
+                matchup_reinforce_temps: Some(mu_rt),
+                matchup_pointer_calibrated_thresholds: Some(mu_thr),
+                matchup_reinforce_base_rates: Some(mu_rbr),
+            },
+        };
+        bundle.validate().expect("v6 ops_pointer bundle valid");
+
+        let mut nf = [[0.0_f32; OPS_NODE_FEAT_DIM_V5]; MAX_MAP_NODES];
+        nf[0][0] = 1.0;
+        nf[1][1] = 2.0;
+        let mut mask = [0.0_f32; MAX_MAP_NODES];
+        mask[0] = 1.0;
+        mask[1] = 1.0;
+        let ef = [[[0.1_f32; OPS_EDGE_FEAT_DIM_V4]; MAX_MAP_NODES]; MAX_MAP_NODES];
+
+        let mut gf_tvt = [0.0_f32; OPS_GLOBAL_FEAT_DIM_V6];
+        gf_tvt[GF_MATCHUP_TVT] = 1.0;
+        let mut gf_zvz = [0.0_f32; OPS_GLOBAL_FEAT_DIM_V6];
+        gf_zvz[crate::local::map_graph::GF_MATCHUP_ZVZ] = 1.0;
+        let gf_rand = [0.0_f32; OPS_GLOBAL_FEAT_DIM_V6];
+
+        let out_tvt = bundle.forward_v6(&nf, &gf_tvt, &mask, &ef);
+        let out_zvz = bundle.forward_v6(&nf, &gf_zvz, &mask, &ef);
+        let out_rand = bundle.forward_v6(&nf, &gf_rand, &mask, &ef);
+        assert!(out_tvt.reinforce_probs[2] > out_rand.reinforce_probs[2]);
+        assert!(out_rand.reinforce_probs[2] > out_zvz.reinforce_probs[2]);
+
+        let mut ctrl = OpsPointerController {
+            model: Some(Arc::new(bundle)),
+            weights_sha256: Some("v6_synth".into()),
+            ..Default::default()
+        };
+        ctrl.observe_v6_early(1344, false, &nf, &gf_tvt, &mask, &ef);
+        assert_eq!(ctrl.active_matchup(), Some(0));
+        assert!((ctrl.pointer_threshold_or(TASK_ACTIVE_RECON_TARGET, 0.12) - 0.40).abs() < 1e-5);
+
+        ctrl.observe_v6_early(1400, false, &nf, &gf_zvz, &mask, &ef);
+        assert_eq!(ctrl.active_matchup(), Some(8));
+        assert!((ctrl.pointer_threshold_or(TASK_ACTIVE_RECON_TARGET, 0.12) - 0.20).abs() < 1e-5);
+
+        // Random unrevealed falls back cleanly to caller fallback.
+        ctrl.observe_v6_early(1456, false, &nf, &gf_rand, &mask, &ef);
+        assert_eq!(ctrl.active_matchup(), None);
+        assert!((ctrl.pointer_threshold_or(TASK_ACTIVE_RECON_TARGET, 0.12) - 0.12).abs() < 1e-5);
+        assert!(ctrl.reinforce_base_rates().is_none());
+    }
+
+    #[test]
+    fn ops_pointer_v6_golden_parity() {
+        let base = env::var_os("MOTHMAN_OPS_POINTER_V6_GOLDEN_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| {
+                std::path::PathBuf::from(
+                    "/home/sjaconette/sc2-local-arena/eval-loop/runtime/checks/w29-fight-conditions/models/ops-pointer-v6",
+                )
+            });
+        let model_path = base.join("ops_pointer_v6.json");
+        let golden_path = base.join("golden_vectors.json");
+        if !model_path.exists() || !golden_path.exists() {
+            return;
+        }
+        let (bundle, sha) =
+            OpsPointerBundle::from_file(&model_path).expect("load ops_pointer_v6.json");
+        assert_eq!(bundle.schema, OPS_POINTER_SCHEMA_V6);
+        assert_eq!(bundle.node_feat_dim, OPS_NODE_FEAT_DIM_V5);
+        assert_eq!(bundle.global_feat_dim, OPS_GLOBAL_FEAT_DIM_V6);
+        assert_eq!(bundle.edge_feat_dim, OPS_EDGE_FEAT_DIM_V4);
+        let expected_nf: Vec<String> = crate::local::map_graph::NODE_FEATURE_NAMES_V5
+            .iter()
+            .map(|&s| s.to_owned())
+            .collect();
+        let expected_gf: Vec<String> = crate::local::map_graph::GLOBAL_FEATURE_NAMES_V6
+            .iter()
+            .map(|&s| s.to_owned())
+            .collect();
+        let expected_ef: Vec<String> = crate::local::map_graph::EDGE_FEATURE_NAMES_V4
+            .iter()
+            .map(|&s| s.to_owned())
+            .collect();
+        let expected_mu: Vec<String> = MATCHUP_NAMES.iter().map(|&s| s.to_owned()).collect();
+        assert_eq!(bundle.node_feature_names, expected_nf);
+        assert_eq!(bundle.global_feature_names, expected_gf);
+        assert_eq!(bundle.edge_feature_names, expected_ef);
+        assert_eq!(bundle.matchup_names, expected_mu);
+
+        let gtxt = fs::read_to_string(&golden_path).expect("read v6 golden_vectors.json");
+        let golden: GoldenFile = serde_json::from_str(&gtxt).expect("parse v6 golden_vectors.json");
+        assert_eq!(
+            sha, golden.model_sha256,
+            "ops_pointer_v6 model SHA mismatch"
+        );
+        assert_eq!(golden.cases.len(), 32);
+
+        let n_tasks = bundle.num_tasks();
+        let mut max_diff = 0.0_f32;
+        let mut unrevealed_count = 0usize;
+        for (ci, case) in golden.cases.iter().enumerate() {
+            assert_eq!(case.global_feats.len(), OPS_GLOBAL_FEAT_DIM_V6);
+            if matchup_index_from_onehot(&case.global_feats[GF_MATCHUP_TVT..OPS_GLOBAL_FEAT_DIM_V6])
+                .is_none()
+            {
+                unrevealed_count += 1;
+            }
+            let mut nf = [[0.0_f32; OPS_NODE_FEAT_DIM_V5]; MAX_MAP_NODES];
+            for (i, row) in case.node_feats.iter().enumerate().take(MAX_MAP_NODES) {
+                for (k, &v) in row.iter().enumerate().take(OPS_NODE_FEAT_DIM_V5) {
+                    nf[i][k] = v;
+                }
+            }
+            let mut gf = [0.0_f32; OPS_GLOBAL_FEAT_DIM_V6];
+            gf.copy_from_slice(&case.global_feats);
+            let mut mask = [0.0_f32; MAX_MAP_NODES];
+            for (i, &v) in case.node_mask.iter().enumerate().take(MAX_MAP_NODES) {
+                mask[i] = v;
+            }
+            let mut ef = [[[0.0_f32; OPS_EDGE_FEAT_DIM_V4]; MAX_MAP_NODES]; MAX_MAP_NODES];
+            if let Some(raw_ef) = &case.edge_feats {
+                for (i, mat) in raw_ef.iter().enumerate().take(MAX_MAP_NODES) {
+                    for (j, vec) in mat.iter().enumerate().take(MAX_MAP_NODES) {
+                        for (k, &v) in vec.iter().enumerate().take(OPS_EDGE_FEAT_DIM_V4) {
+                            ef[i][j][k] = v;
+                        }
+                    }
+                }
+            }
+            let out = bundle.forward_v6(&nf, &gf, &mask, &ef);
+            for t in 0..n_tasks {
+                for (i, &m) in mask.iter().enumerate() {
+                    if m > 0.5 {
+                        max_diff = max_diff
+                            .max((out.node_logits[t][i] - case.expected.node_logits[t][i]).abs());
+                    }
+                    max_diff =
+                        max_diff.max((out.node_probs[t][i] - case.expected.node_probs[t][i]).abs());
+                }
+            }
+            for k in 0..NUM_REINFORCE_MODES {
+                max_diff = max_diff
+                    .max((out.reinforce_logits[k] - case.expected.reinforce_logits[k]).abs());
+                max_diff =
+                    max_diff.max((out.reinforce_probs[k] - case.expected.reinforce_probs[k]).abs());
+            }
+            assert!(
+                max_diff < 1e-4,
+                "ops_pointer_v6 golden parity failed on case {ci}: max_diff={max_diff:.6e}"
+            );
+        }
+        assert!(
+            unrevealed_count >= 2,
+            "expected >=2 random_unrevealed cases, got {unrevealed_count}"
+        );
+        println!(
+            "ops_pointer_v6 golden parity: {} cases (incl. {} random_unrevealed), max_abs_diff = {:.3e}",
+            golden.cases.len(),
+            unrevealed_count,
+            max_diff
+        );
     }
 }
