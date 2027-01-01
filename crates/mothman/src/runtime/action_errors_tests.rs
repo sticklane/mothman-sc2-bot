@@ -811,6 +811,50 @@ fn repeated_attempts_can_identify_a_site_without_revoking_a_new_command() {
 }
 
 #[test]
+fn w25_failed_pad1_never_poisons_pad2_after_observed_order_or_window_expiry() {
+    let build = |x, y| Candidate {
+        target: Target::Point { x, y },
+        ..candidate(1152, 0, &[1], Intent::Routine)
+    };
+    let mut error = failure(1, 1152);
+    error.result = Some(ActionResult(44));
+
+    // 1. Worker fails Pad #1 at t=4, dispatches Pad #2 at t=12, SC2 shows Pad #2 active on
+    //    `unit.orders` at t=16, then fails Pad #2 with 1152/44 at t=20 -> must report Pad #2!
+    let mut rt = runtime();
+    step(&mut rt, &world(4), &[build(20.5, 30.5)]).unwrap();
+    let mut w8 = world(8);
+    w8.action_errors.push(error.clone());
+    step(&mut rt, &w8, &[]).unwrap();
+    step(&mut rt, &world(12), &[build(142.5, 85.5)]).unwrap();
+    let mut walking = world(16);
+    walking
+        .allies
+        .get_mut(&1)
+        .unwrap()
+        .orders
+        .push(crate::world::Order::point(1152, 142.5, 85.5));
+    step(&mut rt, &walking, &[]).unwrap();
+    let failed_pad2 = rt
+        .failed_site(&world(20), &error)
+        .expect("observed Pad #2 build order must clear stale Pad #1 ambiguity");
+    assert_eq!(failed_pad2.target, Target::Point { x: 142.5, y: 85.5 });
+
+    // 2. Worker fails Pad #1 at t=4, later attempts Pad #2 at t=100 (>= 64L window) and fails
+    //    immediately at t=104 without an intermediate walk observation -> must report Pad #2!
+    let mut rt2 = runtime();
+    step(&mut rt2, &world(4), &[build(20.5, 30.5)]).unwrap();
+    let mut w8b = world(8);
+    w8b.action_errors.push(error.clone());
+    step(&mut rt2, &w8b, &[]).unwrap();
+    step(&mut rt2, &world(100), &[build(142.5, 85.5)]).unwrap();
+    let failed_late = rt2
+        .failed_site(&world(104), &error)
+        .expect("attempt after 64L ambiguity window must not be poisoned by old Pad #1");
+    assert_eq!(failed_late.target, Target::Point { x: 142.5, y: 85.5 });
+}
+
+#[test]
 fn coordinated_blink_checks_the_landing_and_remembers_only_accepted_casts() {
     use crate::world::{Unit, UnitType, Weapon};
     // A 16 by 4 byte visibility image from player one.

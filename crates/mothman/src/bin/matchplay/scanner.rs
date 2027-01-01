@@ -97,31 +97,36 @@ pub(super) fn propose_with_recon_schedule(
     let Some(orbital) = ready_orbital(world, external) else {
         return;
     };
-    let (ability, target, value) =
-        if !recent_scan && let Some((x, y)) = cloak_scan_point(world, data) {
-            (SCAN, Target::Point { x, y }, 3)
-        } else if !recent_scan && let Some((x, y)) = blocked_pad_scan_point(world, blocked_pad) {
-            (SCAN, Target::Point { x, y }, 3)
-        } else if let Some(enemy) = scan_target(world, previous, data) {
-            (
-                SCAN,
-                Target::Point {
-                    x: enemy.x,
-                    y: enemy.y,
-                },
-                2,
-            )
-        } else if !recent_scan
-            && !recent_info_scan
-            && let Some((x, y)) =
-                info_scan_point(world, orbital, cloak_threat, scheduled_info_scan, info_scan)
-        {
-            (SCAN, Target::Point { x, y }, 2)
-        } else if let Some(patch) = mineral_target(world, orbital, cloak_threat) {
-            (CALL_MULE, Target::Unit(patch), 1)
-        } else {
-            return;
-        };
+    let (ability, target, value) = if !recent_scan
+        && let Some((x, y)) = cloak_scan_point(world, data)
+    {
+        (SCAN, Target::Point { x, y }, 3)
+    } else if !recent_scan && let Some((x, y)) = blocked_pad_scan_point(world, data, blocked_pad) {
+        (SCAN, Target::Point { x, y }, 3)
+    } else if let Some(enemy) = scan_target(world, previous, data) {
+        (
+            SCAN,
+            Target::Point {
+                x: enemy.x,
+                y: enemy.y,
+            },
+            2,
+        )
+    } else if !recent_scan
+        && !recent_info_scan
+        && let Some((x, y)) =
+            info_scan_point(world, orbital, cloak_threat, scheduled_info_scan, info_scan)
+    {
+        (SCAN, Target::Point { x, y }, 2)
+    } else if let Some(patch) = mineral_target(
+        world,
+        orbital,
+        cloak_threat || blocked_pad_awaiting_scan(world, blocked_pad),
+    ) {
+        (CALL_MULE, Target::Unit(patch), 1)
+    } else {
+        return;
+    };
     external.push(Candidate {
         source: 3,
         intent: Intent::Routine,
@@ -133,10 +138,12 @@ pub(super) fn propose_with_recon_schedule(
     });
 }
 
-fn blocked_pad_scan_point(world: &World, blocked_pad: Option<(f32, f32)>) -> Option<(f32, f32)> {
-    let (bx, by) = blocked_pad?;
+fn blocked_pad_awaiting_scan(world: &World, blocked_pad: Option<(f32, f32)>) -> bool {
+    let Some((bx, by)) = blocked_pad else {
+        return false;
+    };
     if !bx.is_finite() || !by.is_finite() {
-        return None;
+        return false;
     }
     let covered_by_scan = world.effects.iter().any(|s| {
         s.id == 6
@@ -144,9 +151,6 @@ fn blocked_pad_scan_point(world: &World, blocked_pad: Option<(f32, f32)>) -> Opt
                 .iter()
                 .any(|&(sx, sy)| (sx - bx).hypot(sy - by) <= 10.0)
     });
-    if covered_by_scan {
-        return None;
-    }
     let covered_by_detector = world.allies.values().any(|a| {
         matches!(a.kind, 23 | 56 | 66 | 82 | 99 | 129 | 1911 | 1912)
             && a.health > 0.0
@@ -155,10 +159,34 @@ fn blocked_pad_scan_point(world: &World, blocked_pad: Option<(f32, f32)>) -> Opt
             && !world.dead_units.contains(&a.tag)
             && (a.x - bx).hypot(a.y - by) <= 10.5
     });
-    if covered_by_detector {
+    !covered_by_scan && !covered_by_detector
+}
+
+fn blocked_pad_scan_point(
+    world: &World,
+    data: &UnitData,
+    blocked_pad: Option<(f32, f32)>,
+) -> Option<(f32, f32)> {
+    if !blocked_pad_awaiting_scan(world, blocked_pad) {
         return None;
     }
-    Some((bx, by))
+    let (bx, by) = blocked_pad?;
+    // Only spend 50e on Orbital Scan once an armed ground clearer is within 18t of
+    // the blocked pad so the revealed burrowed unit/tumor can actually be killed (#701).
+    let armed_ground_nearby = world.allies.values().any(|a| {
+        a.health > 0.0
+            && a.progress >= 1.0
+            && !a.hallucination
+            && !a.flying
+            && !mothman::perception::worker(a)
+            && !world.dead_units.contains(&a.tag)
+            && (a.x - bx).hypot(a.y - by) <= 18.0
+            && data
+                .units
+                .get(&a.kind)
+                .is_some_and(|k| !k.structure && mothman::perception::ground_range(a, k) > 0.0)
+    });
+    armed_ground_nearby.then_some((bx, by))
 }
 
 fn info_scan_point(
@@ -763,10 +791,36 @@ mod tests {
     fn scans_blocked_pad_and_dark_info_recon_respecting_vision_and_cloak_reserve() {
         let mut world = line();
         world.tick = 7000;
-        let data = UnitData::default();
+        let mut data = UnitData::default();
+        data.units.insert(
+            48,
+            UnitType {
+                ground_range: 5.0,
+                ..Default::default()
+            },
+        );
         let mut orders = Vec::new();
 
-        // 1. Persistently blocked expansion pad triggers immediate scan (even at 50 energy).
+        // 1a. Blocked pad with NO armed ground unit within 18t holds 50e scan reserve instead
+        //     of wasting Scan (or spending it on MULE) before clearers arrive (#701).
+        propose_with_recon(
+            &world,
+            None,
+            &data,
+            false,
+            false,
+            false,
+            Some((25.0, 0.0)),
+            None,
+            &mut orders,
+        );
+        assert!(
+            orders.is_empty(),
+            "must hold 50e scan reserve until armed clearer arrives within 18t: {orders:?}"
+        );
+
+        // 1b. Once an armed Marine arrives within 18t of blocked pad (25, 0), fire immediate 50e Scan.
+        world.allies.insert(50, unit(50, 48, 14.0));
         propose_with_recon(
             &world,
             None,
@@ -781,6 +835,7 @@ mod tests {
         assert_eq!(orders.len(), 1);
         assert_eq!(orders[0].ability, SCAN);
         assert_eq!(orders[0].target, Target::Point { x: 25.0, y: 0.0 });
+        world.allies.remove(&50);
 
         // 2a. At 50 energy without surplus, dark recon yields to MULE economy first.
         orders.clear();

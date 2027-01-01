@@ -10,7 +10,10 @@ use std::num::NonZeroU32;
 
 type Point = (f32, f32);
 pub(super) const SOURCE: u32 = 32;
+const STOP: u32 = 4;
 const MOVE: u32 = 16;
+const PATROL: u32 = 17;
+const HOLD_POSITION: u32 = 18;
 const ATTACK: u32 = 23;
 pub(super) const HALL_HALF: f32 = 2.5;
 const EXIT_MARGIN: f32 = 0.75;
@@ -46,6 +49,24 @@ fn overlaps(pad: Point, u: &Unit, kind: &UnitType) -> bool {
 
 fn unused(u: &Unit, external: &[Candidate]) -> bool {
     u.orders.is_empty() && !external.iter().any(|order| order.tags.contains(&u.tag))
+}
+
+// Nudge non-fighting friendly units out of a rejected 5x5 expansion footprint
+// even when they hold routine/hold/patrol orders or a MOVE targeting inside the pad,
+// without interrupting outbound moves, combat attacks, builds, or active mining (#701).
+fn nudgeable_ally(u: &Unit, pad: Point, external: &[Candidate]) -> bool {
+    if external.iter().any(|order| order.tags.contains(&u.tag)) {
+        return false;
+    }
+    match u.orders.as_slice() {
+        [] => true,
+        [order] if matches!(order.ability, STOP | PATROL | HOLD_POSITION) => true,
+        [order] if order.ability == MOVE => order.point_xy().is_some_and(|(tx, ty)| {
+            let margin = HALL_HALF + u.radius.max(0.01) + 0.25;
+            (tx - pad.0).abs() < margin && (ty - pad.1).abs() < margin
+        }),
+        _ => false,
+    }
 }
 
 // A successful placement query can ignore mobile allies. A landing still
@@ -120,7 +141,16 @@ pub(super) fn propose<E>(
     let ally = world
         .allies
         .values()
-        .filter(|u| free(u))
+        .filter(|u| {
+            live_ground(world, u)
+                && u.progress >= 1.
+                && nudgeable_ally(u, pad, external)
+                && kind(u).is_some_and(|k| !k.structure && k.movement_speed > 0.)
+                && !world
+                    .enemies
+                    .values()
+                    .any(|e| dangerous(e, point(u), u.radius + EXIT_MARGIN))
+        })
         .filter(|u| kind(u).is_some_and(|k| overlaps(pad, u, k)))
         .min_by_key(|u| u.tag);
     if let Some(unit) = ally {
@@ -319,5 +349,50 @@ mod tests {
         world.enemies.insert(4, unit(4, 105, 4., 1.));
         propose(&world, &types(), (0., 0.), true, query, &mut orders).unwrap();
         assert!(orders.is_empty());
+    }
+
+    #[test]
+    fn w25_nudges_hold_patrol_and_inpad_move_allies_without_interrupting_combat_or_outbound_move() {
+        let data = types();
+        let path_fn = |_tag, sites: &[Point]| {
+            Ok::<_, ()>(sites.iter().map(|&s| distance((0.0, 0.0), s)).collect())
+        };
+
+        // 1. Hold Position, Patrol, and MOVE targeting inside the 5x5 pad all get nudged out.
+        for order in [
+            Order::none(HOLD_POSITION),
+            Order::point(PATROL, 1.0, 1.0),
+            Order::point(MOVE, 0.5, 0.5),
+        ] {
+            let mut world = World::default();
+            let mut marine = unit(1, 48, 0.0, 0.0);
+            marine.orders.push(order);
+            world.allies.insert(1, marine);
+            let mut orders = Vec::new();
+            propose(&world, &data, (0.0, 0.0), false, path_fn, &mut orders).unwrap();
+            assert_eq!(
+                orders.len(),
+                1,
+                "expected routine order {order:?} inside pad to be nudged out"
+            );
+            assert_eq!(orders[0].ability, MOVE);
+        }
+
+        // 2. MOVE already heading outside the 5x5 pad and ATTACK orders are NOT interrupted.
+        for order in [
+            Order::point(MOVE, 10.0, 0.0),
+            Order::point(ATTACK, 10.0, 0.0),
+        ] {
+            let mut world = World::default();
+            let mut marine = unit(1, 48, 0.0, 0.0);
+            marine.orders.push(order);
+            world.allies.insert(1, marine);
+            let mut orders = Vec::new();
+            propose(&world, &data, (0.0, 0.0), false, path_fn, &mut orders).unwrap();
+            assert!(
+                orders.is_empty(),
+                "outbound/combat order {order:?} must not be interrupted"
+            );
+        }
     }
 }

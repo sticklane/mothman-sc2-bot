@@ -26,7 +26,9 @@ const INJECT_RESERVE: f32 = 25.;
 // Limit the walk to an opportunistic Queen cast.
 const QUEEN_REACH: f32 = 6.5;
 const TUMOR_REACH: f32 = 9.;
-const HALL_AND_TUMOR_HALF_WIDTHS: f32 = 3.;
+// Strict 1-tile safety margin outside 5x5 expansion footprints (half 2.5 + tumor 0.5 + 1.0)
+// so own Creep Tumors never self-block future Hatcheries even under half-tile rounding (#701).
+const HALL_AND_TUMOR_HALF_WIDTHS: f32 = 4.;
 const REJECT_BACKOFF_LOOPS: u32 = 112;
 
 #[derive(Default)]
@@ -88,6 +90,11 @@ fn ability(world: &World, data: &UnitData, unit: &Unit, threatened: bool) -> Opt
 
 // SC2 may approve a tumor placement even when another unit blocks
 // the Queen's approach. A mature tumor spreads without walking.
+fn clears_expansion_pad(site: Point, hall_center: Point) -> bool {
+    (site.0 - hall_center.0).abs() >= HALL_AND_TUMOR_HALF_WIDTHS
+        || (site.1 - hall_center.1).abs() >= HALL_AND_TUMOR_HALF_WIDTHS
+}
+
 fn blocks_tile(unit: &Unit, site: Point) -> bool {
     (unit.x - site.0).abs().max((unit.y - site.1).abs()) < unit.radius + 0.5
 }
@@ -288,10 +295,9 @@ impl Creep {
                             || walkable_queen_approach(world, data, map, unit, (x, y)))
                         && !matches!(world.visibility(x, y), Some(0 | 1))
                         && !hostile_ground_near(world, data, (x, y), 0.)
-                        && lines.iter().all(|&(hx, hy)| {
-                            (x - hx).abs() >= HALL_AND_TUMOR_HALF_WIDTHS
-                                || (y - hy).abs() >= HALL_AND_TUMOR_HALF_WIDTHS
-                        })
+                        && lines
+                            .iter()
+                            .all(|&hall_center| clears_expansion_pad((x, y), hall_center))
                         && !world.allies.values().any(|other| {
                             alive(world, other)
                                 && ((matches!(other.kind, 87 | 137 | 138)
@@ -461,5 +467,13 @@ mod tests {
             Some(&(5_000 + REJECT_BACKOFF_LOOPS))
         );
         assert!(creep.offered.contains(&(7, (5, 8))));
+        assert!(
+            !clears_expansion_pad((13.5, 10.0), (10.0, 10.0)),
+            "tumor 3.5t from expansion center must be rejected to keep 5x5 footprint clear"
+        );
+        assert!(
+            clears_expansion_pad((14.0, 10.0), (10.0, 10.0)),
+            "tumor 4.0t from expansion center clears 5x5 footprint with full safety margin"
+        );
     }
 }

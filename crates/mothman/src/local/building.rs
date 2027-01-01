@@ -1198,6 +1198,12 @@ pub(super) fn home_grid(
         .values()
         .filter(|r| r.mineral_contents > 0 || r.vespene_contents > 0)
         .collect();
+    // Keep non-hall structures (Pylons, Depots, production, tech) strictly outside
+    // unoccupied 5x5 expansion town-hall footprints so we never self-block future bases (#701).
+    let exp_pads: Vec<(f32, f32)> = expansion_sites(hall, world, data)
+        .into_iter()
+        .filter_map(|group| group.first().copied())
+        .collect();
     let mut sites = Vec::new();
     for dx in -HOME_RADIUS..=HOME_RADIUS {
         for dy in -HOME_RADIUS..=HOME_RADIUS {
@@ -1207,6 +1213,10 @@ pub(super) fn home_grid(
             if ((3.5 + half)..=HOME_RADIUS as f32).contains(&d)
                 && world.wall.as_ref().is_none_or(|w| w.clear((x, y), half))
                 && clear_of_pads((x, y), half, &pads)
+                && exp_pads.iter().all(|&(ex, ey)| {
+                    (x - ex).abs() >= HALL_WIDTH * 0.5 + half
+                        || (y - ey).abs() >= HALL_WIDTH * 0.5 + half
+                })
                 && exits.iter().all(|options| {
                     options
                         .iter()
@@ -1427,6 +1437,9 @@ fn grouped_expansion_sites(
         if !sites.is_empty() {
             sites.sort_by(|a, b| a.1.total_cmp(&b.1));
             let center = sites[0].0;
+            // Never dodge 3+ tiles off the optimal mineral-line center just to place
+            // around a 1-tile burrowed Zergling; let clearing or the next clean base handle it (#701).
+            sites.retain(|&(pt, _)| (pt.0 - center.0).hypot(pt.1 - center.1) < 3.0);
             covered.extend(line.iter().filter_map(|(resource, mineral, _)| {
                 (*mineral && distance(center, resource) <= 10.).then_some(resource.tag)
             }));
@@ -2341,5 +2354,100 @@ mod tests {
         assert!(sites.iter().all(|&(x, y)| x.fract() == 0.5
             && y.fract() == 0.5
             && (x - 34.5).hypot(y - 33.5) > 5.));
+    }
+
+    #[test]
+    fn w25_expansion_sites_reject_3tile_offcenter_and_home_grid_clears_expansion_pads() {
+        let mut data = UnitData::default();
+        data.units.insert(
+            341,
+            UnitType {
+                has_minerals: true,
+                ..Default::default()
+            },
+        );
+        data.units.insert(
+            342,
+            UnitType {
+                has_vespene: true,
+                ..Default::default()
+            },
+        );
+        let mut w = World::default();
+        let hall = Unit {
+            tag: 1,
+            kind: 86,
+            x: 20.5,
+            y: 20.5,
+            health: 1500.0,
+            progress: 1.0,
+            ..Default::default()
+        };
+        w.allies.insert(1, hall.clone());
+        // Expansion mineral line ~13t east of main hall (within HOME_RADIUS=14 so home_grid sees it).
+        let base_x = 33.5;
+        let base_y = 20.5;
+        for (i, &(dx, dy)) in [
+            (6.0, -3.5),
+            (6.0, -2.5),
+            (6.0, -1.5),
+            (6.0, -0.5),
+            (6.0, 0.5),
+            (6.0, 1.5),
+            (6.0, 2.5),
+            (6.0, 3.5),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let tag = 100 + i as u64;
+            w.neutral.insert(
+                tag,
+                Unit {
+                    tag,
+                    kind: 341,
+                    x: base_x + dx,
+                    y: base_y + dy,
+                    mineral_contents: 1500,
+                    ..Default::default()
+                },
+            );
+        }
+        w.neutral.insert(
+            200,
+            Unit {
+                tag: 200,
+                kind: 342,
+                x: base_x + 3.0,
+                y: base_y + 6.0,
+                vespene_contents: 2250,
+                ..Default::default()
+            },
+        );
+
+        let groups = expansion_sites(&hall, &w, &data);
+        assert_eq!(groups.len(), 1);
+        let center = groups[0][0];
+        // 1. Every candidate center in the expansion group stays strictly < 3.0 tiles from optimal center.
+        assert!(
+            groups[0]
+                .iter()
+                .all(|&(x, y)| (x - center.0).hypot(y - center.1) < 3.0),
+            "expansion_sites must never offer 3+ tile off-center dodge placements: {:?}",
+            groups[0]
+        );
+
+        // 2. Non-hall home_grid (Production 3x3 and Supply 2x2) stays strictly outside the 5x5 expansion pad.
+        for fp in [Footprint::Production, Footprint::Supply] {
+            let half = fp.half_width();
+            let sites = home_grid(&hall, &w, &data, fp);
+            assert!(
+                sites
+                    .iter()
+                    .all(|&(x, y)| (x - center.0).abs() >= HALL_WIDTH * 0.5 + half
+                        || (y - center.1).abs() >= HALL_WIDTH * 0.5 + half),
+                "non-hall home_grid site must not overlap unoccupied 5x5 expansion footprint"
+            );
+        }
     }
 }

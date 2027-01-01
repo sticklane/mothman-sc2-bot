@@ -107,8 +107,13 @@ pub struct Runtime {
 }
 
 // Multiple dispatches can identify a site without identifying a command.
+// Bound the ambiguity window so a past Pad #1 failure never permanently poisons
+// `common_point` to `None` when the same worker later attempts Pad #2 (#701).
+const ATTEMPT_AMBIGUITY_WINDOW: u32 = 64;
+
 struct Attempts {
     only_tick: Option<u32>,
+    last_tick: u32,
     common_point: Option<(f32, f32)>,
 }
 
@@ -322,6 +327,7 @@ impl Runtime {
                 }
             }
         }
+        self.confirm_observed_primaries(world);
         self.reconcile(world);
         for &tag in &world.dead_units {
             self.primary.remove(&tag);
@@ -343,13 +349,22 @@ impl Runtime {
                         .or_default()
                         .entry(*ability)
                         .and_modify(|history| {
-                            history.only_tick = None;
-                            if history.common_point != point {
-                                history.common_point = None;
+                            if world.tick.saturating_sub(history.last_tick)
+                                >= ATTEMPT_AMBIGUITY_WINDOW
+                            {
+                                history.only_tick = Some(world.tick);
+                                history.common_point = point;
+                            } else {
+                                history.only_tick = None;
+                                if history.common_point != point {
+                                    history.common_point = None;
+                                }
                             }
+                            history.last_tick = world.tick;
                         })
                         .or_insert(Attempts {
                             only_tick: Some(world.tick),
+                            last_tick: world.tick,
                             common_point: point,
                         });
                 }
@@ -502,6 +517,31 @@ impl Runtime {
                 order.ability == primary.ability && order.to_target() == primary.target
             });
         (!still_observed).then_some((*primary, history))
+    }
+
+    /// Once SC2 explicitly displays our latest primary build order on `unit.orders`,
+    /// any earlier build command on that worker has been replaced, so anchor `Attempts`
+    /// cleanly to this observed site instead of keeping a stale `None` from an older pad (#701).
+    fn confirm_observed_primaries(&mut self, world: &World) {
+        for (&tag, primary) in &self.primary {
+            let observed = world
+                .allies
+                .get(&tag)
+                .and_then(|unit| unit.orders.first())
+                .is_some_and(|order| {
+                    order.ability == primary.ability && order.to_target() == primary.target
+                });
+            if observed && let Some(point) = world.placement_point(primary.target) {
+                self.attempts.entry(tag).or_default().insert(
+                    primary.ability,
+                    Attempts {
+                        only_tick: Some(primary.tick),
+                        last_tick: world.tick,
+                        common_point: Some(point),
+                    },
+                );
+            }
+        }
     }
 
     fn reconcile(&mut self, world: &World) {

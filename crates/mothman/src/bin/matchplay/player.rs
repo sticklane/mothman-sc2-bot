@@ -1081,17 +1081,7 @@ pub fn play(
                         script.release,
                     )
                 {
-                    if let Some(existing) = blocked_expansion_pads
-                        .iter_mut()
-                        .find(|&&mut ((bx, by), _)| (bx - pad.0).hypot(by - pad.1) <= 6.0)
-                    {
-                        existing.1 = world.tick;
-                    } else {
-                        blocked_expansion_pads.push((pad, world.tick));
-                        if blocked_expansion_pads.len() > 4 {
-                            blocked_expansion_pads.remove(0);
-                        }
-                    }
+                    record_blocked_expansion_pad(&mut blocked_expansion_pads, pad, world.tick);
                 }
             }
             if (recorded || expansion_error) && stats.failed_sites.len() < 8 {
@@ -1215,40 +1205,16 @@ pub fn play(
         frame.worker_raid = danger.workers;
         frame.observe_pull(&world, &mut pull_income);
         let threatened = danger.workers || danger.cannons || danger.rush || danger.unsafe_natural;
-        // Expire stale (> 400L) or verified-clear blocked expansion pads (#459).
-        blocked_expansion_pads.retain(|&((px, py), ts)| {
-            if world.tick.saturating_sub(ts) > 400 {
-                return false;
-            }
-            let visible_now = world.visibility(px, py) == Some(2);
-            let detected_now = world.effects.iter().any(|ef| {
-                ef.id == 6
-                    && ef.alliance == 1
-                    && ef
-                        .positions
-                        .iter()
-                        .any(|&(sx, sy)| (sx - px).hypot(sy - py) <= 10.5)
-            }) || world.allies.values().any(|a| {
-                matches!(a.kind, 23 | 56 | 66 | 82 | 99 | 129 | 1911 | 1912)
-                    && a.health > 0.0
-                    && a.progress >= 1.0
-                    && !a.hallucination
-                    && !world.dead_units.contains(&a.tag)
-                    && (a.x - px).hypot(a.y - py) <= 10.5
-            });
-            let enemy_still_here = world
-                .enemies
-                .values()
-                .chain(world.hidden_enemies.values())
-                .any(|e| {
-                    !e.hallucination
-                        && !world.dead_units.contains(&e.tag)
-                        && (e.x - px).hypot(e.y - py) <= 6.5
-                });
-            !(visible_now && detected_now && !enemy_still_here)
-        });
+        // Expire stale (> 1120L / 50s) or verified-clear blocked expansion pads (#459, #701).
+        retain_blocked_expansion_pads(&mut blocked_expansion_pads, &world, race);
         let active_blocked_pad =
             refused_pad.or_else(|| blocked_expansion_pads.first().map(|&(p, _)| p));
+        let blocked_pad_home = mothman::local::building::home_hall(&world).map(|h| (h.x, h.y));
+        let active_blocked_clear_target = active_blocked_pad
+            .map(|pad| blocked_pad_clear_target(&world, race, pad, blocked_pad_home));
+        let pad_needs_detector = active_blocked_pad
+            .is_some_and(|pad| suspected_hidden_pad_blocker(&world, &data, race, pad))
+            && own_mobile_detector_count(&world) == 0;
         let mut meta_adv = macro_meta.current();
         let rem_res_ratio = map_graph
             .as_ref()
@@ -1395,7 +1361,7 @@ pub fn play(
                         (meta_adv.eco_targets[mothman::local::macro_meta::ECO_WORKERS] * 100.0)
                             .round() as u32
                     }),
-                    blocked_expansion_pad: active_blocked_pad,
+                    blocked_expansion_pad: active_blocked_clear_target,
                     reinforce_mode: if threatened {
                         mothman::local::ops_pointer::REINFORCE_DIVERT_HOME
                     } else {
@@ -1404,7 +1370,7 @@ pub fn play(
                 };
                 last_ops_directives = ops_directives;
             } else {
-                ops_directives.blocked_expansion_pad = active_blocked_pad;
+                ops_directives.blocked_expansion_pad = active_blocked_clear_target;
                 ops_directives.intel_changeling =
                     meta_adv.intel_probs[mothman::local::macro_meta::INTEL_CHANGELING_DROP];
                 ops_directives.intel_halluc =
@@ -1427,7 +1393,7 @@ pub fn play(
             resolved_opponent.is_some(),
             script.release,
         );
-        let detect_alert = seen_cloak_burrow || meta_adv.need_mobile_detector;
+        let detect_alert = seen_cloak_burrow || meta_adv.need_mobile_detector || pad_needs_detector;
         apply_playstyle_tilt(
             world.tick,
             past_opening,
@@ -3875,10 +3841,14 @@ pub fn play(
                     && ovs.total_units() < 2
                 {
                     let cur_ovs = ovs.total_units();
-                    let want_ovs =
-                        (cur_ovs == 0 && recon_p >= 0.22) || (cur_ovs == 1 && recon_p >= 0.34);
+                    let urgent_pad_ovs = cur_ovs == 0 && pad_needs_detector;
+                    let want_ovs = urgent_pad_ovs
+                        || (cur_ovs == 0 && recon_p >= 0.22)
+                        || (cur_ovs == 1 && recon_p >= 0.34);
                     if want_ovs {
-                        let scaled_p = if cur_ovs == 0 {
+                        let scaled_p = if urgent_pad_ovs {
+                            0.94
+                        } else if cur_ovs == 0 {
                             (recon_p * 2.2).clamp(0.65, 0.92)
                         } else {
                             (recon_p * 1.6).clamp(0.48, 0.85)
@@ -3889,7 +3859,7 @@ pub fn play(
                             scaled_p,
                             cur_ovs as f32,
                             1.2,
-                            false,
+                            urgent_pad_ovs,
                             macro_plan::SoftMacroAction::Unit(ovs),
                         );
                     }
@@ -4852,7 +4822,7 @@ pub fn play(
                     recent_scan,
                     recent_info_scan,
                     scheduled_info_scan,
-                    active_blocked_pad,
+                    active_blocked_clear_target,
                     info_scan,
                     &mut external,
                 );
@@ -5160,8 +5130,9 @@ pub fn play(
                     }
                 }
                 // If an expansion pad is persistently blocked (e.g. burrowed Ling / hidden Creep
-                // Tumor), dispatch the nearest detector directly to illuminate the blocked pad (#459)!
-                if let Some(pad) = active_blocked_pad
+                // Tumor), dispatch the nearest detector directly to illuminate the blocked pad
+                // (or creep edge for Terran/Protoss on enemy creep) (#459, #701)!
+                if let Some(pad) = active_blocked_clear_target
                     && post_opening
                 {
                     hidden_threats.push(pad);
@@ -5314,14 +5285,8 @@ pub fn play(
             .filter(|s| s.tick == world.tick)
             .and_then(|s| s.refused_pad)
             && post_opening
-            && !blocked_expansion_pads
-                .iter()
-                .any(|&((bx, by), _)| (bx - pad.0).hypot(by - pad.1) <= 6.0)
         {
-            blocked_expansion_pads.push((pad, world.tick));
-            if blocked_expansion_pads.len() > 4 {
-                blocked_expansion_pads.remove(0);
-            }
+            record_blocked_expansion_pad(&mut blocked_expansion_pads, pad, world.tick);
         }
         if let Some(pad) = pad_to_clear
             && !frame.worker_raid
@@ -5826,6 +5791,17 @@ pub fn play(
                                 world
                                     .placement_failures
                                     .record(world.tick, *ability, point, *result);
+                                let is_exp_ability = data
+                                    .units
+                                    .get(&OpeningBuilding::expansion(race).kind())
+                                    .is_some_and(|hall| hall.ability == *ability);
+                                if is_exp_ability && result.0 == 44 {
+                                    record_blocked_expansion_pad(
+                                        &mut blocked_expansion_pads,
+                                        point,
+                                        world.tick,
+                                    );
+                                }
                             }
                             admitted.retain(|s| !tags.contains(&s.producer.0));
                         }
@@ -6717,6 +6693,140 @@ fn protoss_colossus_comp_params(
     } else {
         (base_p, 2.5)
     }
+}
+
+/// 50s TTL for blocked expansion pads so cross-map detectors have time to arrive (#701).
+const BLOCKED_EXPANSION_PAD_TTL: u32 = 1120;
+
+fn record_blocked_expansion_pad(pads: &mut Vec<((f32, f32), u32)>, pad: (f32, f32), tick: u32) {
+    if let Some(existing) = pads
+        .iter_mut()
+        .find(|&&mut ((bx, by), _)| (bx - pad.0).hypot(by - pad.1) <= 6.0)
+    {
+        existing.1 = tick;
+    } else {
+        pads.push((pad, tick));
+        if pads.len() > 4 {
+            pads.remove(0);
+        }
+    }
+}
+
+fn retain_blocked_expansion_pads(
+    pads: &mut Vec<((f32, f32), u32)>,
+    world: &World,
+    race: WorkerRace,
+) {
+    pads.retain(|&((px, py), ts)| {
+        if world.tick.saturating_sub(ts) > BLOCKED_EXPANSION_PAD_TTL {
+            return false;
+        }
+        let visible_now = world.visibility(px, py) == Some(2);
+        let detected_now = world.effects.iter().any(|ef| {
+            ef.id == 6
+                && ef.alliance == 1
+                && ef
+                    .positions
+                    .iter()
+                    .any(|&(sx, sy)| (sx - px).hypot(sy - py) <= 10.5)
+        }) || world.allies.values().any(|a| {
+            matches!(a.kind, 23 | 56 | 66 | 82 | 99 | 129 | 1911 | 1912)
+                && a.health > 0.0
+                && a.progress >= 1.0
+                && !a.hallucination
+                && !world.dead_units.contains(&a.tag)
+                && (a.x - px).hypot(a.y - py) <= 10.5
+        });
+        let enemy_still_here = world
+            .enemies
+            .values()
+            .chain(world.hidden_enemies.values())
+            .any(|e| {
+                !e.hallucination
+                    && !world.dead_units.contains(&e.tag)
+                    && (e.x - px).hypot(e.y - py) <= 6.5
+            });
+        let enemy_creep_here = race != WorkerRace::Zerg && world.on_creep(px, py);
+        !(visible_now && detected_now && !enemy_still_here && !enemy_creep_here)
+    });
+}
+
+/// For Terran/Protoss blocked by enemy creep, direct detector and clearers toward the visible
+/// Creep Tumor or the creep edge/source side instead of hovering only over an empty 5x5 center (#701).
+fn blocked_pad_clear_target(
+    world: &World,
+    race: WorkerRace,
+    pad: (f32, f32),
+    home: Option<(f32, f32)>,
+) -> (f32, f32) {
+    if race == WorkerRace::Zerg || !world.on_creep(pad.0, pad.1) {
+        return pad;
+    }
+    if let Some(tumor) = world
+        .enemies
+        .values()
+        .chain(world.hidden_enemies.values())
+        .filter(|e| {
+            matches!(e.kind, 87 | 137 | 138)
+                && !e.hallucination
+                && !world.dead_units.contains(&e.tag)
+                && (e.x - pad.0).hypot(e.y - pad.1) <= 14.0
+        })
+        .min_by(|a, b| {
+            (a.x - pad.0)
+                .hypot(a.y - pad.1)
+                .total_cmp(&(b.x - pad.0).hypot(b.y - pad.1))
+                .then(a.tag.cmp(&b.tag))
+        })
+    {
+        return (tumor.x, tumor.y);
+    }
+    // Sample a 6-tile ring around the pad and aim toward the creep-covered side farthest
+    // from our home base (where the hidden Creep Tumor most likely sits).
+    let mut best: Option<((f32, f32), f32)> = None;
+    for step in 0..8 {
+        let ang = step as f32 * std::f32::consts::FRAC_PI_4;
+        let cand = (pad.0 + ang.cos() * 6.0, pad.1 + ang.sin() * 6.0);
+        if world.on_creep(cand.0, cand.1) {
+            let score = home.map_or(0.0, |(hx, hy)| (cand.0 - hx).hypot(cand.1 - hy));
+            if best.is_none_or(|(_, bscore)| score > bscore) {
+                best = Some((cand, score));
+            }
+        }
+    }
+    best.map_or(pad, |(pt, _)| pt)
+}
+
+fn own_mobile_detector_count(world: &World) -> usize {
+    world
+        .allies
+        .values()
+        .filter(|u| {
+            matches!(u.kind, 56 | 82 | 128 | 129 | 1911 | 1912)
+                && u.health > 0.0
+                && !u.hallucination
+                && !world.dead_units.contains(&u.tag)
+        })
+        .count()
+}
+
+fn suspected_hidden_pad_blocker(
+    world: &World,
+    data: &UnitData,
+    race: WorkerRace,
+    pad: (f32, f32),
+) -> bool {
+    if race != WorkerRace::Zerg && world.on_creep(pad.0, pad.1) {
+        return true;
+    }
+    let visible_enemy_overlap = world.enemies.values().any(|e| {
+        e.health > 0.0
+            && !e.flying
+            && !e.hallucination
+            && !world.dead_units.contains(&e.tag)
+            && (e.x - pad.0).hypot(e.y - pad.1) <= 6.0
+    });
+    !visible_enemy_overlap && !clear_pad::occupied(world, data, pad)
 }
 
 /// Zerg Hydralisk utility probability: eliminates dead `> 0.0` sigmoid fallback so Hydralisks
@@ -8454,5 +8564,58 @@ mod rejection_tests {
         // 3. Normal ground-heavy ZvP keeps z_lurker active cleanly.
         let p_ground = zerg_lurker_comp_prob(false, true, 0.40, 0.50, 0.30, 0.72);
         assert!((p_ground - 0.72).abs() < 1e-6);
+    }
+
+    #[test]
+    fn w25_blocked_expansion_pad_ttl_creep_target_and_hidden_detector_trigger() {
+        let mut pads = Vec::new();
+        record_blocked_expansion_pad(&mut pads, (30.5, 30.5), 5_000);
+        assert_eq!(pads.len(), 1);
+        // Deduplicates nearby repeat rejects within 6t and refreshes timestamp.
+        record_blocked_expansion_pad(&mut pads, (31.0, 30.5), 5_100);
+        assert_eq!(pads.len(), 1);
+        assert_eq!(pads[0].1, 5_100);
+
+        // 1. 1120L (50s) TTL retains pad past old 400L cutoff (e.g. at dt = 800L) and expires > 1120L.
+        let mut w = World {
+            tick: 5_900,
+            ..Default::default()
+        };
+        retain_blocked_expansion_pads(&mut pads, &w, WorkerRace::Zerg);
+        assert_eq!(pads.len(), 1, "blocked pad must persist for 50s (1120L)");
+        w.tick = 6_300;
+        retain_blocked_expansion_pads(&mut pads, &w, WorkerRace::Zerg);
+        assert!(pads.is_empty(), "blocked pad must expire past 1120L TTL");
+
+        // 2. Unexplained blocked pad (no visible enemy/ally overlap) triggers hidden detector need.
+        let data = UnitData::default();
+        assert!(suspected_hidden_pad_blocker(
+            &w,
+            &data,
+            WorkerRace::Zerg,
+            (30.5, 30.5)
+        ));
+        assert_eq!(own_mobile_detector_count(&w), 0);
+
+        // 3. Terran/Protoss blocked by enemy creep targets creep edge away from home (or visible tumor),
+        //    and does not early-expire while creep remains on the pad.
+        let mut creep_pixels = vec![0u8; 64 * 64];
+        for y in 26..42 {
+            for x in 28..42 {
+                creep_pixels[y * 64 + x] = 1;
+            }
+        }
+        w.creep_map = mothman::world::CreepMap::from_pixels(64, 64, creep_pixels);
+        let clear_pt =
+            blocked_pad_clear_target(&w, WorkerRace::Terran, (30.5, 30.5), Some((10.0, 10.0)));
+        assert!(
+            (clear_pt.0 - 30.5).hypot(clear_pt.1 - 30.5) >= 5.0 && clear_pt.0 > 30.5,
+            "Terran on enemy creep must aim detector/clearers toward creep source edge: {clear_pt:?}"
+        );
+        // Zerg is unaffected by creep.
+        assert_eq!(
+            blocked_pad_clear_target(&w, WorkerRace::Zerg, (30.5, 30.5), Some((10.0, 10.0))),
+            (30.5, 30.5)
+        );
     }
 }
