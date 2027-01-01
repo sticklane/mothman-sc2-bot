@@ -56,6 +56,21 @@ SCHEMA_VERSION_V6 = 6
 SCHEMA_NAME_V6 = "pro-macro-meta-v6"
 FEATURE_DIM_V6 = 98
 
+SCHEMA_VERSION_V7 = 7
+SCHEMA_NAME_V7 = "pro-macro-meta-v7"
+FEATURE_DIM_V7 = 109
+
+SCHEMA_VERSION_V8 = 8
+SCHEMA_NAME_V8 = "pro-macro-meta-v8"
+FEATURE_DIM_V8 = 114
+
+POSTURE_BRANCH_LAG_LOOPS = 336
+POSTURE_DWELL_SCALE_LOOPS = 4032.0
+PREV_POSTURE_COL_START = 103
+PREV_POSTURE_COL_END = 109
+V8_FIGHT_COND_COL_START = 109
+V8_FIGHT_COND_COL_END = 114
+
 NUM_PHASE_BUCKETS = 4
 PHASE_BUCKET_BOUNDS: tuple[tuple[int, int], ...] = (
     (0, 6720),
@@ -102,6 +117,7 @@ NUM_ENDGAME = 5
 DEFAULT_NUM_INTEL_V4 = 8
 DEFAULT_NUM_INTEL_V5 = 9
 DEFAULT_NUM_ECO_TARGETS_V4 = 4
+DEFAULT_NUM_ECO_TARGETS_V7 = 7
 ECO_TARGET_CLAMP_MAX = 2.0
 LN_EPS = 1e-5
 
@@ -177,6 +193,12 @@ DEFAULT_ECO_TARGET_NAMES: tuple[str, ...] = (
     "target_workers_norm",
     "target_active_gas_geysers_norm",
     "target_orbitals_plus_pf_norm",
+)
+DEFAULT_ECO_TARGET_NAMES_V7: tuple[str, ...] = (
+    *DEFAULT_ECO_TARGET_NAMES,
+    "target_prod_sites_norm",
+    "target_zerg_hatcheries_norm",
+    "target_zerg_queens_norm",
 )
 
 PROGRESSION_WINDOWS: tuple[tuple[str, int, int], ...] = (
@@ -648,6 +670,18 @@ def validate_macro_bundle(bundle: dict[str, Any]) -> None:
         has_v4_heads = True
         is_v5 = True
         is_v6 = True
+    elif schema == SCHEMA_VERSION_V7 and name == SCHEMA_NAME_V7:
+        exp_dim = FEATURE_DIM_V7
+        has_strat = True
+        has_v4_heads = True
+        is_v5 = True
+        is_v6 = True
+    elif schema == SCHEMA_VERSION_V8 and name == SCHEMA_NAME_V8:
+        exp_dim = FEATURE_DIM_V8
+        has_strat = True
+        has_v4_heads = True
+        is_v5 = True
+        is_v6 = True
     else:
         raise ValueError(f"unexpected macro_meta schema={schema!r} name={name!r}")
 
@@ -816,8 +850,21 @@ def load_macro_net_from_bundle(bundle: dict[str, Any]) -> LoopedMacroMetaNet:
     dims = bundle["dims"]
     w = bundle["weights"]
     schema = bundle["schema"]
-    has_strat = schema in (SCHEMA_VERSION_V3, SCHEMA_VERSION_V4, SCHEMA_VERSION_V5, SCHEMA_VERSION_V6)
-    has_v4_heads = schema in (SCHEMA_VERSION_V4, SCHEMA_VERSION_V5, SCHEMA_VERSION_V6)
+    has_strat = schema in (
+        SCHEMA_VERSION_V3,
+        SCHEMA_VERSION_V4,
+        SCHEMA_VERSION_V5,
+        SCHEMA_VERSION_V6,
+        SCHEMA_VERSION_V7,
+        SCHEMA_VERSION_V8,
+    )
+    has_v4_heads = schema in (
+        SCHEMA_VERSION_V4,
+        SCHEMA_VERSION_V5,
+        SCHEMA_VERSION_V6,
+        SCHEMA_VERSION_V7,
+        SCHEMA_VERSION_V8,
+    )
     has_se = w.get("step_emb") is not None
     net = LoopedMacroMetaNet(
         feature_dim=int(bundle["feature_dim"]),
@@ -874,8 +921,21 @@ def reference_macro_forward(
 ) -> dict[str, Any]:
     """Exact zero-PyTorch NumPy forward pass matching Contract B/C/W11/W16/W21 Rust 1:1."""
     schema = bundle["schema"]
-    has_strat = schema in (SCHEMA_VERSION_V3, SCHEMA_VERSION_V4, SCHEMA_VERSION_V5, SCHEMA_VERSION_V6)
-    has_v4_heads = schema in (SCHEMA_VERSION_V4, SCHEMA_VERSION_V5, SCHEMA_VERSION_V6)
+    has_strat = schema in (
+        SCHEMA_VERSION_V3,
+        SCHEMA_VERSION_V4,
+        SCHEMA_VERSION_V5,
+        SCHEMA_VERSION_V6,
+        SCHEMA_VERSION_V7,
+        SCHEMA_VERSION_V8,
+    )
+    has_v4_heads = schema in (
+        SCHEMA_VERSION_V4,
+        SCHEMA_VERSION_V5,
+        SCHEMA_VERSION_V6,
+        SCHEMA_VERSION_V7,
+        SCHEMA_VERSION_V8,
+    )
     x = np.asarray(x_raw, dtype=np.float32)
     x = np.where(np.isfinite(x), x, 0.0)
     mean = np.asarray(bundle["norm"]["mean"], dtype=np.float32)
@@ -1142,7 +1202,7 @@ def fit_phase_temp_and_bias_binary(
     best_obj = nll_base + 3.0 * binary_ece(yt_np, p_base)
     best_t, best_b = tv, bv
     base_logit_prior = math.log(p_bar / (1.0 - p_bar))
-    for t_cand in np.geomspace(0.4, 6.0, 41):
+    for t_cand in np.geomspace(0.35, 8.0, 55):
         t_f = float(t_cand)
         scaled = lg_np / t_f
         b_center = base_logit_prior - float(scaled.mean())
@@ -1225,8 +1285,9 @@ def _asymmetric_eco_huber(
     sample_weight: torch.Tensor,
     late_mask: torch.Tensor,
     beta: float = 0.05,
+    under_pen_prod: float = 0.0,
 ) -> torch.Tensor:
-    """Smooth-L1 eco loss with 1.5x asymmetric penalty on 15m+ gas under-pred & worker over-pred."""
+    """Smooth-L1 eco loss with 15m+ gas/worker asymmetry and v7/v8 prod-capacity weighting."""
     m = mask.to(pred.dtype)
     err = pred - target
     l1 = F.smooth_l1_loss(pred, target, beta=beta, reduction="none")
@@ -1235,8 +1296,222 @@ def _asymmetric_eco_huber(
         lm = late_mask.to(pred.dtype)
         asym[:, 1] = 1.0 + 0.25 * lm * (err[:, 1] > 0.0).to(pred.dtype)
         asym[:, 2] = 1.0 + 0.28 * lm * (err[:, 2] < 0.0).to(pred.dtype)
+    if pred.size(1) >= DEFAULT_NUM_ECO_TARGETS_V7:
+        if under_pen_prod > 0.0:
+            asym[:, 4:7] = asym[:, 4:7] * (1.35 * (1.0 + under_pen_prod * (err[:, 4:7] < 0.0).to(pred.dtype)))
+        else:
+            asym[:, 4:7] = asym[:, 4:7] * 1.35
     w = m * asym * sample_weight.unsqueeze(-1)
     return (l1 * w).sum() / w.sum().clamp_min(1.0)
+
+
+def compute_anti_stall_metrics(
+    x_raw: np.ndarray,
+    y_eco_true: np.ndarray,
+    y_eco_pred: np.ndarray,
+    y_eco_mask: np.ndarray,
+    ticks: np.ndarray | None,
+    *,
+    tick_lo: int = 6720,
+    tick_hi: int = 13440,
+    ramp_margin: float = 0.35,
+) -> dict[str, Any]:
+    """Closed-loop 5m-10m production ramp anti-stall metric on `eco[4..6]` (#735/#738).
+
+    Measures, on 5m-10m validation states where pros actually add `>= 1` production site,
+    Zerg Hatchery, or Zerg Queen in the lookahead window (`target_raw >= current_raw + 1`),
+    what fraction of model predictions exceed `current_raw + 0.35` (triggering growth under
+    Rust's growth-preserving ramp ceiling instead of rounding down to zero delta).
+    """
+    if (
+        len(x_raw) == 0
+        or x_raw.shape[1] < 100
+        or y_eco_true.shape[1] < DEFAULT_NUM_ECO_TARGETS_V7
+        or y_eco_pred.shape[1] < DEFAULT_NUM_ECO_TARGETS_V7
+    ):
+        return {
+            "anti_stall_ramp_rate": 0.0,
+            "anti_stall_prod_ramp_rate": 0.0,
+            "anti_stall_hatch_ramp_rate": 0.0,
+            "anti_stall_queen_ramp_rate": 0.0,
+            "total_ramp_states": 0,
+            "per_head": {},
+        }
+    if ticks is not None:
+        tk = np.asarray(ticks, dtype=np.int64)
+    else:
+        tk = np.rint(1344.0 * np.expm1(3.0 * x_raw[:, 7].astype(np.float64))).astype(np.int64)
+    mid_m = (tk >= tick_lo) & (tk <= tick_hi)
+    specs = (
+        ("prod_sites", "anti_stall_prod_ramp_rate", 4, 17, 12.0, 16.0),
+        ("zerg_hatches", "anti_stall_hatch_ramp_rate", 5, 99, 8.0, 8.0),
+        ("zerg_queens", "anti_stall_queen_ramp_rate", 6, 98, 12.0, 12.0),
+    )
+    per_head: dict[str, Any] = {}
+    out: dict[str, Any] = {}
+    tot_hits = 0
+    tot_n = 0
+    for hname, out_key, eco_col, feat_col, feat_scale, tgt_scale in specs:
+        sel = mid_m & np.asarray(y_eco_mask[:, eco_col], dtype=np.bool_)
+        if not sel.any():
+            per_head[hname] = {"n_mid": 0, "n_ramp": 0, "ramp_rate": 0.0, "round_ramp_rate": 0.0}
+            out[out_key] = 0.0
+            continue
+        cur = np.asarray(x_raw[sel, feat_col], dtype=np.float32) * feat_scale
+        tgt = np.asarray(y_eco_true[sel, eco_col], dtype=np.float32) * tgt_scale
+        prd = np.clip(np.asarray(y_eco_pred[sel, eco_col], dtype=np.float32), 0.0, ECO_TARGET_CLAMP_MAX) * tgt_scale
+        ramp = tgt >= (cur + 0.99)
+        n_ramp = int(ramp.sum())
+        if n_ramp == 0:
+            per_head[hname] = {"n_mid": int(sel.sum()), "n_ramp": 0, "ramp_rate": 0.0, "round_ramp_rate": 0.0}
+            out[out_key] = 0.0
+            continue
+        hits = prd[ramp] > (cur[ramp] + ramp_margin)
+        round_hits = np.rint(prd[ramp]) > np.rint(cur[ramp])
+        rate = float(hits.mean())
+        tot_hits += int(hits.sum())
+        tot_n += n_ramp
+        out[out_key] = round(rate, 5)
+        per_head[hname] = {
+            "n_mid": int(sel.sum()),
+            "n_ramp": n_ramp,
+            "ramp_rate": round(rate, 5),
+            "round_ramp_rate": round(float(round_hits.mean()), 5),
+            "mean_true_delta": round(float((tgt[ramp] - cur[ramp]).mean()), 4),
+            "mean_pred_delta": round(float((prd[ramp] - cur[ramp]).mean()), 4),
+        }
+    out["anti_stall_ramp_rate"] = round(float(tot_hits) / float(tot_n), 5) if tot_n > 0 else 0.0
+    out["total_ramp_states"] = tot_n
+    out["per_head"] = per_head
+    return out
+
+
+@torch.no_grad()
+def rollout_prev_posture_features(
+    net: LoopedMacroMetaNet,
+    x_raw: np.ndarray,
+    done: np.ndarray,
+    ticks: np.ndarray | None,
+    mean: np.ndarray,
+    inv_std: np.ndarray,
+    *,
+    max_loops: int,
+    kl_thresh: float,
+    min_loops: int,
+    fixedpt_eps: float = 0.0,
+    device: torch.device | None = None,
+) -> np.ndarray:
+    """Populate v7 slots 103..108 via exact sequential online causal rollout (1:1 with Rust).
+
+    Never reads ground-truth future posture labels: at every step `t`, looks up the model's OWN
+    prior argmax(posture_logits) at the latest step with `eval_tick <= tick[t] - 336` (15s lag),
+    and sets `time_in_posture_norm = min(1.0, (tick[t] - branch_start_tick) / 4032.0)`.
+    """
+    n = len(x_raw)
+    x_out = np.asarray(x_raw, dtype=np.float32).copy()
+    if n == 0 or x_out.shape[1] < PREV_POSTURE_COL_END:
+        return x_out
+    x_out[:, PREV_POSTURE_COL_START:PREV_POSTURE_COL_END] = 0.0
+    dev = device if device is not None else next(net.parameters()).device
+
+    if ticks is not None:
+        tk = np.asarray(ticks, dtype=np.int64)
+    else:
+        tk = np.rint(1344.0 * np.expm1(3.0 * x_out[:, 7].astype(np.float64))).astype(np.int64)
+
+    done_b = np.asarray(done, dtype=np.bool_).copy()
+    done_b[-1] = True
+    ends = np.flatnonzero(done_b) + 1
+    starts = np.empty_like(ends)
+    starts[0] = 0
+    if len(ends) > 1:
+        starts[1:] = ends[:-1]
+    lengths = ends - starts
+    n_ep = len(starts)
+    max_len = int(lengths.max()) if n_ep > 0 else 0
+
+    ep_pred = np.full((n_ep, max_len), -1, dtype=np.int64)
+    ep_tick = np.zeros((n_ep, max_len), dtype=np.int64)
+    ep_run_start = np.zeros((n_ep, max_len), dtype=np.int64)
+
+    mean_f = np.asarray(mean, dtype=np.float32)
+    inv_f = np.asarray(inv_std, dtype=np.float32)
+    x_norm_base = ((x_out - mean_f[None, :]) * inv_f[None, :]).astype(np.float32)
+    x_norm_base[:, PREV_POSTURE_COL_START:PREV_POSTURE_COL_END] = 0.0
+    mean_p = mean_f[PREV_POSTURE_COL_START:PREV_POSTURE_COL_END]
+    inv_p = inv_f[PREV_POSTURE_COL_START:PREV_POSTURE_COL_END]
+
+    was_training = net.training
+    net.eval()
+    for step_t in range(max_len):
+        act = np.flatnonzero(step_t < lengths)
+        if len(act) == 0:
+            break
+        rows = starts[act] + step_t
+        cur_ticks = tk[rows]
+        ep_tick[act, step_t] = cur_ticks
+
+        if step_t >= 1:
+            # Fast path for standard 112L cadence (lag 336L = 3 steps), with exact fallback
+            lag_k = np.full((len(act),), -1, dtype=np.int64)
+            if step_t >= 3:
+                cand_k = step_t - 3
+                ok3 = (cur_ticks - ep_tick[act, cand_k]) >= POSTURE_BRANCH_LAG_LOOPS
+                lag_k[ok3] = cand_k
+                need_fb = np.flatnonzero(~ok3)
+            else:
+                need_fb = np.arange(len(act), dtype=np.int64)
+            for j in need_fb:
+                ei = int(act[j])
+                ct = int(cur_ticks[j])
+                target_t = ct - POSTURE_BRANCH_LAG_LOOPS
+                for k_back in range(step_t - 1, -1, -1):
+                    if ep_tick[ei, k_back] <= target_t:
+                        lag_k[j] = k_back
+                        break
+            has_lag = lag_k >= 0
+            if has_lag.any():
+                act_h = act[has_lag]
+                rows_h = rows[has_lag]
+                lk_h = lag_k[has_lag]
+                p_prev = ep_pred[act_h, lk_h]
+                valid_p = (p_prev >= 0) & (p_prev < NUM_POSTURES)
+                if valid_p.any():
+                    act_v = act_h[valid_p]
+                    rows_v = rows_h[valid_p]
+                    lk_v = lk_h[valid_p]
+                    pp_v = p_prev[valid_p]
+                    x_out[rows_v, PREV_POSTURE_COL_START + pp_v] = 1.0
+                    dwell_loops = np.maximum(0, tk[rows_v] - ep_run_start[act_v, lk_v])
+                    x_out[rows_v, PREV_POSTURE_COL_END - 1] = np.minimum(
+                        1.0, dwell_loops.astype(np.float32) / POSTURE_DWELL_SCALE_LOOPS
+                    )
+                    x_norm_base[rows_v, PREV_POSTURE_COL_START:PREV_POSTURE_COL_END] = (
+                        x_out[rows_v, PREV_POSTURE_COL_START:PREV_POSTURE_COL_END] - mean_p[None, :]
+                    ) * inv_p[None, :]
+
+        xb = torch.from_numpy(x_norm_base[rows]).to(dev)
+        pl_b, _, _, _, _ = _infer_adaptive_batch(
+            net,
+            xb,
+            max_loops=max_loops,
+            kl_thresh=kl_thresh,
+            min_loops=min_loops,
+            fixedpt_eps=fixedpt_eps,
+        )
+        preds_t = pl_b.argmax(dim=-1).cpu().numpy()
+        ep_pred[act, step_t] = preds_t
+        if step_t == 0:
+            ep_run_start[act, 0] = cur_ticks
+        else:
+            same = preds_t == ep_pred[act, step_t - 1]
+            ep_run_start[act, step_t] = np.where(
+                same, ep_run_start[act, step_t - 1], cur_ticks
+            )
+
+    if was_training:
+        net.train()
+    return x_out
 
 
 @torch.no_grad()
@@ -1483,6 +1758,8 @@ def train_and_export(
         for name in (
             dataset_path.with_suffix(".summary.json"),
             dataset_path.with_name(f"{dataset_path.stem}_summary.json"),
+            dataset_path.parent / "macro_meta_v8_summary.json",
+            dataset_path.parent / "macro_meta_v7_summary.json",
             dataset_path.parent / "macro_meta_v6_summary.json",
             dataset_path.parent / "macro_meta_v5_summary.json",
             dataset_path.parent / "macro_meta_v4_summary.json",
@@ -1513,13 +1790,21 @@ def train_and_export(
     raw = np.load(dataset_path, allow_pickle=False)
     x_all = raw["X"].astype(np.float32)
     feat_dim = int(x_all.shape[1])
-    is_v6 = feat_dim == FEATURE_DIM_V6
-    is_v5 = (not is_v6) and ((feat_dim == FEATURE_DIM_V5) or ("y_research_mask" in raw.files))
-    is_v5_plus = is_v5 or is_v6
+    is_v8 = feat_dim == FEATURE_DIM_V8
+    is_v7 = (not is_v8) and (feat_dim == FEATURE_DIM_V7)
+    is_v7_plus = is_v7 or is_v8
+    is_v6 = (not is_v7_plus) and (feat_dim == FEATURE_DIM_V6)
+    is_v6_plus = is_v6 or is_v7_plus
+    is_v5 = (not is_v6_plus) and ((feat_dim == FEATURE_DIM_V5) or ("y_research_mask" in raw.files))
+    is_v5_plus = is_v5 or is_v6_plus
     is_v4 = (not is_v5_plus) and ((feat_dim == FEATURE_DIM_V4) or ("y_intel" in raw.files))
     is_v3 = (not is_v5_plus) and (not is_v4) and ((feat_dim == FEATURE_DIM_V3) or ("y_research" in raw.files))
     has_v4_heads = is_v4 or is_v5_plus
     has_strat = is_v3 or has_v4_heads
+    if is_v8 and feat_dim != FEATURE_DIM_V8:
+        raise ValueError(f"v8 macro dataset expected X dim {FEATURE_DIM_V8}, got {x_all.shape}")
+    if is_v7 and feat_dim != FEATURE_DIM_V7:
+        raise ValueError(f"v7 macro dataset expected X dim {FEATURE_DIM_V7}, got {x_all.shape}")
     if is_v6 and feat_dim != FEATURE_DIM_V6:
         raise ValueError(f"v6 macro dataset expected X dim {FEATURE_DIM_V6}, got {x_all.shape}")
     if is_v5 and feat_dim != FEATURE_DIM_V5:
@@ -1534,32 +1819,48 @@ def train_and_export(
         raise ValueError("Non-finite values in macro dataset X")
 
     schema_ver = (
-        SCHEMA_VERSION_V6
-        if is_v6
+        SCHEMA_VERSION_V8
+        if is_v8
         else (
-            SCHEMA_VERSION_V5
-            if is_v5
-            else (SCHEMA_VERSION_V4 if is_v4 else (SCHEMA_VERSION_V3 if is_v3 else SCHEMA_VERSION_V1))
+            SCHEMA_VERSION_V7
+            if is_v7
+            else (
+                SCHEMA_VERSION_V6
+                if is_v6
+                else (
+                    SCHEMA_VERSION_V5
+                    if is_v5
+                    else (SCHEMA_VERSION_V4 if is_v4 else (SCHEMA_VERSION_V3 if is_v3 else SCHEMA_VERSION_V1))
+                )
+            )
         )
     )
     schema_name = (
-        SCHEMA_NAME_V6
-        if is_v6
+        SCHEMA_NAME_V8
+        if is_v8
         else (
-            SCHEMA_NAME_V5
-            if is_v5
-            else (SCHEMA_NAME_V4 if is_v4 else (SCHEMA_NAME_V3 if is_v3 else SCHEMA_NAME_V1))
+            SCHEMA_NAME_V7
+            if is_v7
+            else (
+                SCHEMA_NAME_V6
+                if is_v6
+                else (
+                    SCHEMA_NAME_V5
+                    if is_v5
+                    else (SCHEMA_NAME_V4 if is_v4 else (SCHEMA_NAME_V3 if is_v3 else SCHEMA_NAME_V1))
+                )
+            )
         )
     )
-    d_eff = (72 if is_v6 else (44 if is_v5 else (36 if is_v4 else (32 if is_v3 else 28)))) if d is None else int(d)
-    mid_eff = (48 if is_v6 else (32 if is_v5 else (24 if is_v4 else 20))) if loop_mid_dim is None else int(loop_mid_dim)
+    d_eff = (72 if is_v6_plus else (44 if is_v5 else (36 if is_v4 else (32 if is_v3 else 28)))) if d is None else int(d)
+    mid_eff = (48 if is_v6_plus else (32 if is_v5 else (24 if is_v4 else 20))) if loop_mid_dim is None else int(loop_mid_dim)
     strat_h_eff = (
-        (72 if is_v6 else (36 if is_v5 else (28 if is_v4 else (20 if is_v3 else 0))))
+        (72 if is_v6_plus else (36 if is_v5 else (28 if is_v4 else (20 if is_v3 else 0))))
         if strat_h is None
         else int(strat_h)
     )
-    pol_h_eff = (24 if is_v6 else 20) if pol_h is None else int(pol_h)
-    crit_h_eff = (24 if is_v6 else 20) if crit_h is None else int(crit_h)
+    pol_h_eff = (24 if is_v6_plus else 20) if pol_h is None else int(pol_h)
+    crit_h_eff = (24 if is_v6_plus else 20) if crit_h is None else int(crit_h)
     dm_prob = (0.15 if has_strat else 0.50) if domain_mask_prob is None else float(domain_mask_prob)
 
     print(
@@ -1659,10 +1960,11 @@ def train_and_export(
         y_eco = raw["y_eco_targets"].astype(np.float32)
         y_eco_m = raw["y_eco_target_mask"].astype(np.bool_)
         num_eco = int(y_eco.shape[1])
+        default_eco = DEFAULT_ECO_TARGET_NAMES_V7[:num_eco] if is_v7_plus else DEFAULT_ECO_TARGET_NAMES[:num_eco]
         eco_target_names = (
             [str(v) for v in raw["eco_target_names"].tolist()]
             if "eco_target_names" in raw.files
-            else list(DEFAULT_ECO_TARGET_NAMES[:num_eco])
+            else list(default_eco)
         )
         if len(eco_target_names) != num_eco:
             raise ValueError(
@@ -1696,6 +1998,10 @@ def train_and_export(
     if is_v5_plus and enemy_race_mask_prob > 0.0:
         mean[ENEMY_RACE_KNOWN_COL_V5] = 0.5
         inv_std[ENEMY_RACE_KNOWN_COL_V5] = 2.0
+    if is_v7_plus:
+        # Exact identity scaling on stateful one-hot prev_posture[0..5] and [0,1] dwell time
+        mean[PREV_POSTURE_COL_START:PREV_POSTURE_COL_END] = 0.0
+        inv_std[PREV_POSTURE_COL_START:PREV_POSTURE_COL_END] = 1.0
     x_norm_all = ((x_all - mean) * inv_std).astype(np.float32)
 
     phase_all = _phase_buckets_array(tick_all, x_all)
@@ -1706,8 +2012,10 @@ def train_and_export(
         else (x_all[:, 7] < (math.log1p(4032.0 / 1344.0) / 3.0))
     )
 
-    if is_v6:
-        phase_mult_tbl = np.asarray([1.0, 1.05, 1.50, 1.25], dtype=np.float32)
+    if is_v6_plus:
+        phase_mult_tbl = np.asarray(
+            [1.0, 1.05, 1.65 if is_v7_plus else 1.50, 1.25], dtype=np.float32
+        )
         sw_v6 = phase_mult_tbl[phase_all].copy()
         tr_mean_sw = float(sw_v6[tr_m].mean()) if tr_m.any() else 1.0
         if tr_mean_sw > 1e-6:
@@ -1742,6 +2050,8 @@ def train_and_export(
         is_bin = bool(np.all((col_v <= 1e-5) | (np.abs(col_v - 1.0) <= 1e-5)))
         if (not is_bin) and float(raw_std[col_i]) >= 1e-3:
             cont_mask_np[col_i] = 1.0
+    if is_v7_plus:
+        cont_mask_np[PREV_POSTURE_COL_START:PREV_POSTURE_COL_END] = 0.0
     cont_mask_d = torch.from_numpy(cont_mask_np).to(device).unsqueeze(0)
     yp_d = torch.from_numpy(yp).to(device)
     yt_d = torch.from_numpy(yt).to(device)
@@ -1749,7 +2059,7 @@ def train_and_export(
     sw_d = torch.from_numpy(sw_all).to(device)
     late_15m_d = torch.from_numpy(late_15m_all).to(device)
     early_erm_d = torch.from_numpy(early_erm_all).to(device)
-    yhar_d = torch.from_numpy(y_harass_all).to(device) if (is_v6 and y_harass_all is not None) else None
+    yhar_d = torch.from_numpy(y_harass_all).to(device) if (is_v6_plus and y_harass_all is not None) else None
     nret_d = torch.from_numpy(n_ret).to(device)
     nnxt_d = torch.from_numpy(n_nxt).to(device)
     ndone_d = torch.from_numpy(n_done).to(device)
@@ -1767,7 +2077,7 @@ def train_and_export(
         yendm_d = torch.from_numpy(y_end_m).to(device)
         res_pw = torch.from_numpy(_compute_pos_weights(y_res[tr_m], y_res_v[tr_m])).to(device)
         cmp_ls_d: torch.Tensor | None = None
-        if is_v6:
+        if is_v6_plus:
             # Keep common comp heads un-distorted (pos_weight=1.0 for rate >= 0.08) with tiny
             # 0.02 label smoothing ONLY on high-prevalence heads (>= 15%) to tighten 15m+ ECE,
             # while keeping 0.0 smoothing + up to 5.5x pos_weight on ultra-rare heads for AP.
@@ -1825,9 +2135,9 @@ def train_and_export(
         p_freq = np.bincount(yp[tr_m], minlength=NUM_POSTURES) / int(tr_m.sum())
         i_freq = np.bincount(yi[tr_m], minlength=NUM_INTENTS) / int(tr_m.sum())
 
-    if is_v6:
+    if is_v6_plus:
         pw_np = np.clip(1.0 / np.power(np.maximum(p_freq, 1e-3), 0.23), 0.65, 2.2)
-        pw_np[4] *= 1.65  # preserve defensive-anti-allin recall without hurting PvP/PvT acc
+        pw_np[4] *= 1.72 if is_v7_plus else 1.65  # preserve defensive-anti-allin recall without hurting PvP/PvT acc
         iw_np = np.clip(1.0 / np.power(np.maximum(i_freq, 1e-3), 0.25), 0.6, 2.0)
         if domain_mask_prob is None and not has_both_domains:
             dm_prob = 0.0
@@ -1836,6 +2146,30 @@ def train_and_export(
         iw_np = np.clip(1.0 / np.power(np.maximum(i_freq, 1e-3), 0.30), 0.6, 2.2)
     pw = torch.tensor(pw_np / pw_np.mean(), dtype=torch.float32, device=device)
     iw = torch.tensor(iw_np / iw_np.mean(), dtype=torch.float32, device=device)
+
+    # W29/v8 matchup-prior-aware posture weights (strictly computed on train split, zero
+    # hardcoded matchup names): avoids multiplying an already-high matchup prior (e.g. 14%
+    # defensive-anti-allin in mirror openings) by a 5.8x global rare-class weight (#738).
+    pw_row_d: torch.Tensor | None = None
+    if is_v8 and matchup_id_all is not None:
+        base_pw_norm = (pw_np / pw_np.mean()).astype(np.float32)
+        pw_row_np = base_pw_norm[yp].copy()
+        for mu_val in np.unique(matchup_id_all[tr_m]):
+            if int(mu_val) < 0:
+                continue
+            mu_tr_mask = tr_m & (matchup_id_all == mu_val)
+            n_mu = int(mu_tr_mask.sum())
+            if n_mu < 200:
+                continue
+            mu_freq = np.bincount(yp[mu_tr_mask], minlength=NUM_POSTURES) / float(n_mu)
+            mu_pw = np.clip(1.0 / np.power(np.maximum(mu_freq, 1e-3), 0.23), 0.65, 2.2)
+            # Only boost class 4 strongly on matchups where defensive-anti-allin is genuinely rare (< 8%)
+            mu_pw[4] *= 1.68 if mu_freq[4] < 0.08 else 1.08
+            mu_pw = (mu_pw / mu_pw.mean()).astype(np.float32)
+            mu_all_mask = matchup_id_all == mu_val
+            pw_row_np[mu_all_mask] = mu_pw[yp[mu_all_mask]]
+        pw_row_d = torch.from_numpy(pw_row_np).to(device)
+    early_0_5m_d = torch.from_numpy((phase_all == 0)).to(device)
 
     # =========================================================================
     # Phase 1: Deep-Supervised Looped ROA-Star Belief + Intent + Strategic Heads
@@ -1906,11 +2240,16 @@ def train_and_export(
     best_score = -1e9
     best_ep = 0
     best_state = copy.deepcopy(net.state_dict())
-    ema_net = copy.deepcopy(net).eval() if is_v6 else None
+    ema_net = copy.deepcopy(net).eval() if is_v6_plus else None
     if ema_net is not None:
         for p_e in ema_net.parameters():
             p_e.requires_grad_(False)
     half_bs = max(32, batch_size // 2)
+    v7_warmup_ep = min(7, max(2, belief_epochs // 3)) if is_v7_plus else 0
+    tick_tr = tick_all[tr_m] if tick_all is not None else None
+    tick_va = tick_all[va_m] if tick_all is not None else None
+    done_tr = done[tr_m]
+    done_va = done[va_m]
 
     def _iter_train_batches() -> list[torch.Tensor]:
         if has_both_domains:
@@ -1925,6 +2264,24 @@ def train_and_export(
         return list(perm.split(min(batch_size, max(32, len(tr_idx)))))
 
     for ep in range(1, belief_epochs + 1):
+        if is_v7_plus and ep > v7_warmup_ep and (ep == v7_warmup_ep + 1 or (ep - v7_warmup_ep - 1) % 3 == 0):
+            roll_src = ema_net if (ema_net is not None and ep >= 4) else net
+            x_tr_roll = rollout_prev_posture_features(
+                roll_src,
+                x_all[tr_m],
+                done_tr,
+                tick_tr,
+                mean,
+                inv_std,
+                max_loops=max_loops,
+                kl_thresh=kl_thresh,
+                min_loops=min_loops,
+                fixedpt_eps=fixedpt_eps,
+                device=device,
+            )
+            x_d[tr_idx, PREV_POSTURE_COL_START:PREV_POSTURE_COL_END] = torch.from_numpy(
+                x_tr_roll[:, PREV_POSTURE_COL_START:PREV_POSTURE_COL_END]
+            ).to(device)
         net.train()
         v_aux.train()
         for b in _iter_train_batches():
@@ -1937,25 +2294,58 @@ def train_and_export(
                     bx[:, dom_cols_t] = torch.where(dm.unsqueeze(-1), pro_def_n, bx[:, dom_cols_t])
             if enemy_race_mask_prob > 0.0:
                 rm = torch.rand((len(b),), device=device) < enemy_race_mask_prob
-                if is_v6:
+                if is_v6_plus:
                     rm = rm & early_erm_d[b]
                 if rm.any():
                     bx[:, race_cols_t] = torch.where(rm.unsqueeze(-1), race_zero_n, bx[:, race_cols_t])
-            if is_v6 and feat_dim > 7:
+            if is_v7_plus and ep > v7_warmup_ep:
+                # Scheduled self-forcing dropout: cold-start zero + wrong-prior perturbation so
+                # model never collapses to identity copy or locks in noisy 0-5m early-game errors.
+                u_pf = torch.rand((len(b),), device=device)
+                if is_v8:
+                    zero_cut = torch.where(early_0_5m_d[b], 0.50, 0.35)
+                    pert_cut = torch.where(early_0_5m_d[b], 0.65, 0.50)
+                    m_zero = u_pf < zero_cut
+                    m_pert = (u_pf >= zero_cut) & (u_pf < pert_cut)
+                else:
+                    m_zero = u_pf < 0.30
+                    m_pert = (u_pf >= 0.30) & (u_pf < 0.40)
+                if m_zero.any():
+                    bx[m_zero, PREV_POSTURE_COL_START:PREV_POSTURE_COL_END] = 0.0
+                if m_pert.any():
+                    n_p = int(m_pert.sum().item())
+                    bx[m_pert, PREV_POSTURE_COL_START:PREV_POSTURE_COL_END] = 0.0
+                    rp_idx = torch.randint(0, NUM_POSTURES, (n_p,), device=device)
+                    pert_rows = torch.nonzero(m_pert, as_tuple=False).squeeze(-1)
+                    bx[pert_rows, PREV_POSTURE_COL_START + rp_idx] = 1.0
+                    bx[pert_rows, PREV_POSTURE_COL_END - 1] = 0.5 * torch.rand((n_p,), device=device)
+            if is_v6_plus and feat_dim > 7:
                 bx = bx + (0.025 * torch.randn_like(bx)) * cont_mask_d
             outs = net.forward_steps(bx, n_loops=max_loops)
             loss = bx.new_zeros(())
             for wk, (pl, tl, il, h_lat, z_k) in zip(step_w, outs):
-                lp = (
-                    F.cross_entropy(
-                        pl,
-                        yp_d[b],
-                        weight=pw,
-                        label_smoothing=(0.02 if is_v6 else 0.03),
-                        reduction="none",
-                    )
-                    * bsw
-                ).sum() / bsw_sum
+                if pw_row_d is not None:
+                    lp = (
+                        F.cross_entropy(
+                            pl,
+                            yp_d[b],
+                            label_smoothing=(0.02 if is_v6_plus else 0.03),
+                            reduction="none",
+                        )
+                        * pw_row_d[b]
+                        * bsw
+                    ).sum() / bsw_sum
+                else:
+                    lp = (
+                        F.cross_entropy(
+                            pl,
+                            yp_d[b],
+                            weight=pw,
+                            label_smoothing=(0.02 if is_v6_plus else 0.03),
+                            reduction="none",
+                        )
+                        * bsw
+                    ).sum() / bsw_sum
                 li = (
                     F.cross_entropy(il, yi_d[b], weight=iw, label_smoothing=0.02, reduction="none")
                     * bsw
@@ -1967,7 +2357,7 @@ def train_and_export(
                 lv = (
                     F.smooth_l1_loss(v_aux(h_lat).squeeze(-1), mc_d[b], reduction="none") * bsw
                 ).sum() / bsw_sum
-                step_loss = (2.0 if is_v6 else 1.2) * lp + 1.8 * lt + 1.0 * li + 0.6 * lv
+                step_loss = (2.0 if is_v6_plus else 1.2) * lp + 1.8 * lt + 1.0 * li + 0.6 * lv
                 if harass_aux is not None and yhar_d is not None:
                     lh = (
                         F.binary_cross_entropy_with_logits(
@@ -1999,8 +2389,8 @@ def train_and_export(
                     l_end = _weighted_multilabel_bce(el, yend_d[b], yendm_d[b], bsw, end_pw)
                     step_loss = (
                         step_loss
-                        + (2.8 if is_v6 else 1.0) * l_res
-                        + (1.8 if is_v6 else 1.1) * l_cmp
+                        + (3.8 if is_v7_plus else (2.8 if is_v6_plus else 1.0)) * l_res
+                        + (2.2 if is_v7_plus else (1.8 if is_v6_plus else 1.1)) * l_cmp
                         + 1.1 * l_end
                     )
                     if has_v4_heads and inl is not None and ecl is not None:
@@ -2009,15 +2399,21 @@ def train_and_export(
                         l_int = _weighted_multilabel_bce(
                             inl, yint_d[b], yintm_d[b], bsw, int_pw
                         )
-                        if is_v6:
+                        if is_v6_plus:
                             l_eco = _asymmetric_eco_huber(
-                                ecl, yeco_d[b], yecom_d[b], bsw, late_15m_d[b], beta=0.05
+                                ecl,
+                                yeco_d[b],
+                                yecom_d[b],
+                                bsw,
+                                late_15m_d[b],
+                                beta=0.05,
+                                under_pen_prod=(0.25 if is_v8 else 0.0),
                             )
                         else:
                             l_eco = _weighted_smooth_l1(
                                 ecl, yeco_d[b], yecom_d[b], bsw, beta=0.05
                             )
-                        step_loss = step_loss + 1.2 * l_int + 2.5 * l_eco
+                        step_loss = step_loss + 1.2 * l_int + (3.0 if is_v7_plus else 2.5) * l_eco
                 loss = loss + wk * step_loss
             opt.zero_grad(set_to_none=True)
             loss.backward()
@@ -2032,9 +2428,26 @@ def train_and_export(
         eval_net = ema_net if (ema_net is not None and ep >= 4) else net
         eval_net.eval()
         with torch.no_grad():
+            if is_v7_plus and (ep > v7_warmup_ep or ep == belief_epochs):
+                x_va_roll = rollout_prev_posture_features(
+                    eval_net,
+                    x_all[va_m],
+                    done_va,
+                    tick_va,
+                    mean,
+                    inv_std,
+                    max_loops=max_loops,
+                    kl_thresh=kl_thresh,
+                    min_loops=min_loops,
+                    fixedpt_eps=fixedpt_eps,
+                    device=device,
+                )
+                x_va_eval_d = torch.from_numpy(((x_va_roll - mean) * inv_std).astype(np.float32)).to(device)
+            else:
+                x_va_eval_d = x_d[va_idx]
             pl_v, tl_v, il_v, z_v, loops_v = _infer_adaptive_batch(
                 eval_net,
-                x_d[va_idx],
+                x_va_eval_d,
                 max_loops=max_loops,
                 kl_thresh=kl_thresh,
                 min_loops=min_loops,
@@ -2079,7 +2492,9 @@ def train_and_export(
                         ecl_v.cpu().numpy(), y_eco[va_m], y_eco_m[va_m], eco_target_names
                     )["mean_r2"]
                     strat_auc = (r_au + c_au + e_au + intel_auc + max(0.0, eco_r2)) / 5.0
-                    if is_v6:
+                    r10_au = r_au
+                    rare_ap_v = 0.0
+                    if is_v6_plus:
                         m10_va = phase_all[va_m] == 2
                         m15_va = phase_all[va_m] == 3
                         if m10_va.any():
@@ -2100,8 +2515,27 @@ def train_and_export(
                                 comp_names,
                             )["macro_auroc"]
                             strat_auc = 0.85 * strat_auc + 0.15 * c15_au
+                        if is_v7_plus:
+                            cl_np_v = cl_v.cpu().numpy()
+                            raps: list[float] = []
+                            for rnm in ("battlecruiser", "disruptor", "phoenix", "broodlord", "liberator"):
+                                if rnm in comp_names:
+                                    ri = comp_names.index(rnm)
+                                    mc_r = y_cmp_m[va_m, ri]
+                                    if mc_r.sum() >= 10:
+                                        yt_r = y_cmp[va_m][mc_r, ri] > 0.5
+                                        npos_r = int(yt_r.sum())
+                                        if npos_r > 0:
+                                            ord_r = np.argsort(-cl_np_v[mc_r, ri], kind="mergesort")
+                                            ys_r = yt_r[ord_r]
+                                            tp_r = np.cumsum(ys_r, dtype=np.float64)
+                                            rk_r = np.arange(1, len(ys_r) + 1, dtype=np.float64)
+                                            raps.append(float((tp_r / rk_r)[ys_r].sum() / float(npos_r)))
+                            rare_ap_v = float(np.mean(raps)) if raps else 0.0
                 else:
                     strat_auc = (r_au + c_au + e_au) / 3.0
+                    r10_au = r_au
+                    rare_ap_v = 0.0
 
         p_auc, _ = macro_ovr_auc(yp[va_m], pp_v, NUM_POSTURES)
         p_pred_v = pp_v.argmax(axis=1)
@@ -2110,7 +2544,7 @@ def train_and_export(
         air_u = roc_auc_score(yt[va_m][unseen_air_va, 1], tp_v[unseen_air_va, 1]) if unseen_air_va.any() else 0.5
         i_acc = float((ip_v.argmax(axis=1) == yi[va_m]).mean())
         v6_diag = ""
-        if is_v6:
+        if is_v6_plus:
             r1_rec = float((p_pred_v[yp[va_m] == 1] == 1).mean()) if (yp[va_m] == 1).any() else 0.5
             r4_rec = float((p_pred_v[yp[va_m] == 4] == 4).mean()) if (yp[va_m] == 4).any() else 0.5
             pvp_acc = p_acc_v
@@ -2126,28 +2560,45 @@ def train_and_export(
                     if m_pvt.any():
                         pvt_acc = float((p_pred_v[m_pvt] == yp[va_m][m_pvt]).mean())
             min_pr = min(r1_rec, r4_rec)
-            sel_score = (
-                0.10 * p_auc
-                + 0.14 * min(pvp_acc, pvt_acc)
-                + 0.12 * min_pr
-                + 0.08 * cl_u
-                + 0.08 * air_u
-                + 0.08 * i_acc
-                + 0.40 * strat_auc
-            )
-            v6_diag = f" pvp={pvp_acc:.3f} pvt={pvt_acc:.3f} 2b={r1_rec:.3f} def={r4_rec:.3f}"
+            if is_v7_plus:
+                sel_score = (
+                    0.06 * p_auc
+                    + 0.10 * min(pvp_acc, pvt_acc)
+                    + 0.12 * min_pr
+                    + 0.05 * cl_u
+                    + 0.05 * air_u
+                    + 0.05 * i_acc
+                    + 0.29 * strat_auc
+                    + 0.28 * rare_ap_v
+                )
+                v6_diag = f" pvp={pvp_acc:.3f} pvt={pvt_acc:.3f} 2b={r1_rec:.3f} def={r4_rec:.3f} r10={r10_au:.3f} rap={rare_ap_v:.3f}"
+            else:
+                sel_score = (
+                    0.10 * p_auc
+                    + 0.14 * min(pvp_acc, pvt_acc)
+                    + 0.12 * min_pr
+                    + 0.08 * cl_u
+                    + 0.08 * air_u
+                    + 0.08 * i_acc
+                    + 0.40 * strat_auc
+                )
+                v6_diag = f" pvp={pvp_acc:.3f} pvt={pvt_acc:.3f} 2b={r1_rec:.3f} def={r4_rec:.3f}"
         elif has_v4_heads:
             sel_score = 0.20 * p_auc + 0.15 * cl_u + 0.15 * air_u + 0.12 * i_acc + 0.38 * strat_auc
         elif is_v3:
             sel_score = 0.25 * p_auc + 0.18 * cl_u + 0.18 * air_u + 0.14 * i_acc + 0.25 * strat_auc
         else:
             sel_score = 0.35 * p_auc + 0.25 * cl_u + 0.25 * air_u + 0.15 * i_acc
-        can_select = (not is_v6) or (belief_epochs < 8) or (ep >= 6)
+        can_select = (
+            (ep >= max(v7_warmup_ep + 5, 12) or belief_epochs < 14)
+            if is_v7_plus
+            else ((not is_v6) or (belief_epochs < 8) or (ep >= 6))
+        )
         if can_select and sel_score > best_score:
             best_score = sel_score
             best_ep = ep
             best_state = copy.deepcopy(eval_net.state_dict())
-        if ep in (1, 3, 5, 8, 10, 12, belief_epochs):
+        if ep in (1, 3, 5, 8, 10, 12, belief_epochs) or (is_v7_plus and ep == v7_warmup_ep + 1):
             extra = (
                 f" strat={strat_auc:.4f} intel={intel_auc:.4f} eco_r2={eco_r2:.4f}{v6_diag}"
                 if has_v4_heads
@@ -2163,6 +2614,46 @@ def train_and_export(
     net.load_state_dict(best_state)
     net.eval()
     print(f"Selected belief checkpoint epoch={best_ep} (score={best_score:.4f})", flush=True)
+    if is_v7_plus:
+        # Finalize exact online-causal self-rollout features on train and val for Phases 2..7
+        x_tr_fin = rollout_prev_posture_features(
+            net,
+            x_all[tr_m],
+            done_tr,
+            tick_tr,
+            mean,
+            inv_std,
+            max_loops=max_loops,
+            kl_thresh=kl_thresh,
+            min_loops=min_loops,
+            fixedpt_eps=fixedpt_eps,
+            device=device,
+        )
+        x_va_fin = rollout_prev_posture_features(
+            net,
+            x_all[va_m],
+            done_va,
+            tick_va,
+            mean,
+            inv_std,
+            max_loops=max_loops,
+            kl_thresh=kl_thresh,
+            min_loops=min_loops,
+            fixedpt_eps=fixedpt_eps,
+            device=device,
+        )
+        x_all[tr_m, PREV_POSTURE_COL_START:PREV_POSTURE_COL_END] = x_tr_fin[
+            :, PREV_POSTURE_COL_START:PREV_POSTURE_COL_END
+        ]
+        x_all[va_m, PREV_POSTURE_COL_START:PREV_POSTURE_COL_END] = x_va_fin[
+            :, PREV_POSTURE_COL_START:PREV_POSTURE_COL_END
+        ]
+        x_d[tr_idx, PREV_POSTURE_COL_START:PREV_POSTURE_COL_END] = torch.from_numpy(
+            x_tr_fin[:, PREV_POSTURE_COL_START:PREV_POSTURE_COL_END]
+        ).to(device)
+        x_d[va_idx, PREV_POSTURE_COL_START:PREV_POSTURE_COL_END] = torch.from_numpy(
+            x_va_fin[:, PREV_POSTURE_COL_START:PREV_POSTURE_COL_END]
+        ).to(device)
 
     # =========================================================================
     # Phase 2: Offline n-step (30s) Twin 51-bin HL-Gauss IQL Critic on Adaptive z
@@ -2519,7 +3010,7 @@ def train_and_export(
         with torch.no_grad():
             for c in range(num_research):
                 mc = y_res_v[va_m, c] if y_res_v.ndim == 2 else y_res_v[va_m]
-                if is_v6:
+                if is_v6_plus:
                     tc, bc = fit_phase_temp_and_bias_binary(rl_raw[mc, c], y_res[va_m][mc, c])
                     res_global_biases.append(bc)
                 else:
@@ -2528,7 +3019,7 @@ def train_and_export(
                 res_temps.append(tc)
             for c in range(num_comp):
                 mc = y_cmp_m[va_m, c]
-                if is_v6:
+                if is_v6_plus:
                     tc, bc = fit_phase_temp_and_bias_binary(cl_raw[mc, c], y_cmp[va_m][mc, c])
                     cmp_global_biases.append(bc)
                 else:
@@ -2537,7 +3028,7 @@ def train_and_export(
                 cmp_temps.append(tc)
             for c in range(NUM_ENDGAME):
                 mc = y_end_m[va_m]
-                if is_v6:
+                if is_v6_plus:
                     tc, bc = fit_phase_temp_and_bias_binary(el_raw[mc, c], y_end[va_m][mc, c])
                     end_global_biases.append(bc)
                 else:
@@ -2548,7 +3039,7 @@ def train_and_export(
                 assert y_intel is not None and y_intel_m is not None
                 for c in range(num_intel):
                     mc = y_intel_m[va_m, c]
-                    if is_v6:
+                    if is_v6_plus:
                         tc, bc = fit_phase_temp_and_bias_binary(inl_raw[mc, c], y_intel[va_m][mc, c])
                         intel_global_biases.append(bc)
                     else:
@@ -2568,7 +3059,7 @@ def train_and_export(
         if has_v4_heads:
             calibration["intel_temps"] = intel_temps
 
-        if is_v6:
+        if is_v6_plus:
             pb_va = phase_all[va_m]
             phase_post_temps: list[float] = []
             phase_int_temps: list[float] = []
@@ -2779,12 +3270,20 @@ def train_and_export(
 
     out_dir.mkdir(parents=True, exist_ok=True)
     model_fname = (
-        "macro_meta_v6.json"
-        if is_v6
+        "macro_meta_v8.json"
+        if is_v8
         else (
-            "macro_meta_v5.json"
-            if is_v5
-            else ("macro_meta_v4.json" if is_v4 else ("macro_meta_v3.json" if is_v3 else "macro_meta_v1.json"))
+            "macro_meta_v7.json"
+            if is_v7
+            else (
+                "macro_meta_v6.json"
+                if is_v6
+                else (
+                    "macro_meta_v5.json"
+                    if is_v5
+                    else ("macro_meta_v4.json" if is_v4 else ("macro_meta_v3.json" if is_v3 else "macro_meta_v1.json"))
+                )
+            )
         )
     )
     model_path = out_dir / model_fname
@@ -2865,13 +3364,13 @@ def train_and_export(
             if int(la[0].item()) != int(ref_adp["loops_used"]):
                 continue
             pb_g = _phase_bucket_from_log_tick(float(x_raw[7]))
-            pt_g = float(calibration["phase_posture_temps"][pb_g]) if is_v6 else float(t_post)
+            pt_g = float(calibration["phase_posture_temps"][pb_g]) if is_v6_plus else float(t_post)
             th_t_g = (
                 torch.tensor(calibration["phase_threat_temps"][pb_g], dtype=torch.float32)
-                if is_v6
+                if is_v6_plus
                 else torch.tensor([t_cl, t_air], dtype=torch.float32)
             )
-            it_g = float(calibration["phase_intent_temps"][pb_g]) if is_v6 else float(t_int)
+            it_g = float(calibration["phase_intent_temps"][pb_g]) if is_v6_plus else float(t_int)
             diffs = [
                 float(np.max(np.abs(np.asarray(ref_fix["posture_logits"]) - pl_f[0].numpy()))),
                 float(np.max(np.abs(np.asarray(ref_fix["threat_logits"]) - tl_f[0].numpy()))),
@@ -2909,7 +3408,7 @@ def train_and_export(
                 with torch.no_grad():
                     rl_f, cl_f, el_f, inl_f, ecl_f = reloaded.strat_and_intel_from_z(z_f)
                     rl_a, cl_a, el_a, inl_a, ecl_a = reloaded.strat_and_intel_from_z(z_a)
-                if is_v6:
+                if is_v6_plus:
                     rt_t = torch.tensor(calibration["phase_research_temps"][pb_g], dtype=torch.float32)
                     rb_t = torch.tensor(calibration["phase_research_biases"][pb_g], dtype=torch.float32)
                     ct_t = torch.tensor(calibration["phase_comp_temps"][pb_g], dtype=torch.float32)
@@ -2955,7 +3454,7 @@ def train_and_export(
                     ]
                 )
                 if has_v4_heads and inl_f is not None and inl_a is not None and ecl_f is not None and ecl_a is not None:
-                    if is_v6:
+                    if is_v6_plus:
                         it_t = torch.tensor(calibration["phase_intel_temps"][pb_g], dtype=torch.float32)
                         ib_t = torch.tensor(calibration["phase_intel_biases"][pb_g], dtype=torch.float32)
                     else:
@@ -3493,6 +3992,49 @@ def train_and_export(
                             float((p_hl[:, ci] - p_rc[:, ci]).mean()), 4
                         )
 
+        if is_v8:
+            # v8 Probe 6: W29 fight-condition sensitivity (creep + high-ground -> timing_push & V)
+            x_hg_hi = sub_x.clone()
+            x_hg_hi[:, 113] = 0.5
+            x_hg_lo = sub_x.clone()
+            x_hg_lo[:, 113] = -0.5
+            _, _, il_hi, _, v_hi, _ = _probe(x_hg_hi)
+            _, _, il_lo, _, v_lo, _ = _probe(x_hg_lo)
+            counterfactual_probes["front_hg_plus_minus_delta_v"] = round(
+                float((v_hi - v_lo).mean()), 4
+            )
+            counterfactual_probes["front_hg_plus_minus_delta_p_push"] = round(
+                float((F.softmax(il_hi / t_int, dim=-1)[:, 5] - F.softmax(il_lo / t_int, dim=-1)[:, 5]).mean()),
+                4,
+            )
+            x_cr1 = sub_x.clone()
+            x_cr1[:, 110] = 1.0
+            x_cr1[:, 112] = 0.8
+            x_cr0 = sub_x.clone()
+            x_cr0[:, 110] = 0.0
+            x_cr0[:, 112] = 0.1
+            _, _, il_c1, _, v_c1, _ = _probe(x_cr1)
+            _, _, il_c0, _, v_c0, _ = _probe(x_cr0)
+            counterfactual_probes["enemy_creep_front_delta_v"] = round(
+                float((v_c1 - v_c0).mean()), 4
+            )
+            counterfactual_probes["enemy_creep_front_delta_p_push"] = round(
+                float((F.softmax(il_c1 / t_int, dim=-1)[:, 5] - F.softmax(il_c0 / t_int, dim=-1)[:, 5]).mean()),
+                4,
+            )
+
+    anti_stall_metrics: dict[str, Any] = (
+        compute_anti_stall_metrics(
+            x_all[va_m],
+            y_eco[va_m],
+            ecl_vn,
+            y_eco_m[va_m],
+            tick_va,
+        )
+        if (is_v7_plus and y_eco is not None and y_eco_m is not None and ecl_vn is not None)
+        else {}
+    )
+
     def _eval_strat_brief(mask: np.ndarray) -> dict[str, Any]:
         if int(mask.sum()) < 20:
             return {"rows": int(mask.sum())}
@@ -3569,6 +4111,7 @@ def train_and_export(
         "val_aiarena_domain_masked": aia_masked_eval,
         "val_stratified": val_stratified,
         "counterfactual_probes": counterfactual_probes,
+        "anti_stall_metrics": anti_stall_metrics,
     }
     (out_dir / "evaluation.json").write_text(
         json.dumps(report, indent=2, allow_nan=False) + "\n"

@@ -175,9 +175,14 @@ def protocol_path(versions: Path, build: int) -> Path:
     exact = versions / f"protocol{build:05d}.py"
     if exact.is_file():
         return exact
-    # Explicit compatibility only. 93333, 95248 and 95299 ship identical
-    # schemas. For 94137 and 95841, 45,464 SCmdEvents from 19 games matched
-    # sc2reader 1.9.0 by loop, user, ability link and index using 95299.
+    # Explicit compatibility only. 92138 matches 92174 (same Patch 5.0.12 schema;
+    # verified identical tracker + game event decoding on ESL Spring Regionals 2024).
+    compatible_92174 = versions / "protocol92174.py"
+    if build == 92138 and compatible_92174.is_file():
+        return compatible_92174
+    # 93333, 95248 and 95299 ship identical schemas. For 94137 and 95841, 45,464
+    # SCmdEvents from 19 games matched sc2reader 1.9.0 by loop, user, ability link
+    # and index using 95299.
     compatible = versions / "protocol95299.py"
     if build in (94137, 95841) and compatible.is_file():
         return compatible

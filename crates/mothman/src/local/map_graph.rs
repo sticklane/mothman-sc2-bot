@@ -18,6 +18,7 @@ pub const OPS_GLOBAL_FEAT_DIM_V2: usize = 14;
 pub const OPS_NODE_FEAT_DIM_V3: usize = 28;
 pub const OPS_GLOBAL_FEAT_DIM_V3: usize = 22;
 pub const OPS_NODE_FEAT_DIM_V4: usize = 32;
+pub const OPS_NODE_FEAT_DIM_V5: usize = 38;
 pub const OPS_EDGE_FEAT_DIM_V4: usize = 6;
 
 // Canonical `pro_ops_extract.py` node feature layout (`0..27`).
@@ -54,6 +55,12 @@ pub const NF_CREEP_OR_VISION_COVERAGE_FRAC: usize = 28;
 pub const NF_OWN_PRODUCTION_NEAR_NODE_NORM: usize = 29;
 pub const NF_ISOLATED_ENEMY_STRUCT_FLAG: usize = 30;
 pub const NF_PREV_10S_OWN_ARMY_CENTROID_DIST_NORM: usize = 31;
+pub const NF_ENEMY_CREEP_COVERAGE_FRAC: usize = 32;
+pub const NF_NODE_ELEVATION_REL_NORM: usize = 33;
+pub const NF_NODE_CHOKE_OPENNESS: usize = 34;
+pub const NF_NODE_HAS_RAMP_ACCESS_FLAG: usize = 35;
+pub const NF_SEEN_ENEMY_SIEGE_VAL_NEAR: usize = 36;
+pub const NF_OWN_SIEGE_VAL_NEAR: usize = 37;
 
 pub const EF_DIST_IJ_NORM: usize = 0;
 pub const EF_FORWARD_DELTA_IJ: usize = 1;
@@ -137,6 +144,47 @@ pub const NODE_FEATURE_NAMES_V4: [&str; OPS_NODE_FEAT_DIM_V4] = [
     "prev_10s_own_army_centroid_dist_norm",
 ];
 
+pub const NODE_FEATURE_NAMES_V5: [&str; OPS_NODE_FEAT_DIM_V5] = [
+    "node_type_own_base",
+    "node_type_enemy_base",
+    "node_type_neutral_exp",
+    "node_type_watchtower_choke",
+    "dist_to_own_main_norm",
+    "dist_to_enemy_main_norm",
+    "own_army_val_near",
+    "own_worker_cnt_near",
+    "own_static_def_val",
+    "seen_enemy_army_val_near",
+    "seen_enemy_worker_cnt_near",
+    "seen_enemy_static_def_val",
+    "min_dist_own_army_to_node",
+    "min_dist_seen_enemy_army_to_node",
+    "time_since_scouted_norm",
+    "recently_attacked_flag",
+    "is_forward_rally_cand",
+    "remaining_minerals_frac",
+    "runby_exposure_score",
+    "flank_angle_score",
+    "own_ground_sustain_val",
+    "own_aa_radar_val",
+    "seen_enemy_ground_sustain_val",
+    "seen_enemy_aa_radar_val",
+    "own_transit_here_flag",
+    "seen_enemy_transit_here_flag",
+    "remaining_gas_frac",
+    "node_local_val_adv",
+    "creep_or_vision_coverage_frac",
+    "own_production_near_node_norm",
+    "isolated_enemy_struct_flag",
+    "prev_10s_own_army_centroid_dist_norm",
+    "enemy_creep_coverage_frac",
+    "node_elevation_rel_norm",
+    "node_choke_openness",
+    "node_has_ramp_access_flag",
+    "seen_enemy_siege_val_near",
+    "own_siege_val_near",
+];
+
 // Canonical `pro_ops_extract.py` global feature layout (`0..21`).
 pub const GF_OWN_PROTOSS: usize = 0;
 pub const GF_OWN_TERRAN: usize = 1;
@@ -217,6 +265,9 @@ pub struct MapNode {
     pub init_gas_total: u32,
     pub last_scouted_tick: Option<u32>,
     pub recent_deaths: Vec<(u32, f32)>,
+    pub elev_rel_norm: f32,
+    pub choke_openness: f32,
+    pub has_ramp_access: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -334,6 +385,15 @@ fn is_siege_heavy_unit(kind: u32) -> bool {
     matches!(
         kind,
         4 | 32 | 33 | 52 | 75 | 83 | 114 | 493 | 494 | 502 | 503 | 689 | 691 | 694 | 734
+    )
+}
+
+/// W29 OpsPointer v5 node-local siege/zone-control unit & structure kinds
+/// (1:1 with `pro_ops_extract.py::SIEGE_ZONE_UNIT_TYPES`).
+fn is_siege_zone_kind(kind: u32) -> bool {
+    matches!(
+        kind,
+        4 | 32 | 33 | 114 | 130 | 493 | 494 | 502 | 503 | 689 | 694 | 734
     )
 }
 
@@ -660,6 +720,7 @@ impl MapGraph {
             da.total_cmp(&db).then(a.0.total_cmp(&b.0))
         });
 
+        let median_elev = map.median_elevation();
         let mut nodes = Vec::with_capacity(MAX_MAP_NODES);
         let push_node = |nodes: &mut Vec<MapNode>,
                          kind: NodeKind,
@@ -689,6 +750,9 @@ impl MapGraph {
                     init_gas_total,
                     last_scouted_tick: None,
                     recent_deaths: Vec::new(),
+                    elev_rel_norm: map.rel_elevation_norm(pos.0, pos.1, median_elev),
+                    choke_openness: map.local_openness_r5(pos.0, pos.1),
+                    has_ramp_access: map.has_ramp_within(pos.0, pos.1, 8.0),
                 });
             }
         };
@@ -1463,6 +1527,158 @@ impl MapGraph {
 
         let node_xy: Vec<(f32, f32)> = self.nodes.iter().map(|n| n.pos).collect();
         let edges = compute_pairwise_edge_feats(&node_xy, self.own_main, self.enemy_main);
+        (nf, gf, mask, edges)
+    }
+
+    /// Emit exact canonical `pro_ops_extract.py` `OpsPointer v5` tensors
+    /// (`[16, 38]`, `[22]`, `[16]`, `[16, 16, 6]`) with W29 fight-condition node features:
+    ///   - 32: `enemy_creep_coverage_frac` (strictly fog-safe observed enemy creep over 21-pt r=12t stencil)
+    ///   - 33: `node_elevation_rel_norm`
+    ///   - 34: `node_choke_openness`
+    ///   - 35: `node_has_ramp_access_flag`
+    ///   - 36: `seen_enemy_siege_val_near`
+    ///   - 37: `own_siege_val_near`
+    #[allow(clippy::type_complexity)]
+    pub fn extract_ops_features_v5(
+        &self,
+        world: &World,
+        map: &MapInfo,
+        data: &UnitData,
+        structures: &EnemyStructureHistory,
+    ) -> (
+        [[f32; OPS_NODE_FEAT_DIM_V5]; MAX_MAP_NODES],
+        [f32; OPS_GLOBAL_FEAT_DIM_V3],
+        [f32; MAX_MAP_NODES],
+        [[[f32; OPS_EDGE_FEAT_DIM_V4]; MAX_MAP_NODES]; MAX_MAP_NODES],
+    ) {
+        let (nf4, gf, mask, edges) = self.extract_ops_features_v4(world, data, structures);
+        let mut nf = [[0.0_f32; OPS_NODE_FEAT_DIM_V5]; MAX_MAP_NODES];
+        for i in 0..MAX_MAP_NODES {
+            nf[i][..OPS_NODE_FEAT_DIM_V4].copy_from_slice(&nf4[i]);
+        }
+
+        let enemy_is_zerg = self.enemy_race == Some(Sc2Race::Zerg);
+        let is_zvz = self.own_race == WorkerRace::Zerg && enemy_is_zerg;
+
+        // Collect seen enemy creep sources for ZvZ (since SC2 creep bitmap does not separate ZvZ owners).
+        let mut zvz_enemy_creep_srcs: Vec<(f32, f32, f32, Option<u8>)> = Vec::new();
+        if is_zvz {
+            let mut seen_tags: HashSet<u64> = HashSet::new();
+            for rec in structures.records() {
+                if is_creep_source_kind(rec.kind) || rec.kind == 142 {
+                    seen_tags.insert(rec.tag);
+                    let r = if rec.kind == 142 { 6.0 } else { 10.0 };
+                    zvz_enemy_creep_srcs.push((rec.x, rec.y, r, map.elevation(rec.x, rec.y)));
+                }
+            }
+            for e in world.enemies.values() {
+                if e.health > 0.0
+                    && !e.hallucination
+                    && !world.dead_units.contains(&e.tag)
+                    && !seen_tags.contains(&e.tag)
+                    && (is_creep_source_kind(e.kind) || e.kind == 142)
+                {
+                    let r = if e.kind == 142 { 6.0 } else { 10.0 };
+                    zvz_enemy_creep_srcs.push((e.x, e.y, r, map.elevation(e.x, e.y)));
+                }
+            }
+        }
+
+        let mut struct_tags: HashSet<u64> = HashSet::new();
+        for rec in structures.records() {
+            struct_tags.insert(rec.tag);
+        }
+
+        for (i, node) in self.nodes.iter().enumerate() {
+            let p = node.pos;
+
+            // [32] enemy_creep_coverage_frac (strictly fog-safe)
+            let enemy_creep_cov = if !enemy_is_zerg {
+                0.0
+            } else {
+                let mut covered = 0u32;
+                let mut total = 0u32;
+                for &(dx, dy) in &crate::world::CREEP_NODE_STENCIL_R12 {
+                    let sx = p.0 + dx;
+                    let sy = p.1 + dy;
+                    if !map.pathable(sx, sy) {
+                        continue;
+                    }
+                    total += 1;
+                    let hit = if is_zvz {
+                        let pt_e = map.elevation(sx, sy);
+                        zvz_enemy_creep_srcs.iter().any(|&(cx, cy, r, src_e)| {
+                            let d2 = (sx - cx) * (sx - cx) + (sy - cy) * (sy - cy);
+                            d2 <= r * r
+                                && match (pt_e, src_e) {
+                                    (Some(pe), Some(se)) => i16::from(pe) <= i16::from(se) + 8,
+                                    _ => true,
+                                }
+                        })
+                    } else {
+                        // TvZ/PvZ: SC2 creep map only reflects explored/visible tiles (>= 1).
+                        world.visibility(sx, sy).unwrap_or(1) >= 1 && world.on_creep(sx, sy)
+                    };
+                    if hit {
+                        covered += 1;
+                    }
+                }
+                if total > 0 {
+                    covered as f32 / total as f32
+                } else {
+                    0.0
+                }
+            };
+
+            // [36] seen_enemy_siege_val_near (strictly fog-observed mobile memory + seen structures)
+            let mut seen_e_siege_val = 0.0_f32;
+            for se in self.seen_enemies.values() {
+                if world.tick.saturating_sub(se.last_tick) <= MOBILE_MEMORY_LOOPS
+                    && is_siege_zone_kind(se.kind)
+                    && dist(se.pos, p) <= TRANSIT_RADIUS
+                {
+                    seen_e_siege_val += se.val;
+                }
+            }
+            for rec in structures.records() {
+                if is_siege_zone_kind(rec.kind) && dist((rec.x, rec.y), p) <= TRANSIT_RADIUS {
+                    seen_e_siege_val += unit_val(rec.kind, data);
+                }
+            }
+            for e in world.enemies.values() {
+                if e.health > 0.0
+                    && !e.hallucination
+                    && !world.dead_units.contains(&e.tag)
+                    && !struct_tags.contains(&e.tag)
+                    && !self.seen_enemies.contains_key(&e.tag)
+                    && is_siege_zone_kind(e.kind)
+                    && dist((e.x, e.y), p) <= TRANSIT_RADIUS
+                {
+                    seen_e_siege_val += unit_val(e.kind, data);
+                }
+            }
+
+            // [37] own_siege_val_near
+            let mut own_siege_val = 0.0_f32;
+            for u in world.allies.values() {
+                if u.health > 0.0
+                    && !u.hallucination
+                    && !world.dead_units.contains(&u.tag)
+                    && is_siege_zone_kind(u.kind)
+                    && dist((u.x, u.y), p) <= TRANSIT_RADIUS
+                {
+                    own_siege_val += unit_val(u.kind, data);
+                }
+            }
+
+            nf[i][NF_ENEMY_CREEP_COVERAGE_FRAC] = enemy_creep_cov.clamp(0.0, 1.0);
+            nf[i][NF_NODE_ELEVATION_REL_NORM] = node.elev_rel_norm;
+            nf[i][NF_NODE_CHOKE_OPENNESS] = node.choke_openness;
+            nf[i][NF_NODE_HAS_RAMP_ACCESS_FLAG] = if node.has_ramp_access { 1.0 } else { 0.0 };
+            nf[i][NF_SEEN_ENEMY_SIEGE_VAL_NEAR] = (seen_e_siege_val / 1500.0).min(2.0);
+            nf[i][NF_OWN_SIEGE_VAL_NEAR] = (own_siege_val / 1500.0).min(2.0);
+        }
+
         (nf, gf, mask, edges)
     }
 
@@ -2827,5 +3043,171 @@ mod tests {
                 .any(|&(x, y)| (x - 27.0).hypot(y - 27.0) < 5.0),
             "unvisited corner expansion (27, 27) must NOT be starved by 4 rebuilt mid-map Hatcheries: {targets:?}"
         );
+    }
+
+    #[test]
+    fn map_graph_v5_fight_condition_node_features() {
+        let (w_sz, h_sz) = (128u32, 128u32);
+        let mut pathable = vec![1u8; (w_sz * h_sz) as usize];
+        let mut terrain = vec![143u8; (w_sz * h_sz) as usize];
+        // High-ground own main plateau at y < 40 (elev=159, +16 above median 143 -> +0.50).
+        for y in 0..40 {
+            for x in 0..w_sz {
+                terrain[(y * w_sz + x) as usize] = 159;
+            }
+        }
+        // Cliff band y=40..46 blocked except 3-tile ramp at x=24..27 sloping 157..145.
+        for y in 40..46 {
+            for x in 0..w_sz {
+                pathable[(y * w_sz + x) as usize] = 0;
+            }
+            for x in 24..27 {
+                pathable[(y * w_sz + x) as usize] = 1;
+                terrain[(y * w_sz + x) as usize] = 159 - ((y - 39) as u8) * 2;
+            }
+        }
+        let map = MapInfo::from_test_grids(
+            w_sz,
+            h_sz,
+            pathable,
+            Some(terrain),
+            vec![(24.0, 24.0), (104.0, 104.0)],
+        );
+
+        let mut w = World {
+            tick: 7_000,
+            ..Default::default()
+        };
+        // Creep map covers enemy main around (104, 104).
+        let mut creep_px = vec![0u8; (w_sz * h_sz) as usize];
+        for y in 90..118 {
+            for x in 90..118 {
+                creep_px[(y * w_sz + x) as usize] = 1;
+            }
+        }
+        w.creep_map = crate::world::CreepMap::from_pixels(w_sz as usize, h_sz as usize, creep_px);
+
+        let mut data = UnitData::default();
+        for (uid, mc, vc, structure) in [
+            (18u32, 400u32, 0u32, true), // CommandCenter
+            (32, 150, 125, false),       // SiegeTankSieged (val=275)
+            (86, 300, 0, true),          // Hatchery
+            (503, 150, 150, false),      // LurkerMPBurrowed (val=300)
+        ] {
+            data.units.insert(
+                uid,
+                crate::world::UnitType {
+                    mineral_cost: mc,
+                    vespene_cost: vc,
+                    structure,
+                    food_required: if structure { 0.0 } else { 3.0 },
+                    ground_range: if structure { 0.0 } else { 10.0 },
+                    ..Default::default()
+                },
+            );
+        }
+
+        // Own CC at (24, 24) + 2 own Sieged Tanks nearby; mineral clusters at (24, 24) & (104, 104).
+        w.allies.insert(
+            1,
+            Unit {
+                tag: 1,
+                kind: 18,
+                x: 24.0,
+                y: 24.0,
+                health: 1500.0,
+                progress: 1.0,
+                ..Default::default()
+            },
+        );
+        for (ti, tx) in [(2u64, 26.0_f32), (3u64, 28.0_f32)] {
+            w.allies.insert(
+                ti,
+                Unit {
+                    tag: ti,
+                    kind: 32,
+                    x: tx,
+                    y: 24.0,
+                    health: 175.0,
+                    progress: 1.0,
+                    ..Default::default()
+                },
+            );
+        }
+        // Natural cluster at (25, 49) (> 14t from main (24, 24) so distinct cluster, and <= 8t below ramp y=40..46).
+        let mut ntag = 100u64;
+        for &(bx, by) in &[(24.0_f32, 24.0_f32), (25.0, 49.0), (104.0, 104.0)] {
+            for k in 0..4 {
+                w.neutral.insert(
+                    ntag,
+                    Unit {
+                        tag: ntag,
+                        kind: 341,
+                        x: bx + (k as f32) * 1.1,
+                        y: by,
+                        mineral_contents: 1500,
+                        health: 1000.0,
+                        progress: 1.0,
+                        ..Default::default()
+                    },
+                );
+                ntag += 1;
+            }
+        }
+        // Visible enemy Hatchery + 2 burrowed Lurkers at enemy main (104, 104).
+        w.enemies.insert(
+            200,
+            Unit {
+                tag: 200,
+                kind: 86,
+                x: 104.0,
+                y: 104.0,
+                health: 1500.0,
+                progress: 1.0,
+                ..Default::default()
+            },
+        );
+        for (ei, ex) in [(201u64, 102.0_f32), (202u64, 106.0_f32)] {
+            w.enemies.insert(
+                ei,
+                Unit {
+                    tag: ei,
+                    kind: 503,
+                    x: ex,
+                    y: 104.0,
+                    health: 200.0,
+                    progress: 1.0,
+                    ..Default::default()
+                },
+            );
+        }
+
+        let mut mg = MapGraph::from_initial_world(
+            crate::economy::WorkerRace::Terran,
+            Some(crate::transport::game::Sc2Race::Zerg),
+            &w,
+            &map,
+        );
+        let mut history = EnemyStructureHistory::default();
+        history.observe(&w, &data);
+        mg.observe(&w, &data, &history);
+
+        let (nf5, _, mask, _) = mg.extract_ops_features_v5(&w, &map, &data, &history);
+        assert_eq!(mask[0], 1.0);
+        // Node 0 = own_main (24, 24): high ground (+0.50), off creep (0.0), 2 own Siege Tanks (550/1500).
+        assert!((nf5[0][NF_NODE_ELEVATION_REL_NORM] - 0.50).abs() < 1e-4);
+        assert_eq!(nf5[0][NF_ENEMY_CREEP_COVERAGE_FRAC], 0.0);
+        assert!((nf5[0][NF_OWN_SIEGE_VAL_NEAR] - (550.0 / 1500.0)).abs() < 1e-4);
+        assert_eq!(nf5[0][NF_SEEN_ENEMY_SIEGE_VAL_NEAR], 0.0);
+
+        // Node 1 = own_nat near ramp (25, 36): has ramp within 8t and openness < 1.0.
+        assert_eq!(nf5[1][NF_NODE_HAS_RAMP_ACCESS_FLAG], 1.0);
+        assert!(nf5[1][NF_NODE_CHOKE_OPENNESS] < 0.95);
+
+        // Node 2 = enemy_main (104, 104): low ground (0.0), full enemy creep (1.0), 2 enemy Lurkers (600/1500).
+        assert!((nf5[2][NF_NODE_ELEVATION_REL_NORM] - 0.0).abs() < 1e-4);
+        assert!((nf5[2][NF_ENEMY_CREEP_COVERAGE_FRAC] - 1.0).abs() < 1e-4);
+        assert!((nf5[2][NF_SEEN_ENEMY_SIEGE_VAL_NEAR] - (600.0 / 1500.0)).abs() < 1e-4);
+        assert_eq!(nf5[2][NF_OWN_SIEGE_VAL_NEAR], 0.0);
     }
 }

@@ -100,6 +100,9 @@ from train_pro_combat_v2 import (
 )
 from train_pro_combat_v3 import (
     ACTOR_FEAT_DIM_V4,
+    ACTOR_FEAT_DIM_V5,
+    ACTOR_LIVE_COLS_V5,
+    ENEMY_FEAT_DIM_V5,
     ANGLE_CENTERS_RAD,
     DEFAULT_FIXEDPT_EPS,
     DEFAULT_KL_THRESH,
@@ -121,6 +124,7 @@ from train_pro_combat_v3 import (
     load_v3_net_from_bundle,
     predict_v3_dataset,
     probe_v4_hazards_and_backline,
+    probe_v5_fight_conditions,
     reference_v3_q_critic_from_h2,
     validate_v3_bundle,
 )
@@ -762,7 +766,9 @@ def extract_offline_pro_returns(
 ) -> tuple[np.ndarray, np.ndarray, dict[str, Any]]:
     """Extract causal H-loop local trade returns strictly for canonical train replays."""
     splits, reserved, split_meta = load_split_guard(splits_path, reserved_path)
-    tr_path = offline_data_dir / "train_combat_v4.npz"
+    tr_path = offline_data_dir / "train_combat_v5.npz"
+    if not tr_path.is_file():
+        tr_path = offline_data_dir / "train_combat_v4.npz"
     if not tr_path.is_file():
         tr_path = offline_data_dir / "train_combat_v3.npz"
     if not tr_path.is_file():
@@ -2233,13 +2239,15 @@ def _write_bundle_artifacts(
     worker_v2_data_dir: Path | None = None,
 ) -> dict[str, Any]:
     sch = int(bundle.get("schema", 2))
-    is_v3_or_v4 = sch in (3, 4)
+    is_v3_or_v4 = sch in (3, 4, 5)
     if is_v3_or_v4:
         validate_v3_bundle(bundle)
     else:
         validate_bundle(bundle)
     out_dir.mkdir(parents=True, exist_ok=True)
-    if sch == 4:
+    if sch == 5:
+        model_fname = "pro_combat_v5.json"
+    elif sch == 4:
         model_fname = "pro_combat_v4.json"
     elif sch == 3:
         model_fname = "pro_combat_v3.json"
@@ -2381,18 +2389,22 @@ def run_iql_pipeline(
         flush=True,
     )
 
-    # 2. Detect v2 vs v3/v4 base bundle & load verified offline Stage-1 train + validation sets.
+    # 2. Detect v2 vs v3/v4/v5 base bundle & load verified offline Stage-1 train + validation sets.
     raw_init_header = json.loads(init_weights_path.read_bytes())
-    is_v3_init = int(raw_init_header.get("schema", 2)) in (3, 4)
+    is_v3_init = int(raw_init_header.get("schema", 2)) in (3, 4, 5)
     init_sha256 = _sha256_file(init_weights_path)
     if is_v3_init:
         init_bundle = load_v3_bundle(init_weights_path)
-        tr_off_path = offline_data_dir / "train_combat_v4.npz"
+        tr_off_path = offline_data_dir / "train_combat_v5.npz"
+        if not tr_off_path.is_file():
+            tr_off_path = offline_data_dir / "train_combat_v4.npz"
         if not tr_off_path.is_file():
             tr_off_path = offline_data_dir / "train_combat_v3.npz"
         if not tr_off_path.is_file():
             tr_off_path = offline_data_dir / "train_combat.npz"
-        va_off_path = offline_data_dir / "validation_combat_v4.npz"
+        va_off_path = offline_data_dir / "validation_combat_v5.npz"
+        if not va_off_path.is_file():
+            va_off_path = offline_data_dir / "validation_combat_v4.npz"
         if not va_off_path.is_file():
             va_off_path = offline_data_dir / "validation_combat_v3.npz"
         if not va_off_path.is_file():
@@ -2740,13 +2752,16 @@ def extract_live_summary_features(data: dict[str, torch.Tensor]) -> torch.Tensor
     ]
     if af.shape[-1] >= ACTOR_FEAT_DIM_V4:
         parts.append(af[:, 42:ACTOR_FEAT_DIM_V4])
+    if af.shape[-1] >= ACTOR_FEAT_DIM_V5:
+        parts.append(af[:, ACTOR_FEAT_DIM_V4:ACTOR_FEAT_DIM_V5])
     return torch.cat(parts, dim=-1)
 
 
 def live_column_norms_v3(net: ProCombatV3Net) -> dict[str, float]:
-    """L2 weight norms of the live-only input columns on ProCombatV3Net (schema=3|4)."""
+    """L2 weight norms of the live-only input columns on ProCombatV3Net (schema=3|4|5)."""
     actor_off = UNIT_EMB_DIM + PREV_HISTORY_LEN * PREV_EMB_DIM
-    a_cols = [actor_off + c for c in ACTOR_LIVE_COLS]
+    a_live = ACTOR_LIVE_COLS_V5 if net.actor_feat_dim >= ACTOR_FEAT_DIM_V5 else ACTOR_LIVE_COLS
+    a_cols = [actor_off + c for c in a_live]
     e_cols = [UNIT_EMB_DIM + c for c in ENEMY_LIVE_COLS_V3 if c < net.enemy_feat_dim]
     f_cols = [UNIT_EMB_DIM + c for c in ALLY_LIVE_COLS]
     with torch.no_grad():
@@ -2767,8 +2782,9 @@ def clamp_live_columns_v3(
     if max_ratio <= 0.0:
         return
     actor_off = UNIT_EMB_DIM + PREV_HISTORY_LEN * PREV_EMB_DIM
+    a_live = ACTOR_LIVE_COLS_V5 if net.actor_feat_dim >= ACTOR_FEAT_DIM_V5 else ACTOR_LIVE_COLS
     specs = (
-        ("fc0_actor_live_l2", net.fc0.weight, [actor_off + c for c in ACTOR_LIVE_COLS]),
+        ("fc0_actor_live_l2", net.fc0.weight, [actor_off + c for c in a_live]),
         (
             "enemy_fc1_live_l2",
             net.enemy_fc1.weight,
@@ -2838,7 +2854,8 @@ def register_live_grad_hooks_v3(
     if abs(live_lr_mult - 1.0) < 1e-6:
         return []
     actor_off = UNIT_EMB_DIM + PREV_HISTORY_LEN * PREV_EMB_DIM
-    a_cols = [actor_off + c for c in ACTOR_LIVE_COLS]
+    a_live = ACTOR_LIVE_COLS_V5 if net.actor_feat_dim >= ACTOR_FEAT_DIM_V5 else ACTOR_LIVE_COLS
+    a_cols = [actor_off + c for c in a_live]
     e_cols = [UNIT_EMB_DIM + c for c in ENEMY_LIVE_COLS_V3 if c < net.enemy_feat_dim]
     f_cols = [UNIT_EMB_DIM + c for c in ALLY_LIVE_COLS]
 
@@ -3331,12 +3348,17 @@ def _train_iql_awr_actor_v3(
     live_h2_aug = torch.cat([live_h2, live_sum], dim=-1)
     if off_h2_sub is not None:
         off_live_zeros = torch.zeros((len(off_h2_sub), 10), dtype=off_h2_sub.dtype)
-        if live_sum.size(1) == 18:
-            if off_af_sub is not None and off_af_sub.shape[-1] >= ACTOR_FEAT_DIM_V4:
-                off_haz = off_af_sub[:, 42:ACTOR_FEAT_DIM_V4].to(off_h2_sub.dtype)
+        extra_tail = int(live_sum.size(1)) - 10
+        if extra_tail > 0:
+            if off_af_sub is not None and off_af_sub.shape[-1] >= 42 + extra_tail:
+                off_ext = off_af_sub[:, 42 : 42 + extra_tail].to(off_h2_sub.dtype)
+            elif off_af_sub is not None and off_af_sub.shape[-1] > 42:
+                avail = off_af_sub[:, 42:].to(off_h2_sub.dtype)
+                pad_z = torch.zeros((len(off_h2_sub), extra_tail - avail.size(1)), dtype=off_h2_sub.dtype)
+                off_ext = torch.cat([avail, pad_z], dim=-1)
             else:
-                off_haz = torch.zeros((len(off_h2_sub), 8), dtype=off_h2_sub.dtype)
-            off_sum = torch.cat([off_live_zeros, off_haz], dim=-1)
+                off_ext = torch.zeros((len(off_h2_sub), extra_tail), dtype=off_h2_sub.dtype)
+            off_sum = torch.cat([off_live_zeros, off_ext], dim=-1)
         else:
             off_sum = off_live_zeros
         off_h2_aug: torch.Tensor | None = torch.cat([off_h2_sub, off_sum], dim=-1)
@@ -3855,6 +3877,9 @@ def _train_iql_awr_actor_v3(
     v4_probes = probe_v4_hazards_and_backline(
         net, val_off, device, adaptive=True, fixedpt_eps=v3_eps, min_loops=v3_minl
     )
+    v5_probes = probe_v5_fight_conditions(
+        net, val_off, device, adaptive=True, fixedpt_eps=v3_eps, min_loops=v3_minl
+    )
     spell_pres = evaluate_v3_live_spell_preservation(
         net, anchor_net, live_for_awr, device,
         adaptive=True, fixedpt_eps=v3_eps, min_loops=v3_minl,
@@ -4039,6 +4064,7 @@ def _train_iql_awr_actor_v3(
             "q_rerank_beta_sweep": beta_sweep,
             "live_sensitivity_probes": live_probes,
             "v4_counterfactual_probes": v4_probes,
+            "v5_fight_condition_probes": v5_probes,
             "spell_preservation": spell_pres,
             "spell_threshold_calibration_changes": spell_threshold_cal_changes,
             "training_curve": history,

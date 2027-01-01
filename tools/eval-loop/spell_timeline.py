@@ -21,7 +21,7 @@ from replay_commands import RESET
 # This catalog uses sc2reader LotV link data. The arena uses the 75689 wire build.
 # Each subsequent profile inherits the previous link unless explicitly overridden.
 # Link 0 removes an ability. The optional suffix is the command index.
-PROFILES = (59587, 70154, 75689, 77379, 80949, 89720, 93333, 97364)
+PROFILES = (59587, 70154, 75689, 77379, 80949, 89720, 93272, 97364)
 CATALOG = """
 68,4:70|Detonate|Baneling BanelingBurrowed|self
 70,4:72|Fungal Growth|Infestor InfestorBurrowed|point
@@ -653,7 +653,7 @@ CACHE_VERSION = 2
 
 def current_cache_version(data):
     # The 5.0.14 mapping was refined after the first scan of this archive.
-    if data["commands"] and 93333 <= data["build"] < 96883:
+    if data["commands"] and 93272 <= data["build"] < 96883:
         return CACHE_VERSION + 1
     return CACHE_VERSION
 

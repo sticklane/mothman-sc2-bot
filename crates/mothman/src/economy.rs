@@ -50,15 +50,16 @@ impl Resources {
                     && matches!(u.kind, 8 | 9 | 105 | 115 | 119)
             })
             .count() as u32;
-        // Loaded OverlordTransports (893) hide embarked Zerglings/Banelings from `world.allies`,
-        // which can mask a 0.5-supply remainder near 200/200 and trigger FoodUsageImpossible (#445).
-        let loaded_zerg_drop = world.food_used >= 196
-            && world.allies.values().any(|u| {
-                u.kind == 893
-                    && u.health > 0.0
-                    && u.cargo_space_taken > 0
-                    && !world.dead_units.contains(&u.tag)
-            });
+        // Loaded Zerg transports (OverlordTransport 893, NydusNetwork 95, NydusCanal 142) hide
+        // embarked Zerglings/Banelings from `world.allies`, which can flip the parity of
+        // `live_half_units` and mask a 0.5-supply remainder against ANY `food_cap` (not just 200),
+        // triggering NotEnoughFood (13) on Roach (1351) / Zergling (1343) morphs (#445, #735).
+        let loaded_zerg_drop = world.allies.values().any(|u| {
+            matches!(u.kind, 95 | 142 | 893)
+                && u.health > 0.0
+                && u.cargo_space_taken > 0
+                && !world.dead_units.contains(&u.tag)
+        });
         let half_used = if live_half_units > 0 {
             (live_half_units & 1).max(u32::from(loaded_zerg_drop))
         } else if loaded_zerg_drop {
@@ -534,5 +535,34 @@ mod opening_bank_tests {
         // Adding a BanelingCocoon (8) makes 3 half-supply units => 199.5 used, 0.5 (1 half) free.
         world.allies.insert(3, zerg_unit(3, 8));
         assert_eq!(Resources::opening_bank(&world, None).supply_halves, 1);
+    }
+
+    #[test]
+    fn opening_bank_reserves_half_supply_for_loaded_zerg_transport_at_any_cap() {
+        // Reproduces end#06 (#735): food_used=164/166 (actually 164.5/166 with 1 Zergling loaded
+        // inside OverlordTransport 893) -> even ground half-units must NOT overestimate 4 halves
+        // (2.0 supply) and trigger Roach (1351/13) or Zergling (1343/13) NotEnoughFood rejects.
+        let mut world = World {
+            minerals: 1770,
+            vespene: 57,
+            food_used: 164,
+            food_cap: 166,
+            ..Default::default()
+        };
+        world.allies.insert(1, zerg_unit(1, 105));
+        world.allies.insert(2, zerg_unit(2, 105));
+        let mut dropper = zerg_unit(10, 893);
+        dropper.cargo_space_taken = 1;
+        world.allies.insert(10, dropper);
+        // Must report 3 halves (1.5 supply) so a 2-supply Roach (4 halves) is NOT admitted.
+        assert_eq!(Resources::opening_bank(&world, None).supply_halves, 3);
+
+        // At 165/166 (actually 165.5/166), must report 1 half so a 1-supply Zergling pair (2 halves) is NOT admitted.
+        world.food_used = 165;
+        assert_eq!(Resources::opening_bank(&world, None).supply_halves, 1);
+
+        // Empty OverlordTransport (cargo_space_taken == 0) reserves zero extra half-supply.
+        world.allies.get_mut(&10).unwrap().cargo_space_taken = 0;
+        assert_eq!(Resources::opening_bank(&world, None).supply_halves, 2);
     }
 }

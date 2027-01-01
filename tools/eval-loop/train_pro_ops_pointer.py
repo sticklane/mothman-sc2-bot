@@ -60,6 +60,13 @@ EDGE_FEAT_DIM_V4 = 6
 NUM_POINTER_TASKS_V4 = 8
 DEFAULT_EDGE_H_V4 = 16
 
+SCHEMA_VERSION_V5 = 5
+SCHEMA_NAME_V5 = "pro-ops-pointer-v5"
+NODE_FEAT_DIM_V5 = 38
+GLOBAL_FEAT_DIM_V5 = 22
+EDGE_FEAT_DIM_V5 = 6
+NUM_POINTER_TASKS_V5 = 8
+
 NUM_PHASE_BUCKETS = 4
 PHASE_BUCKET_BOUNDS: tuple[tuple[int, int], ...] = (
     (0, 6720),
@@ -391,6 +398,13 @@ def validate_ops_bundle(bundle: dict[str, Any]) -> None:
         exp_ndim = NODE_FEAT_DIM_V4
         exp_gdim = GLOBAL_FEAT_DIM_V4
         exp_edim = EDGE_FEAT_DIM_V4
+        min_tasks = NUM_POINTER_TASKS_V1 + 1
+        max_tasks = 10
+        is_v4 = True
+    elif schema == SCHEMA_VERSION_V5 and name == SCHEMA_NAME_V5:
+        exp_ndim = NODE_FEAT_DIM_V5
+        exp_gdim = GLOBAL_FEAT_DIM_V5
+        exp_edim = EDGE_FEAT_DIM_V5
         min_tasks = NUM_POINTER_TASKS_V1 + 1
         max_tasks = 10
         is_v4 = True
@@ -814,7 +828,8 @@ def train_and_export(
     n_dim = int(nf.shape[2])
     g_dim = int(gf.shape[1])
     num_tasks = int(y_node.shape[1])
-    is_v4 = (n_dim == NODE_FEAT_DIM_V4) or ("graph_edge_feats" in raw.files) or ("edge_feats" in raw.files)
+    is_v5 = n_dim == NODE_FEAT_DIM_V5
+    is_v4 = is_v5 or (n_dim == NODE_FEAT_DIM_V4) or ("graph_edge_feats" in raw.files) or ("edge_feats" in raw.files)
     is_v3 = (not is_v4) and ((n_dim == NODE_FEAT_DIM_V3) or (g_dim == GLOBAL_FEAT_DIM_V3))
     is_v3_plus = is_v3 or is_v4
     is_v2 = (not is_v3_plus) and (
@@ -824,24 +839,40 @@ def train_and_export(
     )
     has_v2_tasks = is_v2 or is_v3_plus
     schema_ver = (
-        SCHEMA_VERSION_V4
-        if is_v4
-        else (SCHEMA_VERSION_V3 if is_v3 else (SCHEMA_VERSION_V2 if is_v2 else SCHEMA_VERSION_V1))
+        SCHEMA_VERSION_V5
+        if is_v5
+        else (
+            SCHEMA_VERSION_V4
+            if is_v4
+            else (SCHEMA_VERSION_V3 if is_v3 else (SCHEMA_VERSION_V2 if is_v2 else SCHEMA_VERSION_V1))
+        )
     )
     schema_name = (
-        SCHEMA_NAME_V4
-        if is_v4
-        else (SCHEMA_NAME_V3 if is_v3 else (SCHEMA_NAME_V2 if is_v2 else SCHEMA_NAME_V1))
+        SCHEMA_NAME_V5
+        if is_v5
+        else (
+            SCHEMA_NAME_V4
+            if is_v4
+            else (SCHEMA_NAME_V3 if is_v3 else (SCHEMA_NAME_V2 if is_v2 else SCHEMA_NAME_V1))
+        )
     )
     exp_ndim = (
-        NODE_FEAT_DIM_V4
-        if is_v4
-        else (NODE_FEAT_DIM_V3 if is_v3 else (NODE_FEAT_DIM_V2 if is_v2 else NODE_FEAT_DIM_V1))
+        NODE_FEAT_DIM_V5
+        if is_v5
+        else (
+            NODE_FEAT_DIM_V4
+            if is_v4
+            else (NODE_FEAT_DIM_V3 if is_v3 else (NODE_FEAT_DIM_V2 if is_v2 else NODE_FEAT_DIM_V1))
+        )
     )
     exp_gdim = (
-        GLOBAL_FEAT_DIM_V4
-        if is_v4
-        else (GLOBAL_FEAT_DIM_V3 if is_v3 else (GLOBAL_FEAT_DIM_V2 if is_v2 else GLOBAL_FEAT_DIM_V1))
+        GLOBAL_FEAT_DIM_V5
+        if is_v5
+        else (
+            GLOBAL_FEAT_DIM_V4
+            if is_v4
+            else (GLOBAL_FEAT_DIM_V3 if is_v3 else (GLOBAL_FEAT_DIM_V2 if is_v2 else GLOBAL_FEAT_DIM_V1))
+        )
     )
     e_dim = EDGE_FEAT_DIM_V4 if is_v4 else 0
     erm_prob = (0.15 if is_v3_plus else 0.0) if enemy_race_mask_prob is None else float(enemy_race_mask_prob)
@@ -1283,9 +1314,13 @@ def train_and_export(
 
     out_dir.mkdir(parents=True, exist_ok=True)
     model_path = out_dir / (
-        "ops_pointer_v4.json"
-        if is_v4
-        else ("ops_pointer_v3.json" if is_v3 else ("ops_pointer_v2.json" if is_v2 else "ops_pointer_v1.json"))
+        "ops_pointer_v5.json"
+        if is_v5
+        else (
+            "ops_pointer_v4.json"
+            if is_v4
+            else ("ops_pointer_v3.json" if is_v3 else ("ops_pointer_v2.json" if is_v2 else "ops_pointer_v1.json"))
+        )
     )
     model_bytes = (
         json.dumps(bundle, separators=(",", ":"), allow_nan=False) + "\n"

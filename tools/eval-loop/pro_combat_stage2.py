@@ -34,7 +34,9 @@ from pro_combat_schema import (
     ACTION_TO_IDX,
     ACTOR_FEAT_DIM,
     ACTOR_FEAT_DIM_V4,
+    ACTOR_FEAT_DIM_V5,
     ACTOR_LIVE_COLS,
+    ACTOR_LIVE_COLS_V5,
     ALLY_FEAT_DIM,
     ALLY_LIVE_COLS,
     AOE_ABILITY_INDICES,
@@ -42,6 +44,7 @@ from pro_combat_schema import (
     DEFAULT_SPELL_THRESHOLDS,
     ENEMY_FEAT_DIM,
     ENEMY_FEAT_DIM_V3,
+    ENEMY_FEAT_DIM_V5,
     ENEMY_LIVE_COLS,
     ENGAGEMENT_RADIUS,
     K_ALLIES,
@@ -670,12 +673,13 @@ def parse_traj_jsonl(
 
             if (
                 not isinstance(actor_feats, list)
-                or len(actor_feats) not in (ACTOR_FEAT_DIM, ACTOR_FEAT_DIM_V4)
+                or len(actor_feats) not in (ACTOR_FEAT_DIM, ACTOR_FEAT_DIM_V4, ACTOR_FEAT_DIM_V5)
                 or len(enemy_idx) != K_ENEMIES
                 or len(enemy_mask) != K_ENEMIES
                 or len(enemy_feats) != K_ENEMIES
                 or any(
-                    not isinstance(row, list) or len(row) not in (ENEMY_FEAT_DIM, ENEMY_FEAT_DIM_V3)
+                    not isinstance(row, list)
+                    or len(row) not in (ENEMY_FEAT_DIM, ENEMY_FEAT_DIM_V3, ENEMY_FEAT_DIM_V5)
                     for row in enemy_feats
                 )
                 or len({len(row) for row in enemy_feats}) != 1
@@ -690,7 +694,7 @@ def parse_traj_jsonl(
                 stats["malformed_skipped"] += 1
                 continue
 
-            # Optional additive v4/v3 tail fields logged alongside 42d/16d base arrays.
+            # Optional additive v4/v5/v3 tail fields logged alongside base arrays.
             af_v4_ext = rec.get("actor_feats_v4")
             if (
                 len(actor_feats) == ACTOR_FEAT_DIM
@@ -698,6 +702,13 @@ def parse_traj_jsonl(
                 and len(af_v4_ext) == ACTOR_FEAT_DIM_V4 - ACTOR_FEAT_DIM
             ):
                 actor_feats = list(actor_feats) + list(af_v4_ext)
+            af_v5_ext = rec.get("actor_feats_v5")
+            if (
+                len(actor_feats) == ACTOR_FEAT_DIM_V4
+                and isinstance(af_v5_ext, list)
+                and len(af_v5_ext) == ACTOR_FEAT_DIM_V5 - ACTOR_FEAT_DIM_V4
+            ):
+                actor_feats = list(actor_feats) + list(af_v5_ext)
             ef_v3_ext = rec.get("enemy_feats_v3")
             if (
                 len(enemy_feats[0]) == ENEMY_FEAT_DIM
@@ -711,6 +722,20 @@ def parse_traj_jsonl(
                 enemy_feats = [
                     list(base_r) + list(ext_r)
                     for base_r, ext_r in zip(enemy_feats, ef_v3_ext)
+                ]
+            ef_v5_ext = rec.get("enemy_feats_v5")
+            if (
+                len(enemy_feats[0]) == ENEMY_FEAT_DIM_V3
+                and isinstance(ef_v5_ext, list)
+                and len(ef_v5_ext) == K_ENEMIES
+                and all(
+                    isinstance(r_ext, list) and len(r_ext) == ENEMY_FEAT_DIM_V5 - ENEMY_FEAT_DIM_V3
+                    for r_ext in ef_v5_ext
+                )
+            ):
+                enemy_feats = [
+                    list(base_r) + list(ext_r)
+                    for base_r, ext_r in zip(enemy_feats, ef_v5_ext)
                 ]
 
             # Reject non-finite values to keep GPU loss strictly finite.
@@ -1961,8 +1986,13 @@ def unlock_live_columns(
     gen = torch.Generator(device=net.fc0.weight.device)
     gen.manual_seed(seed)
     actor_offset = UNIT_EMB_DIM + PREV_HISTORY_LEN * PREV_EMB_DIM
+    a_live_cols = (
+        ACTOR_LIVE_COLS_V5
+        if getattr(net, "actor_feat_dim", ACTOR_FEAT_DIM) >= ACTOR_FEAT_DIM_V5
+        else ACTOR_LIVE_COLS
+    )
     with torch.no_grad():
-        for col in ACTOR_LIVE_COLS:
+        for col in a_live_cols:
             c = actor_offset + col
             net.fc0.weight[:, c].normal_(0.0, init_std, generator=gen)
         for col in ENEMY_LIVE_COLS:
@@ -1977,7 +2007,12 @@ def unlock_live_columns(
 def live_column_norms(net: ProCombatV2Net) -> dict[str, float]:
     """Report L2 weight norms on the unlocked live-only input columns."""
     actor_offset = UNIT_EMB_DIM + PREV_HISTORY_LEN * PREV_EMB_DIM
-    a_cols = [actor_offset + c for c in ACTOR_LIVE_COLS]
+    a_live_cols = (
+        ACTOR_LIVE_COLS_V5
+        if getattr(net, "actor_feat_dim", ACTOR_FEAT_DIM) >= ACTOR_FEAT_DIM_V5
+        else ACTOR_LIVE_COLS
+    )
+    a_cols = [actor_offset + c for c in a_live_cols]
     e_cols = [UNIT_EMB_DIM + c for c in ENEMY_LIVE_COLS]
     f_cols = [UNIT_EMB_DIM + c for c in ALLY_LIVE_COLS]
     with torch.no_grad():
@@ -1996,7 +2031,12 @@ def register_live_grad_hooks(
     if abs(live_lr_mult - 1.0) < 1e-6:
         return []
     actor_offset = UNIT_EMB_DIM + PREV_HISTORY_LEN * PREV_EMB_DIM
-    a_cols = [actor_offset + c for c in ACTOR_LIVE_COLS]
+    a_live_cols = (
+        ACTOR_LIVE_COLS_V5
+        if getattr(net, "actor_feat_dim", ACTOR_FEAT_DIM) >= ACTOR_FEAT_DIM_V5
+        else ACTOR_LIVE_COLS
+    )
+    a_cols = [actor_offset + c for c in a_live_cols]
     e_cols = [UNIT_EMB_DIM + c for c in ENEMY_LIVE_COLS]
     f_cols = [UNIT_EMB_DIM + c for c in ALLY_LIVE_COLS]
 

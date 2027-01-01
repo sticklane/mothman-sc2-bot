@@ -662,6 +662,23 @@ def evaluate_macro_bundle(
     ticks_all = _extract_ticks(data)
     x_va = x_all[va_pro]
     ticks_va = ticks_all[va_pro]
+    if int(bundle.get("schema", 0)) >= TMM.SCHEMA_VERSION_V7 and "done" in data:
+        dev_r = device if device is not None else torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        net_r = TMM.load_macro_net_from_bundle(bundle).to(dev_r).eval()
+        ae_r = bundle["adaptive_exit"]
+        x_va = TMM.rollout_prev_posture_features(
+            net_r,
+            x_va,
+            np.asarray(data["done"][va_pro], dtype=np.bool_),
+            ticks_va,
+            np.asarray(bundle["norm"]["mean"], dtype=np.float32),
+            np.asarray(bundle["norm"]["inv_std"], dtype=np.float32),
+            max_loops=int(bundle["dims"]["max_loops"]),
+            kl_thresh=float(ae_r.get("kl_thresh", 0.0)),
+            min_loops=int(ae_r.get("min_loops", 1)),
+            fixedpt_eps=float(ae_r.get("fixedpt_eps", 0.0)),
+            device=dev_r,
+        )
     preds = _predict_macro_batched(bundle, x_va, ticks_va, batch_size=batch_size, device=device)
 
     all_finite = all(bool(np.isfinite(v).all()) for v in preds.values())
@@ -705,6 +722,9 @@ def evaluate_macro_bundle(
     m_itl_va = np.asarray(data["y_intel_mask"][va_pro], dtype=np.bool_) if "y_intel_mask" in data else None
     y_eco_va = np.asarray(data["y_eco_targets"][va_pro], dtype=np.float32) if "y_eco_targets" in data else None
     m_eco_va = np.asarray(data["y_eco_target_mask"][va_pro], dtype=np.bool_) if "y_eco_target_mask" in data else None
+    if y_eco_va is not None and m_eco_va is not None and eco_names and y_eco_va.shape[1] > len(eco_names):
+        y_eco_va = y_eco_va[:, : len(eco_names)]
+        m_eco_va = m_eco_va[:, : len(eco_names)]
 
     p_post = preds["posture_probs"]
     p_int = preds["intent_probs"]
@@ -840,6 +860,18 @@ def evaluate_macro_bundle(
         _check_live_trace_parity(bundle, live_trace_npz) if live_trace_npz is not None else None
     )
 
+    anti_stall: dict[str, Any] | None = None
+    if (
+        y_eco_va is not None
+        and m_eco_va is not None
+        and "eco_targets" in preds
+        and y_eco_va.shape[1] >= TMM.DEFAULT_NUM_ECO_TARGETS_V7
+        and x_va.shape[1] >= 100
+    ):
+        anti_stall = TMM.compute_anti_stall_metrics(
+            x_va, y_eco_va, preds["eco_targets"], m_eco_va, ticks_va
+        )
+
     return {
         "model_path": str(bundle_path),
         "model_sha256": bundle_sha,
@@ -860,6 +892,7 @@ def evaluate_macro_bundle(
         "strat_cells": strat_cells,
         "parity": parity,
         "live_trace_parity": live_parity,
+        "anti_stall": anti_stall,
     }
 
 
@@ -1090,6 +1123,11 @@ def score_macro_gates(
             "rare_comp_macro_ap": rare_ap,
             "max_parity_diff": max_diff,
             "bundle_kb": b_kb,
+            "anti_stall_ramp_rate": (
+                ev["anti_stall"]["anti_stall_ramp_rate"]
+                if isinstance(ev.get("anti_stall"), dict)
+                else None
+            ),
         },
     }
 

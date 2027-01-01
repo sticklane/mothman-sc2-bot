@@ -30,6 +30,7 @@ if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
 import pro_macro_extract as PME
+import map_terrain_cache as MTC
 
 OPS_STEP_LOOPS: int = 56          # 2.5 seconds at Faster (22.4 loops/sec)
 OPS_START_TICK: int = 2688        # >= 2:00 (v1/v2 backward-compatible start)
@@ -94,6 +95,33 @@ NODE_FEATURE_NAMES_V4: tuple[str, ...] = (
 )
 NODE_FEAT_DIM_V4: int = len(NODE_FEATURE_NAMES_V4)
 assert NODE_FEAT_DIM_V4 == 32
+
+NODE_FEATURE_NAMES_V5: tuple[str, ...] = (
+    *NODE_FEATURE_NAMES_V4,
+    "enemy_creep_coverage_frac",
+    "node_elevation_rel_norm",
+    "node_choke_openness",
+    "node_has_ramp_access_flag",
+    "seen_enemy_siege_val_near",
+    "own_siege_val_near",
+)
+NODE_FEAT_DIM_V5: int = len(NODE_FEATURE_NAMES_V5)
+assert NODE_FEAT_DIM_V5 == 38
+
+SIEGE_ZONE_UNIT_TYPES: frozenset[str] = frozenset({
+    "SiegeTank",
+    "SiegeTankSieged",
+    "Liberator",
+    "LiberatorAG",
+    "LurkerMP",
+    "LurkerMPBurrowed",
+    "Disruptor",
+    "Colossus",
+    "BroodLord",
+    "SwarmHostMP",
+    "SwarmHostBurrowedMP",
+    "PlanetaryFortress",
+})
 
 EDGE_FEATURE_NAMES_V4: tuple[str, ...] = (
     "dist_ij_norm",
@@ -658,17 +686,22 @@ def _extract_ops_perspective(
     step_loops: int = OPS_STEP_LOOPS,
     recon_cmds_by_side: dict[int, list[tuple[int, str, float | None, float | None]]] | None = None,
     upgrade_events_by_side: dict[int, list[tuple[int, str]]] | None = None,
+    terrain: MTC.MapTerrainGrid | None = None,
     schema_version: int = 1,
 ) -> tuple[Any, ...]:
     """Extract 2.5s spatial operations snapshots & causal targets for one replay perspective."""
     opp_side = 3 - our_side
     nf_dim = (
-        NODE_FEAT_DIM_V4
-        if schema_version >= 4
+        NODE_FEAT_DIM_V5
+        if schema_version >= 5
         else (
-            NODE_FEAT_DIM_V3
-            if schema_version >= 3
-            else (NODE_FEAT_DIM_V2 if schema_version >= 2 else NODE_FEAT_DIM)
+            NODE_FEAT_DIM_V4
+            if schema_version >= 4
+            else (
+                NODE_FEAT_DIM_V3
+                if schema_version >= 3
+                else (NODE_FEAT_DIM_V2 if schema_version >= 2 else NODE_FEAT_DIM)
+            )
         )
     )
     n_tasks = NUM_TASKS_V2 if schema_version >= 2 else NUM_TASKS
@@ -734,6 +767,44 @@ def _extract_ops_perspective(
         if schema_version >= 4
         else None
     )
+
+    # Precompute W29 v5 static node terrain attributes & causal CreepFieldTracker
+    node_elev_rel_v5: list[float] = [0.0] * k_nodes
+    node_openness_v5: list[float] = [1.0] * k_nodes
+    node_has_ramp_v5: list[float] = [0.0] * k_nodes
+    creep_tracker_v5: MTC.CreepFieldTracker | None = None
+    node_stencil_pts_v5: list[list[tuple[float, float]]] = []
+    node_stencil_explored_v5: list[list[bool]] = []
+    if schema_version >= 5:
+        for ni in range(k_nodes):
+            nx_s, ny_s = node_xy[ni]
+            if terrain is not None:
+                node_elev_rel_v5[ni] = terrain.rel_elevation_norm(nx_s, ny_s)
+                node_openness_v5[ni] = terrain.openness_exact(nx_s, ny_s)
+                node_has_ramp_v5[ni] = 1.0 if terrain.has_ramp_within(nx_s, ny_s, 8.0) else 0.0
+            pts: list[tuple[float, float]] = []
+            for sdx, sdy in MTC.CREEP_NODE_STENCIL_R12:
+                sx_p, sy_p = nx_s + sdx, ny_s + sdy
+                if terrain is None or terrain.pathable(sx_p, sy_p):
+                    pts.append((sx_p, sy_p))
+            node_stencil_pts_v5.append(pts)
+            node_stencil_explored_v5.append([False] * len(pts))
+        if matchup[2] == "Z":
+            creep_tracker_v5 = MTC.CreepFieldTracker(terrain=terrain)
+            for tag_c, o_c, born_c, died_c, ut_c, ux_c, uy_c, morphs_c in units:
+                if o_c != opp_side:
+                    continue
+                if ut_c in MTC.ALL_CREEP_SOURCE_TYPES:
+                    if ut_c in MTC.HATCH_TYPES and born_c <= 16:
+                        creep_tracker_v5.on_unit_born(tag_c, o_c, ut_c, ux_c, uy_c, born_c)
+                    elif ut_c == "CreepTumorBurrowed":
+                        creep_tracker_v5.on_unit_born(tag_c, o_c, ut_c, ux_c, uy_c, born_c)
+                    else:
+                        creep_tracker_v5.on_unit_init(tag_c, o_c, ut_c, ux_c, uy_c, born_c)
+                    for mt_c, mtype_c in morphs_c:
+                        creep_tracker_v5.on_unit_type_change(tag_c, mtype_c, mt_c)
+                    if died_c is not None:
+                        creep_tracker_v5.on_unit_died(tag_c, died_c)
 
     # Precompute gas-extractor active spans per node for remaining_gas_frac (schema v2)
     node_gas_spans: list[list[tuple[int, int]]] = [[] for _ in range(k_nodes)]
@@ -929,6 +1000,33 @@ def _extract_ops_perspective(
                 and any((sx - nx) * (sx - nx) + (sy - ny) * (sy - ny) <= scan_r2 for sx, sy in scan_vis_pts)
             ):
                 node_last_scouted[ni] = tick
+            if schema_version >= 5 and creep_tracker_v5 is not None and own_r != "Z":
+                pts_ni = node_stencil_pts_v5[ni]
+                exp_ni = node_stencil_explored_v5[ni]
+                if not all(exp_ni):
+                    near_vis = [
+                        (ax, ay) for ax, ay in vis_pts if (ax - nx) * (ax - nx) + (ay - ny) * (ay - ny) <= 625.0
+                    ]
+                    near_scan = (
+                        [(sx, sy) for sx, sy in scan_vis_pts if (sx - nx) * (sx - nx) + (sy - ny) * (sy - ny) <= 676.0]
+                        if scan_vis_pts
+                        else []
+                    )
+                    if near_vis or near_scan:
+                        for si, (px_s, py_s) in enumerate(pts_ni):
+                            if exp_ni[si]:
+                                continue
+                            if any(
+                                (ax - px_s) * (ax - px_s) + (ay - py_s) * (ay - py_s) <= fog_r2
+                                for ax, ay in near_vis
+                            ) or (
+                                near_scan
+                                and any(
+                                    (sx - px_s) * (sx - px_s) + (sy - py_s) * (sy - py_s) <= scan_r2
+                                    for sx, sy in near_scan
+                                )
+                            ):
+                                exp_ni[si] = True
 
         # Update seen enemy structures & mobile memory
         opp_live_map: dict[int, tuple[str, float, float]] = {}
@@ -938,6 +1036,8 @@ def _extract_ops_perspective(
                 scan_vis_pts
                 and any((sx - ex) * (sx - ex) + (sy - ey) * (sy - ey) <= scan_r2 for sx, sy in scan_vis_pts)
             ):
+                if schema_version >= 5 and creep_tracker_v5 is not None and cur in MTC.ALL_CREEP_SOURCE_TYPES:
+                    creep_tracker_v5.mark_seen_by_opponent(tag, tick)
                 if (
                     cur in PME.TOWNHALL_TYPES
                     or cur in PME.STATIC_DEF_TYPES
@@ -1182,6 +1282,45 @@ def _extract_ops_perspective(
                     else 0.0
                 )
                 nf[ni, 31] = min(1.5, math.hypot(nx - prev_10s_cx, ny - prev_10s_cy) / 140.0)
+            if schema_version >= 5:
+                if creep_tracker_v5 is None:
+                    enemy_creep_cov = 0.0
+                elif own_r == "Z":
+                    enemy_creep_cov = creep_tracker_v5.creep_coverage_frac(
+                        opp_side, nx, ny, tick, require_seen_by_opponent=True
+                    )
+                else:
+                    pts_ni = node_stencil_pts_v5[ni]
+                    exp_ni = node_stencil_explored_v5[ni]
+                    if pts_ni:
+                        cov_cnt = sum(
+                            1
+                            for si, (px_s, py_s) in enumerate(pts_ni)
+                            if exp_ni[si] and creep_tracker_v5.on_player_creep(opp_side, px_s, py_s, tick)
+                        )
+                        enemy_creep_cov = float(cov_cnt) / float(len(pts_ni))
+                    else:
+                        enemy_creep_cov = 0.0
+                seen_e_siege_val = sum(
+                    PME.COMBAT_UNIT_VALUE.get(cur_s, 0.0)
+                    for cur_s, ex_s, ey_s in seen_e_mobiles
+                    if cur_s in SIEGE_ZONE_UNIT_TYPES and math.hypot(ex_s - nx, ey_s - ny) <= 16.0
+                ) + sum(
+                    PME.COMBAT_UNIT_VALUE.get(cur_s, 0.0)
+                    for cur_s, ex_s, ey_s in seen_e_structs
+                    if cur_s in SIEGE_ZONE_UNIT_TYPES and math.hypot(ex_s - nx, ey_s - ny) <= 16.0
+                )
+                own_siege_val_n = sum(
+                    PME.COMBAT_UNIT_VALUE.get(cur_s, 0.0)
+                    for _, cur_s, ax_s, ay_s, _ in own_live
+                    if cur_s in SIEGE_ZONE_UNIT_TYPES and math.hypot(ax_s - nx, ay_s - ny) <= 16.0
+                )
+                nf[ni, 32] = max(0.0, min(1.0, enemy_creep_cov))
+                nf[ni, 33] = node_elev_rel_v5[ni]
+                nf[ni, 34] = node_openness_v5[ni]
+                nf[ni, 35] = node_has_ramp_v5[ni]
+                nf[ni, 36] = min(2.0, seen_e_siege_val / 1500.0)
+                nf[ni, 37] = min(2.0, own_siege_val_n / 1500.0)
 
         # Global features (12 in v1, 14 in v2, 22 in v3)
         if econ_ticks:
@@ -1753,12 +1892,16 @@ def _empty_ops_arrays(
     schema_version: int = 1,
 ) -> tuple[Any, ...]:
     nf_dim = (
-        NODE_FEAT_DIM_V4
-        if schema_version >= 4
+        NODE_FEAT_DIM_V5
+        if schema_version >= 5
         else (
-            NODE_FEAT_DIM_V3
-            if schema_version >= 3
-            else (NODE_FEAT_DIM_V2 if schema_version >= 2 else NODE_FEAT_DIM)
+            NODE_FEAT_DIM_V4
+            if schema_version >= 4
+            else (
+                NODE_FEAT_DIM_V3
+                if schema_version >= 3
+                else (NODE_FEAT_DIM_V2 if schema_version >= 2 else NODE_FEAT_DIM)
+            )
         )
     )
     gf_dim = (
@@ -1792,12 +1935,18 @@ def _empty_ops_arrays(
 
 
 def _ops_replay_worker(
-    job: tuple[str, str, str, list[tuple[int, str]], int],
+    job: tuple[str, str, str, list[tuple[int, str]], int, str],
 ) -> tuple[str, str, list[tuple[Any, ...]]] | None:
-    sha, sp, rpath_str, sides_info, schema_version = job
-    parsed = _parse_ops_replay(Path(rpath_str), parse_game_events=(schema_version >= 2))
+    sha, sp, rpath_str, sides_info, schema_version, terrain_cache_str = job
+    rpath = Path(rpath_str)
+    parsed = _parse_ops_replay(rpath, parse_game_events=(schema_version >= 2))
     if parsed is None:
         return None
+    terrain: MTC.MapTerrainGrid | None = None
+    if schema_version >= 5 and terrain_cache_str:
+        cdir = Path(terrain_cache_str)
+        if (cdir / "index.json").is_file():
+            terrain = MTC.MapTerrainCache(cdir).get_for_replay(rpath)
     sp_id = 0 if sp == "train" else 1
     persp: list[tuple[Any, ...]] = []
     for side_i, mu in sides_info:
@@ -1815,6 +1964,7 @@ def _ops_replay_worker(
             end_tick=parsed["end_tick"],
             recon_cmds_by_side=parsed["recon_cmds_by_side"],
             upgrade_events_by_side=parsed.get("upgrade_events_by_side"),
+            terrain=terrain,
             schema_version=schema_version,
         )
         nf = res[0]
@@ -1845,6 +1995,7 @@ def build_ops_dataset(
     max_pro_games: int = 0,
     workers: int = 8,
     schema_version: int = 1,
+    terrain_cache_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Build leak-free OpsPointer v1/v2 spatial graph dataset from train/val pro replays."""
     splits_map = json.loads(splits_path.read_text(encoding="utf-8"))
@@ -1889,13 +2040,19 @@ def build_ops_dataset(
             if side in (1, 2) and len(mu) == 3:
                 entry["sides"][side] = (side, mu)
 
-    jobs: list[tuple[str, str, str, list[tuple[int, str]], int]] = []
+    default_tcache = MTC._default_arena_root() / "eval-loop/runtime/map-terrain-cache"
+    tcache_str = (
+        str(terrain_cache_dir)
+        if terrain_cache_dir is not None
+        else (str(default_tcache) if default_tcache.is_dir() else "")
+    )
+    jobs: list[tuple[str, str, str, list[tuple[int, str]], int, str]] = []
     for sha in sorted(by_sha.keys()):
         entry = by_sha[sha]
         sides_list = [entry["sides"][k] for k in sorted(entry["sides"].keys())]
         if not sides_list:
             continue
-        jobs.append((sha, entry["sp"], entry["path"], sides_list, schema_version))
+        jobs.append((sha, entry["sp"], entry["path"], sides_list, schema_version, tcache_str))
         if max_pro_games > 0 and len(jobs) >= max_pro_games:
             break
 
@@ -1958,12 +2115,16 @@ def build_ops_dataset(
     split = np.concatenate(sp_p, axis=0)
 
     nf_names = (
-        NODE_FEATURE_NAMES_V4
-        if schema_version >= 4
+        NODE_FEATURE_NAMES_V5
+        if schema_version >= 5
         else (
-            NODE_FEATURE_NAMES_V3
-            if schema_version >= 3
-            else (NODE_FEATURE_NAMES_V2 if schema_version >= 2 else NODE_FEATURE_NAMES)
+            NODE_FEATURE_NAMES_V4
+            if schema_version >= 4
+            else (
+                NODE_FEATURE_NAMES_V3
+                if schema_version >= 3
+                else (NODE_FEATURE_NAMES_V2 if schema_version >= 2 else NODE_FEATURE_NAMES)
+            )
         )
     )
     gf_names = (
@@ -2094,7 +2255,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--expansion-contacts", type=Path, required=True, help="Path to expansion_contacts.json")
     ap.add_argument("--out-npz", type=Path, required=True, help="Output compressed NPZ dataset path")
     ap.add_argument("--summary-out", type=Path, default=None, help="Optional JSON summary path")
-    ap.add_argument("--schema-version", type=int, choices=(1, 2, 3, 4), default=1, help="OpsPointer schema version (1, 2, 3, or 4)")
+    ap.add_argument("--schema-version", type=int, choices=(1, 2, 3, 4, 5), default=1, help="OpsPointer schema version (1..5)")
+    ap.add_argument("--terrain-cache-dir", type=Path, default=None, help="Optional offline map terrain cache dir for schema v5")
     ap.add_argument("--max-pro-games", type=int, default=0, help="Optional cap on pro games (0 = all train/val)")
     ap.add_argument("--workers", type=int, default=8, help="Worker processes")
     args = ap.parse_args(argv)
@@ -2108,6 +2270,7 @@ def main(argv: list[str] | None = None) -> int:
         max_pro_games=args.max_pro_games,
         workers=args.workers,
         schema_version=args.schema_version,
+        terrain_cache_dir=args.terrain_cache_dir,
     )
     print(json.dumps(summary, indent=2))
     return 0

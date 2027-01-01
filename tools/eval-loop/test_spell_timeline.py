@@ -114,6 +114,14 @@ class SpellTimelineTest(unittest.TestCase):
         self.assertEqual(arena[721, 0].name, "Chrono Boost")
         self.assertEqual(arena[730, 0].name, "Energy Recharge")
         self.assertEqual(ability_catalog(91115)[721, 0].name, "Anti-Armor Missile")
+        self.assertEqual(ability_catalog(92028)[722, 0].name, "Chrono Boost")
+        self.assertEqual(ability_catalog(92138)[709, 0].name, "Steady Targeting")
+        # Build 93272 is Patch 5.0.14 launch (same profile-6 link table as 93333).
+        self.assertEqual(ability_catalog(93272)[699, 0].name, "Dash")
+        self.assertEqual(ability_catalog(93272)[710, 0].name, "Steady Targeting")
+        self.assertEqual(ability_catalog(93272)[719, 0].name, "Interference Matrix")
+        self.assertEqual(ability_catalog(93272)[723, 0].name, "Chrono Boost")
+        self.assertEqual(ability_catalog(93272)[732, 0].name, "Energy Recharge")
         self.assertEqual(ability_catalog(93333)[723, 0].name, "Chrono Boost")
         self.assertEqual(ability_catalog(93333)[732, 0].name, "Energy Recharge")
 

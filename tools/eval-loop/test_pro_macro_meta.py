@@ -808,6 +808,178 @@ class TestProMacroMeta(unittest.TestCase):
             self.assertGreaterEqual(ev["parity"]["checked_golden_vectors"], 20)
             self.assertLessEqual(ev["parity"]["max_abs_diff"], 1e-4)
 
+    def test_train_and_export_end_to_end_synthetic_v7_with_rollout_and_audit(self) -> None:
+        import pro_macro_audit as PMA
+        from train_pro_macro_meta import (
+            DEFAULT_ECO_TARGET_NAMES_V7,
+            DEFAULT_NUM_ECO_TARGETS_V7,
+            FEATURE_DIM_V7,
+            PREV_POSTURE_COL_END,
+            PREV_POSTURE_COL_START,
+            SCHEMA_NAME_V7,
+            SCHEMA_VERSION_V7,
+            rollout_prev_posture_features,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            npz_path = tdir / "macro_meta_v7.npz"
+            rng = np.random.default_rng(707)
+            n_train, n_val = 240, 120
+            total = n_train + n_val
+            x = rng.normal(0.0, 0.5, size=(total, FEATURE_DIM_V7)).astype(np.float32)
+            # Zero out stateful prev_posture + dwell slots on disk (exact v7 extractor contract)
+            x[:, PREV_POSTURE_COL_START:PREV_POSTURE_COL_END] = 0.0
+            ticks = np.zeros(total, dtype=np.int32)
+            done = np.zeros(total, dtype=np.bool_)
+            for ep_i, ep_start in enumerate(range(0, total, 20)):
+                ep_end = min(total, ep_start + 20)
+                base_t = 112 + (ep_i % 4) * 5600
+                ticks[ep_start:ep_end] = base_t + np.arange(ep_end - ep_start) * 112
+                done[ep_end - 1] = True
+            x[:, 7] = (np.log1p(ticks.astype(np.float32) / 1344.0) / 3.0).astype(np.float32)
+            x[:, 30] = rng.choice([0.0, 0.6], size=total, p=[0.6, 0.4]).astype(np.float32)
+            x[:, 31] = rng.choice([0.0, 1.0], size=total, p=[0.7, 0.3]).astype(np.float32)
+            x[:, 88] = 1.0
+            x[:, 98:103] = rng.uniform(0.0, 1.0, size=(total, 5)).astype(np.float32)
+
+            split = np.zeros(total, dtype=np.int8)
+            split[n_train:] = 1
+            src = np.zeros(total, dtype=np.int8)
+            done[n_train - 1] = True
+            done[-1] = True
+
+            y_res_m = np.ones((total, NUM_RESEARCH_V5), dtype=np.bool_)
+            comp_m = np.ones((total, NUM_COMP_V5), dtype=np.bool_)
+            intel_m = np.ones((total, DEFAULT_NUM_INTEL_V5), dtype=np.bool_)
+            eco_m = np.zeros((total, DEFAULT_NUM_ECO_TARGETS_V7), dtype=np.bool_)
+            eco_m[:, :3] = True
+            eco_m[0::3, [3, 4]] = True     # T
+            eco_m[1::3, [4]] = True        # P
+            eco_m[2::3, [5, 6]] = True     # Z
+
+            np.savez_compressed(
+                npz_path,
+                X=x,
+                split=split,
+                source=src,
+                done=done,
+                r_step=rng.normal(0.0, 0.1, size=total).astype(np.float32),
+                y_posture=rng.integers(0, NUM_POSTURES, size=total, dtype=np.int64),
+                y_threats=np.stack(
+                    [(x[:, 31] > 0.5).astype(np.float32), (x[:, 30] > 0.2).astype(np.float32)],
+                    axis=1,
+                ),
+                y_intent=rng.integers(0, NUM_INTENTS, size=total, dtype=np.int64),
+                y_research=(rng.random((total, NUM_RESEARCH_V5)) < 0.25).astype(np.float32),
+                y_research_valid=np.ones(total, dtype=np.bool_),
+                y_research_mask=y_res_m,
+                y_comp=(rng.random((total, NUM_COMP_V5)) < 0.20).astype(np.float32),
+                y_comp_mask=comp_m,
+                y_endgame=(rng.random((total, NUM_ENDGAME)) < 0.25).astype(np.float32),
+                y_endgame_mask=(ticks >= 16128),
+                y_intel=(rng.random((total, DEFAULT_NUM_INTEL_V5)) < 0.25).astype(np.float32),
+                y_intel_mask=intel_m,
+                y_eco_targets=rng.uniform(0.1, 1.1, size=(total, DEFAULT_NUM_ECO_TARGETS_V7)).astype(
+                    np.float32
+                ),
+                y_eco_target_mask=eco_m,
+                y_harass_opener=(rng.random(total) < 0.3).astype(np.float32),
+                sample_weight=np.ones(total, dtype=np.float32),
+                tick=ticks,
+                matchup_id=rng.integers(0, 9, size=total, dtype=np.int8),
+                own_strat_id=rng.integers(1, 5, size=total, dtype=np.int8),
+                opp_strat_id=rng.integers(1, 5, size=total, dtype=np.int8),
+                milestone_flags=np.zeros(total, dtype=np.uint8),
+                strategy_names=np.asarray(["Unknown", "Stargate", "Mech", "Bio-Tank-Mine", "Roach-Ravager"]),
+                matchup_names=np.asarray(["PvP", "PvT", "PvZ", "TvP", "TvT", "TvZ", "ZvP", "ZvT", "ZvZ"]),
+                feature_names=np.asarray([f"f{i}" for i in range(FEATURE_DIM_V7)]),
+                posture_names=np.asarray([f"p{i}" for i in range(NUM_POSTURES)]),
+                threat_names=np.asarray(["cloak_or_burrow_threat", "air_tech_threat"]),
+                intent_names=np.asarray([f"i{i}" for i in range(NUM_INTENTS)]),
+                research_names=np.asarray(DEFAULT_RESEARCH_NAMES_V5),
+                comp_names=np.asarray(DEFAULT_COMP_NAMES_V5),
+                endgame_names=np.asarray(DEFAULT_ENDGAME_NAMES),
+                intel_names=np.asarray(DEFAULT_INTEL_NAMES_V5),
+                eco_target_names=np.asarray(DEFAULT_ECO_TARGET_NAMES_V7),
+            )
+            summary_path = tdir / "macro_meta_v7_summary.json"
+            summary_path.write_text(
+                json.dumps(
+                    {
+                        "feature_dim": FEATURE_DIM_V7,
+                        "total_rows": total,
+                        "finite_check": True,
+                        "leakage_audit": {
+                            "test_origins": 0,
+                            "reserved_origins": 0,
+                            "hsc28_origins": 0,
+                            "year_2026_plus": 0,
+                            "blind_origins": 0,
+                        },
+                    }
+                )
+            )
+            out_dir = tdir / "exported_v7"
+            report = train_and_export(
+                npz_path,
+                out_dir,
+                summary_path=summary_path,
+                d=16,
+                loop_mid_dim=12,
+                max_loops=4,
+                pol_h=8,
+                strat_h=12,
+                crit_h=8,
+                use_step_emb=True,
+                belief_epochs=4,
+                critic_epochs=1,
+                awr_epochs=0,
+                distill_epochs=1,
+                batch_size=64,
+                device_str="cpu",
+                cpu_threads=2,
+            )
+            bundle_path = out_dir / "macro_meta_v7.json"
+            bundle = json.loads(bundle_path.read_text())
+            validate_macro_bundle(bundle)
+            self.assertEqual(bundle["schema"], SCHEMA_VERSION_V7)
+            self.assertEqual(bundle["name"], SCHEMA_NAME_V7)
+            self.assertEqual(bundle["feature_dim"], FEATURE_DIM_V7)
+            self.assertEqual(bundle["dims"]["num_eco_targets"], DEFAULT_NUM_ECO_TARGETS_V7)
+            self.assertEqual(len(bundle["eco_target_names"]), DEFAULT_NUM_ECO_TARGETS_V7)
+            # Identity normalization on stateful slots 103..108
+            self.assertEqual(bundle["norm"]["mean"][PREV_POSTURE_COL_START:PREV_POSTURE_COL_END], [0.0] * 6)
+            self.assertEqual(bundle["norm"]["inv_std"][PREV_POSTURE_COL_START:PREV_POSTURE_COL_END], [1.0] * 6)
+            self.assertLess(report["golden_parity_max_abs_diff"], 1e-4)
+
+            # Verify rollout populates 15s-lagged one-hot prev_posture + dwell strictly past step 3
+            reloaded = load_macro_net_from_bundle(bundle).eval()
+            x_roll = rollout_prev_posture_features(
+                reloaded,
+                x[n_train:],
+                done[n_train:],
+                ticks[n_train:],
+                np.asarray(bundle["norm"]["mean"], dtype=np.float32),
+                np.asarray(bundle["norm"]["inv_std"], dtype=np.float32),
+                max_loops=4,
+                kl_thresh=0.015,
+                min_loops=2,
+                device=torch.device("cpu"),
+            )
+            # First 3 steps of episode 0 are strictly cold-start zeros; step 3+ has valid one-hot + dwell > 0
+            self.assertTrue(np.all(x_roll[:3, PREV_POSTURE_COL_START:PREV_POSTURE_COL_END] == 0.0))
+            self.assertAlmostEqual(float(x_roll[3, PREV_POSTURE_COL_START : PREV_POSTURE_COL_START + 5].sum()), 1.0, places=5)
+            self.assertGreater(float(x_roll[3, PREV_POSTURE_COL_END - 1]), 0.0)
+
+            # Verify full roundtrip through M1-M4 audit harness (rollout + 7 eco heads + golden parity)
+            ev = PMA.evaluate_macro_bundle(bundle_path, npz_path, summary_json=summary_path)
+            self.assertTrue(ev["all_finite"])
+            self.assertTrue(ev["leakage"]["passed"])
+            self.assertGreaterEqual(ev["parity"]["checked_golden_vectors"], 20)
+            self.assertLessEqual(ev["parity"]["max_abs_diff"], 1e-4)
+            self.assertEqual(len(ev["overall"]["eco"]["per_head"]), DEFAULT_NUM_ECO_TARGETS_V7)
+
 
 def _write_synthetic_v4_dataset(
     path: Path,

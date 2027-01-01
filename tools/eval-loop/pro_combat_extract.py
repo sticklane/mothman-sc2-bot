@@ -25,18 +25,25 @@ from typing import Any
 
 import numpy as np
 from clips import ReplayCueError, _streams, hallucinated
+import map_terrain_cache as MTC
 from pro_combat_schema import (
     ABILITIES,
     ABILITY_BY_NAME,
     ACTION_FAMILIES,
     ACTION_TO_IDX,
+    ACTIVE_BURROW_THREAT_IDS,
     ACTOR_FEAT_DIM,
     ACTOR_FEAT_DIM_V4,
+    ACTOR_FEAT_DIM_V5,
     ALLY_FEAT_DIM,
     AOE_ABILITY_INDICES,
     ARMED_STATIC_DEFENSE_IDS,
+    BURROWED_UNIT_IDS,
+    CLOAK_OR_BURROW_UNIT_IDS,
+    DETECTOR_UNIT_IDS,
     ENEMY_FEAT_DIM,
     ENEMY_FEAT_DIM_V3,
+    ENEMY_FEAT_DIM_V5,
     ENGAGEMENT_RADIUS,
     HAZARD_ABILITY_RULES,
     HAZARD_DYNAMIC_UNIT_IDS,
@@ -47,10 +54,12 @@ from pro_combat_schema import (
     NON_COMBAT_ACTOR_IDS,
     NUM_ABILITIES,
     NUM_ACTIONS,
+    PERMA_CLOAK_UNIT_IDS,
     PREV_HISTORY_LEN,
     RACE_UPGRADE_IDS,
     RACES,
     RARE_TACTICAL_UNIT_IDS,
+    STATIC_DEF_COVER_IDS,
     TIMELINE_TO_ABILITY,
     UNIT_IDS,
     UNIT_SPECS,
@@ -69,6 +78,7 @@ from pro_combat_schema import (
     approx_max_ehp,
     approx_shot_damage,
     classify_move_action,
+    compute_circular_dispersion,
     compute_hazard_features_v4,
     effective_reach,
     local_frame,
@@ -224,6 +234,11 @@ def build_combat_features(
     now_tick: int = 0,
     active_hazards: list[ActiveHazard] | None = None,
     diag_counts: Counter[str] | None = None,
+    terrain: MTC.MapTerrainGrid | None = None,
+    creep: MTC.CreepFieldTracker | None = None,
+    completed_tags: set[int] | None = None,
+    active_cloaked_tags: set[int] | None = None,
+    active_scans: list[tuple[int, float, float]] | None = None,
 ) -> tuple[
     np.ndarray,
     np.ndarray,
@@ -235,14 +250,35 @@ def build_combat_features(
     tuple[float, float],
     list[int],
 ] | None:
-    """Build exact pro-combat-v2 actor, K=8 enemy, and K=8 ally feature tensors."""
+    """Build exact pro-combat v2/v3/v4/v5 actor, K=8 enemy, and K=8 ally feature tensors."""
     ax, ay = actor.x, actor.y
     r2 = ENGAGEMENT_RADIUS * ENGAGEMENT_RADIUS
+
+    # Pre-collect allied detectors & active scans for strict v5 fog-safe burrowed visibility.
+    det_pts: list[tuple[float, float]] = []
+    scan_pts: list[tuple[float, float]] = []
+    if schema_version >= 5:
+        for f in allies:
+            if f.unit_id in DETECTOR_UNIT_IDS and (
+                completed_tags is None or f.tag in completed_tags
+            ):
+                det_pts.append((f.x, f.y))
+        if active_scans:
+            scan_pts = [(sx, sy) for st, sx, sy in active_scans if st <= now_tick <= st + 268]
+
+    def _is_enemy_visible_v5(e: UnitState) -> bool:
+        if schema_version < 5 or e.unit_id not in BURROWED_UNIT_IDS:
+            return True
+        if e.unit_id in ACTIVE_BURROW_THREAT_IDS:
+            return True
+        return any((dx - e.x) ** 2 + (dy - e.y) ** 2 <= 121.0 for dx, dy in det_pts) or any(
+            (sx - e.x) ** 2 + (sy - e.y) ** 2 <= 169.0 for sx, sy in scan_pts
+        )
 
     near_enemies: list[tuple[float, int, UnitState]] = []
     for e in enemies:
         d2 = (e.x - ax) ** 2 + (e.y - ay) ** 2
-        if d2 <= r2:
+        if d2 <= r2 and _is_enemy_visible_v5(e):
             near_enemies.append((d2, e.tag, e))
     if not near_enemies:
         return None
@@ -327,15 +363,21 @@ def build_combat_features(
 
     ebase_along = 0.0
     ebase_across = 0.0
+    ebase_dist_norm = 1.0
     if enemy_start is not None:
         ebx, eby = enemy_start
         ebd = math.hypot(ebx - ax, eby - ay)
+        ebase_dist_norm = min(ebd / 40.0, 1.0)
         if ebd > 1e-5:
             el, ec = project_local(ebx, eby, ax, ay, ux, uy)
             ebase_along = el / ebd
             ebase_across = ec / ebd
 
-    a_dim = ACTOR_FEAT_DIM_V4 if schema_version >= 4 else ACTOR_FEAT_DIM
+    a_dim = (
+        ACTOR_FEAT_DIM_V5
+        if schema_version >= 5
+        else (ACTOR_FEAT_DIM_V4 if schema_version >= 4 else ACTOR_FEAT_DIM)
+    )
     actor_feats = np.zeros(a_dim, dtype=np.float32)
     mu_i = MATCHUPS.index(matchup) if matchup in MATCHUPS else 0
     actor_feats[mu_i] = 1.0
@@ -372,14 +414,88 @@ def build_combat_features(
     actor_feats[34] = 1.0 if u0 in upgrades else 0.0
     actor_feats[35] = 1.0 if u1 in upgrades else 0.0
     actor_feats[36] = 1.0 if u2 in upgrades else 0.0
-    # Indices [37..42] stay 0.0 during Stage-1 s2protocol extraction.
-    # Indices [42..50] in schema v4 carry strictly causal nearest-active-hazard features.
+    # Indices [37..42] stay 0.0 during Stage-1 for schema <= 4; in schema v5, slot 41
+    # (`high_ground_adv`) is populated from MapTerrainGrid matching live Rust 1:1.
+    if schema_version >= 5 and terrain is not None:
+        actor_feats[41] = terrain.high_ground_adv(ax, ay, nearest_e.x, nearest_e.y)
+    # Indices [42..50] in schema v4+ carry strictly causal nearest-active-hazard features.
     if schema_version >= 4:
         actor_feats[42:50] = compute_hazard_features_v4(
             ax, ay, ux, uy, a_spec.is_air, actor.owner, now_tick, active_hazards
         )
 
-    # Enemy entities (K_ENEMIES): pure nearest in v2/v3, threat-stratified in v4.
+    # W29 schema v5 fight-condition features [50..60] (1:1 with Rust `pro_policy.rs`).
+    enemy_motherships: list[tuple[float, float]] = []
+    if schema_version >= 5:
+        enemy_motherships = [(e.x, e.y) for _, _, e in near_enemies if e.unit_id == 10]
+
+        def _is_cloak_or_burrow_v5(e: UnitState) -> bool:
+            if e.unit_id in CLOAK_OR_BURROW_UNIT_IDS:
+                return True
+            if active_cloaked_tags is not None and e.tag in active_cloaked_tags:
+                return True
+            if enemy_motherships and e.unit_id != 10:
+                return any((mx - e.x) ** 2 + (my - e.y) ** 2 <= 25.0 for mx, my in enemy_motherships)
+            return False
+
+        # [50..51]: on-creep flags (actor & nearest enemy)
+        if creep is not None:
+            actor_feats[50] = 1.0 if creep.on_any_creep(ax, ay, now_tick) else 0.0
+            actor_feats[51] = 1.0 if creep.on_any_creep(nearest_e.x, nearest_e.y, now_tick) else 0.0
+        # [52..53]: local choke openness & ramp flag
+        if terrain is not None:
+            actor_feats[52] = terrain.openness_exact(ax, ay)
+            actor_feats[53] = 1.0 if terrain.is_ramp(ax, ay) else 0.0
+        else:
+            actor_feats[52] = 1.0
+            actor_feats[53] = 0.0
+        # [54]: ally_concave_arc_norm around local enemy world centroid
+        ecx_w = sum(e.x for _, _, e in near_enemies) / n_enemies
+        ecy_w = sum(e.y for _, _, e in near_enemies) / n_enemies
+        ally_combat_pts: list[tuple[float, float]] = []
+        if not a_spec.is_worker and not a_spec.is_structure:
+            ally_combat_pts.append((ax, ay))
+        for _, _, f in near_allies:
+            fs = unit_spec(f.unit_id)
+            if not fs.is_worker and not fs.is_structure:
+                ally_combat_pts.append((f.x, f.y))
+        actor_feats[54] = compute_circular_dispersion(ecx_w, ecy_w, ally_combat_pts)
+        # [55]: enemy_surround_arc_norm of combat enemies within 10.0t around actor
+        enemy_close_combat_pts: list[tuple[float, float]] = []
+        for d2_e, _, e in near_enemies:
+            if d2_e <= 100.0:
+                es = unit_spec(e.unit_id)
+                if not es.is_worker and not es.is_structure:
+                    enemy_close_combat_pts.append((e.x, e.y))
+        actor_feats[55] = compute_circular_dispersion(ax, ay, enemy_close_combat_pts)
+        # [56]: enemy_base_dist_norm
+        actor_feats[56] = ebase_dist_norm
+        # [57..58]: own static-def cover (<= 9t) & enemy static-def threat (<= 10t)
+        own_sdef = any(
+            d2_a <= 81.0
+            and f.unit_id in STATIC_DEF_COVER_IDS
+            and (completed_tags is None or f.tag in completed_tags)
+            for d2_a, _, f in near_allies
+        )
+        if not own_sdef and actor.unit_id in STATIC_DEF_COVER_IDS:
+            own_sdef = True
+        enemy_sdef = any(
+            d2_e <= 100.0
+            and e.unit_id in STATIC_DEF_COVER_IDS
+            and (completed_tags is None or e.tag in completed_tags)
+            for d2_e, _, e in near_enemies
+        )
+        actor_feats[57] = 1.0 if own_sdef else 0.0
+        actor_feats[58] = 1.0 if enemy_sdef else 0.0
+        # [59..60]: local cloaked/burrowed threat & own detector cover
+        any_cloak_near = any(_is_cloak_or_burrow_v5(e) for _, _, e in near_enemies)
+        own_det_cover = any((dx - ax) ** 2 + (dy - ay) ** 2 <= 121.0 for dx, dy in det_pts) or any(
+            (sx - ax) ** 2 + (sy - ay) ** 2 <= 169.0 for sx, sy in scan_pts
+        )
+        actor_feats[59] = 1.0 if any_cloak_near else 0.0
+        actor_feats[60] = 1.0 if own_det_cover else 0.0
+
+    # Enemy entities (K_ENEMIES): pure nearest in v2/v3, threat-stratified in v4+.
     if schema_version >= 4:
         selected_enemies, promoted_backline = select_enemy_slots_v4(near_enemies)
         if promoted_backline and diag_counts is not None:
@@ -387,7 +503,11 @@ def build_combat_features(
     else:
         selected_enemies = near_enemies[:K_ENEMIES]
 
-    e_dim = ENEMY_FEAT_DIM_V3 if schema_version >= 3 else ENEMY_FEAT_DIM
+    e_dim = (
+        ENEMY_FEAT_DIM_V5
+        if schema_version >= 5
+        else (ENEMY_FEAT_DIM_V3 if schema_version >= 3 else ENEMY_FEAT_DIM)
+    )
     e_kind = np.zeros(K_ENEMIES, dtype=np.uint8)
     e_mask = np.zeros(K_ENEMIES, dtype=np.float32)
     e_feats = np.zeros((K_ENEMIES, e_dim), dtype=np.float32)
@@ -427,6 +547,10 @@ def build_combat_features(
                 for px, py in recent_aoe_pts
             ):
                 e_feats[slot, 17] = 1.0
+        if schema_version >= 5:
+            if terrain is not None:
+                e_feats[slot, 18] = terrain.high_ground_adv(ax, ay, e.x, e.y)
+            e_feats[slot, 19] = 1.0 if _is_cloak_or_burrow_v5(e) else 0.0
 
     # Ally entities (K_ALLIES).
     a_kind = np.zeros(K_ALLIES, dtype=np.uint8)
@@ -691,6 +815,7 @@ def extract_game_events(
     game_idx: int,
     *,
     schema_version: int = 2,
+    terrain: MTC.MapTerrainGrid | None = None,
 ) -> tuple[list[tuple[Any, ...]], list[tuple[Any, ...]], dict[str, Any]]:
     """Strictly causal single-game extraction returning combat rows and worker rows."""
     if build not in {75689, *LINKS}:
@@ -773,11 +898,13 @@ def extract_game_events(
         abil_spec = None
         if code in abil_cat:
             ab_name = abil_cat[code].name
-            if schema_version >= 3 and ab_name == "Unload All" and pt_xy is None:
+            if schema_version >= 5 and ab_name == "Scanner Sweep" and pt_xy is not None:
+                kind = "scan"
+            elif schema_version >= 3 and ab_name == "Unload All" and pt_xy is None:
                 t_spec = ABILITY_BY_NAME["TransportUnloadSelf"]
             else:
                 t_spec = TIMELINE_TO_ABILITY.get(ab_name)
-            if t_spec is not None and (schema_version >= 3 or t_spec.index < V2_NUM_ABILITIES):
+            if kind == "other" and t_spec is not None and (schema_version >= 3 or t_spec.index < V2_NUM_ABILITIES):
                 kind = "ability"
                 abil_spec = t_spec
         if kind == "other":
@@ -820,6 +947,7 @@ def extract_game_events(
         if ek in (
             "SUnitBornEvent",
             "SUnitInitEvent",
+            "SUnitDoneEvent",
             "SUnitDiedEvent",
             "SUnitOwnerChangeEvent",
             "SUnitTypeChangeEvent",
@@ -862,6 +990,13 @@ def extract_game_events(
     active_spell_hazards: list[ActiveHazard] = []
     hazard_unit_tags: set[int] = set()
     unit_born_tick: dict[int, int] = {}
+    # Strictly causal v5 creep, completion, cloak, and scan trackers.
+    creep_tracker_v5: MTC.CreepFieldTracker | None = (
+        MTC.CreepFieldTracker(terrain=terrain) if schema_version >= 5 else None
+    )
+    completed_tags_v5: set[int] = set()
+    active_cloaked_tags_v5: set[int] = set()
+    active_scans_v5: dict[int, list[tuple[int, float, float]]] = {1: [], 2: []}
 
     def _causal_coord_state(side: int, now_tick: int) -> tuple[dict[int, float] | None, list[tuple[float, float]] | None]:
         if schema_version < 3:
@@ -989,6 +1124,11 @@ def extract_game_events(
             now_tick=b,
             active_hazards=cur_hazards,
             diag_counts=stats,
+            terrain=terrain if schema_version >= 5 else None,
+            creep=creep_tracker_v5,
+            completed_tags=completed_tags_v5 if schema_version >= 5 else None,
+            active_cloaked_tags=active_cloaked_tags_v5 if schema_version >= 5 else None,
+            active_scans=active_scans_v5[side] if schema_version >= 5 else None,
         )
         if feats is None:
             return
@@ -1087,6 +1227,15 @@ def extract_game_events(
                 if pid not in (1, 2) or (ek == "SUnitBornEvent" and hallucinated(e)):
                     continue
                 nm = _clean_name(e.get("m_unitTypeName"))
+                if creep_tracker_v5 is not None and nm in MTC.ALL_CREEP_SOURCE_TYPES:
+                    if ek == "SUnitBornEvent":
+                        creep_tracker_v5.on_unit_born(
+                            tg, pid, nm, float(e["m_x"]), float(e["m_y"]), ev_tick
+                        )
+                    else:
+                        creep_tracker_v5.on_unit_init(
+                            tg, pid, nm, float(e["m_x"]), float(e["m_y"]), ev_tick
+                        )
                 is_hall = nm in HALL_NAMES
                 if is_hall:
                     pos = (float(e["m_x"]), float(e["m_y"]))
@@ -1110,10 +1259,22 @@ def extract_game_events(
                 )
                 side_units[pid].add(tg)
                 unit_born_tick[tg] = ev_tick
+                if ek == "SUnitBornEvent":
+                    completed_tags_v5.add(tg)
                 if uid in HAZARD_DYNAMIC_UNIT_IDS:
                     hazard_unit_tags.add(tg)
+            elif ek == "SUnitDoneEvent":
+                tg = _unit_tag(e)
+                if tg is not None:
+                    completed_tags_v5.add(tg)
+                    if creep_tracker_v5 is not None:
+                        creep_tracker_v5.on_unit_done(tg, ev_tick)
             elif ek == "SUnitTypeChangeEvent":
                 tg = _unit_tag(e)
+                if tg is not None:
+                    nm = _clean_name(e.get("m_unitTypeName"))
+                    if creep_tracker_v5 is not None:
+                        creep_tracker_v5.on_unit_type_change(tg, nm, ev_tick)
                 if tg is not None and tg in live:
                     nm = _clean_name(e.get("m_unitTypeName"))
                     uid = NAME_TO_UNIT_ID.get(nm.lower())
@@ -1128,6 +1289,10 @@ def extract_game_events(
                 tg = _unit_tag(e)
                 if tg is None:
                     continue
+                if creep_tracker_v5 is not None:
+                    creep_tracker_v5.on_unit_died(tg, ev_tick)
+                completed_tags_v5.discard(tg)
+                active_cloaked_tags_v5.discard(tg)
                 for s in (1, 2):
                     halls[s].pop(tg, None)
                 hazard_unit_tags.discard(tg)
@@ -1160,6 +1325,14 @@ def extract_game_events(
 
             # Check causal NoOp emission BEFORE evaluating this command.
             _emit_noop_if_due(side, when)
+
+            if kind == "scan" and pt_xy is not None:
+                if schema_version >= 5:
+                    active_scans_v5[side] = [
+                        sc for sc in active_scans_v5[side] if when - sc[0] <= 268
+                    ]
+                    active_scans_v5[side].append((when, pt_xy[0], pt_xy[1]))
+                continue
 
             # Extract features BEFORE mutating state with this command's own target/goal!
             if not queued and kind != "other":
@@ -1247,6 +1420,11 @@ def extract_game_events(
                                 now_tick=when,
                                 active_hazards=cur_hazards,
                                 diag_counts=stats,
+                                terrain=terrain if schema_version >= 5 else None,
+                                creep=creep_tracker_v5,
+                                completed_tags=completed_tags_v5 if schema_version >= 5 else None,
+                                active_cloaked_tags=active_cloaked_tags_v5 if schema_version >= 5 else None,
+                                active_scans=active_scans_v5[side] if schema_version >= 5 else None,
                             )
                             if feats is None:
                                 continue
@@ -1654,16 +1832,28 @@ def extract_game_events(
                         u.goal = None
                     elif kind in ("move", "attack", "target", "mineral", "hold", "stop"):
                         u.goal = goal
+                    if (
+                        schema_version >= 5
+                        and kind == "ability"
+                        and abil_spec is not None
+                        and abil_spec.name == "CloakOn"
+                    ):
+                        active_cloaked_tags_v5.add(u.tag)
 
     return combat_rows, worker_rows, dict(stats)
 
 
 def _worker_task(
-    task: tuple[str, str, int, int],
+    task: tuple[str, str, int, int, str],
 ) -> tuple[str, list[tuple[Any, ...]], list[tuple[Any, ...]], dict[str, Any]]:
-    sha, path_str, game_idx, schema_version = task
+    sha, path_str, game_idx, schema_version, terrain_cache_str = task
     path = Path(path_str)
     try:
+        terrain: MTC.MapTerrainGrid | None = None
+        if schema_version >= 5 and terrain_cache_str:
+            cdir = Path(terrain_cache_str)
+            if (cdir / "index.json").is_file():
+                terrain = MTC.MapTerrainCache(cdir).get_for_replay(path)
         with _streams(path) as (archive, header, protocol):
             build = header["m_version"]["m_baseBuild"]
             tracker = list(
@@ -1677,7 +1867,12 @@ def _worker_task(
                 )
             )
         c_rows, w_rows, stats = extract_game_events(
-            tracker, game_events, build, game_idx, schema_version=schema_version
+            tracker,
+            game_events,
+            build,
+            game_idx,
+            schema_version=schema_version,
+            terrain=terrain,
         )
         return sha, c_rows, w_rows, stats
     except (OSError, ValueError, KeyError, IndexError, EOFError, ReplayCueError) as exc:
@@ -1723,8 +1918,16 @@ def save_combat_npz(
     backline_threat_promoted_rows: int = 0,
 ) -> dict[str, Any]:
     n = len(rows)
-    a_dim = ACTOR_FEAT_DIM_V4 if schema_version >= 4 else ACTOR_FEAT_DIM
-    e_dim = ENEMY_FEAT_DIM_V3 if schema_version >= 3 else ENEMY_FEAT_DIM
+    a_dim = (
+        ACTOR_FEAT_DIM_V5
+        if schema_version >= 5
+        else (ACTOR_FEAT_DIM_V4 if schema_version >= 4 else ACTOR_FEAT_DIM)
+    )
+    e_dim = (
+        ENEMY_FEAT_DIM_V5
+        if schema_version >= 5
+        else (ENEMY_FEAT_DIM_V3 if schema_version >= 3 else ENEMY_FEAT_DIM)
+    )
     race_idx = np.empty(n, dtype=np.uint8)
     actor_kind_idx = np.empty(n, dtype=np.uint8)
     prev_orders = np.empty((n, PREV_HISTORY_LEN), dtype=np.uint8)
@@ -1866,6 +2069,23 @@ def save_combat_npz(
             "backline_threat_promoted_rows": int(backline_threat_promoted_rows),
             "backline_threat_promoted_frac": round(float(backline_threat_promoted_rows) / max(1, n), 5),
         })
+    if schema_version >= 5 and n > 0:
+        valid_e = enemy_mask > 0.5
+        summary.update({
+            "high_ground_nonzero_frac": round(float((np.abs(actor_feats[:, 41]) > 1e-4).mean()), 5),
+            "actor_on_creep_frac": round(float((actor_feats[:, 50] > 0.5).mean()), 5),
+            "nearest_enemy_on_creep_frac": round(float((actor_feats[:, 51] > 0.5).mean()), 5),
+            "local_openness_mean": round(float(actor_feats[:, 52].mean()), 5),
+            "on_ramp_frac": round(float((actor_feats[:, 53] > 0.5).mean()), 5),
+            "ally_concave_mean": round(float(actor_feats[:, 54].mean()), 5),
+            "enemy_surround_mean": round(float(actor_feats[:, 55].mean()), 5),
+            "own_static_def_cover_frac": round(float((actor_feats[:, 57] > 0.5).mean()), 5),
+            "enemy_static_def_threat_frac": round(float((actor_feats[:, 58] > 0.5).mean()), 5),
+            "cloak_or_burrow_near_frac": round(float((actor_feats[:, 59] > 0.5).mean()), 5),
+            "own_detector_cover_frac": round(float((actor_feats[:, 60] > 0.5).mean()), 5),
+            "enemy_elev_delta_nonzero_frac": round(float((np.abs(enemy_feats[:, :, 18][valid_e]) > 1e-4).mean()), 5) if valid_e.any() else 0.0,
+            "enemy_cloak_flag_frac": round(float((enemy_feats[:, :, 19][valid_e] > 0.5).mean()), 5) if valid_e.any() else 0.0,
+        })
     return summary
 
 
@@ -1924,6 +2144,7 @@ def extract_dataset(
     workers: int = 12,
     max_games_per_fold: int | None = None,
     schema_version: int = 2,
+    terrain_cache_dir: Path | None = None,
 ) -> dict[str, Any]:
     if "test" in folds and not allow_test:
         raise ValueError("Refusing to extract held-out test fold without --allow-test")
@@ -1960,7 +2181,16 @@ def extract_dataset(
         if max_games_per_fold is not None:
             eligible = eligible[:max_games_per_fold]
 
-        tasks = [(sha, str(paths[sha]), idx, schema_version) for idx, sha in enumerate(eligible)]
+        default_tcache = MTC._default_arena_root() / "eval-loop/runtime/map-terrain-cache"
+        tcache_str = (
+            str(terrain_cache_dir)
+            if terrain_cache_dir is not None
+            else (str(default_tcache) if default_tcache.is_dir() else "")
+        )
+        tasks = [
+            (sha, str(paths[sha]), idx, schema_version, tcache_str)
+            for idx, sha in enumerate(eligible)
+        ]
         combat_all: list[tuple[Any, ...]] = []
         worker_all: list[tuple[Any, ...]] = []
         errors: dict[str, str] = {}
@@ -1988,7 +2218,9 @@ def extract_dataset(
                         flush=True,
                     )
 
-        if schema_version >= 4:
+        if schema_version >= 5:
+            combat_fname = f"{fold}_combat_v5.npz"
+        elif schema_version >= 4:
             combat_fname = f"{fold}_combat_v4.npz"
         elif schema_version >= 3:
             combat_fname = f"{fold}_combat_v3.npz"
@@ -2015,7 +2247,9 @@ def extract_dataset(
             )
         manifest["folds"][fold] = fold_entry
 
-    if schema_version >= 4:
+    if schema_version >= 5:
+        manifest_fname = "manifest_v5.json"
+    elif schema_version >= 4:
         manifest_fname = "manifest_v4.json"
     elif schema_version >= 3:
         manifest_fname = "manifest_v3.json"
@@ -2129,6 +2363,7 @@ def extract_worker_v2_game_events(
         if ek in (
             "SUnitBornEvent",
             "SUnitInitEvent",
+            "SUnitDoneEvent",
             "SUnitDiedEvent",
             "SUnitOwnerChangeEvent",
             "SUnitTypeChangeEvent",
@@ -2600,7 +2835,8 @@ def main(argv: list[str] | None = None) -> None:
         "--folds", nargs="+", default=["train", "validation"], choices=["train", "validation", "test"]
     )
     parser.add_argument("--allow-test", action="store_true")
-    parser.add_argument("--schema-version", type=int, choices=(2, 3, 4), default=2)
+    parser.add_argument("--schema-version", type=int, choices=(2, 3, 4, 5), default=2)
+    parser.add_argument("--terrain-cache-dir", type=Path, default=None)
     parser.add_argument("--worker-v2-only", action="store_true")
     parser.add_argument("--extra-wvw-dirs", nargs="*", type=Path, default=[])
     parser.add_argument(
@@ -2631,6 +2867,7 @@ def main(argv: list[str] | None = None) -> None:
             workers=args.workers,
             max_games_per_fold=args.max_games,
             schema_version=args.schema_version,
+            terrain_cache_dir=args.terrain_cache_dir,
         )
     print(json.dumps(result, indent=2))
 

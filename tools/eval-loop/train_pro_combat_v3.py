@@ -54,13 +54,26 @@ SCHEMA_VERSION_V3 = 3
 SCHEMA_NAME_V3 = "pro-combat-v3"
 SCHEMA_VERSION_V4 = int(getattr(pcs, "SCHEMA_VERSION_V4", 4))
 SCHEMA_NAME_V4 = str(getattr(pcs, "SCHEMA_NAME_V4", "pro-combat-v4"))
+SCHEMA_VERSION_V5 = int(getattr(pcs, "SCHEMA_VERSION_V5", 5))
+SCHEMA_NAME_V5 = str(getattr(pcs, "SCHEMA_NAME_V5", "pro-combat-v5"))
 
 ACTOR_FEAT_DIM_V4 = int(getattr(pcs, "ACTOR_FEAT_DIM_V4", 50))
+ACTOR_FEAT_DIM_V5 = int(getattr(pcs, "ACTOR_FEAT_DIM_V5", 61))
+ACTOR_LIVE_COLS_V5: tuple[int, ...] = tuple(
+    getattr(pcs, "ACTOR_LIVE_COLS_V5", (37, 38, 39, 40))
+)
 ACTOR_HAZARD_COLS_V4: tuple[int, ...] = tuple(
     getattr(pcs, "ACTOR_HAZARD_COLS_V4", (42, 43, 44, 45, 46, 47, 48, 49))
 )
+ACTOR_FIGHT_COND_COLS_V5: tuple[int, ...] = tuple(
+    getattr(pcs, "ACTOR_FIGHT_COND_COLS_V5", (50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60))
+)
 ENEMY_FEAT_DIM_V3 = int(getattr(pcs, "ENEMY_FEAT_DIM_V3", 18))
+ENEMY_FEAT_DIM_V5 = int(getattr(pcs, "ENEMY_FEAT_DIM_V5", 20))
 ENEMY_LIVE_COLS_V3: tuple[int, ...] = (13, 14, 15)
+ENEMY_FIGHT_COND_COLS_V5: tuple[int, ...] = tuple(
+    getattr(pcs, "ENEMY_FIGHT_COND_COLS_V5", (18, 19))
+)
 HIGH_THREAT_UNIT_IDS_V4: tuple[int, ...] = tuple(
     sorted(
         int(u)
@@ -383,10 +396,15 @@ class ProCombatV3Net(nn.Module):
         self.ability_head = nn.Linear(pcs.HEAD_HIDDEN_DIM, self.num_abilities)
 
     def zero_stage1_live_columns(self) -> None:
-        """Zero live-only columns (actor 37..41, enemy 13..15, ally 8). Keep enemy 16..17 active."""
+        """Zero Stage-2-only live columns (actor 37..41 for v3/v4, 37..40 for v5; enemy 13..15; ally 8)."""
         with torch.no_grad():
             actor_offset = pcs.UNIT_EMB_DIM + pcs.PREV_HISTORY_LEN * pcs.PREV_EMB_DIM
-            for col in pcs.ACTOR_LIVE_COLS:
+            a_live_cols = (
+                ACTOR_LIVE_COLS_V5
+                if self.actor_feat_dim >= ACTOR_FEAT_DIM_V5
+                else pcs.ACTOR_LIVE_COLS
+            )
+            for col in a_live_cols:
                 self.fc0.weight[:, actor_offset + col].zero_()
             for col in ENEMY_LIVE_COLS_V3:
                 if col < self.enemy_feat_dim:
@@ -946,11 +964,15 @@ def reference_v3_forward(
 
 
 def validate_v3_bundle(bundle: dict[str, Any]) -> None:
-    """Strictly validate structure and tensor shapes of a schema=3 (v3) or schema=4 (v4) bundle."""
+    """Strictly validate structure and tensor shapes of a schema=3 (v3), schema=4 (v4), or schema=5 (v5) bundle."""
     sch = bundle.get("schema")
     nm = bundle.get("name")
-    if (sch, nm) not in ((SCHEMA_VERSION_V3, SCHEMA_NAME_V3), (SCHEMA_VERSION_V4, SCHEMA_NAME_V4)):
-        raise ValueError(f"unexpected pro-combat v3/v4 schema header: schema={sch!r}, name={nm!r}")
+    if (sch, nm) not in (
+        (SCHEMA_VERSION_V3, SCHEMA_NAME_V3),
+        (SCHEMA_VERSION_V4, SCHEMA_NAME_V4),
+        (SCHEMA_VERSION_V5, SCHEMA_NAME_V5),
+    ):
+        raise ValueError(f"unexpected pro-combat v3/v4/v5 schema header: schema={sch!r}, name={nm!r}")
     if tuple(bundle.get("actions", ())) != pcs.ACTION_FAMILIES:
         raise ValueError("action family mismatch")
     n_u = len(bundle.get("unit_ids", ()))
@@ -980,6 +1002,17 @@ def validate_v3_bundle(bundle: dict[str, Any]) -> None:
             raise ValueError(f"schema=4 requires actor_feat_dim={ACTOR_FEAT_DIM_V4}, got {a_dim}")
         if tuple(bundle.get("actor_hazard_cols", ())) != ACTOR_HAZARD_COLS_V4:
             raise ValueError("schema=4 actor_hazard_cols mismatch")
+    elif sch == SCHEMA_VERSION_V5:
+        if a_dim != ACTOR_FEAT_DIM_V5:
+            raise ValueError(f"schema=5 requires actor_feat_dim={ACTOR_FEAT_DIM_V5}, got {a_dim}")
+        if e_dim != ENEMY_FEAT_DIM_V5:
+            raise ValueError(f"schema=5 requires enemy_feat_dim={ENEMY_FEAT_DIM_V5}, got {e_dim}")
+        if tuple(bundle.get("actor_hazard_cols", ())) != ACTOR_HAZARD_COLS_V4:
+            raise ValueError("schema=5 actor_hazard_cols mismatch")
+        if tuple(bundle.get("actor_fight_cond_cols", ())) != ACTOR_FIGHT_COND_COLS_V5:
+            raise ValueError("schema=5 actor_fight_cond_cols mismatch")
+        if tuple(bundle.get("enemy_fight_cond_cols", ())) != ENEMY_FIGHT_COND_COLS_V5:
+            raise ValueError("schema=5 enemy_fight_cond_cols mismatch")
     expected_f_in = (
         pcs.UNIT_EMB_DIM
         + pcs.PREV_HISTORY_LEN * pcs.PREV_EMB_DIM
@@ -2169,6 +2202,193 @@ def probe_v4_hazards_and_backline(
     return results
 
 
+@torch.no_grad()
+def probe_v5_fight_conditions(
+    net: ProCombatV3Net,
+    val_data: dict[str, torch.Tensor],
+    device: torch.device,
+    *,
+    adaptive: bool = True,
+    fixedpt_eps: float = DEFAULT_FIXEDPT_EPS,
+    min_loops: int = DEFAULT_MIN_LOOPS,
+    max_rows: int = 4096,
+) -> dict[str, float]:
+    """Causal counterfactual sensitivity probes for W29 v5 fight conditions:
+    on-creep vs off-creep (Zerg & non-Zerg), high-ground vs low-ground,
+    ramp/choke vs open plains, concave vs surround, and detected vs undetected cloak.
+    """
+    if net.actor_feat_dim < ACTOR_FEAT_DIM_V5 or net.enemy_feat_dim < ENEMY_FEAT_DIM_V5:
+        return {}
+    net.eval()
+    n_tot = len(val_data["actor_feats"])
+    sel = torch.arange(min(n_tot, max_rows))
+    race = val_data["race_idx"][sel].to(device)
+    ak = val_data["actor_kind_idx"][sel].to(device)
+    prev = val_data["prev_orders"][sel].to(device)
+    af0 = val_data["actor_feats"][sel].to(device)
+    ek = val_data["enemy_kind_idx"][sel].to(device)
+    em = val_data["enemy_mask"][sel].to(device)
+    ef0 = val_data["enemy_feats"][sel].to(device)
+    fk = val_data["ally_kind_idx"][sel].to(device)
+    fm = val_data["ally_mask"][sel].to(device)
+    ff = val_data["ally_feats"][sel].to(device)
+
+    def _probs(af_in: torch.Tensor, ef_in: torch.Tensor | None = None) -> torch.Tensor:
+        out = net.forward_adaptive(
+            race,
+            ak,
+            prev,
+            af_in,
+            ek,
+            em,
+            ef0 if ef_in is None else ef_in,
+            fk,
+            fm,
+            ff,
+            adaptive=adaptive,
+            fixedpt_eps=fixedpt_eps,
+            min_loops=min_loops,
+        )
+        return F.softmax(out["action_logits"], dim=-1)
+
+    def _p_fight(p: torch.Tensor) -> torch.Tensor:
+        # AttackPointNear(1), AttackPointAdvance(2), DirectTarget(3), MoveForward(4)
+        return p[:, 1:5].sum(dim=-1)
+
+    def _p_retreat(p: torch.Tensor) -> torch.Tensor:
+        # MoveBackShort(5), MoveBackRetreat(6)
+        return p[:, 5:7].sum(dim=-1)
+
+    results: dict[str, float] = {}
+
+    # 1. On-creep vs off-creep (stratified by Zerg vs non-Zerg actors)
+    af_off_creep = af0.clone()
+    af_off_creep[:, 50] = 0.0
+    af_off_creep[:, 51] = 0.0
+    af_on_creep = af0.clone()
+    af_on_creep[:, 50] = 1.0
+    af_on_creep[:, 51] = 1.0
+    p_off_c = _probs(af_off_creep)
+    p_on_c = _probs(af_on_creep)
+    is_z = race == 2
+    is_nz = ~is_z
+    if bool(is_z.any()):
+        results["creep_zerg_delta_p_fight"] = round(
+            float((_p_fight(p_on_c[is_z]) - _p_fight(p_off_c[is_z])).mean()), 5
+        )
+        results["creep_zerg_delta_p_retreat"] = round(
+            float((_p_retreat(p_on_c[is_z]) - _p_retreat(p_off_c[is_z])).mean()), 5
+        )
+        results["creep_zerg_action_tv"] = round(
+            float(0.5 * (p_on_c[is_z] - p_off_c[is_z]).abs().sum(dim=-1).mean()), 5
+        )
+    if bool(is_nz.any()):
+        results["creep_non_zerg_delta_p_fight"] = round(
+            float((_p_fight(p_on_c[is_nz]) - _p_fight(p_off_c[is_nz])).mean()), 5
+        )
+        results["creep_non_zerg_delta_p_retreat"] = round(
+            float((_p_retreat(p_on_c[is_nz]) - _p_retreat(p_off_c[is_nz])).mean()), 5
+        )
+        results["creep_non_zerg_action_tv"] = round(
+            float(0.5 * (p_on_c[is_nz] - p_off_c[is_nz]).abs().sum(dim=-1).mean()), 5
+        )
+
+    # 2. High-ground (+0.5) vs low-ground (-0.5) across BOTH actor[41] and enemy[:, 18]
+    af_low = af0.clone()
+    af_low[:, 41] = -0.5
+    ef_low = ef0.clone()
+    ef_low[:, :, 18] = -0.5 * (em > 0.5).float()
+    af_high = af0.clone()
+    af_high[:, 41] = 0.5
+    ef_high = ef0.clone()
+    ef_high[:, :, 18] = 0.5 * (em > 0.5).float()
+    p_low = _probs(af_low, ef_low)
+    p_high = _probs(af_high, ef_high)
+    results["high_ground_delta_p_fight"] = round(
+        float((_p_fight(p_high) - _p_fight(p_low)).mean()), 5
+    )
+    results["high_ground_delta_p_retreat"] = round(
+        float((_p_retreat(p_high) - _p_retreat(p_low)).mean()), 5
+    )
+    results["high_ground_action_tv"] = round(
+        float(0.5 * (p_high - p_low).abs().sum(dim=-1).mean()), 5
+    )
+
+    # 3. Ramp/choke (openness=0.35, on_ramp=1) vs open plains (openness=1.0, on_ramp=0)
+    af_ramp = af0.clone()
+    af_ramp[:, 52] = 0.35
+    af_ramp[:, 53] = 1.0
+    af_open = af0.clone()
+    af_open[:, 52] = 1.0
+    af_open[:, 53] = 0.0
+    p_ramp = _probs(af_ramp)
+    p_open = _probs(af_open)
+    results["open_vs_ramp_delta_p_fight"] = round(
+        float((_p_fight(p_open) - _p_fight(p_ramp)).mean()), 5
+    )
+    results["open_vs_ramp_delta_p_retreat"] = round(
+        float((_p_retreat(p_open) - _p_retreat(p_ramp)).mean()), 5
+    )
+    results["open_vs_ramp_action_tv"] = round(
+        float(0.5 * (p_open - p_ramp).abs().sum(dim=-1).mean()), 5
+    )
+
+    # 4. Concave arc (0.05 -> 0.55) and enemy surround (0.05 -> 0.75)
+    af_clump = af0.clone()
+    af_clump[:, 54] = 0.05
+    af_conc = af0.clone()
+    af_conc[:, 54] = 0.55
+    p_clump = _probs(af_clump)
+    p_conc = _probs(af_conc)
+    results["concave_delta_p_fight"] = round(
+        float((_p_fight(p_conc) - _p_fight(p_clump)).mean()), 5
+    )
+    results["concave_action_tv"] = round(
+        float(0.5 * (p_conc - p_clump).abs().sum(dim=-1).mean()), 5
+    )
+
+    af_front = af0.clone()
+    af_front[:, 55] = 0.05
+    af_surr = af0.clone()
+    af_surr[:, 55] = 0.75
+    p_front = _probs(af_front)
+    p_surr = _probs(af_surr)
+    results["surround_delta_p_retreat"] = round(
+        float((_p_retreat(p_surr) - _p_retreat(p_front)).mean()), 5
+    )
+    results["surround_action_tv"] = round(
+        float(0.5 * (p_surr - p_front).abs().sum(dim=-1).mean()), 5
+    )
+
+    # 5. Cloak with detector vs without detector
+    af_clk_nodet = af0.clone()
+    af_clk_nodet[:, 59] = 1.0
+    af_clk_nodet[:, 60] = 0.0
+    ef_clk = ef0.clone()
+    ef_clk[:, 0, 19] = (em[:, 0] > 0.5).float()
+    af_clk_det = af_clk_nodet.clone()
+    af_clk_det[:, 60] = 1.0
+    p_nodet = _probs(af_clk_nodet, ef_clk)
+    p_det = _probs(af_clk_det, ef_clk)
+    results["cloak_det_vs_nodet_delta_p_fight"] = round(
+        float((_p_fight(p_det) - _p_fight(p_nodet)).mean()), 5
+    )
+    results["cloak_det_vs_nodet_delta_p_retreat"] = round(
+        float((_p_retreat(p_det) - _p_retreat(p_nodet)).mean()), 5
+    )
+    results["cloak_det_action_tv"] = round(
+        float(0.5 * (p_det - p_nodet).abs().sum(dim=-1).mean()), 5
+    )
+
+    # 6. fc0 column L2 norms proving high_ground_adv[41] & fight-cond[50..60] are live Stage-1 signals
+    actor_off = pcs.UNIT_EMB_DIM + pcs.PREV_HISTORY_LEN * pcs.PREV_EMB_DIM
+    col_norms = torch.linalg.norm(net.fc0.weight[:, actor_off : actor_off + net.actor_feat_dim], dim=0)
+    results["fc0_high_ground_col41_l2"] = round(float(col_norms[41].item()), 4)
+    results["fc0_fight_cond_mean_l2"] = round(float(col_norms[50:61].mean().item()), 4)
+    results["fc0_stage1_core_median_l2"] = round(float(col_norms[:37].median().item()), 4)
+    return results
+
+
 def export_v3_bundle(
     net: ProCombatV3Net,
     calibration: dict[str, dict[str, float]],
@@ -2189,9 +2409,10 @@ def export_v3_bundle(
     meta = pcs.schema_metadata()
     n_u = net.unit_vocab_size
     n_ab = net.num_abilities
+    is_v5 = net.actor_feat_dim >= ACTOR_FEAT_DIM_V5
     is_v4 = net.actor_feat_dim >= ACTOR_FEAT_DIM_V4
-    sch_ver = SCHEMA_VERSION_V4 if is_v4 else SCHEMA_VERSION_V3
-    sch_name = SCHEMA_NAME_V4 if is_v4 else SCHEMA_NAME_V3
+    sch_ver = SCHEMA_VERSION_V5 if is_v5 else (SCHEMA_VERSION_V4 if is_v4 else SCHEMA_VERSION_V3)
+    sch_name = SCHEMA_NAME_V5 if is_v5 else (SCHEMA_NAME_V4 if is_v4 else SCHEMA_NAME_V3)
     bundle: dict[str, Any] = {
         "schema": sch_ver,
         "name": sch_name,
@@ -2207,7 +2428,7 @@ def export_v3_bundle(
         "actor_feat_dim": net.actor_feat_dim,
         "enemy_feat_dim": net.enemy_feat_dim,
         "ally_feat_dim": pcs.ALLY_FEAT_DIM,
-        "actor_live_cols": list(pcs.ACTOR_LIVE_COLS),
+        "actor_live_cols": list(ACTOR_LIVE_COLS_V5 if is_v5 else pcs.ACTOR_LIVE_COLS),
         "enemy_live_cols": list(ENEMY_LIVE_COLS_V3),
         "ally_live_cols": list(pcs.ALLY_LIVE_COLS),
         "unit_ids": meta["unit_ids"][:n_u],
@@ -2265,6 +2486,9 @@ def export_v3_bundle(
         bundle["actor_hazard_cols"] = list(ACTOR_HAZARD_COLS_V4)
         bundle["enemy_slot_policy"] = "threat_stratified_v4"
         bundle["high_threat_unit_ids"] = list(HIGH_THREAT_UNIT_IDS_V4)
+    if is_v5:
+        bundle["actor_fight_cond_cols"] = list(ACTOR_FIGHT_COND_COLS_V5)
+        bundle["enemy_fight_cond_cols"] = list(ENEMY_FIGHT_COND_COLS_V5)
 
     weights: dict[str, Any] = {
         "unit_emb": _round_list(net.unit_emb.weight.detach().cpu().numpy()),
@@ -2430,7 +2654,14 @@ def build_v3_golden_vectors(
                     has_max = True
                 break
 
-    # Ensure both early-exit and max-loop paths are covered when present in validation,
+    if af_np.shape[-1] >= ACTOR_FEAT_DIM_V5:
+        selectors.extend(
+            [
+                ("v5_on_creep", af_np[:, 50] > 0.5),
+                ("v5_high_ground_ramp", (np.abs(af_np[:, 41]) > 0.25) | (af_np[:, 53] > 0.5)),
+                ("v5_cloak_detector", af_np[:, 59] > 0.5),
+            ]
+        )
     # preserving exact selector count (21 real + 2 synthetic = 23 cases on v4) so Rust
     # golden-parity tests see both adaptive branches without changing case count.
     if (not has_early or not has_max) and eps > 0.0 and max_l > min_l:
@@ -2661,6 +2892,8 @@ def build_v3_golden_vectors(
     syn_af[37:42] = [1.0, 0.8, 0.0, 1.0, -0.5]
     if a_dim >= ACTOR_FEAT_DIM_V4:
         syn_af[42:50] = [1.0, 0.25, -0.15, -0.12, 0.85, 1.0, 0.0, 0.0]
+    if a_dim >= ACTOR_FEAT_DIM_V5:
+        syn_af[50:61] = [1.0, 1.0, 0.62, 1.0, 0.42, 0.18, 0.55, 1.0, 0.0, 1.0, 1.0]
     syn_ek = [12, 0, 0, 0, 0, 0, 0, 0]
     syn_em = [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
     syn_ef = np.zeros((pcs.K_ENEMIES, e_dim), dtype=np.float32)
@@ -2668,6 +2901,9 @@ def build_v3_golden_vectors(
     if e_dim >= 18:
         syn_ef[0, 16] = 0.85
         syn_ef[0, 17] = 1.0
+    if e_dim >= ENEMY_FEAT_DIM_V5:
+        syn_ef[0, 18] = 0.5
+        syn_ef[0, 19] = 1.0
     syn_fk = [0] * pcs.K_ALLIES
     syn_fm = [0.0] * pcs.K_ALLIES
     syn_ff = np.zeros((pcs.K_ALLIES, pcs.ALLY_FEAT_DIM), dtype=np.float32)
@@ -2783,8 +3019,12 @@ def train_v3(
         if device_str == "auto"
         else torch.device(device_str)
     )
-    tr_path = data_dir / "train_combat_v4.npz"
-    va_path = data_dir / "validation_combat_v4.npz"
+    tr_path = data_dir / "train_combat_v5.npz"
+    va_path = data_dir / "validation_combat_v5.npz"
+    if not tr_path.is_file():
+        tr_path = data_dir / "train_combat_v4.npz"
+    if not va_path.is_file():
+        va_path = data_dir / "validation_combat_v4.npz"
     if not tr_path.is_file():
         tr_path = data_dir / "train_combat_v3.npz"
     if not va_path.is_file():
@@ -2799,11 +3039,14 @@ def train_v3(
     )
     val_data, val_shas = load_combat_v3_tensors(va_path, sample_weight_power=1.0)
     actor_feat_dim = int(train_data["actor_feats"].shape[-1])
+    enemy_feat_dim = int(train_data["enemy_feats"].shape[-1])
+    is_v5 = actor_feat_dim >= ACTOR_FEAT_DIM_V5
     is_v4 = actor_feat_dim >= ACTOR_FEAT_DIM_V4
-    sch_ver = SCHEMA_VERSION_V4 if is_v4 else SCHEMA_VERSION_V3
-    sch_name = SCHEMA_NAME_V4 if is_v4 else SCHEMA_NAME_V3
+    sch_ver = SCHEMA_VERSION_V5 if is_v5 else (SCHEMA_VERSION_V4 if is_v4 else SCHEMA_VERSION_V3)
+    sch_name = SCHEMA_NAME_V5 if is_v5 else (SCHEMA_NAME_V4 if is_v4 else SCHEMA_NAME_V3)
     print(
-        f"{sch_name} Stage-1 using device: {device} (actor_feat_dim={actor_feat_dim})",
+        f"{sch_name} Stage-1 using device: {device} "
+        f"(actor_feat_dim={actor_feat_dim}, enemy_feat_dim={enemy_feat_dim})",
         flush=True,
     )
     split_audit = verify_zero_leakage(
@@ -2818,7 +3061,7 @@ def train_v3(
         num_abilities=pcs.NUM_ABILITIES,
         unit_vocab_size=pcs.UNIT_VOCAB_SIZE,
         actor_feat_dim=actor_feat_dim,
-        enemy_feat_dim=ENEMY_FEAT_DIM_V3,
+        enemy_feat_dim=enemy_feat_dim,
         max_loops=max_loops,
         loop_mid_dim=loop_mid_dim,
         mat_d_attn=mat_d_attn,
@@ -3012,7 +3255,9 @@ def train_v3(
         worker_v2_net=worker_v2_net,
         zero_stage1_live=True,
     )
-    model_filename = "pro_combat_v4.json" if is_v4 else "pro_combat_v3.json"
+    model_filename = (
+        "pro_combat_v5.json" if is_v5 else ("pro_combat_v4.json" if is_v4 else "pro_combat_v3.json")
+    )
     model_path = out_dir / model_filename
     model_bytes = (
         json.dumps(bundle, separators=(",", ":"), allow_nan=False) + "\n"
@@ -3020,6 +3265,14 @@ def train_v3(
     model_path.write_bytes(model_bytes)
 
     v4_probes = probe_v4_hazards_and_backline(
+        net,
+        val_data,
+        device,
+        adaptive=True,
+        fixedpt_eps=fixedpt_eps,
+        min_loops=min_loops,
+    )
+    v5_probes = probe_v5_fight_conditions(
         net,
         val_data,
         device,
@@ -3079,6 +3332,7 @@ def train_v3(
         "validation_adaptive": val_eval_adp,
         "validation_fixed_max": val_eval_fix,
         "v4_counterfactual_probes": v4_probes,
+        "v5_fight_condition_probes": v5_probes,
         "worker_policy_metrics": worker_report,
         "worker_policy_v2_metrics": worker_v2_report,
         "golden_parity_max_abs_diff": golden["pytorch_numpy_max_abs_diff"],

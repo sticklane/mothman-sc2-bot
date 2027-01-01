@@ -1233,7 +1233,52 @@ pub fn play(
                     && macro_meta.has_model()
                     && (threatened || !world.hidden_enemies.is_empty()))
             {
-                if macro_meta.schema() == Some(mothman::local::macro_meta::MACRO_META_SCHEMA_V6) {
+                if macro_meta.schema() == Some(mothman::local::macro_meta::MACRO_META_SCHEMA_V8) {
+                    let lagged = macro_meta.lagged_posture_state(world.tick);
+                    let feats = tracker.extract_features_v8(
+                        &world,
+                        &map,
+                        &data,
+                        &structures,
+                        rem_res_ratio,
+                        lagged,
+                    );
+                    if past_min {
+                        meta_adv = if early_meta_eligible {
+                            macro_meta.observe_v8_early(
+                                world.tick,
+                                threatened || feats[47] > 0.5,
+                                &feats,
+                            )
+                        } else {
+                            macro_meta.observe_v8(world.tick, threatened || feats[47] > 0.5, &feats)
+                        };
+                    }
+                } else if macro_meta.schema()
+                    == Some(mothman::local::macro_meta::MACRO_META_SCHEMA_V7)
+                {
+                    let lagged = macro_meta.lagged_posture_state(world.tick);
+                    let feats = tracker.extract_features_v7(
+                        &world,
+                        &data,
+                        &structures,
+                        rem_res_ratio,
+                        lagged,
+                    );
+                    if past_min {
+                        meta_adv = if early_meta_eligible {
+                            macro_meta.observe_v7_early(
+                                world.tick,
+                                threatened || feats[47] > 0.5,
+                                &feats,
+                            )
+                        } else {
+                            macro_meta.observe_v7(world.tick, threatened || feats[47] > 0.5, &feats)
+                        };
+                    }
+                } else if macro_meta.schema()
+                    == Some(mothman::local::macro_meta::MACRO_META_SCHEMA_V6)
+                {
                     let feats =
                         tracker.extract_features_v6(&world, &data, &structures, rem_res_ratio);
                     if past_min {
@@ -1280,6 +1325,24 @@ pub fn play(
             let ops_due = world.tick % mothman::local::ops_pointer::OPS_POINTER_STEP_LOOPS == 0;
             if ops_due || threatened {
                 let (nf, ops_adv) = if ops_pointer.schema()
+                    == Some(mothman::local::ops_pointer::OPS_POINTER_SCHEMA_V5)
+                {
+                    let (nf5, gf, mask, ef) =
+                        mg.extract_ops_features_v5(&world, &map, &data, &structures);
+                    let adv = if early_meta_eligible {
+                        ops_pointer.observe_v5_early(world.tick, threatened, &nf5, &gf, &mask, &ef)
+                    } else {
+                        ops_pointer.observe_v5(world.tick, threatened, &nf5, &gf, &mask, &ef)
+                    };
+                    let mut nf3 = [[0.0_f32; mothman::local::map_graph::OPS_NODE_FEAT_DIM_V3];
+                        mothman::local::map_graph::MAX_MAP_NODES];
+                    for i in 0..mothman::local::map_graph::MAX_MAP_NODES {
+                        nf3[i].copy_from_slice(
+                            &nf5[i][..mothman::local::map_graph::OPS_NODE_FEAT_DIM_V3],
+                        );
+                    }
+                    (nf3, adv)
+                } else if ops_pointer.schema()
                     == Some(mothman::local::ops_pointer::OPS_POINTER_SCHEMA_V4)
                 {
                     let (nf4, gf, mask, ef) =
@@ -1470,12 +1533,24 @@ pub fn play(
                 let wt = (meta_adv.eco_targets[mm::ECO_WORKERS] * 100.0).round() as u32;
                 let gt = (meta_adv.eco_targets[mm::ECO_ACTIVE_GAS] * 12.0).round() as u32;
                 let oct = (meta_adv.eco_targets[mm::ECO_OC_PF] * 8.0).round() as u32;
-                frame.apply_learned_eco_with_schema(
+                let prod_targets =
+                    meta_adv
+                        .has_prod_targets
+                        .then(|| macro_plan::LearnedProdTargets {
+                            prod_sites_raw: meta_adv.eco_targets[mm::ECO_PROD_SITES] * 16.0,
+                            zerg_hatcheries_raw: meta_adv.eco_targets[mm::ECO_ZERG_HATCHERIES]
+                                * 8.0,
+                            zerg_queens_raw: meta_adv.eco_targets[mm::ECO_ZERG_QUEENS] * 12.0,
+                        });
+                frame.apply_learned_eco_v7(
                     &world,
                     &data,
                     &structures,
                     [bt, wt, gt, oct],
-                    macro_meta.schema() == Some(mm::MACRO_META_SCHEMA_V6),
+                    macro_meta
+                        .schema()
+                        .is_some_and(|s| s >= mm::MACRO_META_SCHEMA_V6),
+                    prod_targets,
                 );
             }
         }
@@ -3347,8 +3422,9 @@ pub fn play(
                     || (!world.enemies.is_empty()
                         && resolved_opponent == Some(mothman::transport::game::Sc2Race::Protoss)))
             {
-                let q_target = if resolved_opponent
-                    == Some(mothman::transport::game::Sc2Race::Protoss)
+                let q_target = if let Some(learned_q) = frame.learned_queen_target {
+                    learned_q
+                } else if resolved_opponent == Some(mothman::transport::game::Sc2Race::Protoss)
                     || meta_adv.need_aa
                 {
                     (zerg_halls as u32 + 3).clamp(5, 6)
@@ -3734,7 +3810,9 @@ pub fn play(
                     } else {
                         0.0
                     };
-                    let v6_cor_signal = macro_meta.schema() == Some(mm::MACRO_META_SCHEMA_V6)
+                    let v6_cor_signal = macro_meta
+                        .schema()
+                        .is_some_and(|s| s >= mm::MACRO_META_SCHEMA_V6)
                         && meta_adv.active
                         && meta_adv.comp_probs[mm::COMP_CORRUPTOR_AA] >= cor_thr;
                     let (p, scale) = zerg_corruptor_comp_params(
@@ -7775,7 +7853,7 @@ mod rejection_tests {
         base.intent_probs[mm::INTENT_TECH_UPG] = 0.25;
         base.intent_probs[mm::INTENT_TIMING_PUSH] = 0.40;
         base.endgame_probs[mm::EG_REMAX_INFRA] = 0.35;
-        base.eco_targets = [0.50, 0.70, 0.50, 0.50];
+        base.eco_targets = [0.50, 0.70, 0.50, 0.50, 0.0, 0.0, 0.0];
         let base_ops = operations::squads::OpsDirectives {
             p_main_push: 0.45,
             p_runby: 0.30,

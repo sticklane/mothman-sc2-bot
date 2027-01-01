@@ -185,6 +185,41 @@ V6_EXTRA_FEATURE_NAMES: tuple[str, ...] = (
 MACRO_FEATURE_NAMES_V6: tuple[str, ...] = MACRO_FEATURE_NAMES_V5 + V6_EXTRA_FEATURE_NAMES
 assert len(MACRO_FEATURE_NAMES_V6) == 98
 
+V7_EXTRA_FEATURE_NAMES: tuple[str, ...] = (
+    # Own Zerg larva-economy + total halls (2: 98..99)
+    "own_zerg_queens_norm",
+    "own_total_halls_norm",
+    # Strictly fog-observable 60s harass & timing outcomes (3: 100..102)
+    "obs_enemy_workers_killed_60s",
+    "obs_enemy_bases_killed_60s",
+    "obs_enemy_army_val_killed_60s",
+    # Persistent strategic plan state from 15s-lagged model posture (6: 103..108)
+    "prev_posture_one_base",
+    "prev_posture_two_base_timing",
+    "prev_posture_macro_3base",
+    "prev_posture_tech_harass",
+    "prev_posture_defensive",
+    "time_in_posture_norm",
+)
+MACRO_FEATURE_NAMES_V7: tuple[str, ...] = MACRO_FEATURE_NAMES_V6 + V7_EXTRA_FEATURE_NAMES
+assert len(MACRO_FEATURE_NAMES_V7) == 109
+
+V8_EXTRA_FEATURE_NAMES: tuple[str, ...] = (
+    # W29 fight-condition & creep/terrain features (5: 109..113)
+    "front_on_own_creep_flag",
+    "front_on_enemy_creep_flag",
+    "own_creep_forward_reach_norm",
+    "seen_enemy_creep_reach_norm",
+    "front_high_ground_adv",
+)
+MACRO_FEATURE_NAMES_V8: tuple[str, ...] = MACRO_FEATURE_NAMES_V7 + V8_EXTRA_FEATURE_NAMES
+assert len(MACRO_FEATURE_NAMES_V8) == 114
+
+ECO_PROD_LOOKAHEAD_120S_LOOPS = 2688  # 120s at 22.4 loops/s (24 steps of 112L)
+FRONT_ENEMY_WINDOW_RADIUS = 28.0
+CREEP_REACH_CORRIDOR_STEPS = 16
+CREEP_REACH_LATERAL_OFFSETS: tuple[float, ...] = (-12.0, 0.0, 12.0)
+
 STRATEGY_ARCHETYPE_NAMES: tuple[str, ...] = (
     "Unknown",
     "1-Base-Pressure",
@@ -253,6 +288,18 @@ ECO_TARGET_RACE_MASKS: dict[str, tuple[bool, ...]] = {
     "T": (True, True, True, True),
     "P": (True, True, True, False),
     "Z": (True, True, True, False),
+}
+ECO_TARGET_NAMES_V7: tuple[str, ...] = (
+    *ECO_TARGET_NAMES,
+    "target_prod_sites_norm",
+    "target_zerg_hatcheries_norm",
+    "target_zerg_queens_norm",
+)
+assert len(ECO_TARGET_NAMES_V7) == 7
+ECO_TARGET_RACE_MASKS_V7: dict[str, tuple[bool, ...]] = {
+    "T": (True, True, True, True, True, False, False),
+    "P": (True, True, True, False, True, False, False),
+    "Z": (True, True, True, False, False, True, True),
 }
 
 COMP_COUNTER_NAMES_V4: tuple[str, ...] = (
@@ -836,6 +883,19 @@ PROD_STRUCT_TYPES: frozenset[str] = frozenset({
     "Lair",
     "Hive",
 })
+TP_PROD_STRUCT_TYPES: frozenset[str] = frozenset({
+    "Gateway",
+    "WarpGate",
+    "RoboticsFacility",
+    "Stargate",
+    "Barracks",
+    "BarracksFlying",
+    "Factory",
+    "FactoryFlying",
+    "Starport",
+    "StarportFlying",
+})
+QUEEN_TYPES: frozenset[str] = frozenset({"Queen", "QueenBurrowed"})
 STATIC_DEF_TYPES: frozenset[str] = frozenset({
     "PhotonCannon",
     "ShieldBattery",
@@ -1283,6 +1343,8 @@ def _extract_perspective_rows(
     mineral_died_ticks: list[int] | None = None,
     mineral_patches: list[tuple[float, float, int | None]] | None = None,
     recon_cmds_by_side: dict[int, list[tuple[int, str, float | None, float | None]]] | None = None,
+    death_info_by_tag: dict[int, tuple[int | None, float, float]] | None = None,
+    terrain: Any | None = None,
     is_pro_source: bool = True,
     schema_version: int = 2,
 ) -> tuple[Any, ...]:
@@ -1294,18 +1356,29 @@ def _extract_perspective_rows(
     with X shaped [T,60].
     When schema_version == 4 returns X shaped [T,74], y_comp shaped [T,17], plus
     (y_intel[T,8], y_intel_mask[T,8], y_eco_targets[T,4], y_eco_target_mask[T,4]).
+    When schema_version == 7 returns X shaped [T,109] and y_eco_targets shaped [T,7].
+    When schema_version == 8 returns X shaped [T,114] with W29 fight-condition features
+    (`109..113`) and `t+120s` max-lookahead `eco[4..6]` production targets.
     """
     opp_side = 3 - our_side
     feat_dim = (
-        len(MACRO_FEATURE_NAMES_V6)
-        if schema_version >= 6
+        len(MACRO_FEATURE_NAMES_V8)
+        if schema_version >= 8
         else (
-            len(MACRO_FEATURE_NAMES_V5)
-            if schema_version >= 5
+            len(MACRO_FEATURE_NAMES_V7)
+            if schema_version >= 7
             else (
-                len(MACRO_FEATURE_NAMES_V4)
-                if schema_version >= 4
-                else (len(MACRO_FEATURE_NAMES_V3) if schema_version >= 3 else len(MACRO_FEATURE_NAMES))
+                len(MACRO_FEATURE_NAMES_V6)
+                if schema_version >= 6
+                else (
+                    len(MACRO_FEATURE_NAMES_V5)
+                    if schema_version >= 5
+                    else (
+                        len(MACRO_FEATURE_NAMES_V4)
+                        if schema_version >= 4
+                        else (len(MACRO_FEATURE_NAMES_V3) if schema_version >= 3 else len(MACRO_FEATURE_NAMES))
+                    )
+                )
             )
         )
     )
@@ -1316,6 +1389,7 @@ def _extract_perspective_rows(
         else (len(COMP_COUNTER_NAMES_V4) if schema_version >= 4 else len(COMP_COUNTER_NAMES))
     )
     n_intel = len(INTEL_NAMES_V5) if schema_version >= 5 else len(INTEL_NAMES)
+    n_eco = len(ECO_TARGET_NAMES_V7) if schema_version >= 7 else len(ECO_TARGET_NAMES)
 
     def _empty_result() -> tuple[Any, ...]:
         empty = np.zeros((0, feat_dim), dtype=np.float32)
@@ -1339,8 +1413,8 @@ def _extract_perspective_rows(
                 np.zeros((0,), dtype=np.float32),
                 np.zeros((0, n_intel), dtype=np.float32),
                 np.zeros((0, n_intel), dtype=np.bool_),
-                np.zeros((0, len(ECO_TARGET_NAMES)), dtype=np.float32),
-                np.zeros((0, len(ECO_TARGET_NAMES)), dtype=np.bool_),
+                np.zeros((0, n_eco), dtype=np.float32),
+                np.zeros((0, n_eco), dtype=np.bool_),
                 np.zeros((0, n_res), dtype=np.bool_),
                 np.zeros((0,), dtype=np.int32),
                 np.zeros((0,), dtype=np.int8),
@@ -1590,6 +1664,70 @@ def _extract_perspective_rows(
     own_active_bases_by_step: list[int] = []
     own_gas_by_step: list[int] = []
     own_oc_pf_by_step: list[int] = []
+    own_tp_prod_by_step: list[int] = []
+    own_total_halls_by_step: list[int] = []
+    own_queens_by_step: list[int] = []
+    prev_vis_pts: list[tuple[float, float]] = []
+    prev_scan_vis_pts: list[tuple[float, float]] = []
+    obs_w_kill_hist: list[int] = []
+    obs_b_kill_hist: list[int] = []
+    obs_a_kill_hist: list[float] = []
+
+    opp_died_events: list[tuple[int, int, str, float, float, int | None]] = []
+    opp_died_ticks: list[int] = []
+    if schema_version >= 7:
+        dinfo = death_info_by_tag or {}
+        for tag_d, o_d, _, died_d, ut_d, ux_d, uy_d, morphs_d in units:
+            if o_d != opp_side or died_d is None:
+                continue
+            cur_d = _unit_type_at(ut_d, morphs_d, died_d)
+            if tag_d in dinfo:
+                k_pid, dx_d, dy_d = dinfo[tag_d]
+                if dx_d == 0.0 and dy_d == 0.0:
+                    dx_d, dy_d = _pos_at(tag_d, died_d, ux_d, uy_d)
+            else:
+                k_pid = None
+                dx_d, dy_d = _pos_at(tag_d, died_d, ux_d, uy_d)
+            opp_died_events.append((died_d, tag_d, cur_d, dx_d, dy_d, k_pid))
+        opp_died_events.sort(key=lambda r: r[0])
+        opp_died_ticks = [r[0] for r in opp_died_events]
+
+    creep_tracker: Any | None = None
+    creep_src_types: frozenset[str] = frozenset()
+    corridor_pts: list[tuple[float, float, float]] = []
+    corridor_explored: list[bool] = []
+    if schema_version >= 8:
+        from map_terrain_cache import ALL_CREEP_SOURCE_TYPES, CreepFieldTracker
+
+        creep_src_types = ALL_CREEP_SOURCE_TYPES
+        creep_tracker = CreepFieldTracker(terrain=terrain)
+        for tag_c, o_c, born_c, died_c, ut_c, ux_c, uy_c, morphs_c in units:
+            if o_c not in (1, 2):
+                continue
+            if ut_c in creep_src_types:
+                if born_c <= 16 or ut_c == "CreepTumorBurrowed":
+                    creep_tracker.on_unit_born(tag_c, o_c, ut_c, ux_c, uy_c, born_c)
+                else:
+                    creep_tracker.on_unit_init(tag_c, o_c, ut_c, ux_c, uy_c, born_c)
+            for mt_c, mtype_c in morphs_c:
+                if mtype_c in creep_src_types:
+                    if tag_c not in creep_tracker._sources:
+                        creep_tracker.on_unit_born(tag_c, o_c, mtype_c, ux_c, uy_c, mt_c)
+                    else:
+                        creep_tracker.on_unit_type_change(tag_c, mtype_c, mt_c)
+            if died_c is not None:
+                creep_tracker.on_unit_died(tag_c, died_c)
+        if main_dist > 1e-3:
+            e_ux = (home_x - opp_x) / main_dist
+            e_uy = (home_y - opp_y) / main_dist
+            perp_x, perp_y = -e_uy, e_ux
+            for s_idx in range(1, CREEP_REACH_CORRIDOR_STEPS + 1):
+                frac_s = float(s_idx) / float(CREEP_REACH_CORRIDOR_STEPS)
+                bx_s = opp_x + (home_x - opp_x) * frac_s
+                by_s = opp_y + (home_y - opp_y) * frac_s
+                for lat_off in CREEP_REACH_LATERAL_OFFSETS:
+                    corridor_pts.append((bx_s + perp_x * lat_off, by_s + perp_y * lat_off, frac_s))
+            corridor_explored = [False] * len(corridor_pts)
 
     own_r = matchup[0]
     opp_r = matchup[2]
@@ -1642,12 +1780,15 @@ def _extract_perspective_rows(
     own_events_sorted.sort(key=lambda r: r[0])
     own_event_ticks = [r[0] for r in own_events_sorted]
 
-    # Precompute per-step eco state for future TRIM_WORKERS (v3+) and y_eco_targets (v4)
+    # Precompute per-step eco state for future TRIM_WORKERS (v3+) and y_eco_targets (v4/v7)
     if schema_version >= 3:
         for tick in ticks:
             w_cnt = 0
             g_cnt = 0
             oc_pf_cnt = 0
+            tp_prod_cnt = 0
+            tot_halls_cnt = 0
+            queens_cnt = 0
             halls_here: list[tuple[float, float]] = []
             for _, o, born, died, ut, ux, uy, morphs in units:
                 if o != our_side or born > tick or (died is not None and died <= tick):
@@ -1659,10 +1800,16 @@ def _extract_perspective_rows(
                     if cur_s in GAS_STRUCT_TYPES:
                         g_cnt += 1
                     elif cur_s in TOWNHALL_TYPES:
+                        tot_halls_cnt += 1
                         if tick - born >= 1100 or born == 0:
                             halls_here.append((ux, uy))
                         if cur_s in ("OrbitalCommand", "PlanetaryFortress"):
                             oc_pf_cnt += 1
+                    if schema_version >= 7:
+                        if cur_s in TP_PROD_STRUCT_TYPES:
+                            tp_prod_cnt += 1
+                        elif cur_s in QUEEN_TYPES:
+                            queens_cnt += 1
             own_workers_by_step.append(w_cnt)
             if schema_version >= 4:
                 if m_patches:
@@ -1680,6 +1827,10 @@ def _extract_perspective_rows(
                 own_active_bases_by_step.append(act_b)
                 own_gas_by_step.append(g_cnt)
                 own_oc_pf_by_step.append(oc_pf_cnt)
+                if schema_version >= 7:
+                    own_tp_prod_by_step.append(tp_prod_cnt)
+                    own_total_halls_by_step.append(tot_halls_cnt)
+                    own_queens_by_step.append(queens_cnt)
 
     for step_idx, tick in enumerate(ticks):
         # Gather live allied and enemy units at `tick`
@@ -1688,6 +1839,7 @@ def _extract_perspective_rows(
         own_bases_ready = 0
         own_bases_pending = 0
         own_workers = 0
+        own_queens = 0
         opp_workers_true = 0
         own_prod_sites = 0
         own_detectors = 0
@@ -1717,6 +1869,8 @@ def _extract_perspective_rows(
                         own_bases_pending += 1
                 if cur in WORKER_TYPES:
                     own_workers += 1
+                if cur in QUEEN_TYPES:
+                    own_queens += 1
                 if cur in GAS_STRUCT_TYPES:
                     own_gas_sites += 1
                 if cur in SUPPLY_STRUCT_TYPES:
@@ -1785,12 +1939,18 @@ def _extract_perspective_rows(
             for ei_x, (ecx, ecy) in enumerate(opp_exp_pts):
                 if _is_point_visible(ecx, ecy):
                     last_seen_opp_exps[ei_x] = tick
+        if schema_version >= 8 and corridor_pts:
+            for ci_p, (cpx, cpy, _) in enumerate(corridor_pts):
+                if not corridor_explored[ci_p] and _is_point_visible(cpx, cpy):
+                    corridor_explored[ci_p] = True
 
         saw_any_now = False
         for tag, cur, ex, ey, _ in opp_live:
             visible = _is_point_visible(ex, ey)
             if visible:
                 saw_any_now = True
+                if schema_version >= 8 and creep_tracker is not None and cur in creep_src_types:
+                    creep_tracker.mark_seen_by_opponent(tag, tick)
                 if cur in TOWNHALL_TYPES or cur in PROD_STRUCT_TYPES or cur in TIER2_TECH_TYPES or cur in TIER3_TECH_TYPES or cur in STATIC_DEF_TYPES or cur in TRANSIT_TECH_TYPES or cur == "Pylon":
                     seen_struct_tags.add(tag)
                 else:
@@ -2412,6 +2572,188 @@ def _extract_perspective_rows(
                             gas_bank_ratio,
                         ])
 
+                    if schema_version >= 7:
+                        step_obs_w = 0
+                        step_obs_b = 0
+                        step_obs_a = 0.0
+                        d_lo = bisect.bisect_right(opp_died_ticks, tick - step_loops)
+                        d_hi = bisect.bisect_right(opp_died_ticks, tick)
+                        for di in range(d_lo, d_hi):
+                            _, tag_d, cur_d, dx_d, dy_d, k_pid = opp_died_events[di]
+                            if death_info_by_tag is not None and k_pid != our_side:
+                                continue
+                            fog_obs = (
+                                (tag_d in seen_mobile_last)
+                                or (tag_d in seen_struct_tags)
+                                or _is_point_visible(dx_d, dy_d)
+                                or (
+                                    bool(prev_vis_pts)
+                                    and any(
+                                        (ax - dx_d) * (ax - dx_d) + (ay - dy_d) * (ay - dy_d) <= fog_r2
+                                        for ax, ay in prev_vis_pts
+                                    )
+                                )
+                                or (
+                                    bool(prev_scan_vis_pts)
+                                    and any(
+                                        (sx - dx_d) * (sx - dx_d) + (sy - dy_d) * (sy - dy_d) <= scan_r2
+                                        for sx, sy in prev_scan_vis_pts
+                                    )
+                                )
+                            )
+                            if not fog_obs:
+                                continue
+                            if cur_d in WORKER_TYPES:
+                                step_obs_w += 1
+                            elif cur_d in TOWNHALL_TYPES:
+                                step_obs_b += 1
+                            else:
+                                v_d = COMBAT_UNIT_VALUE.get(cur_d, 0.0)
+                                if v_d > 0.0 and cur_d not in STATIC_DEF_TYPES:
+                                    step_obs_a += v_d
+                        obs_w_kill_hist.append(step_obs_w)
+                        obs_b_kill_hist.append(step_obs_b)
+                        obs_a_kill_hist.append(step_obs_a)
+                        win_steps_60 = max(1, THREAT_60S_LOOPS // step_loops)
+                        obs_w_60 = sum(obs_w_kill_hist[-win_steps_60:])
+                        obs_b_60 = sum(obs_b_kill_hist[-win_steps_60:])
+                        obs_a_60 = sum(obs_a_kill_hist[-win_steps_60:])
+                        row.extend([
+                            min(2.0, own_queens / 12.0),
+                            min(2.0, (own_bases_ready + own_bases_pending) / 8.0),
+                            min(2.0, obs_w_60 / 8.0),
+                            min(2.0, obs_b_60 / 2.0),
+                            min(3.0, obs_a_60 / 2000.0),
+                            # Slots 103..108: cold-start zeros on disk (never future-peeking oracle!);
+                            # populated online by MacroMetaController and via sequential self-rollout in training/eval.
+                            0.0,
+                            0.0,
+                            0.0,
+                            0.0,
+                            0.0,
+                            0.0,
+                        ])
+
+                    if schema_version >= 8:
+                        # Canonical own_front: value-weighted centroid of own mobile combat units (fallback: home)
+                        own_w_sum = 0.0
+                        own_wx = 0.0
+                        own_wy = 0.0
+                        for _, cur_fc, ax_fc, ay_fc, _ in own_live:
+                            v_fc = COMBAT_UNIT_VALUE.get(cur_fc, 0.0)
+                            if v_fc > 0.0 and cur_fc not in STATIC_DEF_TYPES:
+                                own_w_sum += v_fc
+                                own_wx += v_fc * ax_fc
+                                own_wy += v_fc * ay_fc
+                        if own_w_sum > 0.0:
+                            own_fx, own_fy = own_wx / own_w_sum, own_wy / own_w_sum
+                        else:
+                            own_fx, own_fy = home_x, home_y
+
+                        # Canonical enemy_front: value-weighted centroid of seen enemy mobile combat units
+                        # within 28.0t of own_front (fallback: nearest seen enemy mobile combat unit).
+                        ef_w_sum = 0.0
+                        ef_wx = 0.0
+                        ef_wy = 0.0
+                        nearest_e_d2 = float("inf")
+                        nearest_e_xy: tuple[float, float] | None = None
+                        win_r2 = FRONT_ENEMY_WINDOW_RADIUS * FRONT_ENEMY_WINDOW_RADIUS
+                        for mtag_f, (st_f, cur_f, ex_f, ey_f) in seen_mobile_last.items():
+                            if tick - st_f > MOBILE_MEMORY_LOOPS or mtag_f not in opp_live_map:
+                                continue
+                            v_ef = COMBAT_UNIT_VALUE.get(cur_f, 0.0)
+                            if v_ef <= 0.0 or cur_f in STATIC_DEF_TYPES:
+                                continue
+                            d2_f = (ex_f - own_fx) * (ex_f - own_fx) + (ey_f - own_fy) * (ey_f - own_fy)
+                            if d2_f < nearest_e_d2:
+                                nearest_e_d2 = d2_f
+                                nearest_e_xy = (ex_f, ey_f)
+                            if d2_f <= win_r2:
+                                ef_w_sum += v_ef
+                                ef_wx += v_ef * ex_f
+                                ef_wy += v_ef * ey_f
+                        if ef_w_sum > 0.0:
+                            enemy_front_xy: tuple[float, float] | None = (ef_wx / ef_w_sum, ef_wy / ef_w_sum)
+                        else:
+                            enemy_front_xy = nearest_e_xy
+
+                        front_on_own_creep = (
+                            1.0
+                            if (
+                                own_r == "Z"
+                                and creep_tracker is not None
+                                and creep_tracker.on_player_creep(our_side, own_fx, own_fy, tick)
+                            )
+                            else 0.0
+                        )
+                        if opp_r == "Z" and creep_tracker is not None:
+                            front_on_enemy_creep = (
+                                1.0
+                                if creep_tracker.on_player_creep(
+                                    opp_side,
+                                    own_fx,
+                                    own_fy,
+                                    tick,
+                                    require_seen_by_opponent=(own_r == "Z"),
+                                )
+                                else 0.0
+                            )
+                        else:
+                            front_on_enemy_creep = 0.0
+
+                        own_creep_reach = (
+                            float(
+                                creep_tracker.creep_forward_reach(
+                                    our_side, (home_x, home_y), (opp_x, opp_y), tick
+                                )
+                            )
+                            if (own_r == "Z" and creep_tracker is not None and main_dist > 1e-3)
+                            else 0.0
+                        )
+
+                        seen_enemy_creep_reach = 0.0
+                        if opp_r == "Z" and creep_tracker is not None and main_dist > 1e-3:
+                            seen_enemy_creep_reach = float(
+                                creep_tracker.creep_forward_reach(
+                                    opp_side,
+                                    (opp_x, opp_y),
+                                    (home_x, home_y),
+                                    tick,
+                                    require_seen_by_opponent=True,
+                                )
+                            )
+                            if own_r != "Z":
+                                for ci_p, (cpx, cpy, frac_p) in enumerate(corridor_pts):
+                                    if corridor_explored[ci_p] and frac_p > seen_enemy_creep_reach:
+                                        if creep_tracker.on_player_creep(opp_side, cpx, cpy, tick):
+                                            seen_enemy_creep_reach = frac_p
+                            if front_on_enemy_creep > 0.5:
+                                f_proj = (
+                                    (own_fx - opp_x) * (home_x - opp_x)
+                                    + (own_fy - opp_y) * (home_y - opp_y)
+                                ) / (main_dist * main_dist)
+                                seen_enemy_creep_reach = max(
+                                    seen_enemy_creep_reach, max(0.0, min(1.0, f_proj))
+                                )
+                            seen_enemy_creep_reach = max(0.0, min(1.0, seen_enemy_creep_reach))
+
+                        front_hg_adv = (
+                            float(
+                                terrain.high_ground_adv(
+                                    own_fx, own_fy, enemy_front_xy[0], enemy_front_xy[1]
+                                )
+                            )
+                            if (terrain is not None and enemy_front_xy is not None)
+                            else 0.0
+                        )
+                        row.extend([
+                            front_on_own_creep,
+                            front_on_enemy_creep,
+                            own_creep_reach,
+                            seen_enemy_creep_reach,
+                            front_hg_adv,
+                        ])
+
                     m_bits = 0
                     if own_bases_ready == 2:
                         m_bits |= 1
@@ -2525,6 +2867,24 @@ def _extract_perspective_rows(
                     min(2.0, own_gas_by_step[fut_step_e] / 12.0),
                     min(2.0, own_oc_pf_by_step[fut_step_e] / 8.0),
                 ]
+                if schema_version >= 8:
+                    # W29/v8 closed-loop anti-stall fix (#735/#738): use 120s lookahead max for
+                    # production capacity targets so active pro ramping clears +0.5..+2.0 cleanly.
+                    fut_end_120 = min(
+                        len(ticks) - 1,
+                        step_idx + (ECO_PROD_LOOKAHEAD_120S_LOOPS // step_loops),
+                    )
+                    eco_vec.extend([
+                        min(2.0, max(own_tp_prod_by_step[step_idx : fut_end_120 + 1]) / 16.0),
+                        min(2.0, max(own_total_halls_by_step[step_idx : fut_end_120 + 1]) / 8.0),
+                        min(2.0, max(own_queens_by_step[step_idx : fut_end_120 + 1]) / 12.0),
+                    ])
+                elif schema_version >= 7:
+                    eco_vec.extend([
+                        min(2.0, own_tp_prod_by_step[fut_step_e] / 16.0),
+                        min(2.0, own_total_halls_by_step[fut_step_e] / 8.0),
+                        min(2.0, own_queens_by_step[fut_step_e] / 12.0),
+                    ])
                 intel_list.append(intel_vec)
                 eco_targets_list.append(eco_vec)
 
@@ -2556,6 +2916,8 @@ def _extract_perspective_rows(
         hist_seen_enemy.append(seen_e_army_val)
         hist_own_workers.append(own_workers)
         hist_opp_workers.append(opp_workers_true)
+        prev_vis_pts = vis_pts
+        prev_scan_vis_pts = scan_vis_pts
 
     n = len(feats_list)
     done = np.zeros((n,), dtype=np.bool_)
@@ -2576,7 +2938,8 @@ def _extract_perspective_rows(
     if schema_version >= 5:
         comp_mask_arr = np.tile(np.asarray(race_comp_mask, dtype=np.bool_), (n, 1))
         intel_mask_row = INTEL_RACE_MASKS_V5[own_r] if is_pro_source else (False,) * n_intel
-        eco_mask_row = ECO_TARGET_RACE_MASKS[own_r] if is_pro_source else (False,) * len(ECO_TARGET_NAMES)
+        eco_mask_table = ECO_TARGET_RACE_MASKS_V7 if schema_version >= 7 else ECO_TARGET_RACE_MASKS
+        eco_mask_row = eco_mask_table[own_r] if is_pro_source else (False,) * n_eco
         res_valid_arr = np.asarray(research_valid_list, dtype=np.bool_)
         res_race_row = np.asarray(RESEARCH_RACE_MASKS_V5[own_r], dtype=np.bool_)
         res_mask_arr = res_valid_arr[:, None] & res_race_row[None, :]
@@ -2779,6 +3142,7 @@ def _parse_tracker_replay(
 
             unit_map: dict[int, list[Any]] = {}
             tag_by_index: dict[int, int] = {}
+            death_info_by_tag: dict[int, tuple[int | None, float, float]] = {}
             mineral_map: dict[int, list[Any]] = {}
             mineral_born_total = 0
             mineral_died_ticks: list[int] = []
@@ -2817,6 +3181,13 @@ def _parse_tracker_replay(
                         mineral_died_ticks.append(t)
                     elif tag in unit_map:
                         unit_map[tag][3] = t
+                        kp = ev.get("m_killerPlayerId")
+                        killer_pid = int(kp) if kp is not None else None
+                        death_info_by_tag[tag] = (
+                            killer_pid,
+                            float(ev.get("m_x") or 0.0),
+                            float(ev.get("m_y") or 0.0),
+                        )
                 elif et == "NNet.Replay.Tracker.SUnitTypeChangeEvent":
                     tag = (int(ev["m_unitTagIndex"]) << 18) | int(ev["m_unitTagRecycle"])
                     if tag in unit_map:
@@ -2877,6 +3248,7 @@ def _parse_tracker_replay(
             "mineral_died_ticks": mineral_died_ticks,
             "mineral_patches": [tuple(v) for v in mineral_map.values()],
             "recon_cmds_by_side": recon_cmds,
+            "death_info_by_tag": death_info_by_tag,
         }
     except (OSError, KeyError, ValueError, TypeError, RuntimeError):
         return None
@@ -2940,14 +3312,42 @@ def _pack_perspective_result(
     return (X, yp, yt, yi, rv, dv, sp_arr)
 
 
+_TERRAIN_CACHE_BY_DIR: dict[str, Any] = {}
+
+
+def _load_terrain_for_replay(rpath: Path, terrain_cache_dir_str: str | None) -> Any | None:
+    """Load MapTerrainGrid for a replay via per-worker cached MapTerrainCache."""
+    import map_terrain_cache as MTC
+
+    cdir = (
+        Path(terrain_cache_dir_str)
+        if terrain_cache_dir_str
+        else (MTC._default_arena_root() / "eval-loop" / "runtime" / "map-terrain-cache")
+    )
+    if not (cdir / "index.json").is_file():
+        return None
+    key = str(cdir)
+    cache = _TERRAIN_CACHE_BY_DIR.get(key)
+    if cache is None:
+        cache = MTC.MapTerrainCache(cdir)
+        _TERRAIN_CACHE_BY_DIR[key] = cache
+    return cache.get_for_replay(rpath)
+
+
 def _parse_single_pro_replay(
-    job: tuple[str, str, str, list[tuple[int, str, float]], int],
+    job: tuple[str, str, str, list[tuple[int, str, float]], int, str | None],
 ) -> tuple[str, str, list[tuple[Any, ...]]] | None:
     """Worker parsing one leak-free pro .SC2Replay for both perspectives."""
-    sha, sp, rpath_str, sides_info, schema_version = job
-    parsed = _parse_tracker_replay(Path(rpath_str), parse_game_events=(schema_version >= 4))
+    sha, sp, rpath_str, sides_info, schema_version, terrain_cache_dir_str = job
+    rpath = Path(rpath_str)
+    parsed = _parse_tracker_replay(rpath, parse_game_events=(schema_version >= 4))
     if parsed is None:
         return None
+    terrain_grid: Any | None = (
+        _load_terrain_for_replay(rpath, terrain_cache_dir_str)
+        if schema_version >= 8
+        else None
+    )
     sp_id = 0 if sp == "train" else 1
     perspectives: list[tuple[Any, ...]] = []
     for side_i, mu, outcome in sides_info:
@@ -2975,6 +3375,8 @@ def _parse_single_pro_replay(
             mineral_died_ticks=parsed["mineral_died_ticks"],
             mineral_patches=parsed["mineral_patches"],
             recon_cmds_by_side=parsed["recon_cmds_by_side"],
+            death_info_by_tag=parsed["death_info_by_tag"],
+            terrain=terrain_grid,
             is_pro_source=True,
             schema_version=schema_version,
         )
@@ -2996,6 +3398,7 @@ def extract_pro_replays_macro(
     max_games: int = 0,
     workers: int = 8,
     schema_version: int = 3,
+    terrain_cache_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Extract 5s macro transitions directly from train/validation pro .SC2Replay files.
 
@@ -3059,13 +3462,14 @@ def extract_pro_replays_macro(
             if side in (1, 2) and len(mu) == 3:
                 entry["sides"][side] = (side, mu, out_val)
 
-    jobs: list[tuple[str, str, str, list[tuple[int, str, float]], int]] = []
+    tcache_str = str(terrain_cache_dir) if terrain_cache_dir is not None else None
+    jobs: list[tuple[str, str, str, list[tuple[int, str, float]], int, str | None]] = []
     for sha in sorted(by_sha.keys()):
         entry = by_sha[sha]
         sides_list = [entry["sides"][k] for k in sorted(entry["sides"].keys())]
         if not sides_list:
             continue
-        jobs.append((sha, entry["sp"], entry["path"], sides_list, schema_version))
+        jobs.append((sha, entry["sp"], entry["path"], sides_list, schema_version, tcache_str))
         if max_games > 0 and len(jobs) >= max_games:
             break
 
@@ -3081,15 +3485,23 @@ def _collect_macro_parts(
     source_id: int,
 ) -> dict[str, Any]:
     feat_dim = (
-        len(MACRO_FEATURE_NAMES_V6)
-        if schema_version >= 6
+        len(MACRO_FEATURE_NAMES_V8)
+        if schema_version >= 8
         else (
-            len(MACRO_FEATURE_NAMES_V5)
-            if schema_version >= 5
+            len(MACRO_FEATURE_NAMES_V7)
+            if schema_version >= 7
             else (
-                len(MACRO_FEATURE_NAMES_V4)
-                if schema_version >= 4
-                else (len(MACRO_FEATURE_NAMES_V3) if schema_version >= 3 else len(MACRO_FEATURE_NAMES))
+                len(MACRO_FEATURE_NAMES_V6)
+                if schema_version >= 6
+                else (
+                    len(MACRO_FEATURE_NAMES_V5)
+                    if schema_version >= 5
+                    else (
+                        len(MACRO_FEATURE_NAMES_V4)
+                        if schema_version >= 4
+                        else (len(MACRO_FEATURE_NAMES_V3) if schema_version >= 3 else len(MACRO_FEATURE_NAMES))
+                    )
+                )
             )
         )
     )
@@ -3193,13 +3605,19 @@ def _collect_macro_parts(
 
 
 def _parse_single_aiarena_replay(
-    job: tuple[str, int, str, float, int, bool, int, int],
+    job: tuple[str, int, str, float, int, bool, int, int, str | None],
 ) -> tuple[Any, ...] | None:
     """Worker parsing one AI Arena .SC2Replay via clips._streams into 5s macro transitions."""
-    rpath_str, our_side, matchup, outcome, opp_posture_idx, is_rush, sp_id, schema_version = job
-    parsed = _parse_tracker_replay(Path(rpath_str), parse_game_events=(schema_version >= 4))
+    rpath_str, our_side, matchup, outcome, opp_posture_idx, is_rush, sp_id, schema_version, terrain_cache_dir_str = job
+    rpath = Path(rpath_str)
+    parsed = _parse_tracker_replay(rpath, parse_game_events=(schema_version >= 4))
     if parsed is None:
         return None
+    terrain_grid: Any | None = (
+        _load_terrain_for_replay(rpath, terrain_cache_dir_str)
+        if schema_version >= 8
+        else None
+    )
     ext = _extract_perspective_rows(
         units=parsed["units"],
         pos_ticks_by_tag=parsed["pos_ticks"],
@@ -3217,6 +3635,8 @@ def _parse_single_aiarena_replay(
         mineral_died_ticks=parsed["mineral_died_ticks"],
         mineral_patches=parsed["mineral_patches"],
         recon_cmds_by_side=parsed["recon_cmds_by_side"],
+        death_info_by_tag=parsed["death_info_by_tag"],
+        terrain=terrain_grid,
         is_pro_source=False,
         schema_version=schema_version,
     )
@@ -3238,18 +3658,27 @@ def extract_aiarena_macro(
     max_replays: int = 400,
     workers: int = 8,
     schema_version: int = 2,
+    terrain_cache_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Extract 5s macro transitions from labeled external AI Arena replays."""
     feat_dim = (
-        len(MACRO_FEATURE_NAMES_V6)
-        if schema_version >= 6
+        len(MACRO_FEATURE_NAMES_V8)
+        if schema_version >= 8
         else (
-            len(MACRO_FEATURE_NAMES_V5)
-            if schema_version >= 5
+            len(MACRO_FEATURE_NAMES_V7)
+            if schema_version >= 7
             else (
-                len(MACRO_FEATURE_NAMES_V4)
-                if schema_version >= 4
-                else (len(MACRO_FEATURE_NAMES_V3) if schema_version >= 3 else len(MACRO_FEATURE_NAMES))
+                len(MACRO_FEATURE_NAMES_V6)
+                if schema_version >= 6
+                else (
+                    len(MACRO_FEATURE_NAMES_V5)
+                    if schema_version >= 5
+                    else (
+                        len(MACRO_FEATURE_NAMES_V4)
+                        if schema_version >= 4
+                        else (len(MACRO_FEATURE_NAMES_V3) if schema_version >= 3 else len(MACRO_FEATURE_NAMES))
+                    )
+                )
             )
         )
     )
@@ -3297,6 +3726,7 @@ def extract_aiarena_macro(
         candidates = candidates[-max_replays:]
     tail_cut = int(len(candidates) * 0.85)
 
+    tcache_str = str(terrain_cache_dir) if terrain_cache_dir is not None else None
     jobs = []
     for idx, c in enumerate(candidates):
         bot_suffix = c["our_bot"].removeprefix("Mothman-")
@@ -3311,6 +3741,7 @@ def extract_aiarena_macro(
             is_rush,
             sp_id,
             schema_version,
+            tcache_str,
         ))
 
     results = []
@@ -3385,6 +3816,7 @@ def build_macro_dataset(
     max_pro_games: int = 0,
     max_aiarena_replays: int = 400,
     workers: int = 8,
+    terrain_cache_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Build combined pro + AI Arena 5s macro meta-controller NPZ dataset with strict split audit."""
     if pro_manifest_path is not None and pro_manifest_path.is_file():
@@ -3397,6 +3829,7 @@ def build_macro_dataset(
             max_games=max_pro_games,
             workers=workers,
             schema_version=schema_version,
+            terrain_cache_dir=terrain_cache_dir,
         )
     elif orders_path is not None and orders_path.is_file():
         pro = extract_pro_orders_macro(
@@ -3420,6 +3853,7 @@ def build_macro_dataset(
             max_replays=max_aiarena_replays,
             workers=workers,
             schema_version=schema_version,
+            terrain_cache_dir=terrain_cache_dir,
         )
         ai_games = int(ai.get("games_parsed", 0))
         if len(ai["X"]) > 0:
@@ -3450,15 +3884,23 @@ def build_macro_dataset(
             raise ValueError(f"Split leakage detected on pro origin {sha}: {sp}")
 
     feat_names = (
-        MACRO_FEATURE_NAMES_V6
-        if schema_version >= 6
+        MACRO_FEATURE_NAMES_V8
+        if schema_version >= 8
         else (
-            MACRO_FEATURE_NAMES_V5
-            if schema_version >= 5
+            MACRO_FEATURE_NAMES_V7
+            if schema_version >= 7
             else (
-                MACRO_FEATURE_NAMES_V4
-                if schema_version >= 4
-                else (MACRO_FEATURE_NAMES_V3 if schema_version >= 3 else MACRO_FEATURE_NAMES)
+                MACRO_FEATURE_NAMES_V6
+                if schema_version >= 6
+                else (
+                    MACRO_FEATURE_NAMES_V5
+                    if schema_version >= 5
+                    else (
+                        MACRO_FEATURE_NAMES_V4
+                        if schema_version >= 4
+                        else (MACRO_FEATURE_NAMES_V3 if schema_version >= 3 else MACRO_FEATURE_NAMES)
+                    )
+                )
             )
         )
     )
@@ -3469,6 +3911,7 @@ def build_macro_dataset(
         else (COMP_COUNTER_NAMES_V4 if schema_version >= 4 else COMP_COUNTER_NAMES)
     )
     intel_names = INTEL_NAMES_V5 if schema_version >= 5 else INTEL_NAMES
+    eco_names = ECO_TARGET_NAMES_V7 if schema_version >= 7 else ECO_TARGET_NAMES
     save_kwargs: dict[str, Any] = {
         "X": X,
         "y_posture": y_posture,
@@ -3515,7 +3958,7 @@ def build_macro_dataset(
             "y_eco_targets": y_eco_targets,
             "y_eco_target_mask": y_eco_target_mask,
             "intel_names": np.asarray(intel_names),
-            "eco_target_names": np.asarray(ECO_TARGET_NAMES),
+            "eco_target_names": np.asarray(eco_names),
         })
     if schema_version >= 5:
         save_kwargs.update({
@@ -3628,8 +4071,8 @@ def build_macro_dataset(
             },
             "eco_supervised_rows": int(yecom.any(axis=1).sum()),
             "eco_target_means": {
-                ECO_TARGET_NAMES[i]: round(float(yeco[yecom[:, i], i].mean()), 4) if yecom[:, i].any() else 0.0
-                for i in range(len(ECO_TARGET_NAMES))
+                eco_names[i]: round(float(yeco[yecom[:, i], i].mean()), 4) if yecom[:, i].any() else 0.0
+                for i in range(len(eco_names))
             },
         }
         summary["finite_check"] = bool(
@@ -3666,8 +4109,9 @@ def build_macro_dataset(
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--orders", type=Path, default=None, help="Path to verified orders.gz (fallback if no --pro-manifest)")
-    ap.add_argument("--pro-manifest", type=Path, default=None, help="Path to professional.jsonl (preferred for schema v3/v4/v5/v6)")
-    ap.add_argument("--schema-version", type=int, choices=(2, 3, 4, 5, 6), default=2, help="Dataset feature/head schema version")
+    ap.add_argument("--pro-manifest", type=Path, default=None, help="Path to professional.jsonl (preferred for schema v3..v8)")
+    ap.add_argument("--schema-version", type=int, choices=(2, 3, 4, 5, 6, 7, 8), default=2, help="Dataset feature/head schema version")
+    ap.add_argument("--terrain-cache-dir", type=Path, default=None, help="Optional MapTerrainCache directory for schema v8")
     ap.add_argument("--battles", type=Path, required=True, help="Path to battles.json")
     ap.add_argument("--splits", type=Path, required=True, help="Path to splits.json")
     ap.add_argument("--expansion-contacts", type=Path, required=True, help="Path to expansion_contacts.json")
@@ -3692,6 +4136,7 @@ def main(argv: list[str] | None = None) -> int:
         max_pro_games=args.max_pro_games,
         max_aiarena_replays=args.max_aiarena_replays,
         workers=args.workers,
+        terrain_cache_dir=args.terrain_cache_dir,
     )
     print(json.dumps(summary, indent=2))
     return 0

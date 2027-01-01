@@ -590,6 +590,108 @@ class TestProMacroExtract(unittest.TestCase):
         self.assertGreater(float(X[idx_rec, c_mined]), 0.0)
         self.assertAlmostEqual(float(X[idx_rec, c_gas_r]), 0.6, places=2)
 
+    def test_v7_schema_prod_capacity_harass_outcomes_and_drone_morph_filter(self) -> None:
+        self.assertEqual(len(PME.MACRO_FEATURE_NAMES_V7), 109)
+        self.assertEqual(len(PME.ECO_TARGET_NAMES_V7), 7)
+        self.assertEqual(PME.ECO_TARGET_RACE_MASKS_V7["T"], (True, True, True, True, True, False, False))
+        self.assertEqual(PME.ECO_TARGET_RACE_MASKS_V7["P"], (True, True, True, False, True, False, False))
+        self.assertEqual(PME.ECO_TARGET_RACE_MASKS_V7["Z"], (True, True, True, False, False, True, True))
+
+        # Zerg (side 1) vs Terran (side 2): Zerg has 3 mining Hatcheries + 1 in-base macro Hatchery (4 total),
+        # 6 Queens, kills 2 visible enemy SCVs + 1 visible enemy CommandCenter + 1 visible Marine at tick 5600,
+        # while 1 unseen SCV dies in fog and 1 enemy Drone morph (killer=None) occurs at visible site.
+        mineral_patches = [
+            *[(30.0, 30.0, None)] * 6,
+            *[(55.0, 35.0, None)] * 6,
+            *[(75.0, 45.0, None)] * 6,
+        ]
+        units = [
+            (1, 1, 0, None, "Hatchery", 30.0, 30.0, []),
+            (2, 1, 1200, None, "Hatchery", 55.0, 35.0, []),
+            (3, 1, 2400, None, "Hatchery", 75.0, 45.0, []),
+            (4, 1, 3600, None, "Hatchery", 42.0, 12.0, []),  # in-base macro Hatchery (>12t from minerals)
+            *[(10 + i, 1, 1500 + i * 200, None, "Queen", 31.0, 31.0, []) for i in range(6)],
+            (50, 1, 4500, None, "Zergling", 148.0, 148.0, []),  # raiding unit inside enemy main
+            # Enemy main + visible kills by side 1 + fog-hidden death + killer=None morph
+            (100, 2, 0, None, "CommandCenter", 150.0, 150.0, []),
+            (101, 2, 1800, 5600, "CommandCenter", 149.0, 149.0, []),   # killed visibly by side 1
+            (102, 2, 0, 5600, "SCV", 148.5, 148.5, []),                # killed visibly by side 1
+            (103, 2, 0, 5600, "SCV", 148.5, 148.5, []),                # killed visibly by side 1
+            (104, 2, 0, 5600, "Drone", 148.5, 148.5, []),              # killer=None (morph!) -> excluded
+            (105, 2, 0, 5600, "SCV", 10.0, 180.0, []),                 # in fog (unseen!) -> excluded
+            (106, 2, 3000, 5600, "SiegeTank", 148.0, 149.0, []),       # killed visibly by side 1 (275 val)
+        ]
+        death_info = {
+            101: (1, 149.0, 149.0),
+            102: (1, 148.5, 148.5),
+            103: (1, 148.5, 148.5),
+            104: (None, 148.5, 148.5),
+            105: (1, 10.0, 180.0),
+            106: (1, 148.0, 149.0),
+        }
+        res_z = PME._extract_perspective_rows(
+            units=units,
+            pos_ticks_by_tag={},
+            pos_xy_by_tag={},
+            econ_by_side={},
+            upgrades_by_side={},
+            our_side=1,
+            matchup="ZvT",
+            outcome=1.0,
+            opp_posture_idx=2,
+            is_rush_profile=False,
+            end_tick=7500,
+            mineral_patches=mineral_patches,
+            death_info_by_tag=death_info,
+            is_pro_source=True,
+            schema_version=7,
+        )
+        X_z, y_eco_z, y_eco_m_z = res_z[0], res_z[15], res_z[16]
+        self.assertEqual(X_z.shape[1], 109)
+        self.assertEqual(y_eco_z.shape[1], 7)
+        self.assertEqual(y_eco_m_z[0].tolist(), [True, True, True, False, False, True, True])
+        # Slots 103..108 strictly 0.0 on disk (no oracle future peeking!)
+        self.assertTrue(np.all(X_z[:, 103:109] == 0.0))
+
+        idx = (5600 // PME.STEP_LOOPS) - 1
+        self.assertAlmostEqual(float(X_z[idx, 98]), 6.0 / 12.0, places=4)
+        self.assertAlmostEqual(float(X_z[idx, 99]), 4.0 / 8.0, places=4)
+        self.assertAlmostEqual(float(X_z[idx, 100]), 2.0 / 8.0, places=4)       # strictly 2 visible kills
+        self.assertAlmostEqual(float(X_z[idx, 101]), 1.0 / 2.0, places=4)       # 1 visible base kill
+        self.assertAlmostEqual(float(X_z[idx, 102]), 275.0 / 2000.0, places=4)  # 1 visible SiegeTank kill
+        # Zerg 60s-ahead eco targets: 3 mining bases, 4 total Hatcheries, 6 Queens
+        self.assertAlmostEqual(float(y_eco_z[idx, 0]), 3.0 / 8.0, places=4)
+        self.assertAlmostEqual(float(y_eco_z[idx, 5]), 4.0 / 8.0, places=4)
+        self.assertAlmostEqual(float(y_eco_z[idx, 6]), 6.0 / 12.0, places=4)
+
+        # Terran side (2) mask checks target_prod_sites_norm=True and Zerg slots=False
+        units_t = [
+            *units,
+            (200, 2, 1000, None, "Barracks", 145.0, 145.0, []),
+            (201, 2, 2000, None, "Factory", 145.0, 143.0, []),
+            (202, 2, 2500, None, "Starport", 145.0, 141.0, []),
+        ]
+        res_t = PME._extract_perspective_rows(
+            units=units_t,
+            pos_ticks_by_tag={},
+            pos_xy_by_tag={},
+            econ_by_side={},
+            upgrades_by_side={},
+            our_side=2,
+            matchup="TvZ",
+            outcome=-1.0,
+            opp_posture_idx=2,
+            is_rush_profile=False,
+            end_tick=7500,
+            mineral_patches=mineral_patches,
+            death_info_by_tag=death_info,
+            is_pro_source=True,
+            schema_version=7,
+        )
+        y_eco_t, y_eco_m_t = res_t[15], res_t[16]
+        self.assertEqual(y_eco_m_t[0].tolist(), [True, True, True, True, True, False, False])
+        self.assertAlmostEqual(float(y_eco_t[idx, 4]), 3.0 / 16.0, places=4)
+
 
 if __name__ == "__main__":
     unittest.main()

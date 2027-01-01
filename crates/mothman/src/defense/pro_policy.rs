@@ -24,6 +24,8 @@ pub const SCHEMA_VERSION_V3: u32 = 3;
 pub const SCHEMA_NAME_V3: &str = "pro-combat-v3";
 pub const SCHEMA_VERSION_V4: u32 = 4;
 pub const SCHEMA_NAME_V4: &str = "pro-combat-v4";
+pub const SCHEMA_VERSION_V5: u32 = 5;
+pub const SCHEMA_NAME_V5: &str = "pro-combat-v5";
 pub const ENGAGEMENT_RADIUS: f32 = 16.0;
 pub const WORKER_THREAT_RADIUS: f32 = 10.0;
 pub const ALLY_LINK_RADIUS: f32 = 6.0;
@@ -48,8 +50,12 @@ pub const PREV_HISTORY_LEN: usize = 3;
 pub const ACTOR_FEAT_DIM: usize = 42;
 pub const ACTOR_HAZARD_DIM_V4: usize = 8;
 pub const ACTOR_FEAT_DIM_V4: usize = ACTOR_FEAT_DIM + ACTOR_HAZARD_DIM_V4;
+pub const ACTOR_FIGHT_COND_DIM_V5: usize = 11;
+pub const ACTOR_FEAT_DIM_V5: usize = ACTOR_FEAT_DIM_V4 + ACTOR_FIGHT_COND_DIM_V5;
 pub const ENEMY_FEAT_DIM: usize = 16;
 pub const ENEMY_FEAT_DIM_V3: usize = 18;
+pub const ENEMY_FIGHT_COND_DIM_V5: usize = 2;
+pub const ENEMY_FEAT_DIM_V5: usize = ENEMY_FEAT_DIM_V3 + ENEMY_FIGHT_COND_DIM_V5;
 pub const ALLY_FEAT_DIM: usize = 9;
 pub const WORKER_FEAT_DIM: usize = 18;
 pub const UNIT_EMB_DIM: usize = 16;
@@ -1436,11 +1442,15 @@ pub struct ForwardInput {
     pub actor_feats: [f32; ACTOR_FEAT_DIM],
     /// Strictly causal v4 nearest-active-hazard features (`actor_feats[42..50]`).
     pub actor_feats_v4: [f32; ACTOR_HAZARD_DIM_V4],
+    /// Strictly causal W29 v5 fight-condition features (`actor_feats[50..61]`).
+    pub actor_feats_v5: [f32; ACTOR_FIGHT_COND_DIM_V5],
     pub enemy_kind_idx: [usize; K_ENEMIES],
     pub enemy_mask: [f32; K_ENEMIES],
     pub enemy_feats: [[f32; ENEMY_FEAT_DIM]; K_ENEMIES],
-    /// Live v3/v4 enemy features `[16 = planned_incoming_dmg_frac, 17 = already_aoe_marked]`.
+    /// Live v3/v4/v5 enemy features `[16 = planned_incoming_dmg_frac, 17 = already_aoe_marked]`.
     pub enemy_feats_v3: [[f32; 2]; K_ENEMIES],
+    /// W29 v5 per-enemy fight-condition features `[18 = enemy_elev_delta, 19 = enemy_cloaked_or_burrowed_flag]`.
+    pub enemy_feats_v5: [[f32; ENEMY_FIGHT_COND_DIM_V5]; K_ENEMIES],
     pub ally_kind_idx: [usize; K_ALLIES],
     pub ally_mask: [f32; K_ALLIES],
     pub ally_feats: [[f32; ALLY_FEAT_DIM]; K_ALLIES],
@@ -1474,7 +1484,9 @@ impl ProCombatBundle {
         self.actor_feat_dim
             .or_else(|| self.dims.map(|d| d.actor_feat_dim))
             .filter(|&d| d > 0)
-            .unwrap_or(if self.schema >= SCHEMA_VERSION_V4 {
+            .unwrap_or(if self.schema >= SCHEMA_VERSION_V5 {
+                ACTOR_FEAT_DIM_V5
+            } else if self.schema >= SCHEMA_VERSION_V4 {
                 ACTOR_FEAT_DIM_V4
             } else {
                 ACTOR_FEAT_DIM
@@ -1485,7 +1497,9 @@ impl ProCombatBundle {
         self.enemy_feat_dim
             .or_else(|| self.dims.map(|d| d.enemy_feat_dim))
             .filter(|&d| d > 0)
-            .unwrap_or(if self.schema >= SCHEMA_VERSION_V3 {
+            .unwrap_or(if self.schema >= SCHEMA_VERSION_V5 {
+                ENEMY_FEAT_DIM_V5
+            } else if self.schema >= SCHEMA_VERSION_V3 {
                 ENEMY_FEAT_DIM_V3
             } else {
                 ENEMY_FEAT_DIM
@@ -1496,9 +1510,10 @@ impl ProCombatBundle {
         let is_v2 = self.schema == SCHEMA_VERSION && self.name == SCHEMA_NAME;
         let is_v3 = self.schema == SCHEMA_VERSION_V3 && self.name == SCHEMA_NAME_V3;
         let is_v4 = self.schema == SCHEMA_VERSION_V4 && self.name == SCHEMA_NAME_V4;
-        if !is_v2 && !is_v3 && !is_v4 {
+        let is_v5 = self.schema == SCHEMA_VERSION_V5 && self.name == SCHEMA_NAME_V5;
+        if !is_v2 && !is_v3 && !is_v4 && !is_v5 {
             return Err(format!(
-                "unexpected schema {}/{} (expected {SCHEMA_VERSION}/{SCHEMA_NAME}, {SCHEMA_VERSION_V3}/{SCHEMA_NAME_V3}, or {SCHEMA_VERSION_V4}/{SCHEMA_NAME_V4})",
+                "unexpected schema {}/{} (expected {SCHEMA_VERSION}/{SCHEMA_NAME}, {SCHEMA_VERSION_V3}/{SCHEMA_NAME_V3}, {SCHEMA_VERSION_V4}/{SCHEMA_NAME_V4}, or {SCHEMA_VERSION_V5}/{SCHEMA_NAME_V5})",
                 self.schema, self.name
             ));
         }
@@ -1512,14 +1527,20 @@ impl ProCombatBundle {
             return Err("prev_emb row count mismatch".into());
         }
         let a_dim = self.actor_feat_dim();
-        if ((is_v2 || is_v3) && a_dim != ACTOR_FEAT_DIM) || (is_v4 && a_dim != ACTOR_FEAT_DIM_V4) {
+        if ((is_v2 || is_v3) && a_dim != ACTOR_FEAT_DIM)
+            || (is_v4 && a_dim != ACTOR_FEAT_DIM_V4)
+            || (is_v5 && a_dim != ACTOR_FEAT_DIM_V5)
+        {
             return Err(format!(
                 "actor_feat_dim mismatch: got {a_dim} for schema {}",
                 self.schema
             ));
         }
         let e_dim = self.enemy_feat_dim();
-        if (is_v2 && e_dim != ENEMY_FEAT_DIM) || ((is_v3 || is_v4) && e_dim != ENEMY_FEAT_DIM_V3) {
+        if (is_v2 && e_dim != ENEMY_FEAT_DIM)
+            || ((is_v3 || is_v4) && e_dim != ENEMY_FEAT_DIM_V3)
+            || (is_v5 && e_dim != ENEMY_FEAT_DIM_V5)
+        {
             return Err(format!(
                 "enemy_feat_dim mismatch: got {e_dim} for schema {}",
                 self.schema
@@ -1828,15 +1849,26 @@ impl ProCombatBundle {
         let is_v3 = self.schema >= SCHEMA_VERSION_V3;
 
         // 1. Enemy entity encoder: (K_ENEMIES, 16 + E) -> 48 -> 48 * mask
+        let e_dim = self.enemy_feat_dim();
         let mut e_self = [[0.0_f32; ENEMY_HIDDEN_DIM]; K_ENEMIES];
         let mut e_count = 0.0_f32;
         let mut e_in_v2 = [0.0_f32; UNIT_EMB_DIM + ENEMY_FEAT_DIM];
         let mut e_in_v3 = [0.0_f32; UNIT_EMB_DIM + ENEMY_FEAT_DIM_V3];
+        let mut e_in_v5 = [0.0_f32; UNIT_EMB_DIM + ENEMY_FEAT_DIM_V5];
         let mut e1 = [0.0_f32; ENEMY_HIDDEN_DIM];
 
         for (k, es_slot) in e_self.iter_mut().enumerate() {
             let idx = input.enemy_kind_idx[k].min(w.unit_emb.len() - 1);
-            if is_v3 {
+            if e_dim >= ENEMY_FEAT_DIM_V5 {
+                e_in_v5[..UNIT_EMB_DIM].copy_from_slice(&w.unit_emb[idx]);
+                e_in_v5[UNIT_EMB_DIM..UNIT_EMB_DIM + ENEMY_FEAT_DIM]
+                    .copy_from_slice(&input.enemy_feats[k]);
+                e_in_v5[UNIT_EMB_DIM + ENEMY_FEAT_DIM..UNIT_EMB_DIM + ENEMY_FEAT_DIM_V3]
+                    .copy_from_slice(&input.enemy_feats_v3[k]);
+                e_in_v5[UNIT_EMB_DIM + ENEMY_FEAT_DIM_V3..]
+                    .copy_from_slice(&input.enemy_feats_v5[k]);
+                w.enemy_fc1.apply_into(&e_in_v5, &mut e1);
+            } else if is_v3 {
                 e_in_v3[..UNIT_EMB_DIM].copy_from_slice(&w.unit_emb[idx]);
                 e_in_v3[UNIT_EMB_DIM..UNIT_EMB_DIM + ENEMY_FEAT_DIM]
                     .copy_from_slice(&input.enemy_feats[k]);
@@ -2012,8 +2044,11 @@ impl ProCombatBundle {
             fused.extend_from_slice(&w.prev_emb[pi]);
         }
         fused.extend_from_slice(&input.actor_feats);
-        if a_dim == ACTOR_FEAT_DIM_V4 {
+        if a_dim >= ACTOR_FEAT_DIM_V4 {
             fused.extend_from_slice(&input.actor_feats_v4);
+        }
+        if a_dim >= ACTOR_FEAT_DIM_V5 {
+            fused.extend_from_slice(&input.actor_feats_v5);
         }
         fused.extend_from_slice(&e_max);
         fused.extend_from_slice(&e_mean);
@@ -2338,6 +2373,8 @@ struct CombatLogRecord<'a> {
     enemy_mask: [f32; K_ENEMIES],
     enemy_feats: &'a [[f32; ENEMY_FEAT_DIM]; K_ENEMIES],
     enemy_feats_v3: &'a [[f32; 2]; K_ENEMIES],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    enemy_feats_v5: Option<&'a [[f32; ENEMY_FIGHT_COND_DIM_V5]; K_ENEMIES]>,
     enemy_tags: [u64; K_ENEMIES],
     ally_idx: [u16; K_ALLIES],
     ally_mask: [f32; K_ALLIES],
@@ -5444,10 +5481,13 @@ impl ProPolicyState {
                     }
                     _ => (-1_i8, 0_u64),
                 };
-                let mut actor_feats_buf = Vec::with_capacity(ACTOR_FEAT_DIM_V4);
+                let mut actor_feats_buf = Vec::with_capacity(ACTOR_FEAT_DIM_V5);
                 actor_feats_buf.extend_from_slice(&input.actor_feats);
                 if bundle.schema >= SCHEMA_VERSION_V4 {
                     actor_feats_buf.extend_from_slice(&input.actor_feats_v4);
+                }
+                if bundle.schema >= SCHEMA_VERSION_V5 {
+                    actor_feats_buf.extend_from_slice(&input.actor_feats_v5);
                 }
                 let ability_idx = if hybrid_ability_idx >= 0 {
                     hybrid_ability_idx
@@ -5477,6 +5517,8 @@ impl ProPolicyState {
                     enemy_mask: input.enemy_mask,
                     enemy_feats: &input.enemy_feats,
                     enemy_feats_v3: &input.enemy_feats_v3,
+                    enemy_feats_v5: (bundle.schema >= SCHEMA_VERSION_V5)
+                        .then_some(&input.enemy_feats_v5),
                     enemy_tags,
                     ally_idx,
                     ally_mask: input.ally_mask,
@@ -6785,8 +6827,10 @@ fn build_features(
 
     let mut ebase_along = 0.0_f32;
     let mut ebase_across = 0.0_f32;
+    let mut ebase_dist_norm = 1.0_f32;
     if let Some((ebx, eby)) = enemy_base_pos {
         let ebd = (f64::from(ebx) - actor_pos.0).hypot(f64::from(eby) - actor_pos.1) as f32;
+        ebase_dist_norm = (ebd / 40.0).min(1.0);
         if ebd > 1e-5 {
             let (el, ec) = project_local((f64::from(ebx), f64::from(eby)), actor_pos, ux, uy);
             ebase_along = el / ebd;
@@ -6877,6 +6921,8 @@ fn build_features(
     let mut enemy_mask = [0.0_f32; K_ENEMIES];
     let mut enemy_feats = [[0.0_f32; ENEMY_FEAT_DIM]; K_ENEMIES];
     let mut enemy_feats_v3 = [[0.0_f32; 2]; K_ENEMIES];
+    let mut enemy_feats_v5 = [[0.0_f32; ENEMY_FIGHT_COND_DIM_V5]; K_ENEMIES];
+    let actor_elev = map.elevation(unit.x, unit.y);
     let prior_target_tag = unit
         .orders
         .first()
@@ -6953,6 +6999,18 @@ fn build_features(
             finite_or_zero(planned_dmg / cur_ehp).clamp(0.0, 2.0),
             aoe_marked,
         ];
+        if bundle.schema >= SCHEMA_VERSION_V5 {
+            let e_elev_delta = match (actor_elev, map.elevation(e.x, e.y)) {
+                (Some(a), Some(b)) => ((f32::from(a) - f32::from(b)) / 32.0).clamp(-1.0, 1.0),
+                _ => 0.0,
+            };
+            let e_cloak_flag = if is_cloaked_or_burrowed_v5(e) {
+                1.0
+            } else {
+                0.0
+            };
+            enemy_feats_v5[k] = [e_elev_delta, e_cloak_flag];
+        }
     }
 
     // K_ALLIES entity features (exact match to pro_combat_extract.py:372-386)
@@ -6993,20 +7051,229 @@ fn build_features(
         [0.0_f32; ACTOR_HAZARD_DIM_V4]
     };
 
+    let actor_feats_v5 = if bundle.schema >= SCHEMA_VERSION_V5 {
+        compute_fight_condition_features_v5(
+            world,
+            map,
+            bundle,
+            unit,
+            nearest,
+            local_allies,
+            local_enemies,
+            ebase_dist_norm,
+        )
+    } else {
+        [0.0_f32; ACTOR_FIGHT_COND_DIM_V5]
+    };
+
     ForwardInput {
         race_idx,
         actor_kind_idx: bundle.unit_idx(unit.kind),
         prev_orders,
         actor_feats,
         actor_feats_v4,
+        actor_feats_v5,
         enemy_kind_idx,
         enemy_mask,
         enemy_feats,
         enemy_feats_v3,
+        enemy_feats_v5,
         ally_kind_idx,
         ally_mask,
         ally_feats,
     }
+}
+
+/// W29 v5 static-defense cover unit kinds (1:1 with `pro_combat_schema.py::STATIC_DEF_COVER_IDS`).
+fn is_static_def_cover_v5(kind: u32) -> bool {
+    matches!(kind, 23 | 24 | 66 | 98 | 99 | 130 | 1910)
+}
+
+/// W29 v5 detector unit kinds (1:1 with `pro_combat_schema.py::DETECTOR_UNIT_IDS`).
+fn is_detector_kind_v5(kind: u32) -> bool {
+    matches!(kind, 23 | 56 | 66 | 82 | 99 | 129 | 1911 | 1912)
+}
+
+/// W29 v5 cloaked or burrowed enemy check (1:1 with `pro_combat_schema.py::CLOAK_OR_BURROW_UNIT_IDS`
+/// plus live SC2 `cloak in {1, 2}` and `is_burrowed`).
+fn is_cloaked_or_burrowed_v5(unit: &Unit) -> bool {
+    matches!(unit.cloak, 1 | 2)
+        || unit.is_burrowed
+        || matches!(
+            unit.kind,
+            76 | 82
+                | 115
+                | 116
+                | 117
+                | 118
+                | 119
+                | 125
+                | 127
+                | 131
+                | 137
+                | 493
+                | 500
+                | 503
+                | 732
+                | 1911
+        )
+}
+
+/// Rotation-invariant circular dispersion `1 - R` in `[0.0, 1.0]`
+/// (1:1 with `pro_combat_schema.py::compute_circular_dispersion`).
+fn compute_circular_dispersion(origin: (f64, f64), points: &[(f64, f64)]) -> f32 {
+    let mut sx = 0.0_f64;
+    let mut sy = 0.0_f64;
+    let mut n = 0usize;
+    for &(px, py) in points {
+        let dx = px - origin.0;
+        let dy = py - origin.1;
+        let d = dx.hypot(dy);
+        if d >= 0.25 {
+            sx += dx / d;
+            sy += dy / d;
+            n += 1;
+        }
+    }
+    if n < 2 {
+        return 0.0;
+    }
+    let inv = 1.0 / (n as f64);
+    let r = (sx * inv).hypot(sy * inv);
+    (1.0 - r).clamp(0.0, 1.0) as f32
+}
+
+/// Build the 11 W29 v5 actor fight-condition features (`actor_feats[50..61]`)
+/// matching `pro_combat_extract.py::build_combat_features` 1:1.
+#[allow(clippy::too_many_arguments)]
+fn compute_fight_condition_features_v5(
+    world: &World,
+    map: &MapInfo,
+    bundle: &ProCombatBundle,
+    unit: &Unit,
+    nearest: &Unit,
+    local_allies: &[&Unit],
+    local_enemies: &[&Unit],
+    ebase_dist_norm: f32,
+) -> [f32; ACTOR_FIGHT_COND_DIM_V5] {
+    let actor_pos = xy(unit);
+    let actor_prop = bundle.unit_prop(unit.kind);
+    let actor_on_creep = if world.on_creep(unit.x, unit.y) {
+        1.0
+    } else {
+        0.0
+    };
+    let nearest_on_creep = if world.on_creep(nearest.x, nearest.y) {
+        1.0
+    } else {
+        0.0
+    };
+    let local_openness = map.local_openness_r5(unit.x, unit.y);
+    let on_ramp = if map.is_ramp(unit.x, unit.y) {
+        1.0
+    } else {
+        0.0
+    };
+
+    // [54] ally_concave_arc_norm around world centroid of all local enemies (<= 16t).
+    let (mut esx, mut esy) = (0.0_f64, 0.0_f64);
+    for &e in local_enemies {
+        esx += f64::from(e.x);
+        esy += f64::from(e.y);
+    }
+    let ecx_w = if local_enemies.is_empty() {
+        actor_pos.0
+    } else {
+        esx / (local_enemies.len() as f64)
+    };
+    let ecy_w = if local_enemies.is_empty() {
+        actor_pos.1
+    } else {
+        esy / (local_enemies.len() as f64)
+    };
+    let mut ally_combat_pts: Vec<(f64, f64)> = Vec::with_capacity(local_allies.len() + 1);
+    if actor_prop[5] <= 0.5
+        && actor_prop[7] <= 0.5
+        && !worker(unit)
+        && !is_static_def_cover_v5(unit.kind)
+    {
+        ally_combat_pts.push(actor_pos);
+    }
+    for &a in local_allies {
+        let ap = bundle.unit_prop(a.kind);
+        if ap[5] <= 0.5 && ap[7] <= 0.5 && !worker(a) && !is_static_def_cover_v5(a.kind) {
+            ally_combat_pts.push(xy(a));
+        }
+    }
+    let ally_concave = compute_circular_dispersion((ecx_w, ecy_w), &ally_combat_pts);
+
+    // [55] enemy_surround_arc_norm of combat enemies within 10.0t around actor.
+    let mut enemy_close_pts: Vec<(f64, f64)> = Vec::new();
+    for &e in local_enemies {
+        if distance_sq(actor_pos, xy(e)) <= 100.0 {
+            let ep = bundle.unit_prop(e.kind);
+            if ep[5] <= 0.5 && ep[7] <= 0.5 && !worker(e) && !is_static_def_cover_v5(e.kind) {
+                enemy_close_pts.push(xy(e));
+            }
+        }
+    }
+    let enemy_surround = compute_circular_dispersion(actor_pos, &enemy_close_pts);
+
+    // [57..58] own static-def cover (<= 9t) & enemy static-def threat (<= 10t).
+    let own_sdef = is_static_def_cover_v5(unit.kind)
+        || local_allies.iter().any(|&a| {
+            a.progress >= 0.99
+                && is_static_def_cover_v5(a.kind)
+                && distance_sq(actor_pos, xy(a)) <= 81.0
+        });
+    let enemy_sdef = local_enemies.iter().any(|&e| {
+        e.progress >= 0.99
+            && is_static_def_cover_v5(e.kind)
+            && distance_sq(actor_pos, xy(e)) <= 100.0
+    });
+
+    // [59..60] cloaked/burrowed enemy nearby (<= 16t) & own detector cover (<= 11t or scan <= 13t).
+    let any_cloak_near = local_enemies.iter().any(|&e| is_cloaked_or_burrowed_v5(e));
+    let own_det_unit = (unit.progress >= 0.99 && is_detector_kind_v5(unit.kind))
+        || local_allies.iter().any(|&a| {
+            a.progress >= 0.99
+                && is_detector_kind_v5(a.kind)
+                && distance_sq(actor_pos, xy(a)) <= 121.0
+        })
+        || world.allies.values().any(|a| {
+            a.health > 0.0
+                && !world.dead_units.contains(&a.tag)
+                && !a.hallucination
+                && a.progress >= 0.99
+                && is_detector_kind_v5(a.kind)
+                && distance_sq(actor_pos, xy(a)) <= 121.0
+        });
+    let own_scan_cover = world.effects.iter().any(|eff| {
+        eff.id == 6
+            && eff.alliance == 1
+            && eff
+                .positions
+                .iter()
+                .any(|&(sx, sy)| distance_sq(actor_pos, (f64::from(sx), f64::from(sy))) <= 169.0)
+    });
+
+    [
+        actor_on_creep,
+        nearest_on_creep,
+        local_openness,
+        on_ramp,
+        ally_concave,
+        enemy_surround,
+        ebase_dist_norm.clamp(0.0, 1.0),
+        if own_sdef { 1.0 } else { 0.0 },
+        if enemy_sdef { 1.0 } else { 0.0 },
+        if any_cloak_near { 1.0 } else { 0.0 },
+        if own_det_unit || own_scan_cover {
+            1.0
+        } else {
+            0.0
+        },
+    ]
 }
 
 fn finite_or_zero(v: f32) -> f32 {
@@ -10793,10 +11060,12 @@ mod tests {
                     prev_orders: case.prev_orders,
                     actor_feats,
                     actor_feats_v4: [0.0; ACTOR_HAZARD_DIM_V4],
+                    actor_feats_v5: [0.0; ACTOR_FIGHT_COND_DIM_V5],
                     enemy_kind_idx: case.enemy_kind_idx,
                     enemy_mask: case.enemy_mask,
                     enemy_feats: case.enemy_feats,
                     enemy_feats_v3: [[0.0; 2]; K_ENEMIES],
+                    enemy_feats_v5: [[0.0; ENEMY_FIGHT_COND_DIM_V5]; K_ENEMIES],
                     ally_kind_idx: case.ally_kind_idx,
                     ally_mask: case.ally_mask,
                     ally_feats: case.ally_feats,
@@ -11041,10 +11310,12 @@ mod tests {
                 prev_orders: case.prev_orders,
                 actor_feats,
                 actor_feats_v4: [0.0; ACTOR_HAZARD_DIM_V4],
+                actor_feats_v5: [0.0; ACTOR_FIGHT_COND_DIM_V5],
                 enemy_kind_idx: case.enemy_kind_idx,
                 enemy_mask: case.enemy_mask,
                 enemy_feats: ef_base,
                 enemy_feats_v3: ef_v3,
+                enemy_feats_v5: [[0.0; ENEMY_FIGHT_COND_DIM_V5]; K_ENEMIES],
                 ally_kind_idx: case.ally_kind_idx,
                 ally_mask: case.ally_mask,
                 ally_feats: case.ally_feats,
@@ -11288,10 +11559,12 @@ mod tests {
                 prev_orders: case.prev_orders,
                 actor_feats,
                 actor_feats_v4,
+                actor_feats_v5: [0.0; ACTOR_FIGHT_COND_DIM_V5],
                 enemy_kind_idx: case.enemy_kind_idx,
                 enemy_mask: case.enemy_mask,
                 enemy_feats: ef_base,
                 enemy_feats_v3: ef_v3,
+                enemy_feats_v5: [[0.0; ENEMY_FIGHT_COND_DIM_V5]; K_ENEMIES],
                 ally_kind_idx: case.ally_kind_idx,
                 ally_mask: case.ally_mask,
                 ally_feats: case.ally_feats,
@@ -15184,10 +15457,12 @@ mod tests {
             prev_orders: [0; PREV_HISTORY_LEN],
             actor_feats: [0.2; ACTOR_FEAT_DIM],
             actor_feats_v4: [0.0; ACTOR_HAZARD_DIM_V4],
+            actor_feats_v5: [0.0; ACTOR_FIGHT_COND_DIM_V5],
             enemy_kind_idx: [0; K_ENEMIES],
             enemy_mask: [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
             enemy_feats: [[0.1; ENEMY_FEAT_DIM]; K_ENEMIES],
             enemy_feats_v3: [[0.0; 2]; K_ENEMIES],
+            enemy_feats_v5: [[0.0; ENEMY_FIGHT_COND_DIM_V5]; K_ENEMIES],
             ally_kind_idx: [0; K_ALLIES],
             ally_mask: [0.0; K_ALLIES],
             ally_feats: [[0.0; ALLY_FEAT_DIM]; K_ALLIES],
@@ -17930,5 +18205,312 @@ mod tests {
             !ability_is_legal(&w_drop, &oracle, &stasis_meta),
             "ability_is_legal must reject StasisWard when SC2 ready list omits 2505"
         );
+    }
+
+    #[test]
+    fn pro_combat_v5_golden_parity() {
+        #[derive(Deserialize)]
+        struct ExpectedDecodedMoveV5 {
+            bin_idx: usize,
+        }
+        #[derive(Deserialize)]
+        struct ExpectedV5 {
+            loops_used: usize,
+            step_rels: Vec<f32>,
+            action_logits_raw: Vec<f32>,
+            action_logits_calibrated: Vec<f32>,
+            move_bin_logits: Vec<f32>,
+            move_off: Vec<f32>,
+            decoded_move: ExpectedDecodedMoveV5,
+            target_logits: Vec<f32>,
+            ability_logits: Vec<f32>,
+        }
+        #[derive(Deserialize)]
+        struct CombatCaseV5 {
+            name: String,
+            race_idx: usize,
+            actor_kind_idx: usize,
+            prev_orders: [usize; PREV_HISTORY_LEN],
+            actor_feats: Vec<f32>,
+            enemy_kind_idx: [usize; K_ENEMIES],
+            enemy_mask: [f32; K_ENEMIES],
+            enemy_feats: [Vec<f32>; K_ENEMIES],
+            ally_kind_idx: [usize; K_ALLIES],
+            ally_mask: [f32; K_ALLIES],
+            ally_feats: [[f32; ALLY_FEAT_DIM]; K_ALLIES],
+            cond_action: usize,
+            ux: f32,
+            uy: f32,
+            expected_fixed_max: ExpectedV5,
+            expected_adaptive: ExpectedV5,
+        }
+        #[derive(Deserialize)]
+        struct GoldenFileV5 {
+            schema: u32,
+            name: String,
+            combat_cases: Vec<CombatCaseV5>,
+        }
+
+        let Ok(dir) = std::env::var("PRO_COMBAT_V5_PARITY_DIR") else {
+            return;
+        };
+        let dir = PathBuf::from(dir);
+        let model_path = dir.join("pro_combat_v5.json");
+        let golden_path = dir.join("golden_vectors.json");
+        let bundle = ProCombatBundle::from_json_str(
+            &std::fs::read_to_string(&model_path).expect("read pro_combat_v5.json"),
+        )
+        .expect("parse pro_combat_v5.json");
+        let golden: GoldenFileV5 = serde_json::from_str(
+            &std::fs::read_to_string(&golden_path).expect("read golden_vectors.json"),
+        )
+        .expect("parse golden_vectors.json");
+        assert_eq!(golden.schema, SCHEMA_VERSION_V5);
+        assert_eq!(golden.name, SCHEMA_NAME_V5);
+        assert!(!golden.combat_cases.is_empty());
+
+        let mut global_max_diff = 0.0_f32;
+        let mut check_slice = |label: &str, field: &str, actual: &[f32], expected: &[f32]| {
+            assert_eq!(actual.len(), expected.len(), "{label}:{field} len mismatch");
+            let max_diff = actual
+                .iter()
+                .zip(expected)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0_f32, f32::max);
+            global_max_diff = global_max_diff.max(max_diff);
+            assert!(
+                max_diff < 1e-4,
+                "{label}:{field} max_diff {max_diff} >= 1e-4"
+            );
+        };
+
+        for case in &golden.combat_cases {
+            assert_eq!(
+                case.actor_feats.len(),
+                ACTOR_FEAT_DIM_V5,
+                "{} actor_feats must have len 61",
+                case.name
+            );
+            let mut actor_feats = [0.0_f32; ACTOR_FEAT_DIM];
+            let mut actor_feats_v4 = [0.0_f32; ACTOR_HAZARD_DIM_V4];
+            let mut actor_feats_v5 = [0.0_f32; ACTOR_FIGHT_COND_DIM_V5];
+            actor_feats.copy_from_slice(&case.actor_feats[..ACTOR_FEAT_DIM]);
+            actor_feats_v4.copy_from_slice(&case.actor_feats[ACTOR_FEAT_DIM..ACTOR_FEAT_DIM_V4]);
+            actor_feats_v5.copy_from_slice(&case.actor_feats[ACTOR_FEAT_DIM_V4..]);
+
+            let mut ef_base = [[0.0_f32; ENEMY_FEAT_DIM]; K_ENEMIES];
+            let mut ef_v3 = [[0.0_f32; 2]; K_ENEMIES];
+            let mut ef_v5 = [[0.0_f32; ENEMY_FIGHT_COND_DIM_V5]; K_ENEMIES];
+            for k in 0..K_ENEMIES {
+                assert_eq!(case.enemy_feats[k].len(), ENEMY_FEAT_DIM_V5);
+                ef_base[k].copy_from_slice(&case.enemy_feats[k][..ENEMY_FEAT_DIM]);
+                ef_v3[k].copy_from_slice(&case.enemy_feats[k][ENEMY_FEAT_DIM..ENEMY_FEAT_DIM_V3]);
+                ef_v5[k].copy_from_slice(&case.enemy_feats[k][ENEMY_FEAT_DIM_V3..]);
+            }
+
+            let input = ForwardInput {
+                race_idx: case.race_idx,
+                actor_kind_idx: case.actor_kind_idx,
+                prev_orders: case.prev_orders,
+                actor_feats,
+                actor_feats_v4,
+                actor_feats_v5,
+                enemy_kind_idx: case.enemy_kind_idx,
+                enemy_mask: case.enemy_mask,
+                enemy_feats: ef_base,
+                enemy_feats_v3: ef_v3,
+                enemy_feats_v5: ef_v5,
+                ally_kind_idx: case.ally_kind_idx,
+                ally_mask: case.ally_mask,
+                ally_feats: case.ally_feats,
+            };
+            for (mode_label, adaptive, exp) in [
+                ("fixed_max", false, &case.expected_fixed_max),
+                ("adaptive", true, &case.expected_adaptive),
+            ] {
+                let tag = format!("{}:{mode_label}", case.name);
+                let raw =
+                    bundle.forward_with_options(&input, false, adaptive, Some(case.cond_action));
+                let cal =
+                    bundle.forward_with_options(&input, true, adaptive, Some(case.cond_action));
+                assert_eq!(raw.loops_used, exp.loops_used, "{tag} loops_used mismatch");
+                check_slice(&tag, "step_rels", &raw.step_rels, &exp.step_rels);
+                check_slice(
+                    &tag,
+                    "action_raw",
+                    &raw.action_logits,
+                    &exp.action_logits_raw,
+                );
+                check_slice(
+                    &tag,
+                    "action_cal",
+                    &cal.action_logits,
+                    &exp.action_logits_calibrated,
+                );
+                check_slice(&tag, "target", &raw.target_logits, &exp.target_logits);
+                check_slice(&tag, "ability", &raw.ability_logits, &exp.ability_logits);
+                check_slice(
+                    &tag,
+                    "move_bin_logits",
+                    &raw.move_bin_logits.expect("v5 move_bin_logits"),
+                    &exp.move_bin_logits,
+                );
+                check_slice(
+                    &tag,
+                    "move_off",
+                    &raw.move_off.expect("v5 move_off"),
+                    &exp.move_off,
+                );
+                let dec = bundle
+                    .decode_vq_move(&raw.h2, case.race_idx, case.cond_action, case.ux, case.uy)
+                    .expect("decode_vq_move");
+                assert_eq!(dec.bin_idx, exp.decoded_move.bin_idx);
+            }
+        }
+        eprintln!(
+            "pro_combat_v5 golden parity: {} cases, max_abs_diff = {:.3e}",
+            golden.combat_cases.len(),
+            global_max_diff
+        );
+    }
+
+    #[test]
+    fn pro_combat_v5_live_fight_condition_features_match_spec() {
+        // Synthetic 64x64 map: high ground y < 30 (elev=159), narrow 3-tile ramp y=30..36 x=30..33,
+        // low ground y >= 36 (elev=143).
+        let (w_sz, h_sz) = (64u32, 64u32);
+        let mut pathable = vec![1u8; (w_sz * h_sz) as usize];
+        let mut terrain = vec![143u8; (w_sz * h_sz) as usize];
+        for y in 0..30 {
+            for x in 0..w_sz {
+                terrain[(y * w_sz + x) as usize] = 159;
+            }
+        }
+        for y in 30..36 {
+            for x in 0..w_sz {
+                pathable[(y * w_sz + x) as usize] = 0;
+            }
+            for x in 30..33 {
+                pathable[(y * w_sz + x) as usize] = 1;
+                terrain[(y * w_sz + x) as usize] = 159 - ((y - 29) as u8) * 2;
+            }
+        }
+        let map = MapInfo::from_test_grids(w_sz, h_sz, pathable, Some(terrain), vec![(50.0, 50.0)]);
+
+        let mut world = World {
+            tick: 5_000,
+            ..Default::default()
+        };
+        // Creep covers y >= 32 (so low ground and ramp bottom are on creep; high ground y=26 is off creep).
+        let mut creep_px = vec![0u8; (w_sz * h_sz) as usize];
+        for y in 32..h_sz {
+            for x in 0..w_sz {
+                creep_px[(y * w_sz + x) as usize] = 1;
+            }
+        }
+        world.creep_map =
+            crate::world::CreepMap::from_pixels(w_sz as usize, h_sz as usize, creep_px);
+
+        let mut bundle = synthetic_test_bundle([0.0; NUM_ACTIONS], None);
+        bundle.schema = SCHEMA_VERSION_V5;
+        bundle.name = SCHEMA_NAME_V5.to_owned();
+
+        // Actor Marine on high ground at (31.5, 26.0), two allied Marines forming a concave arc
+        // around enemy centroid, completed friendly Bunker <= 9t, and completed Raven detector <= 11t.
+        let mut actor = unit(1, 48, 31.5, 26.0);
+        actor.progress = 1.0;
+        let ally_l = unit(2, 48, 25.5, 30.0);
+        let ally_r = unit(3, 48, 37.5, 30.0);
+        let mut bunker = unit(4, 24, 31.5, 20.0); // dist 6.0 <= 9.0
+        bunker.progress = 1.0;
+        let mut raven = unit(5, 56, 31.5, 18.0); // dist 8.0 <= 11.0
+        raven.progress = 1.0;
+        for u in [&actor, &ally_l, &ally_r, &bunker, &raven] {
+            world.allies.insert(u.tag, u.clone());
+        }
+
+        // Enemies: nearest enemy Stalker on low-ground creep at (31.5, 38.0, elev=143 -> delta=+0.50),
+        // cloaked Dark Templar at (31.5, 34.0, cloak=2, on creep), enemy Spine Crawler at (31.5, 35.5, dist=9.5 <= 10.0),
+        // plus two enemies flanking actor within 10t at (26.5, 26.0) and (36.5, 26.0) -> high surround!
+        let e_low = unit(10, 74, 31.5, 38.0);
+        let mut e_dt = unit(11, 76, 31.5, 34.0);
+        e_dt.cloak = 2;
+        let mut e_spine = unit(12, 98, 31.5, 35.5);
+        e_spine.progress = 1.0;
+        let e_flank_l = unit(13, 105, 26.5, 26.0);
+        let e_flank_r = unit(14, 105, 36.5, 26.0);
+
+        let local_allies = vec![&ally_l, &ally_r, &bunker, &raven];
+        let local_enemies = vec![&e_flank_l, &e_flank_r, &e_dt, &e_spine, &e_low];
+
+        let fi = build_features(
+            &bundle,
+            &world,
+            &map,
+            &actor,
+            0, // Terran
+            1, // Protoss -> TvP
+            (0.0, 1.0),
+            &local_enemies,
+            &local_enemies,
+            &local_allies,
+            &[(10.0, 10.0)],
+            Some((51.5, 26.0)), // dist = 20.0 -> enemy_base_dist_norm = 0.5
+            None,
+            None,
+            &[],
+        );
+
+        // actor[41] high_ground_adv vs nearest (e_flank_l at y=26, elev=159 -> 0.0)
+        assert!((fi.actor_feats[41] - 0.0).abs() < 1e-4);
+        // v5[0] actor_on_creep = 0 (y=26 < 32), v5[1] nearest_on_creep = 0 (y=26 < 32)
+        assert_eq!(fi.actor_feats_v5[0], 0.0);
+        assert_eq!(fi.actor_feats_v5[1], 0.0);
+        // v5[2] openness at (31.5, 26.0) < 1.0 because cliff band at y=30..36 cuts into r=5 stencil
+        assert!(fi.actor_feats_v5[2] > 0.3 && fi.actor_feats_v5[2] < 0.95);
+        // v5[3] on_ramp = 0 on flat high ground (y=26)
+        assert_eq!(fi.actor_feats_v5[3], 0.0);
+        // v5[4] ally_concave_arc_norm > 0.20 (wide arc of 3 allies around enemy centroid)
+        assert!(fi.actor_feats_v5[4] > 0.20);
+        // v5[5] enemy_surround_arc_norm > 0.50 (enemies on opposite sides of actor!)
+        assert!(fi.actor_feats_v5[5] > 0.50);
+        // v5[6] enemy_base_dist_norm = 20 / 40 = 0.50
+        assert!((fi.actor_feats_v5[6] - 0.50).abs() < 1e-4);
+        // v5[7..10]: own static def=1, enemy static def=1, cloak near=1, detector cover=1
+        assert_eq!(fi.actor_feats_v5[7], 1.0);
+        assert_eq!(fi.actor_feats_v5[8], 1.0);
+        assert_eq!(fi.actor_feats_v5[9], 1.0);
+        assert_eq!(fi.actor_feats_v5[10], 1.0);
+
+        // Per-enemy v5[18..19]: slot 2 = e_dt (cloak=1), slot 4 = e_low (elev_delta=+0.50, cloak=0)
+        assert_eq!(fi.enemy_feats_v5[2][1], 1.0);
+        assert!((fi.enemy_feats_v5[4][0] - 0.50).abs() < 1e-4);
+        assert_eq!(fi.enemy_feats_v5[4][1], 0.0);
+
+        // Now verify actor ON ramp + ON creep at (31.5, 33.0) with nearest enemy on creep!
+        let mut ramp_actor = unit(20, 48, 31.5, 33.0);
+        ramp_actor.progress = 1.0;
+        let fi_ramp = build_features(
+            &bundle,
+            &world,
+            &map,
+            &ramp_actor,
+            0,
+            2, // Zerg -> TvZ
+            (0.0, 1.0),
+            &[&e_low],
+            &[&e_low],
+            &[],
+            &[(10.0, 10.0)],
+            None,
+            None,
+            None,
+            &[],
+        );
+        assert_eq!(fi_ramp.actor_feats_v5[0], 1.0); // actor_on_creep
+        assert_eq!(fi_ramp.actor_feats_v5[1], 1.0); // nearest_on_creep
+        assert_eq!(fi_ramp.actor_feats_v5[3], 1.0); // on_ramp_flag
+        assert!(fi_ramp.actor_feats_v5[2] < 0.65); // tight 3-tile ramp choke openness
+        assert_eq!(fi_ramp.actor_feats_v5[6], 1.0); // unknown enemy_base_pos -> 1.0
     }
 }

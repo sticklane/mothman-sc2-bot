@@ -21,6 +21,8 @@ SCHEMA_VERSION_V3 = 3
 SCHEMA_NAME_V3 = "pro-combat-v3"
 SCHEMA_VERSION_V4 = 4
 SCHEMA_NAME_V4 = "pro-combat-v4"
+SCHEMA_VERSION_V5 = 5
+SCHEMA_NAME_V5 = "pro-combat-v5"
 
 RACES = ("T", "P", "Z")
 MATCHUPS = ("TvT", "TvP", "TvZ", "PvT", "PvP", "PvZ", "ZvT", "ZvP", "ZvZ")
@@ -107,8 +109,10 @@ WORKER_V2_HIDDEN2_DIM = 64
 # min(count_of_same_unit_id_within_16t_including_self, 20) / 20.0.
 ACTOR_FEAT_DIM = 42
 ACTOR_FEAT_DIM_V4 = 50
+ACTOR_FEAT_DIM_V5 = 61
 ENEMY_FEAT_DIM = 16
 ENEMY_FEAT_DIM_V3 = 18
+ENEMY_FEAT_DIM_V5 = 20
 ALLY_FEAT_DIM = 9
 
 # Live-only feature column indices zeroed during Stage-1 s2protocol pretraining
@@ -125,11 +129,40 @@ ALLY_FEAT_DIM = 9
 #   47: hazard_is_dot_aoe (PsiStorm, FungalGrowth, LurkerSpines, LiberatorAG, ParasiticBomb)
 #   48: hazard_is_delayed_burst (CorrosiveBile, TacNukeStrike, PurificationNova, KD8Charge, WidowMine)
 #   49: hazard_is_zone_cc (OracleStasisTrap, BlindingCloud, EMP, ForceField)
+# In schema v5, actor col 41 (high_ground_adv) is populated during Stage-1 from offline
+# terrain grids (so ACTOR_LIVE_COLS_V5 = (37, 38, 39, 40)), and 11 fight-condition slots
+# [50..60] + 2 per-enemy slots [18..19] are active in BOTH Stage-1 and live Rust:
+#   50: actor_on_creep
+#   51: nearest_enemy_on_creep
+#   52: local_openness_r5 (21-pt radius-5.0 pathable fraction)
+#   53: on_ramp_flag (5x5 pathable elevation span 4..24)
+#   54: ally_concave_arc_norm (1 - R circular dispersion around enemy centroid)
+#   55: enemy_surround_arc_norm (1 - R circular dispersion of enemies <= 10t around actor)
+#   56: enemy_base_dist_norm (min(dist(actor, enemy_start) / 40.0, 1.0))
+#   57: own_static_def_cover_flag (completed friendly static def/battery <= 9.0t)
+#   58: enemy_static_def_threat_flag (completed visible enemy static def/battery <= 10.0t)
+#   59: any_cloaked_or_burrowed_near_flag (any local enemy <= 16.0t cloaked/burrowed)
+#   60: own_detector_cover_flag (friendly detector <= 11.0t or scan <= 13.0t)
+#   enemy[18]: enemy_elev_delta (((elev(actor) - elev(enemy)) / 32.0).clamp(-1, 1))
+#   enemy[19]: enemy_cloaked_or_burrowed_flag
 ACTOR_LIVE_COLS = (37, 38, 39, 40, 41)
+ACTOR_LIVE_COLS_V5 = (37, 38, 39, 40)
 ACTOR_HAZARD_COLS_V4 = (42, 43, 44, 45, 46, 47, 48, 49)
+ACTOR_FIGHT_COND_COLS_V5 = (50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60)
 ENEMY_LIVE_COLS = (13, 14, 15)
 ENEMY_COORD_COLS_V3 = (16, 17)
+ENEMY_FIGHT_COND_COLS_V5 = (18, 19)
 ALLY_LIVE_COLS = (8,)
+
+# Canonical W29 v5 unit-ID sets shared 1:1 with Rust `pro_policy.rs`.
+STATIC_DEF_COVER_IDS: frozenset[int] = frozenset({23, 24, 66, 98, 99, 130, 1910})
+DETECTOR_UNIT_IDS: frozenset[int] = frozenset({23, 56, 66, 82, 99, 129, 1911, 1912})
+PERMA_CLOAK_UNIT_IDS: frozenset[int] = frozenset({76, 82, 1911})
+BURROWED_UNIT_IDS: frozenset[int] = frozenset(
+    {115, 116, 117, 118, 119, 125, 127, 131, 137, 493, 500, 503, 732}
+)
+CLOAK_OR_BURROW_UNIT_IDS: frozenset[int] = PERMA_CLOAK_UNIT_IDS | BURROWED_UNIT_IDS
+ACTIVE_BURROW_THREAT_IDS: frozenset[int] = frozenset({500, 503})
 
 # Network architecture dimensions.
 UNIT_EMB_DIM = 16
@@ -155,6 +188,13 @@ FUSION_IN_DIM_V4 = (
     UNIT_EMB_DIM
     + PREV_HISTORY_LEN * PREV_EMB_DIM
     + ACTOR_FEAT_DIM_V4
+    + 2 * ENEMY_HIDDEN_DIM
+    + 2 * ALLY_HIDDEN_DIM
+)
+FUSION_IN_DIM_V5 = (
+    UNIT_EMB_DIM
+    + PREV_HISTORY_LEN * PREV_EMB_DIM
+    + ACTOR_FEAT_DIM_V5
     + 2 * ENEMY_HIDDEN_DIM
     + 2 * ALLY_HIDDEN_DIM
 )
@@ -1077,6 +1117,32 @@ def project_local(
 ) -> tuple[float, float]:
     dx, dy = px - ax, py - ay
     return dx * ux + dy * uy, -dx * uy + dy * ux
+
+
+def compute_circular_dispersion(
+    origin_x: float,
+    origin_y: float,
+    points: list[tuple[float, float]],
+) -> float:
+    """Rotation-invariant circular dispersion `1 - R` in `[0, 1]` (1:1 with Rust `pro_policy.rs`).
+
+    Returns `0.0` if fewer than 2 points lie at distance >= 0.25 from `(origin_x, origin_y)`.
+    """
+    sx = 0.0
+    sy = 0.0
+    n = 0
+    for px, py in points:
+        dx = px - origin_x
+        dy = py - origin_y
+        d = math.hypot(dx, dy)
+        if d >= 0.25:
+            sx += dx / d
+            sy += dy / d
+            n += 1
+    if n < 2:
+        return 0.0
+    r = math.hypot(sx / n, sy / n)
+    return max(0.0, min(1.0, 1.0 - r))
 
 
 def decode_move_world(

@@ -504,6 +504,7 @@ pub struct Frame {
     pub(super) learned_worker_target: Option<u32>,
     pub(super) learned_gas_target: Option<u32>,
     pub(super) learned_oc_pf_target: Option<u32>,
+    pub(super) learned_queen_target: Option<u32>,
     pub(super) learned_eco_v6: bool,
     pub(super) macro_hatch: Option<ProductionBuilding>,
     pub(super) spotter_points: Vec<(f32, f32)>,
@@ -744,6 +745,149 @@ fn tank_gas_reserve(world: &World, data: &UnitData, line: &CombatProduction) -> 
     line.price().gas.saturating_sub(earned as u32)
 }
 
+/// Learned production-capacity continuous targets from `MacroMeta v7/v8` (`eco_targets[4..7]`,
+/// #716, #717, #735, #738). Stored as raw unrounded `f32` counts so `learned_count_with_ramp`
+/// applies a growth-preserving ramp ceiling against current live+pending structure/Queen counts.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct LearnedProdTargets {
+    pub prod_sites_raw: f32,
+    pub zerg_hatcheries_raw: f32,
+    pub zerg_queens_raw: f32,
+}
+
+/// Convert a continuous learned production-capacity target into an integer goal without
+/// rounding down active midgame ramps (`pred_raw > current + 0.30` steps up via `ceil()`,
+/// preventing the `#735` closed-loop stall where `+0.35..+0.49` rounded down to `+0`).
+pub(super) fn learned_count_with_ramp(pred_raw: f32, current: u32) -> u32 {
+    if !pred_raw.is_finite() || pred_raw <= 0.0 {
+        return 0;
+    }
+    if pred_raw > current as f32 + 0.30 {
+        pred_raw.ceil() as u32
+    } else {
+        (pred_raw - 0.25).ceil().max(0.0) as u32
+    }
+}
+
+/// Count live+pending secondary production sites for Terran (Factories+Starports) and Protoss
+/// (Robos+Stargates) so primary Barracks/Gateway goal hits `MacroMeta v7/v8`'s total `ECO_PROD_SITES`.
+fn count_secondary_prod_sites(world: &World, race: WorkerRace) -> u32 {
+    world
+        .allies
+        .values()
+        .filter(|u| {
+            u.health > 0.0
+                && !u.hallucination
+                && !world.dead_units.contains(&u.tag)
+                && match race {
+                    WorkerRace::Terran => matches!(u.kind, 27 | 43 | 28 | 44),
+                    WorkerRace::Protoss => matches!(u.kind, 71 | 67),
+                    WorkerRace::Zerg => false,
+                }
+        })
+        .count() as u32
+}
+
+/// Count live+pending primary production sites (Barracks or Gateways/WarpGates) so
+/// `learned_count_with_ramp` compares against total current T/P production sites (`primary + secondary`).
+fn count_primary_prod_sites(world: &World, race: WorkerRace) -> u32 {
+    world
+        .allies
+        .values()
+        .filter(|u| {
+            u.health > 0.0
+                && !u.hallucination
+                && !world.dead_units.contains(&u.tag)
+                && match race {
+                    WorkerRace::Terran => matches!(u.kind, 21 | 46),
+                    WorkerRace::Protoss => matches!(u.kind, 62 | 133),
+                    WorkerRace::Zerg => false,
+                }
+        })
+        .count() as u32
+}
+
+/// Drive Terran Barracks / Protoss Gateway goal from `MacroMeta v7/v8` `ECO_PROD_SITES`
+/// minus live+pending secondary production structures, while preserving W25's bank-spending
+/// and remax safety floor so an under-predicted learned target can NEVER stall production
+/// while floating minerals or remaxing (#717, #735, #738).
+#[allow(clippy::too_many_arguments)]
+fn learned_primary_prod_goal_v7(
+    prod_sites_target: u32,
+    secondary_prod: u32,
+    bt: u32,
+    wt: u32,
+    active_mining_bases: u32,
+    minerals: u32,
+    food_used: u32,
+    remax_infra: bool,
+) -> u32 {
+    let total = prod_sites_target.clamp(3, 24);
+    let mut learned_goal = total.saturating_sub(secondary_prod).clamp(2, 18);
+    if active_mining_bases >= 3 {
+        learned_goal = learned_goal.max(4);
+    }
+    let bank_boost = minerals / 450;
+    let w25_floor = learned_production_sites_goal(
+        bt,
+        wt,
+        active_mining_bases,
+        minerals,
+        food_used,
+        remax_infra,
+    );
+    if minerals >= 700 || remax_infra || food_used >= 165 {
+        learned_goal.max(w25_floor).clamp(4, 18)
+    } else {
+        learned_goal.saturating_add(bank_boost).clamp(2, 18)
+    }
+}
+
+/// Drive Zerg macro+mining Hatchery count from `MacroMeta v7/v8` `ECO_ZERG_HATCHERIES`,
+/// preserving BOTH W25's Queen-first Larva gate (`live_queens >= total_halls || minerals >= 950`)
+/// AND W25's mineral-bank / remax safety floor so Zerg never stalls at 4 Hatcheries while
+/// floating 1,000+ minerals (#717, #735, #738).
+#[allow(clippy::too_many_arguments)]
+fn zerg_macro_hatch_target_v7(
+    learned_hatch_target: u32,
+    bt: u32,
+    active_mining_bases: u32,
+    total_halls: u32,
+    live_queens: u32,
+    open_larva: u32,
+    minerals: u32,
+    remax_infra: bool,
+) -> Option<u32> {
+    if total_halls < 3 || open_larva > total_halls {
+        return None;
+    }
+    if live_queens < total_halls && minerals < 950 {
+        return None;
+    }
+    let funded = minerals >= 650 || (remax_infra && minerals >= 450);
+    if !funded {
+        return None;
+    }
+    let mut target = learned_hatch_target.clamp(3, 12);
+    if minerals >= 850 || remax_infra {
+        if let Some(w25_goal) = zerg_macro_hatch_target(
+            bt,
+            active_mining_bases,
+            total_halls,
+            live_queens,
+            open_larva,
+            minerals,
+            remax_infra,
+        ) {
+            target = target.max(w25_goal);
+        }
+        if minerals >= 1100 {
+            target = target.max(total_halls.saturating_add(1).min(8));
+        }
+    }
+    (target > total_halls).then_some(target)
+}
+
 /// Unified MacroMeta-driven Barracks/Gateway production site target for Terran and Protoss
 /// derived directly from `MacroMeta`'s `(bt, wt, remax_infra)` without race-specific clamps (#701).
 fn learned_production_sites_goal(
@@ -901,6 +1045,7 @@ impl Frame {
         self.apply_learned_eco_with_schema(world, data, structures, targets, false);
     }
 
+    #[cfg(test)]
     pub(super) fn apply_learned_eco_with_schema(
         &mut self,
         world: &World,
@@ -908,6 +1053,18 @@ impl Frame {
         structures: &mothman::owm::EnemyStructureHistory,
         targets: [u32; 4],
         is_v6: bool,
+    ) {
+        self.apply_learned_eco_v7(world, data, structures, targets, is_v6, None);
+    }
+
+    pub(super) fn apply_learned_eco_v7(
+        &mut self,
+        world: &World,
+        data: &UnitData,
+        structures: &mothman::owm::EnemyStructureHistory,
+        targets: [u32; 4],
+        is_v6: bool,
+        prod_targets: Option<LearnedProdTargets>,
     ) {
         if !self.early_midgame {
             return;
@@ -941,6 +1098,7 @@ impl Frame {
         self.learned_gas_target = Some(gt);
         self.learned_oc_pf_target = Some(oct);
         self.learned_eco_v6 = is_v6;
+        self.learned_queen_target = None;
         self.active_eco_saturation = inc
             .active_mining_bases
             .max(1)
@@ -960,11 +1118,11 @@ impl Frame {
         {
             self.gas = Some(new_gas);
         }
-        // Unified MacroMeta-driven production capacity scaling across ALL three races (#701):
-        // - Zerg: scales in-base macro Hatcheries from `bt` / `remax_infra` when Larva-constrained
-        //   with surplus minerals (removing the old `race != Zerg` exclusion!).
-        // - Terran & Protoss: drives Barracks/Gateway target uniformly from `MacroMeta`'s
-        //   `(bt, wt, remax_infra)` without race-specific ad-hoc clamps.
+        // Unified MacroMeta-driven production capacity scaling across ALL three races (#701, #717, #735, #738):
+        // - MacroMeta v7/v8 (`prod_targets.is_some()`): consumes `ECO_PROD_SITES` (T/P),
+        //   `ECO_ZERG_HATCHERIES` (Z), and `ECO_ZERG_QUEENS` (Z) via `learned_count_with_ramp`
+        //   plus W25's bank/remax anti-stall safety floor.
+        // - MacroMeta v4..v6 (`prod_targets.is_none()`): preserves exact W25 zero-drift behavior.
         if self.natural.is_some() {
             match self.race {
                 WorkerRace::Zerg => {
@@ -992,7 +1150,7 @@ impl Frame {
                         .allies
                         .values()
                         .filter(|u| {
-                            u.kind == 126
+                            matches!(u.kind, 126 | 125)
                                 && u.health > 0.
                                 && !u.hallucination
                                 && !world.dead_units.contains(&u.tag)
@@ -1008,16 +1166,38 @@ impl Frame {
                             .count() as u32
                     });
                     let live_queens = completed_queens.saturating_add(pending_queens);
-                    self.macro_hatch = zerg_macro_hatch_target(
-                        bt,
-                        inc.active_mining_bases,
-                        total_halls,
-                        live_queens,
-                        open_larva,
-                        world.minerals,
-                        self.remax_infra,
-                    )
-                    .and_then(|goal| {
+                    if let Some(pt) = prod_targets {
+                        let q_goal = learned_count_with_ramp(pt.zerg_queens_raw, live_queens)
+                            .max(total_halls)
+                            .clamp(3, 12);
+                        self.learned_queen_target = Some(q_goal);
+                        self.extra_queens = q_goal;
+                    }
+                    let hatch_goal = if let Some(pt) = prod_targets {
+                        let learned_h =
+                            learned_count_with_ramp(pt.zerg_hatcheries_raw, total_halls);
+                        zerg_macro_hatch_target_v7(
+                            learned_h,
+                            bt,
+                            inc.active_mining_bases,
+                            total_halls,
+                            live_queens,
+                            open_larva,
+                            world.minerals,
+                            self.remax_infra,
+                        )
+                    } else {
+                        zerg_macro_hatch_target(
+                            bt,
+                            inc.active_mining_bases,
+                            total_halls,
+                            live_queens,
+                            open_larva,
+                            world.minerals,
+                            self.remax_infra,
+                        )
+                    };
+                    self.macro_hatch = hatch_goal.and_then(|goal| {
                         ProductionBuilding::observe_goal(
                             world,
                             data,
@@ -1027,14 +1207,31 @@ impl Frame {
                     });
                 }
                 WorkerRace::Terran | WorkerRace::Protoss => {
-                    let goal = learned_production_sites_goal(
-                        bt,
-                        wt,
-                        inc.active_mining_bases,
-                        world.minerals,
-                        world.food_used,
-                        self.remax_infra,
-                    );
+                    let goal = if let Some(pt) = prod_targets {
+                        let primary = count_primary_prod_sites(world, self.race);
+                        let secondary = count_secondary_prod_sites(world, self.race);
+                        let cur_total = primary.saturating_add(secondary);
+                        let prod_sites = learned_count_with_ramp(pt.prod_sites_raw, cur_total);
+                        learned_primary_prod_goal_v7(
+                            prod_sites,
+                            secondary,
+                            bt,
+                            wt,
+                            inc.active_mining_bases,
+                            world.minerals,
+                            world.food_used,
+                            self.remax_infra,
+                        )
+                    } else {
+                        learned_production_sites_goal(
+                            bt,
+                            wt,
+                            inc.active_mining_bases,
+                            world.minerals,
+                            world.food_used,
+                            self.remax_infra,
+                        )
+                    };
                     let updated = if self.sites >= 3 && goal > self.sites + 1 {
                         ProductionBuilding::observe_batch(world, data, self.tech, goal)
                     } else {
@@ -1374,6 +1571,7 @@ impl Frame {
             learned_worker_target: None,
             learned_gas_target: None,
             learned_oc_pf_target: None,
+            learned_queen_target: None,
             learned_eco_v6: false,
             macro_hatch: None,
             spotter_points: Vec::new(),
@@ -2608,19 +2806,24 @@ impl Frame {
             .max()
             .unwrap_or_default();
         if self.early_midgame {
-            // Past 5:00 (`MACRO_META_MIN_TICK`), scale active gas cleanly toward MacroMeta v5's
+            // Past 5:00 (`MACRO_META_MIN_TICK`), scale active gas cleanly toward MacroMeta's
             // learned `ECO_ACTIVE_GAS` target (pro 6-8 Zerg geysers in 8-16m), while separating
             // Zerg Gas #2 (<= 450g on 1 Extractor) from Gas #3+ (<= 250g) before 8:00 (#648/#664).
+            // Keep Zerg Gas #2 `min_buf = 25` (`bank >= 50`) so a 25m 2nd Extractor is never
+            // starved behind 50m Lings/Drones, 75m Evo, or 100m Overlords/upgrades (#755).
             let (gas_thresh, min_buf) = if self.race == WorkerRace::Zerg && self.world_tick < 10_752
             {
                 if self.ready_geysers <= 1 {
-                    (next.max(450), 100)
+                    (next.max(450), 25)
                 } else {
                     (next.max(250), 150)
                 }
             } else if self.learned_gas_target.is_some() {
                 if self.race == WorkerRace::Zerg {
-                    (next.max(700), 100)
+                    (
+                        next.max(700),
+                        if self.ready_geysers <= 1 { 25 } else { 100 },
+                    )
                 } else {
                     (next.max(550), 125)
                 }
@@ -6509,11 +6712,16 @@ mod tests {
             zerg_urgent_queen_policy(2, false, false, false, false, 2),
             (2, false)
         );
-        // Gas #2 (ready_geysers <= 1) is allowed at 350g when calm; Gas #3+ (ready_geysers >= 2)
-        // is capped at >= 250g.
+        // Gas #2 (ready_geysers <= 1) is allowed at 350g when calm and unlocks at >= 50m
+        // (price 25 + min_buf 25) so 50m Lings / 75m Evo / 100m Overlords cannot starve it;
+        // Gas #3+ (ready_geysers >= 2) stays capped at >= 250g and keeps min_buf 150.
         zf.shelter = false;
         zf.threatened = false;
         zf.ready_geysers = 1;
+        let ext_price = Resources {
+            minerals: 25,
+            ..Default::default()
+        };
         assert!(zf.needs_more_gas(
             Resources {
                 minerals: 300,
@@ -6521,11 +6729,44 @@ mod tests {
                 ..Default::default()
             },
             super::super::natural::Action::Wait,
-            Resources {
-                minerals: 25,
-                ..Default::default()
-            },
+            ext_price,
         ));
+        assert!(
+            zf.needs_more_gas(
+                Resources {
+                    minerals: 90,
+                    gas: 120,
+                    ..Default::default()
+                },
+                super::super::natural::Action::Wait,
+                ext_price,
+            ),
+            "Zerg 2nd Extractor must not starve behind 75m Evo / 100m Overlords at 90m bank"
+        );
+        assert!(
+            zf.needs_more_gas(
+                Resources {
+                    minerals: 50,
+                    gas: 120,
+                    ..Default::default()
+                },
+                super::super::natural::Action::Wait,
+                ext_price,
+            ),
+            "Zerg 2nd Extractor must unlock at 50m before 50m Lings/Drones drain the bank"
+        );
+        assert!(
+            !zf.needs_more_gas(
+                Resources {
+                    minerals: 45,
+                    gas: 120,
+                    ..Default::default()
+                },
+                super::super::natural::Action::Wait,
+                ext_price,
+            ),
+            "Zerg 2nd Extractor still preserves the 25m buffer below 50m"
+        );
         zf.ready_geysers = 2;
         assert!(!zf.needs_more_gas(
             Resources {
@@ -6534,11 +6775,20 @@ mod tests {
                 ..Default::default()
             },
             super::super::natural::Action::Wait,
-            Resources {
-                minerals: 25,
-                ..Default::default()
-            },
+            ext_price,
         ));
+        assert!(
+            !zf.needs_more_gas(
+                Resources {
+                    minerals: 100,
+                    gas: 120,
+                    ..Default::default()
+                },
+                super::super::natural::Action::Wait,
+                ext_price,
+            ),
+            "Zerg Gas #3+ before 8:00 still requires 150m mineral buffer"
+        );
 
         // 3. Terran/Protoss 3rd-base Action::Save (bases >= 2) MUST NOT hard-freeze active combat
         //    production, while calm Zerg Hatch #3+ DOES save 300m (threatened Zerg fights) and
@@ -7373,5 +7623,192 @@ mod tests {
         let g_remax = learned_production_sites_goal(5, 72, 4, 1200, 175, true);
         assert!((9..=12).contains(&g_mid));
         assert!((14..=15).contains(&g_remax));
+    }
+
+    #[test]
+    fn w29_macro_meta_v8_anti_stall_ramp_ceiling_and_bank_remax_safety_floor() {
+        // 1. Growth-preserving ramp ceiling prevents +0.35..+0.49 active ramps from rounding to +0 (#735/#738).
+        assert_eq!(learned_count_with_ramp(4.35, 4), 5);
+        assert_eq!(learned_count_with_ramp(4.10, 4), 4);
+        assert_eq!(learned_count_with_ramp(5.40, 4), 6);
+        assert_eq!(learned_count_with_ramp(3.60, 4), 4);
+        assert_eq!(learned_count_with_ramp(3.20, 4), 3);
+
+        // 2. Terran/Protoss: proactive learned target guides clean spending, while floating minerals /
+        //    remax ALWAYS preserve W25's bank_boost + remax safety floor (never stall at 4 Gates/Rax!).
+        let g_clean = learned_primary_prod_goal_v7(9, 2, 3, 55, 3, 300, 100, false);
+        assert_eq!(
+            g_clean, 7,
+            "clean spending must honor proactive learned 9-2=7 sites"
+        );
+
+        let g_floating = learned_primary_prod_goal_v7(5, 2, 4, 60, 3, 1500, 110, false);
+        assert!(
+            g_floating >= 10,
+            "floating 1500m with under-predicted learned=5 must preserve W25 bank floor (>=10), got {g_floating}"
+        );
+
+        let g_remax = learned_primary_prod_goal_v7(6, 2, 4, 66, 3, 500, 170, true);
+        assert!(
+            g_remax >= 10,
+            "remax_infra/170 supply must preserve W25 remax floor (>=10), got {g_remax}"
+        );
+
+        // 3. Zerg: floating minerals unlocks macro Hatchery even when learned eco[5] under-predicts 4;
+        //    Queen-first gate still holds below 950m, and clean spending respects learned target.
+        assert_eq!(
+            zerg_macro_hatch_target_v7(4, 4, 4, 4, 4, 2, 700, false),
+            None,
+            "clean spending on 4 bases with learned=4 avoids unnecessary macro Hatchery"
+        );
+        assert_eq!(
+            zerg_macro_hatch_target_v7(4, 4, 4, 4, 4, 2, 1400, false),
+            Some(5),
+            "floating 1400m on 4 bases with low Larva must unlock Hatch #5 even if learned=4"
+        );
+        assert_eq!(
+            zerg_macro_hatch_target_v7(5, 4, 3, 3, 2, 2, 750, true),
+            None,
+            "W25 Queen-first gate must still hold when live_queens < total_halls and minerals < 950"
+        );
+        assert_eq!(
+            zerg_macro_hatch_target_v7(5, 4, 3, 3, 2, 2, 950, true),
+            Some(5),
+            ">= 950m override unlocks Hatchery cleanly"
+        );
+
+        // 4. End-to-end Frame::apply_learned_eco_v7: Zerg ramp ceiling + total_halls Queen floor + v6 zero-drift.
+        let mut data = UnitData::default();
+        for (kind, ability, m, g, food, structure, cap) in [
+            (104u32, 1342u32, 50u32, 0u32, 1.0f32, false, 0.0f32),
+            (86, 1152, 350, 0, 0.0, true, 6.0),
+            (88, 1154, 75, 0, 0.0, true, 0.0),
+            (89, 1155, 250, 0, 0.0, true, 0.0),
+            (97, 1165, 200, 0, 0.0, true, 0.0),
+            (105, 1343, 50, 0, 0.5, false, 0.0),
+            (106, 1344, 100, 0, 0.0, false, 8.0),
+            (110, 1351, 75, 25, 2.0, false, 0.0),
+            (126, 1632, 150, 0, 2.0, false, 0.0),
+            (151, 0, 0, 0, 0.0, false, 0.0),
+        ] {
+            data.units.insert(
+                kind,
+                mothman::world::UnitType {
+                    ability,
+                    mineral_cost: m,
+                    vespene_cost: g,
+                    food_required: food,
+                    food_provided: cap,
+                    structure,
+                    ..Default::default()
+                },
+            );
+        }
+        let structures = mothman::owm::EnemyStructureHistory::default();
+        let mut wz = World {
+            tick: 12_000,
+            minerals: 1200,
+            food_used: 95,
+            food_cap: 120,
+            ..Default::default()
+        };
+        for (i, x) in [(1, 10.0), (2, 35.0), (3, 60.0), (4, 85.0)] {
+            wz.allies.insert(
+                i,
+                Unit {
+                    tag: i,
+                    kind: 86,
+                    x,
+                    y: 10.0,
+                    health: 1500.0,
+                    progress: 1.0,
+                    assigned_harvesters: 16,
+                    ..Default::default()
+                },
+            );
+            wz.neutral.insert(
+                100 + i,
+                Unit {
+                    tag: 100 + i,
+                    kind: 341,
+                    x: x + 3.0,
+                    y: 10.0,
+                    mineral_contents: 1500,
+                    ..Default::default()
+                },
+            );
+            wz.allies.insert(
+                40 + i,
+                Unit {
+                    tag: 40 + i,
+                    kind: 126,
+                    x,
+                    y: 12.0,
+                    health: 175.0,
+                    progress: 1.0,
+                    ..Default::default()
+                },
+            );
+        }
+        wz.allies.insert(
+            20,
+            Unit {
+                tag: 20,
+                kind: 104,
+                x: 12.0,
+                y: 10.0,
+                health: 40.0,
+                progress: 1.0,
+                ..Default::default()
+            },
+        );
+        wz.allies.insert(
+            30,
+            Unit {
+                tag: 30,
+                kind: 151,
+                health: 25.0,
+                progress: 1.0,
+                ..Default::default()
+            },
+        );
+        let mut fz =
+            Frame::observe(&wz, &data, WorkerRace::Zerg, true, true, 0, &structures).unwrap();
+        // v6 parity (prod_targets = None)
+        fz.apply_learned_eco_with_schema(&wz, &data, &structures, [4, 62, 4, 0], true);
+        assert_eq!(fz.learned_queen_target, None);
+        assert!(fz.macro_hatch.is_some());
+
+        // v8 with subtle +0.35 Queen ramp (4.35 on 4 Queens -> 5!) and under-predicted Hatch=4.0 at 1200m -> Hatch #5!
+        fz.apply_learned_eco_v7(
+            &wz,
+            &data,
+            &structures,
+            [4, 62, 4, 0],
+            true,
+            Some(LearnedProdTargets {
+                prod_sites_raw: 0.0,
+                zerg_hatcheries_raw: 4.0,
+                zerg_queens_raw: 4.35,
+            }),
+        );
+        assert_eq!(fz.learned_queen_target, Some(5));
+        assert!(fz.macro_hatch.is_some());
+
+        // Under-predicted Queen=2.2 on 4 Hatches must NEVER drop below total_halls=4 inject floor!
+        fz.apply_learned_eco_v7(
+            &wz,
+            &data,
+            &structures,
+            [4, 62, 4, 0],
+            true,
+            Some(LearnedProdTargets {
+                prod_sites_raw: 0.0,
+                zerg_hatcheries_raw: 4.40,
+                zerg_queens_raw: 2.20,
+            }),
+        );
+        assert_eq!(fz.learned_queen_target, Some(4));
+        assert!(fz.macro_hatch.is_some());
     }
 }

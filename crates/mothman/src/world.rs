@@ -1063,6 +1063,57 @@ impl UnitData {
     }
 }
 
+/// Canonical 21-point circular stencil of radius 5.0 tiles (1:1 with `map_terrain_cache.py`).
+pub const OPENNESS_STENCIL_R5: [(i32, i32); 21] = [
+    (0, 0),
+    (2, 0),
+    (-2, 0),
+    (0, 2),
+    (0, -2),
+    (2, 2),
+    (2, -2),
+    (-2, 2),
+    (-2, -2),
+    (5, 0),
+    (-5, 0),
+    (0, 5),
+    (0, -5),
+    (4, 3),
+    (4, -3),
+    (-4, 3),
+    (-4, -3),
+    (3, 4),
+    (3, -4),
+    (-3, 4),
+    (-3, -4),
+];
+
+/// Canonical 21-point circular stencil of radius 12.0 tiles for OpsPointer v5 node creep coverage
+/// (1:1 with `map_terrain_cache.py::CREEP_NODE_STENCIL_R12`).
+pub const CREEP_NODE_STENCIL_R12: [(f32, f32); 21] = [
+    (0.0, 0.0),
+    (5.0, 0.0),
+    (-5.0, 0.0),
+    (0.0, 5.0),
+    (0.0, -5.0),
+    (4.0, 4.0),
+    (4.0, -4.0),
+    (-4.0, 4.0),
+    (-4.0, -4.0),
+    (11.0, 0.0),
+    (-11.0, 0.0),
+    (0.0, 11.0),
+    (0.0, -11.0),
+    (9.0, 6.0),
+    (9.0, -6.0),
+    (-9.0, 6.0),
+    (-9.0, -6.0),
+    (6.0, 9.0),
+    (6.0, -9.0),
+    (-6.0, 9.0),
+    (-6.0, -9.0),
+];
+
 #[derive(Debug, Clone)]
 pub struct MapInfo {
     pub width: u32,
@@ -1179,6 +1230,177 @@ impl MapInfo {
 
     pub fn pathable(&self, x: f32, y: f32) -> bool {
         x.is_finite() && y.is_finite() && self.pathing.read(x.floor() as i32, y.floor() as i32)
+    }
+
+    /// Fraction `[0.0, 1.0]` of the canonical 21-point radius-5.0 stencil around `(x, y)` that is
+    /// statically pathable (1:1 with `map_terrain_cache.py::MapTerrainGrid::openness_exact`).
+    pub fn local_openness_r5(&self, x: f32, y: f32) -> f32 {
+        if !x.is_finite() || !y.is_finite() {
+            return 0.0;
+        }
+        let cx = x.floor() as i32;
+        let cy = y.floor() as i32;
+        if cx < 0 || cy < 0 || cx >= self.width as i32 || cy >= self.height as i32 {
+            return 0.0;
+        }
+        let mut ok = 0u32;
+        for &(dx, dy) in &OPENNESS_STENCIL_R5 {
+            if self.pathing.read(cx + dx, cy + dy) {
+                ok += 1;
+            }
+        }
+        ok as f32 / OPENNESS_STENCIL_R5.len() as f32
+    }
+
+    /// True if `(x, y)` lies on a pathable ramp slope (5x5 pathable neighborhood elevation span
+    /// in `4..=24`, matching `map_terrain_cache.py::compute_ramp_from_elev_pathable` 1:1).
+    pub fn is_ramp(&self, x: f32, y: f32) -> bool {
+        if self.terrain.is_none() || !self.pathable(x, y) {
+            return false;
+        }
+        let cx = x.floor() as i32;
+        let cy = y.floor() as i32;
+        let mut min_e = i16::MAX;
+        let mut max_e = i16::MIN;
+        for dy in -2..=2 {
+            for dx in -2..=2 {
+                let nx = cx + dx;
+                let ny = cy + dy;
+                if nx >= 0
+                    && ny >= 0
+                    && nx < self.width as i32
+                    && ny < self.height as i32
+                    && self.pathing.read(nx, ny)
+                    && let Some(e) = self.elevation(nx as f32, ny as f32)
+                {
+                    let ei = i16::from(e);
+                    if ei < min_e {
+                        min_e = ei;
+                    }
+                    if ei > max_e {
+                        max_e = ei;
+                    }
+                }
+            }
+        }
+        if min_e == i16::MAX {
+            return false;
+        }
+        let span = max_e - min_e;
+        (4..=24).contains(&span)
+    }
+
+    /// True if any ramp cell exists within `radius` tiles of `(x, y)` (1:1 with `has_ramp_within`).
+    pub fn has_ramp_within(&self, x: f32, y: f32, radius: f32) -> bool {
+        if self.terrain.is_none() || !x.is_finite() || !y.is_finite() || radius < 0.0 {
+            return false;
+        }
+        let cx = x.floor() as i32;
+        let cy = y.floor() as i32;
+        let r = radius.ceil() as i32;
+        let r2 = radius * radius;
+        for dy in -r..=r {
+            for dx in -r..=r {
+                if ((dx * dx + dy * dy) as f32) <= r2 {
+                    let nx = cx + dx;
+                    let ny = cy + dy;
+                    if nx >= 0
+                        && ny >= 0
+                        && nx < self.width as i32
+                        && ny < self.height as i32
+                        && self.is_ramp(nx as f32, ny as f32)
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// Median pathable elevation across the playable map (fallback `159.0` if no terrain grid).
+    pub fn median_elevation(&self) -> f32 {
+        if self.terrain.is_none() {
+            return 159.0;
+        }
+        let ((x0, y0), (x1, y1)) = self.playable;
+        let mut hist = [0u32; 256];
+        let mut total = 0u32;
+        for y in y0..y1.min(self.height) {
+            for x in x0..x1.min(self.width) {
+                if self.pathing.read(x as i32, y as i32)
+                    && let Some(e) = self.elevation(x as f32, y as f32)
+                {
+                    hist[usize::from(e)] += 1;
+                    total += 1;
+                }
+            }
+        }
+        if total == 0 {
+            return 159.0;
+        }
+        let lo_rank = (total - 1) / 2;
+        let hi_rank = total / 2;
+        let mut acc = 0u32;
+        let mut lo_val = 159.0_f32;
+        let mut hi_val = 159.0_f32;
+        let mut found_lo = false;
+        for (val, &cnt) in hist.iter().enumerate() {
+            if cnt == 0 {
+                continue;
+            }
+            acc += cnt;
+            if !found_lo && acc > lo_rank {
+                lo_val = val as f32;
+                found_lo = true;
+            }
+            if acc > hi_rank {
+                hi_val = val as f32;
+                break;
+            }
+        }
+        0.5 * (lo_val + hi_val)
+    }
+
+    /// Elevation relative to `median_elev` normalized by `/ 32.0` into `[-1.0, 1.0]`
+    /// (1:1 with `map_terrain_cache.py::MapTerrainGrid::rel_elevation_norm`).
+    pub fn rel_elevation_norm(&self, x: f32, y: f32, median_elev: f32) -> f32 {
+        match self.elevation(x, y) {
+            Some(e) => ((f32::from(e) - median_elev) / 32.0).clamp(-1.0, 1.0),
+            None => 0.0,
+        }
+    }
+
+    /// Construct a test `MapInfo` directly from 8-bit `pathable` (`0`/`1`) and `terrain` grids
+    /// in world `(y * width + x)` row-major order.
+    #[cfg(test)]
+    pub fn from_test_grids(
+        width: u32,
+        height: u32,
+        pathable: Vec<u8>,
+        terrain: Option<Vec<u8>>,
+        start_locations: Vec<(f32, f32)>,
+    ) -> Self {
+        assert_eq!(pathable.len(), (width * height) as usize);
+        if let Some(ref t) = terrain {
+            assert_eq!(t.len(), (width * height) as usize);
+        }
+        Self {
+            width,
+            height,
+            playable: ((0, 0), (width, height)),
+            start_locations,
+            pathing: Grid {
+                width: width as i32,
+                height: height as i32,
+                packed: false,
+                flip_y: false,
+                lsb_first: false,
+                pixels: pathable,
+            },
+            placement: None,
+            terrain,
+        }
     }
 }
 
