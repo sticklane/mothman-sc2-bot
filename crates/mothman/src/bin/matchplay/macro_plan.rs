@@ -570,6 +570,51 @@ fn gas_goal(income: Income) -> u32 {
     }
 }
 
+/// Compute urgent parallel supply-provider count (`0..=3`) when supply-blocked or over-capped
+/// (e.g. losing Overlords/Pylons at `104/88` while `threatened == true`, #685/#686).
+/// Preserves strictly `0`/`1` behavior when not over-capped during openings (`openings48` zero-drift).
+fn urgent_supply_goal(
+    food_used: u32,
+    food_cap: u32,
+    supply_halves: u32,
+    demand_halves: u32,
+    provider_capacity: u32,
+    cap_target: u32,
+    early_midgame: bool,
+) -> u32 {
+    if supply_halves > demand_halves || food_cap >= cap_target {
+        return 0;
+    }
+    let cap = provider_capacity.max(1);
+    let over_cap = food_used.saturating_sub(food_cap);
+    if over_cap == 0 && !early_midgame {
+        return 1;
+    }
+    let deficit_halves = (2 * over_cap).saturating_add(demand_halves);
+    let max_to_cap = cap_target.saturating_sub(food_cap).div_ceil(cap).min(3);
+    deficit_halves.div_ceil(2 * cap).clamp(1, 3).min(max_to_cap)
+}
+
+/// Decide whether Protoss `Colossus #1-#3` (`RoboticsBay` complete, not pure-air) should
+/// protect `200g` gas-only escrow and defer `Immortal` on the sole idle `RoboticsFacility`
+/// while gas `>= 80g` accumulates (#685/#686).
+/// Returns `(escrow_gas_only, defer_immortal)`.
+fn colossus_gas_escrow_and_defer_immortal(
+    colossus_total: u32,
+    open_robos: usize,
+    bank_gas: u32,
+    colossus_gas_cost: u32,
+    gas_income: f64,
+    has_immortal_support: bool,
+) -> (bool, bool) {
+    if colossus_total >= 3 || gas_income <= 0.0 || bank_gas < 80 {
+        return (false, false);
+    }
+    let escrow_gas = bank_gas < colossus_gas_cost;
+    let defer_immortal = has_immortal_support && open_robos <= 1;
+    (escrow_gas, defer_immortal)
+}
+
 /// Post-opening symmetric gas ramp for all three races.
 /// Unlocks 2nd gas once 2 bases have saturated main minerals + 1st gas, 3rd gas once
 /// 2 bases reach 28 mineral workers + 2 saturated gases, and 3rd/4th gas on 3+ bases.
@@ -1844,18 +1889,27 @@ impl Frame {
         demand: u32,
         expansion: super::natural::Action,
     ) -> u32 {
-        let urgent = u32::from(bank.supply_halves <= demand);
-        let Some(base) = &self.natural else {
-            return urgent;
-        };
-        let pending = self.supply.started_count();
-        let capacity = self.supply.capacity() * pending;
         let cap_target = if self.early_midgame && self.remax_infra {
             216
         } else {
             200
         };
-        if (pending == 0 && urgent == 1)
+        let urgent = urgent_supply_goal(
+            world.food_used,
+            world.food_cap,
+            bank.supply_halves,
+            demand,
+            self.supply.capacity(),
+            cap_target,
+            self.early_midgame,
+        );
+        let Some(base) = &self.natural else {
+            return urgent;
+        };
+        let pending = self.supply.started_count();
+        let capacity = self.supply.capacity() * pending;
+        if (pending == 0 && urgent >= 1)
+            || urgent > pending
             || !self.supply.can_start(pending + 1)
             || world.food_cap + capacity >= cap_target
             || self.opening.is_some()
@@ -2899,21 +2953,31 @@ impl Frame {
         let terran_early_stim = self.race == WorkerRace::Terran
             && self.early_midgame
             && self.support.as_ref().is_some_and(|p| p.committed());
+        // Base #2 (all races) and calm Zerg Hatch #3+ may save via `Action::Save`; Terran/Protoss
+        // base >= 3 and threatened Zerg keep active combat production cycling continuously (#648/#664).
+        let completed_bases = self.natural.as_ref().map_or(1, |n| n.completed_count());
+        let saving_natural =
+            hard_save_natural(self.race, build_natural, completed_bases, self.threatened);
+        let saving_third_plus =
+            saving_third_plus_base(self.race, build_natural, completed_bases, self.threatened);
         // Protoss late-game splash priority: once Robotics Bay is complete and Colossus
-        // (either legacy `self.splash` or soft-utility `p_colossus`) outscores core Immortal
-        // on the shared soft-utility scale, let Colossus claim the open Robotics Facility
-        // before Immortal (`self.support`) snipes the slot (#445)!
+        // (either legacy `self.splash` or soft-utility `p_colossus`) is live (< 3 Colossi,
+        // not pure-air), protect `200g` gas-only escrow and defer Immortal on the sole open
+        // Robotics Facility while gas >= 80g accumulates so Immortals never snipe the Robo
+        // ahead of Colossus #1-#3 (#445/#685/#686)!
+        let mut defer_immortal_for_colossus = false;
         let soft_colossus = if self.race == WorkerRace::Protoss
             && !counter_air
             && (!self.threatened || midgame_tech_ready)
-            && build_natural == super::natural::Action::Wait
+            && (build_natural == super::natural::Action::Wait || saving_third_plus)
         {
             self.soft_candidates.iter().find_map(|c| match &c.action {
                 SoftMacroAction::Support(plan)
                     if plan.unit.kind() == COLOSSUS
                         && plan.building.goal_already_complete()
                         && plan.unit.open_slots().next().is_some()
-                        && c.utility >= self.core_army_prob =>
+                        && (c.utility >= self.core_army_prob
+                            || (plan.unit.total_units() < 3 && c.utility >= 0.45)) =>
                 {
                     Some(plan)
                 }
@@ -2925,7 +2989,7 @@ impl Frame {
         if self.race == WorkerRace::Protoss
             && !counter_air
             && (!self.threatened || midgame_tech_ready)
-            && build_natural == super::natural::Action::Wait
+            && (build_natural == super::natural::Action::Wait || saving_third_plus)
             && let Some(splash) = self.splash.as_ref().or(soft_colossus)
             && splash.building.goal_already_complete()
             && splash.unit.open_slots().next().is_some()
@@ -2937,29 +3001,53 @@ impl Frame {
             {
                 return Ok(splash.unit.reserve_idle(ledger).map(PurchasePlan::Army));
             }
-            if bank.minerals >= s_cost.minerals.saturating_sub(100)
-                && bank.gas >= s_cost.gas.saturating_sub(75)
-                && bank.supply_halves >= s_cost.supply_halves
-            {
-                floor = floor.max(s_cost.gas);
-                // Do not let Immortal snipe the open Robotics Facility while saving for Colossus.
-                if let Some(plan) = &self.support
-                    && plan.unit.kind() == 83
+            if bank.supply_halves >= s_cost.supply_halves {
+                let open_robos = splash.unit.open_slots().count();
+                let gas_income = income::observe(world, self.race).gas;
+                let has_immortal_support = self
+                    .support
+                    .as_ref()
+                    .is_some_and(|plan| plan.unit.kind() == 83);
+                let (escrow_gas, defer_immortal) = colossus_gas_escrow_and_defer_immortal(
+                    splash.unit.total_units(),
+                    open_robos,
+                    bank.gas,
+                    s_cost.gas,
+                    gas_income,
+                    has_immortal_support,
+                );
+                if build_natural == super::natural::Action::Wait
+                    && bank.minerals >= s_cost.minerals.saturating_sub(100)
+                    && bank.gas >= s_cost.gas.saturating_sub(75)
                 {
-                    return Ok(None);
+                    floor = floor.max(s_cost.gas);
+                    if escrow_gas {
+                        ledger.protect(Resources {
+                            gas: s_cost.gas,
+                            ..Resources::default()
+                        });
+                    }
+                    // Do not let Immortal snipe the open Robotics Facility while saving for Colossus.
+                    if has_immortal_support {
+                        return Ok(None);
+                    }
+                } else if escrow_gas || defer_immortal {
+                    floor = floor.max(s_cost.gas);
+                    if escrow_gas {
+                        ledger.protect(Resources {
+                            gas: s_cost.gas,
+                            ..Resources::default()
+                        });
+                    }
+                    defer_immortal_for_colossus = defer_immortal;
                 }
             }
         }
-        // Base #2 (all races) and calm Zerg Hatch #3+ may save via `Action::Save`; Terran/Protoss
-        // base >= 3 and threatened Zerg keep active combat production cycling continuously (#648/#664).
-        let completed_bases = self.natural.as_ref().map_or(1, |n| n.completed_count());
-        let saving_natural =
-            hard_save_natural(self.race, build_natural, completed_bases, self.threatened);
-        let saving_third_plus =
-            saving_third_plus_base(self.race, build_natural, completed_bases, self.threatened);
+        let bank = ledger.available();
         let queen_ground_pressure = self.race == WorkerRace::Zerg
             && (self.threatened || self.worker_raid || enemy_ground_exceeds_ours(world, data));
         if let Some(plan) = &self.support
+            && !(defer_immortal_for_colossus && plan.unit.kind() == 83)
             && !saving_natural
             && !need_first
             && !self.pair_due
@@ -3508,6 +3596,18 @@ impl Frame {
                 let cand = &self.soft_candidates[idx];
                 let cand_u = effective_utility(cand);
                 let price = cand.price();
+                let is_colossus_priority = match &cand.action {
+                    SoftMacroAction::Support(p) => {
+                        self.race == WorkerRace::Protoss
+                            && !counter_air
+                            && p.unit.kind() == COLOSSUS
+                            && p.building.goal_already_complete()
+                            && p.unit.total_units() < 3
+                            && p.unit.open_slots().next().is_some()
+                            && cand_u >= 0.45
+                    }
+                    _ => false,
+                };
                 let is_tech_or_upg = match &cand.action {
                     SoftMacroAction::Upgrade(_) | SoftMacroAction::Morph(_) => true,
                     SoftMacroAction::Support(p) => !p.building.goal_already_complete(),
@@ -3525,13 +3625,14 @@ impl Frame {
                     && cur_bank.gas >= price.gas
                     && bank.supply_halves >= price.supply_halves;
                 if !funded {
-                    // Anti-snipe escrow (#424/#425):
-                    // 1) If a top-scoring tech building or upgrade needs more gas while gas
-                    //    is actively being mined, protect its gas cost ONLY (leaving minerals
-                    //    100% free for Drones/Lings/Marines/Zealots!) so 25g Roaches cannot
-                    //    permanently snipe HydraliskDen / Evo +1 / BanelingNest / RoboBay gas!
+                    // Anti-snipe escrow (#424/#425/#685):
+                    // 1) If a top-scoring tech building, upgrade, or Colossus #1-#3 (completed
+                    //    RoboticsBay, not pure-air) needs more gas while gas is actively mined,
+                    //    protect its gas cost ONLY (leaving minerals 100% free for Drones/Probes/
+                    //    Lings/Marines/Zealots!) so cheaper gas units cannot permanently snipe
+                    //    HydraliskDen / Evo +1 / BanelingNest / RoboBay / Colossus #1-#3 gas!
                     if !gas_escrowed
-                        && is_tech_or_upg
+                        && (is_tech_or_upg || is_colossus_priority)
                         && cand_u >= core_open_floor.max(0.25) * 0.85
                         && price.gas > cur_bank.gas
                         && gas_income > 0.0
@@ -6280,5 +6381,282 @@ mod tests {
             },
             10,
         ));
+    }
+
+    #[test]
+    fn w23_supply_goal_recovers_over_capped_supply_in_parallel_under_threat() {
+        // 1. Not supply-blocked: always returns 0 (zero drift).
+        assert_eq!(urgent_supply_goal(40, 46, 12, 6, 8, 200, false), 0);
+        assert_eq!(urgent_supply_goal(100, 112, 24, 12, 8, 200, true), 0);
+
+        // 2. Certified opening (!early_midgame) at cap (over_cap == 0): stays strictly 1.
+        assert_eq!(urgent_supply_goal(14, 14, 0, 4, 8, 200, false), 1);
+        assert_eq!(urgent_supply_goal(44, 44, 0, 20, 8, 200, false), 1);
+
+        // 3. Exact #5264665 over-capped Zerg scenario: 104/88 (16 supply over cap) -> 3 parallel
+        //    Overlords, self-damping cleanly to 2 at 104/96, 1 at 104/104, and 0 at 104/112.
+        assert_eq!(urgent_supply_goal(104, 88, 0, 8, 8, 200, true), 3);
+        assert_eq!(urgent_supply_goal(104, 96, 0, 8, 8, 200, true), 2);
+        assert_eq!(urgent_supply_goal(104, 104, 0, 8, 8, 200, true), 1);
+        assert_eq!(urgent_supply_goal(104, 112, 16, 8, 8, 200, true), 0);
+        assert_eq!(urgent_supply_goal(96, 90, 0, 8, 8, 200, true), 2);
+
+        // 4. Midgame at-cap burst (112/112 with 10-supply demand across 4 Hatcheries) -> 2 parallel.
+        assert_eq!(urgent_supply_goal(112, 112, 0, 20, 8, 200, true), 2);
+
+        // 5. Near/at 200 cap: never overbuilds past cap_target.
+        assert_eq!(urgent_supply_goal(196, 194, 0, 16, 8, 200, true), 1);
+        assert_eq!(urgent_supply_goal(200, 200, 0, 16, 8, 200, true), 0);
+
+        // 6. End-to-end Frame::supply_goal under `threatened == true` at 104/88 with 1 Overlord
+        //    egg already morphing must STILL return 3 (unlocking parallel recovery #685/#686).
+        use mothman::world::Order;
+        let mk_unit = |tag, kind, progress| Unit {
+            tag,
+            kind,
+            health: 100.,
+            progress,
+            ..Unit::default()
+        };
+        let mut data = UnitData::default();
+        for (kind, ability, minerals, gas, food, provided, structure, build_loops) in [
+            (86, 1152, 300, 0, 0.0, 6.0, true, 1600.0),
+            (88, 1154, 25, 0, 0.0, 0.0, true, 480.0),
+            (89, 1155, 200, 0, 0.0, 0.0, true, 1040.0),
+            (104, 1342, 50, 0, 1.0, 0.0, false, 272.0),
+            (105, 1343, 50, 0, 1.0, 0.0, false, 384.0),
+            (106, 1344, 100, 0, 0.0, 8.0, false, 403.0),
+            (110, 1351, 75, 25, 2.0, 0.0, false, 432.0),
+            (126, 1632, 150, 0, 2.0, 0.0, false, 800.0),
+            (151, 0, 0, 0, 0.0, 0.0, false, 0.0),
+        ] {
+            data.units.insert(
+                kind,
+                mothman::world::UnitType {
+                    ability,
+                    mineral_cost: minerals,
+                    vespene_cost: gas,
+                    food_required: food,
+                    food_provided: provided,
+                    structure,
+                    build_loops,
+                    ..Default::default()
+                },
+            );
+        }
+        let mut world = World {
+            tick: 8_000,
+            minerals: 1_990,
+            food_used: 104,
+            food_cap: 88,
+            ..World::default()
+        };
+        world.allies.insert(1, mk_unit(1, 86, 1.));
+        world.allies.insert(2, mk_unit(2, 86, 1.));
+        world.allies.insert(3, mk_unit(3, 89, 1.));
+        world.allies.insert(10, mk_unit(10, 151, 1.));
+        world.allies.insert(11, mk_unit(11, 151, 1.));
+        world.allies.insert(12, mk_unit(12, 151, 1.));
+        let mut egg = mk_unit(20, 103, 0.2);
+        egg.orders.push(Order {
+            ability: 1344,
+            ..Order::default()
+        });
+        world.allies.insert(20, egg);
+        let structures = mothman::owm::EnemyStructureHistory::default();
+        let mut frame = Frame::observe_with_handoff(
+            &world,
+            &data,
+            WorkerRace::Zerg,
+            false,
+            true,
+            0,
+            &structures,
+            true,
+        )
+        .expect("zerg frame");
+        frame.threatened = true;
+        let bank = Resources {
+            minerals: 1_990,
+            gas: 0,
+            supply_halves: 0,
+        };
+        let goal = frame.supply_goal(&world, &data, bank, 8, super::super::natural::Action::Wait);
+        assert_eq!(
+            goal, 3,
+            "threatened Zerg at 104/88 with 1 pending Overlord must target 3 parallel Overlords"
+        );
+        assert!(frame.supply.can_start(goal));
+    }
+
+    #[test]
+    fn w23_colossus_gas_escrow_and_sole_robo_immortal_deferral() {
+        // 1. Sole Robo, Colossus < 3, gas in [80, 199], active gas income -> escrow 200g & defer Immortal.
+        assert_eq!(
+            colossus_gas_escrow_and_defer_immortal(0, 1, 100, 200, 2.0, true),
+            (true, true)
+        );
+        assert_eq!(
+            colossus_gas_escrow_and_defer_immortal(2, 1, 80, 200, 2.0, true),
+            (true, true)
+        );
+        // 2. Sole Robo with >= 200g (waiting on minerals, e.g. 280m/350g): still defer Immortal!
+        assert_eq!(
+            colossus_gas_escrow_and_defer_immortal(0, 1, 350, 200, 2.0, true),
+            (false, true)
+        );
+        // 3. Two idle Robos at 120g: escrow 200g gas-only, do NOT lock out 2nd Robo if gas plentiful.
+        assert_eq!(
+            colossus_gas_escrow_and_defer_immortal(1, 2, 120, 200, 2.0, true),
+            (true, false)
+        );
+        // 4. Below 80g, already >= 3 Colossi, or zero gas income: inactive.
+        assert_eq!(
+            colossus_gas_escrow_and_defer_immortal(0, 1, 79, 200, 2.0, true),
+            (false, false)
+        );
+        assert_eq!(
+            colossus_gas_escrow_and_defer_immortal(3, 1, 150, 200, 2.0, true),
+            (false, false)
+        );
+        assert_eq!(
+            colossus_gas_escrow_and_defer_immortal(0, 1, 150, 200, 0.0, true),
+            (false, false)
+        );
+
+        // 5. Real observed Protoss Frame (#5264697): completed RoboticsBay + sole idle Robo +
+        //    Immortal support + Colossus plan at 350m/110g protects 200g gas-only (leaving 350m
+        //    free for Probes/Zealots and blocking Immortal/HT gas sniping), and at 350m/200g
+        //    immediately reserves Colossus #1 on the idle RoboticsFacility.
+        use super::super::support_tech;
+        let mk_unit = |tag, kind| Unit {
+            tag,
+            kind,
+            health: 200.,
+            progress: 1.,
+            powered: true,
+            ..Unit::default()
+        };
+        let mut data = UnitData::default();
+        for (kind, ability, minerals, gas, food, provided, structure) in [
+            (59, 880, 400, 0, 0.0, 15.0, true),
+            (60, 881, 100, 0, 0.0, 8.0, true),
+            (61, 882, 75, 0, 0.0, 0.0, true),
+            (62, 883, 150, 0, 0.0, 0.0, true),
+            (72, 894, 150, 0, 0.0, 0.0, true),
+            (71, 891, 150, 100, 0.0, 0.0, true),
+            (70, 892, 150, 150, 0.0, 0.0, true),
+            (68, 889, 150, 200, 0.0, 0.0, true),
+            (84, 1006, 50, 0, 1.0, 0.0, false),
+            (73, 916, 100, 0, 2.0, 0.0, false),
+            (74, 917, 125, 50, 2.0, 0.0, false),
+            (83, 979, 275, 100, 4.0, 0.0, false),
+            (4, 978, 300, 200, 6.0, 0.0, false),
+            (75, 919, 50, 150, 2.0, 0.0, false),
+        ] {
+            data.units.insert(
+                kind,
+                mothman::world::UnitType {
+                    ability,
+                    mineral_cost: minerals,
+                    vespene_cost: gas,
+                    food_required: food,
+                    food_provided: provided,
+                    structure,
+                    ..Default::default()
+                },
+            );
+        }
+        let mut world = World {
+            tick: 9_600,
+            minerals: 350,
+            vespene: 110,
+            food_used: 80,
+            food_cap: 120,
+            ..World::default()
+        };
+        world.allies.insert(1, mk_unit(1, 59));
+        world.allies.insert(2, mk_unit(2, 60));
+        world.allies.insert(3, mk_unit(3, 62));
+        world.allies.insert(4, mk_unit(4, 72));
+        world.allies.insert(5, mk_unit(5, 71)); // sole idle Robotics Facility
+        world.allies.insert(6, mk_unit(6, 70)); // completed Robotics Bay
+        world.allies.insert(7, mk_unit(7, 68)); // completed Templar Archives
+        let mut gas1 = mk_unit(8, 61);
+        gas1.assigned_harvesters = 3;
+        gas1.vespene_contents = 2_000;
+        world.allies.insert(8, gas1);
+        for i in 20..36 {
+            let mut probe = mk_unit(i, 84);
+            probe.x = 10.0;
+            probe.y = 10.0;
+            world.allies.insert(i, probe);
+        }
+        let structures = mothman::owm::EnemyStructureHistory::default();
+        let mut frame = Frame::observe_with_handoff(
+            &world,
+            &data,
+            WorkerRace::Protoss,
+            true,
+            true,
+            0,
+            &structures,
+            true,
+        )
+        .expect("protoss frame");
+        let imm =
+            support_tech::Plan::observe(&world, &data, WorkerRace::Protoss).expect("immortal plan");
+        let col = support_tech::Plan::observe_colossus(&world, &data).expect("colossus plan");
+        assert!(col.building.goal_already_complete());
+        assert_eq!(col.unit.open_slots().count(), 1);
+        assert_eq!(col.unit.total_units(), 0);
+        let gas_inc = income::observe(&world, WorkerRace::Protoss).gas;
+        assert!(gas_inc > 0.0);
+        let (escrow_gas, defer_imm) = colossus_gas_escrow_and_defer_immortal(
+            col.unit.total_units(),
+            col.unit.open_slots().count(),
+            world.vespene,
+            col.unit.price().gas,
+            gas_inc,
+            imm.unit.kind() == 83,
+        );
+        assert!(escrow_gas && defer_imm);
+
+        // Gas-only escrow at 350m/110g zeroes available gas (blocking Immortal 100g & HT 150g)
+        // while keeping full 350 minerals free for Probes/Pylons/Zealots!
+        frame.support = Some(imm);
+        frame.soft_candidates.push(SoftMacroCandidate {
+            label: "p_colossus",
+            utility: 0.88,
+            allow_when_threatened: true,
+            action: SoftMacroAction::Support(col),
+        });
+        let mut ledger_110 = frame.ledger(&world);
+        ledger_110.protect(Resources {
+            gas: 200,
+            ..Resources::default()
+        });
+        assert_eq!(ledger_110.available().gas, 0);
+        assert_eq!(ledger_110.available().minerals, 350);
+        assert!(
+            frame
+                .support
+                .as_ref()
+                .unwrap()
+                .unit
+                .reserve_idle(&mut ledger_110)
+                .is_none(),
+            "Immortal (100g) must not reserve once 200g Colossus gas escrow is active"
+        );
+
+        // At 350m/200g: Colossus #1 reserves immediately on Robo tag 5.
+        world.vespene = 200;
+        let col_200 = support_tech::Plan::observe_colossus(&world, &data).expect("colossus 200g");
+        let mut ledger_200 = frame.ledger(&world);
+        let res = col_200
+            .unit
+            .reserve_idle(&mut ledger_200)
+            .expect("Colossus #1 must reserve immediately at 350m/200g");
+        assert_eq!(res.slot().producer.0, 5);
     }
 }
