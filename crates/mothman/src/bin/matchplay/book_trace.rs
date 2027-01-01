@@ -7,7 +7,7 @@ use mothman::{
         observation::Observation,
         receipts::Receipts,
         symbols,
-        transitions::{ScoutSignals, evaluate, prereqs_ready, trigger_ready},
+        transitions::{ScoutSignals, evaluate_with_options, prereqs_ready, trigger_ready},
     },
     world::{UnitData, World},
 };
@@ -119,7 +119,10 @@ impl Trace {
         let base = self.observation.observe(world, data, hidden, safe);
         let view = self.receipts.projected(&base);
         let book = self.active;
-        let front = evaluate(book, &view, Some(&scouts), |id| catalog().lookup(id));
+        let skip_third = self.skip_third_expand;
+        let front = evaluate_with_options(book, &view, Some(&scouts), skip_third, |id| {
+            catalog().lookup(id)
+        });
         if front.active_playbook.id != self.active.id {
             self.switches.push(BookSwitch {
                 tick: world.tick,
@@ -128,7 +131,6 @@ impl Trace {
                 reason: "scout_branch",
             });
         }
-        let skip_third = self.skip_third_expand;
         let keep_step = |step: &&&mothman::books::Step| {
             !(skip_third && step.kind == StepKind::Expand && step.target_count >= 3)
         };
@@ -146,7 +148,7 @@ impl Trace {
             })
         });
         self.active = front.active_playbook;
-        self.finished = front.handoff_active || (skip_third && self.next.is_none());
+        self.finished = front.handoff_active;
         self.active_gas_pull = if self.finished {
             0
         } else {
@@ -327,5 +329,63 @@ mod tests {
         // Overlord receipt survived the book switch (1 live + 1 receipt == 2), so frontier advances past step 0!
         assert_eq!(trace.next.unwrap().step.target_sym, "hatchery");
         assert_eq!(trace.finish(), Value::Array(Vec::new()));
+    }
+
+    #[test]
+    fn w31_skip_third_expand_continues_non_expand_steps_instead_of_finishing_at_217() {
+        let zvt = catalog().lookup("ZvT-16-HATCH-MACRO").unwrap();
+        let mut trace = Trace::new_live(zvt, true);
+        let mut world = World {
+            tick: 3_068,
+            food_used: 24,
+            food_cap: 36,
+            minerals: 150,
+            ..Default::default()
+        };
+        for (tag, kind) in [
+            (1, 86),
+            (2, 86),
+            (3, 88),
+            (4, 89),
+            (5, 106),
+            (6, 106),
+            (7, 106),
+            (8, 126),
+            (9, 126),
+            (10, 105),
+            (11, 105),
+            (12, 105),
+            (13, 105),
+        ] {
+            world.allies.insert(
+                tag,
+                Unit {
+                    tag,
+                    kind,
+                    health: 100.0,
+                    progress: 1.0,
+                    ..Default::default()
+                },
+            );
+        }
+        world.upgrades.push(66);
+        let mut data = UnitData::default();
+        for kind in [86, 88, 89] {
+            data.units.insert(
+                kind,
+                UnitType {
+                    structure: true,
+                    ..Default::default()
+                },
+            );
+        }
+        trace.observe(&world, &data, 0, true, ScoutSignals::default());
+        assert!(
+            !trace.finished,
+            "skip_third_expand must NOT finish Zerg opening book at 2:17 when steps 9..17 remain"
+        );
+        let next = trace.next.expect("step 9 queen x3 must be queued next");
+        assert_eq!(next.step.target_sym, "queen");
+        assert_eq!(next.step.target_count, 3);
     }
 }

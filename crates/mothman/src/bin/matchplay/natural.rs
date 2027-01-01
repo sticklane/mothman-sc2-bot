@@ -437,10 +437,16 @@ impl Planner {
         }
         let cost = site.price().minerals;
         let demand = frame.workers_wanted.saturating_add(hidden);
+        let hire_cap = frame.hire_target();
+        let effective_demand = if frame.early_midgame {
+            demand.min(hire_cap)
+        } else {
+            demand
+        };
         let inc = mothman::local::income::observe(world, frame.race);
-        // Past 5:00, never let worker trimming/caps or mined-out mains stall 4th-7th expansions,
-        // while keeping normal worker-staffing discipline so 5:00-10:00 macro & Rush profiles
-        // never slam down premature 3rd-7th bases before existing lines are saturated (#484/#485).
+        // Past 5:00, never let worker trimming/caps (including 2-base Timing caps <= 40 workers)
+        // or mined-out mains stall 3rd-7th expansions, while keeping normal worker-staffing
+        // discipline so 5:00-10:00 macro & Rush profiles never slam down premature bases (#484/#786).
         let rush_ok = frame.rush.is_none() || bank.minerals >= 600;
         let sat_ok = inc.active_mining_bases < 3
             || c.workers >= inc.active_mining_bases.saturating_mul(14)
@@ -455,11 +461,11 @@ impl Planner {
                     .is_some_and(|bt| inc.active_mining_bases < bt));
         let ext_needed = if need_fresh_base
             && (inc.depleted_bases > 0
-                || (c.workers >= frame.hire_target().saturating_sub(4) && c.workers >= 44))
+                || (c.workers >= hire_cap.saturating_sub(4) && c.workers >= 28))
         {
-            expansion_staff(demand).min(frame.hire_target().saturating_sub(4))
+            expansion_staff(effective_demand).min(hire_cap.saturating_sub(4))
         } else {
-            expansion_staff(demand)
+            expansion_staff(effective_demand)
         };
         let staffed = match c.bases {
             0 => false,
@@ -531,7 +537,7 @@ impl Planner {
                 frame.sites > c.bases && cost - bank.minerals <= frame.building.price().minerals;
             if c.bases > 1
                 && c.friendly_value >= f64::from(cost)
-                && (c.workers >= demand || growing)
+                && (c.workers >= effective_demand || growing)
             {
                 action = Action::Save;
             } else if can_defer_basic(
@@ -1159,6 +1165,137 @@ mod tests {
         assert_eq!(
             planner.observe(&world, c, &frame, bank, 0, None).unwrap(),
             Action::Save
+        );
+    }
+
+    #[test]
+    fn w31_timing_two_base_38_worker_cap_does_not_deadlock_third_base_or_save() {
+        use mothman::economy::WorkerRace;
+        use mothman::world::UnitType;
+        let mut data = UnitData::default();
+        for (kind, ab, m, g, food_req, food_prov, structure) in [
+            (59, 880, 400, 0, 0.0, 15.0, true),
+            (60, 881, 100, 0, 0.0, 8.0, true),
+            (62, 883, 150, 0, 0.0, 0.0, true),
+            (84, 1006, 50, 0, 1.0, 0.0, false),
+            (73, 916, 100, 0, 2.0, 0.0, false),
+        ] {
+            data.units.insert(
+                kind,
+                UnitType {
+                    ability: ab,
+                    mineral_cost: m,
+                    vespene_cost: g,
+                    food_required: food_req,
+                    food_provided: food_prov,
+                    structure,
+                    ..Default::default()
+                },
+            );
+        }
+        let mut world = World {
+            tick: 9_000, // 6:42, past TIMING_ATTACK_HOLD_THIRD_UNTIL
+            minerals: 250,
+            food_used: 70,
+            food_cap: 90,
+            ..Default::default()
+        };
+        for (tag, kind, x) in [(1, 59, 10.0), (2, 59, 35.0), (4, 62, 14.0), (5, 62, 18.0)] {
+            world.allies.insert(
+                tag,
+                Unit {
+                    tag,
+                    kind,
+                    x,
+                    y: 10.0,
+                    health: 1000.0,
+                    progress: 1.0,
+                    assigned_harvesters: if kind == 59 { 16 } else { 0 },
+                    ..Default::default()
+                },
+            );
+        }
+        world.allies.insert(
+            20,
+            Unit {
+                tag: 20,
+                kind: 84,
+                x: 11.0,
+                y: 10.0,
+                health: 40.0,
+                progress: 1.0,
+                ..Default::default()
+            },
+        );
+        world.neutral.insert(
+            90,
+            Unit {
+                tag: 90,
+                kind: 341,
+                x: 8.0,
+                y: 10.0,
+                mineral_contents: 1500,
+                ..Default::default()
+            },
+        );
+        let structures = mothman::owm::EnemyStructureHistory::default();
+        let mut frame = super::super::macro_plan::Frame::observe_with_handoff(
+            &world,
+            &data,
+            WorkerRace::Protoss,
+            false,
+            true,
+            0,
+            &structures,
+            true,
+        )
+        .unwrap();
+        // 2 bases + 4 gases => demand = 44, while Timing learned worker cap = 38 (< 44 cliff).
+        frame.workers_wanted = 44;
+        frame.learned_worker_target = Some(38);
+        frame.learned_eco_v6 = true;
+        frame.learned_base_target = Some(3);
+        let c = Census {
+            bases: 2,
+            workers: 38,
+            friendly_supply: 24.0,
+            friendly_value: 1600.0,
+            ..Default::default()
+        };
+        let mut planner = Planner::default();
+        assert_eq!(
+            planner
+                .observe(
+                    &world,
+                    c,
+                    &frame,
+                    Resources {
+                        minerals: 250,
+                        ..Default::default()
+                    },
+                    0,
+                    None
+                )
+                .unwrap(),
+            Action::Save,
+            "2-base 38-worker Timing cap must enter Action::Save for 3rd Nexus"
+        );
+        assert_eq!(
+            planner
+                .observe(
+                    &world,
+                    c,
+                    &frame,
+                    Resources {
+                        minerals: 400,
+                        ..Default::default()
+                    },
+                    0,
+                    None
+                )
+                .unwrap(),
+            Action::Build,
+            "2-base 38-worker Timing cap must build 3rd Nexus at 400m"
         );
     }
 }

@@ -115,22 +115,20 @@ fn zerg_urgent_queen_policy(
     (target, protect_escrow)
 }
 
-/// Base #2 (all races) and calm Zerg Hatch #3+ may save via `Action::Save` so 50m Larva
-/// spawns never permanently starve a 300m Hatchery; Terran/Protoss base >= 3 and threatened
-/// Zerg NEVER freeze active combat production (#648/#664).
+/// Only natural base #2 (`completed_bases <= 1`) may hard-freeze active combat production
+/// while saving; base >= 3 across ALL three races (including calm Zerg Hatch #3+) uses
+/// `saving_third_plus_base` so combat and tech stay live (#648/#786).
 fn hard_save_natural(
-    race: WorkerRace,
+    _race: WorkerRace,
     build_natural: super::natural::Action,
     completed_bases: u32,
-    threatened: bool,
+    _threatened: bool,
 ) -> bool {
-    build_natural == super::natural::Action::Save
-        && (completed_bases <= 1 || (race == WorkerRace::Zerg && !threatened))
+    build_natural == super::natural::Action::Save && completed_bases <= 1
 }
 
-/// Saving for Terran/Protoss base >= 3 (or threatened Zerg) pauses non-essential new
-/// buildings/upgrades while active Barracks, Factory, Starport, Gateway, and Robo unit
-/// training keeps cycling continuously (#648/#664).
+/// Saving for base >= 3 across all three races pauses non-essential new buildings/upgrades
+/// (and Zerg Drones below Hatchery cost) while active combat production stays live (#648/#786).
 fn saving_third_plus_base(
     race: WorkerRace,
     build_natural: super::natural::Action,
@@ -139,6 +137,107 @@ fn saving_third_plus_base(
 ) -> bool {
     build_natural == super::natural::Action::Save
         && !hard_save_natural(race, build_natural, completed_bases, threatened)
+}
+
+/// Observe own live+egg Zerg combat resource value and pending egg counts (combat vs Drone)
+/// so post-opening Larva allocation can interleave combat eggs instead of dumping 100% of
+/// Larva into Drones up to 70+ while defenseless (#786).
+fn zerg_army_and_egg_counts(world: &World, data: &UnitData) -> (f64, u32, u32) {
+    let mut army_val = 0.0_f64;
+    let mut combat_eggs = 0_u32;
+    let mut drone_eggs = 0_u32;
+    for u in world.allies.values() {
+        if u.health <= 0.0 || u.hallucination || world.dead_units.contains(&u.tag) {
+            continue;
+        }
+        if u.kind == 103 {
+            if let Some(order) = u.orders.first() {
+                if order.ability == 1342 {
+                    drone_eggs += 1;
+                } else if order.ability != 1344
+                    && let Some(kind) = data
+                        .units
+                        .values()
+                        .find(|k| k.ability == order.ability && !k.structure)
+                {
+                    combat_eggs += 1;
+                    army_val += f64::from(kind.mineral_cost + kind.vespene_cost);
+                }
+            }
+            continue;
+        }
+        if mothman::perception::worker(u) || matches!(u.kind, 106 | 129 | 151) {
+            continue;
+        }
+        if let Some(kind) = data.units.get(&u.kind)
+            && !kind.structure
+            && (kind.ground_range > 0.0
+                || kind.air_range > 0.0
+                || matches!(u.kind, 9 | 115 | 111 | 499 | 688 | 502 | 503))
+        {
+            army_val += f64::from(kind.mineral_cost + kind.vespene_cost);
+        }
+    }
+    (army_val, combat_eggs, drone_eggs)
+}
+
+/// Post-opening Zerg Larva army-vs-Drone decision (#786):
+/// 1. Once `workers >= 38`, honor `MacroMeta` `prefer_army` BEFORE `threatened` fires so
+///    Zerg actually builds defenders ahead of an incoming push rather than waiting until
+///    enemy units enter the natural.
+/// 2. Once `workers >= 44`, if own combat value (live + morphing eggs) lags OWM believed
+///    enemy army, interleave combat Larva (`combat_eggs <= drone_eggs`) or pause Drones
+///    when critically naked (`workers >= 48` and `< 50%` of target floor).
+#[allow(clippy::too_many_arguments)]
+fn zerg_pause_drone_for_army(
+    race: WorkerRace,
+    early_midgame: bool,
+    has_opening: bool,
+    prefer_army: bool,
+    threatened: bool,
+    worker_raid: bool,
+    workers: u32,
+    own_army_value: f64,
+    believed_enemy_army: f64,
+    pending_combat_eggs: u32,
+    pending_drone_eggs: u32,
+) -> bool {
+    if race != WorkerRace::Zerg || !early_midgame || has_opening {
+        return false;
+    }
+    if (threatened || worker_raid) && workers >= 36 && prefer_army {
+        return true;
+    }
+    if prefer_army && workers >= 38 {
+        if threatened || worker_raid {
+            return true;
+        }
+        let need_army = believed_enemy_army.max(600.0) * 1.15;
+        if own_army_value < need_army {
+            return true;
+        }
+        if own_army_value < believed_enemy_army.max(800.0) * 1.35
+            && pending_combat_eggs <= pending_drone_eggs
+        {
+            return true;
+        }
+    }
+    if workers >= 44 {
+        let target_floor = if workers >= 54 {
+            believed_enemy_army.max(800.0) * 0.85
+        } else {
+            believed_enemy_army.max(400.0) * 0.70
+        };
+        if own_army_value < target_floor {
+            if workers >= 48 && own_army_value < target_floor * 0.50 {
+                return true;
+            }
+            if pending_combat_eggs <= pending_drone_eggs {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Gate Zerg Gas #2/#3 during early mid-game (`< 8:00` = `10_752L`) so Zerg never opens
@@ -473,6 +572,7 @@ pub struct Frame {
     pub(super) backup_main_pylon: bool,
     pub(super) shelter: bool,
     pub(super) prefer_army: bool,
+    pub(super) believed_enemy_army: f64,
     pub(super) mobility: Option<Step>,
     pub(super) extra_upgrade: Option<Step>,
     pub(super) tech_upgrade: Option<Step>,
@@ -1619,6 +1719,7 @@ impl Frame {
             backup_main_pylon: false,
             shelter: mothman::local::building::exposed_home(world, data),
             prefer_army: false,
+            believed_enemy_army: 0.0,
             opening: None,
             rush: None,
             mobility: None,
@@ -3167,6 +3268,21 @@ impl Frame {
                 if let Some(due) = self.pending_training(world, data, job) {
                     ledger.protect(due);
                 }
+                if !job.triggered
+                    && job.step.trigger.kind == mothman::books::TriggerKind::Supply
+                    && f64::from(world.food_used) < job.step.trigger.threshold
+                {
+                    ledger.protect(self.workers.price());
+                    if job.payment().gas > 0
+                        && f64::from(world.food_used) + 6.0 >= job.step.trigger.threshold
+                        && income::observe(world, self.race).gas > 0.
+                    {
+                        ledger.protect(Resources {
+                            gas: job.payment().gas,
+                            ..Resources::default()
+                        });
+                    }
+                }
                 if job.triggered
                     && job.ready
                     && job.payment().gas > bank.gas
@@ -3903,18 +4019,40 @@ impl Frame {
             .gas_worker_target(world, data, bank)
             .unwrap_or((self.hire_target(), Resources::default()));
         let workers_due = self.workers.workers_including_orders() < target;
-        // Only pause worker production for army during scripted opening waves OR active
-        // local threat/raid (NEVER freeze Zerg at 36 Drones during calm macro expansion!).
-        let can_reinforce = self.prefer_army
-            && (self.opening.is_some_and(|o| o.started < o.book.total_lings)
-                || (self.early_midgame
-                    && self.opening.is_none()
-                    && (self.threatened || self.worker_raid)
-                    && self.workers.workers_including_orders() >= 36))
+        let (zerg_own_army_val, zerg_combat_eggs, zerg_drone_eggs) =
+            if self.race == WorkerRace::Zerg && self.early_midgame && self.opening.is_none() {
+                zerg_army_and_egg_counts(world, data)
+            } else {
+                (0.0, 0, 0)
+            };
+        let zerg_army_priority = zerg_pause_drone_for_army(
+            self.race,
+            self.early_midgame,
+            self.opening.is_some(),
+            self.prefer_army,
+            self.threatened,
+            self.worker_raid,
+            self.workers.workers_including_orders(),
+            zerg_own_army_val,
+            self.believed_enemy_army,
+            zerg_combat_eggs,
+            zerg_drone_eggs,
+        );
+        // Pause worker production for army during scripted opening waves, active threat/raid,
+        // or post-opening Zerg army-vs-Drone priority (`prefer_army` >= 38 workers or army lag
+        // vs believed enemy >= 44 workers, #786).
+        let can_reinforce = ((self.prefer_army
+            && self.opening.is_some_and(|o| o.started < o.book.total_lings))
+            || zerg_army_priority)
             && self.combat.prerequisites_ready()
             && self.combat.open_slots().next().is_some()
             && bank.supply_halves >= self.combat.price().supply_halves
             && bank.minerals >= self.combat.price().minerals;
+        let zerg_saving_third_plus = saving_third_plus && self.race == WorkerRace::Zerg;
+        let zerg_drone_burns_hatch_save = zerg_saving_third_plus
+            && self.natural.as_ref().is_some_and(|n| {
+                bank.minerals < n.price().minerals + self.workers.price().minerals
+            });
         // Protect the partner only until its order is accepted. When both
         // purchases fit, keep ordinary worker priority. Save no minerals
         // during a tech, gas, supply or production capacity shortage.
@@ -3944,8 +4082,8 @@ impl Frame {
         if workers_due
             && ledger.available().supply_halves >= self.workers.price().supply_halves
             && self.workers.eligible_slots(hold_for_morph).next().is_some()
-            && (build_natural == super::natural::Action::Save
-                || self.worker_leaves_reinforcement(next_unit, bank))
+            && (saving_natural || self.worker_leaves_reinforcement(next_unit, bank))
+            && !zerg_drone_burns_hatch_save
             && reserve.is_none_or(|price| Escrow::now(price).permits(bank, self.workers.price()))
             && !can_reinforce
             && ((self.rush.is_none() && self.has_defender())
@@ -4607,6 +4745,16 @@ impl Frame {
         {
             return Ok(None);
         }
+        if zerg_saving_third_plus
+            && !self.threatened
+            && !self.worker_raid
+            && !self.prefer_army
+            && !zerg_army_priority
+            && !enemy_ground_exceeds_ours(world, data)
+            && let Some(site) = &self.natural
+        {
+            ledger.protect(site.price());
+        }
         if !self.reaper_capped
             && let Some(army) = &self.advanced
             && prefer_advanced(
@@ -4632,7 +4780,7 @@ impl Frame {
         // proving an open Gateway/WarpGate charge so WarpGates never bypass this wait!
         let combat_slot_ready = self.combat.open_slots().next().is_some();
         if self.race == WorkerRace::Protoss
-            && self.early_midgame
+            && (self.early_midgame || (self.book_order.is_some() && ledger.available().gas >= 150))
             && income::observe(world, self.race).minerals > 0.0
             && let Some(stalker) = &self.advanced
             && protoss_should_wait_for_stalker(
@@ -6850,8 +6998,15 @@ mod tests {
             3,
             false
         ));
-        assert!(hard_save_natural(WorkerRace::Zerg, Action::Save, 2, false));
+        assert!(!hard_save_natural(WorkerRace::Zerg, Action::Save, 2, false));
+        assert!(saving_third_plus_base(
+            WorkerRace::Zerg,
+            Action::Save,
+            2,
+            false
+        ));
         assert!(!hard_save_natural(WorkerRace::Zerg, Action::Save, 2, true));
+        assert!(hard_save_natural(WorkerRace::Zerg, Action::Save, 1, false));
         assert!(!saving_third_plus_base(
             WorkerRace::Terran,
             Action::Wait,
@@ -7849,5 +8004,122 @@ mod tests {
         // unblocks non-supply purchases instead of freezing the entire macro frame.
         assert!(allow_spending_without_supply_site(false, true, 43, 23, 150));
         assert!(allow_spending_without_supply_site(false, true, 60, 70, 300));
+    }
+
+    #[test]
+    fn w31_zerg_larva_honors_prefer_army_and_interleaves_combat_against_believed_army() {
+        // 1. Pre-opening / Terran / Protoss are strictly untouched.
+        assert!(!zerg_pause_drone_for_army(
+            WorkerRace::Zerg,
+            false,
+            false,
+            true,
+            false,
+            false,
+            45,
+            0.0,
+            1200.0,
+            0,
+            2
+        ));
+        assert!(!zerg_pause_drone_for_army(
+            WorkerRace::Terran,
+            true,
+            false,
+            true,
+            false,
+            false,
+            45,
+            0.0,
+            1200.0,
+            0,
+            2
+        ));
+
+        // 2. MacroMeta prefer_army pauses Drones once workers >= 38 even before threatened fires.
+        assert!(!zerg_pause_drone_for_army(
+            WorkerRace::Zerg,
+            true,
+            false,
+            true,
+            false,
+            false,
+            37,
+            200.0,
+            900.0,
+            0,
+            1
+        ));
+        assert!(zerg_pause_drone_for_army(
+            WorkerRace::Zerg,
+            true,
+            false,
+            true,
+            false,
+            false,
+            38,
+            200.0,
+            900.0,
+            0,
+            1
+        ));
+        // Once own army comfortably covers believed enemy army (> 1.35x), Drones resume.
+        assert!(!zerg_pause_drone_for_army(
+            WorkerRace::Zerg,
+            true,
+            false,
+            true,
+            false,
+            false,
+            40,
+            1500.0,
+            900.0,
+            0,
+            0
+        ));
+
+        // 3. Calm macro (prefer_army = false): >= 44 workers with army lagging believed enemy
+        //    interleaves combat eggs (combat_eggs <= drone_eggs) instead of 100% Drones.
+        assert!(zerg_pause_drone_for_army(
+            WorkerRace::Zerg,
+            true,
+            false,
+            false,
+            false,
+            false,
+            46,
+            500.0,
+            1000.0,
+            1,
+            1
+        ));
+        assert!(!zerg_pause_drone_for_army(
+            WorkerRace::Zerg,
+            true,
+            false,
+            false,
+            false,
+            false,
+            46,
+            500.0,
+            1000.0,
+            2,
+            1
+        ));
+        // Critically naked at >= 48 workers (< 50% of floor) forces combat immediately even if
+        // combat_eggs > drone_eggs.
+        assert!(zerg_pause_drone_for_army(
+            WorkerRace::Zerg,
+            true,
+            false,
+            false,
+            false,
+            false,
+            52,
+            200.0,
+            1200.0,
+            2,
+            0
+        ));
     }
 }

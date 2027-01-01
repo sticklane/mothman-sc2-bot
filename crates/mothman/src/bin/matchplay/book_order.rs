@@ -3,6 +3,14 @@
 use super::*;
 use mothman::books::{Step as Instruction, StepKind, TriggerKind, symbols};
 
+/// Whether a supply-triggered opening book step is far enough ahead in mid-opening
+/// (`threshold > 24` and >= 4 supply remaining) that busy town halls must NOT freeze
+/// non-worker production (`Factory`/`Starport`/`Robo`/`Stargate`/`Gateway`/`Barracks`
+/// tech/addons/units) behind `Choice::Save` (#786).
+pub(super) fn below_wide_supply_gap(food_used: u32, threshold: f64) -> bool {
+    threshold > 24.0 && f64::from(food_used) + 3.0 < threshold
+}
+
 #[derive(Clone, Copy)]
 pub(in super::super) struct Job {
     pub step: &'static Instruction,
@@ -757,22 +765,84 @@ impl Frame {
                 .occupied_producers()
                 .any(|tag| release_in(world, data, tag, self.race.worker_type()).is_some())
             {
-                let cost = self.combat.price();
-                let fits = f64::from(world.food_used) + f64::from(cost.supply_halves) / 2.
-                    <= trigger.threshold;
-                let free = self.combat.open_slots().next().is_some_and(|slot| {
-                    world.allies.get(&slot.producer.0).is_some_and(|u| {
-                        let kind = if u.kind == 133 { 62 } else { u.kind };
-                        symbols::unit(kind).is_some_and(|s| s != job.step.producer_slot)
-                    })
-                });
-                if fits
-                    && free
-                    && Escrow::now(job.payment())
-                        .then(self.workers.price(), 0, 0)
-                        .permits(bank, cost)
+                let wide_gap = below_wide_supply_gap(world.food_used, trigger.threshold);
+                let escrow = if wide_gap {
+                    Escrow::now(self.workers.price())
+                } else {
+                    Escrow::now(job.payment()).then(self.workers.price(), 0, 0)
+                };
+                let slot_free = |plan: &CombatProduction| {
+                    let cost = plan.price();
+                    let fits = wide_gap
+                        || f64::from(world.food_used) + f64::from(cost.supply_halves) / 2.
+                            <= trigger.threshold;
+                    plan.prerequisites_ready()
+                        && fits
+                        && escrow.permits(bank, cost)
+                        && plan.open_slots().next().is_some_and(|slot| {
+                            world.allies.get(&slot.producer.0).is_some_and(|u| {
+                                let kind = if u.kind == 133 { 62 } else { u.kind };
+                                symbols::unit(kind).is_some_and(|s| s != job.step.producer_slot)
+                            })
+                        })
+                };
+                let gas_unit_waiting_minerals = |plan: &CombatProduction| {
+                    let cost = plan.price();
+                    let fits = wide_gap
+                        || f64::from(world.food_used) + f64::from(cost.supply_halves) / 2.
+                            <= trigger.threshold;
+                    cost.gas > 0
+                        && bank.gas >= cost.gas.max(150)
+                        && income::observe(world, self.race).minerals > 0.
+                        && plan.prerequisites_ready()
+                        && fits
+                        && bank.supply_halves >= cost.supply_halves
+                        && plan.open_slots().next().is_some_and(|slot| {
+                            world.allies.get(&slot.producer.0).is_some_and(|u| {
+                                let kind = if u.kind == 133 { 62 } else { u.kind };
+                                symbols::unit(kind).is_some_and(|s| s != job.step.producer_slot)
+                            })
+                        })
+                };
+                if let Some(plan) = self
+                    .support
+                    .as_ref()
+                    .filter(|s| s.building.goal_already_complete())
+                    .map(|s| &s.unit)
+                    .filter(|p| slot_free(p))
                 {
+                    return Ok(Some(Choice::Army(plan)));
+                }
+                if let Some(plan) = self
+                    .advanced
+                    .as_ref()
+                    .filter(|_| !self.reaper_capped)
+                    .filter(|p| slot_free(p))
+                {
+                    return Ok(Some(Choice::Army(plan)));
+                }
+                // Do not let pure-mineral basic combat (Zealot/Marine) snipe minerals or a shared
+                // Gateway/Barracks slot while a funded gas unit (Tank/Immortal/Stalker/Marauder)
+                // is only a few seconds of mineral mining away with >= 150 gas banked (#786).
+                let defer_mineral_combat = self
+                    .support
+                    .as_ref()
+                    .filter(|s| s.building.goal_already_complete())
+                    .map(|s| &s.unit)
+                    .is_some_and(gas_unit_waiting_minerals)
+                    || self
+                        .advanced
+                        .as_ref()
+                        .filter(|_| !self.reaper_capped)
+                        .is_some_and(gas_unit_waiting_minerals);
+                if !defer_mineral_combat && slot_free(&self.combat) {
                     return Ok(Some(Choice::Army(&self.combat)));
+                }
+                if wide_gap && !defer_mineral_combat {
+                    // Wide mid-opening supply gap: fall through to `macro_plan::reserve()` so
+                    // idle tech/addons/upgrades/production keep cycling while worker escrow
+                    // stays protected in `macro_plan` (#786).
+                    return Ok(None);
                 }
                 return Ok(Some(Choice::Save));
             }
@@ -1163,5 +1233,22 @@ mod tests {
         world.tick = 2740;
         assert!(opening.observe(&world, Some(job), true).is_none());
         assert_eq!(opening.release, Some((2740, "anti_handoff")));
+    }
+
+    #[test]
+    fn w31_below_wide_supply_gap_preserves_tight_openings_and_unlocks_mid_opening_gaps() {
+        // Tight early openings (<= 24 supply) and imminent steps (<= 3 supply away) stay locked.
+        assert!(!below_wide_supply_gap(13, 14.0));
+        assert!(!below_wide_supply_gap(15, 19.0));
+        assert!(!below_wide_supply_gap(18, 22.0));
+        assert!(!below_wide_supply_gap(20, 24.0));
+        assert!(!below_wide_supply_gap(31, 34.0));
+        assert!(!below_wide_supply_gap(43, 46.0));
+
+        // Mid-opening supply gaps (> 24 threshold and >= 4 supply remaining) unlock production.
+        assert!(below_wide_supply_gap(28, 34.0));
+        assert!(below_wide_supply_gap(34, 44.0));
+        assert!(below_wide_supply_gap(38, 46.0));
+        assert!(below_wide_supply_gap(42, 50.0));
     }
 }

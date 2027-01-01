@@ -451,6 +451,7 @@ pub fn play(
     let opponent = game.opponent_requested();
     let mut resolved_opponent =
         opponent.filter(|&r| r != mothman::transport::game::Sc2Race::Random);
+    runtime.set_pro_known_enemy_race(resolved_opponent.and_then(sc2_race_to_pro_idx));
     let mut enemy_race_reveal_tick: Option<u32> = None;
     let mut auto_pro_book = false;
     let mut is_tactical_drill = false;
@@ -907,6 +908,7 @@ pub fn play(
         {
             resolved_opponent = Some(revealed);
             enemy_race_reveal_tick = Some(world.tick);
+            runtime.set_pro_known_enemy_race(sc2_race_to_pro_idx(revealed));
             if let Some(tracker) = macro_tracker.as_mut() {
                 tracker.set_opponent(revealed);
             }
@@ -1079,6 +1081,7 @@ pub fn play(
                         auto_pro_book,
                         resolved_opponent.is_some(),
                         script.release,
+                        has_early_production_facility(&world, race),
                     )
                 {
                     record_blocked_expansion_pad(&mut blocked_expansion_pads, pad, world.tick);
@@ -1141,6 +1144,7 @@ pub fn play(
             auto_pro_book,
             resolved_opponent.is_some(),
             script.release,
+            has_early_production_facility(&world, race),
         );
         let mut frame = macro_plan::Frame::observe_with_handoff(
             &world,
@@ -1455,6 +1459,7 @@ pub fn play(
             auto_pro_book,
             resolved_opponent.is_some(),
             script.release,
+            has_early_production_facility(&world, race),
         );
         let detect_alert = seen_cloak_burrow || meta_adv.need_mobile_detector || pad_needs_detector;
         apply_playstyle_tilt(
@@ -2041,7 +2046,6 @@ pub fn play(
                         let p = if meta_adv.active {
                             meta_adv.intent_probs[mm::INTENT_ARMY_DEF]
                                 .max(meta_adv.intent_probs[mm::INTENT_TIMING_PUSH])
-                                .max(0.75)
                         } else {
                             0.75
                         };
@@ -2091,21 +2095,16 @@ pub fn play(
                             macro_plan::SoftMacroAction::Support(vik),
                         );
                     }
-                    if (resolved_opponent == Some(mothman::transport::game::Sc2Race::Terran)
-                        || (meta_adv.active && meta_adv.comp_probs[mm::COMP_CYCLONE] >= 0.35))
-                        && let Some(cyc) = support_tech::Plan::observe_cyclone(&world, &data)
+                    if (if meta_adv.active {
+                        meta_adv.comp_probs[mm::COMP_CYCLONE] >= 0.35
+                    } else {
+                        resolved_opponent == Some(mothman::transport::game::Sc2Race::Terran)
+                    }) && let Some(cyc) = support_tech::Plan::observe_cyclone(&world, &data)
                         && cyc.unit.total_units() < 3
                     {
                         let existing = cyc.unit.total_units() as f32;
                         let p = if meta_adv.active {
-                            if resolved_opponent == Some(mothman::transport::game::Sc2Race::Terran)
-                            {
-                                meta_adv.comp_probs[mm::COMP_CYCLONE]
-                                    .max(meta_adv.intent_probs[mm::INTENT_ARMY_DEF] * 0.85)
-                                    .max(0.52)
-                            } else {
-                                meta_adv.comp_probs[mm::COMP_CYCLONE]
-                            }
+                            meta_adv.comp_probs[mm::COMP_CYCLONE]
                         } else {
                             0.50
                         };
@@ -2358,7 +2357,7 @@ pub fn play(
                             research::Step::observe(project.goal, &world, &data, &frame.combat)
                     {
                         let p = if meta_adv.active {
-                            meta_adv.research_probs[mm::RES_CORE_UNIT].max(0.65)
+                            meta_adv.research_probs[mm::RES_CORE_UNIT]
                         } else {
                             0.70
                         };
@@ -2388,7 +2387,7 @@ pub fn play(
                             research::CONCUSSIVE_SHELLS => (
                                 "t_concussive",
                                 if meta_adv.active {
-                                    meta_adv.research_probs[mm::RES_CORE_UNIT].max(0.35)
+                                    meta_adv.research_probs[mm::RES_CORE_UNIT]
                                 } else {
                                     0.40
                                 },
@@ -2396,7 +2395,7 @@ pub fn play(
                             research::PERSONAL_CLOAKING => (
                                 "t_cloak",
                                 if meta_adv.active {
-                                    meta_adv.comp_probs[mm::COMP_GHOST_EMP].max(0.40)
+                                    meta_adv.comp_probs[mm::COMP_GHOST_EMP]
                                 } else {
                                     0.40
                                 },
@@ -2404,7 +2403,7 @@ pub fn play(
                             research::DRILLING_CLAWS => (
                                 "t_drill_claws",
                                 if meta_adv.active {
-                                    meta_adv.comp_probs[mm::COMP_WIDOW_MINE].max(0.40)
+                                    meta_adv.comp_probs[mm::COMP_WIDOW_MINE]
                                 } else {
                                     0.35
                                 },
@@ -2441,7 +2440,6 @@ pub fn play(
                             meta_adv.research_probs[mm::RES_ATK_ARM_1]
                                 .max(meta_adv.research_probs[mm::RES_ATK_ARM_2_3])
                                 .max(meta_adv.intent_probs[mm::INTENT_TECH_UPG])
-                                .max(0.60)
                         } else {
                             0.62
                         };
@@ -2471,7 +2469,7 @@ pub fn play(
                             research::Step::build_only(OpeningBuilding::Armory, &world, &data, 1)
                     {
                         let p = if meta_adv.active {
-                            meta_adv.research_probs[mm::RES_ATK_ARM_2_3].max(0.58)
+                            meta_adv.research_probs[mm::RES_ATK_ARM_2_3]
                         } else {
                             0.58
                         };
@@ -2843,7 +2841,6 @@ pub fn play(
                             meta_adv.research_probs[mm::RES_ATK_ARM_1]
                                 .max(meta_adv.research_probs[mm::RES_ATK_ARM_2_3])
                                 .max(meta_adv.intent_probs[mm::INTENT_TECH_UPG])
-                                .max(0.58)
                         } else {
                             0.60
                         };
@@ -2914,7 +2911,6 @@ pub fn play(
                         let p = if meta_adv.active {
                             meta_adv.comp_probs[mm::COMP_WARP_PRISM]
                                 .max(meta_adv.intent_probs[mm::INTENT_TIMING_PUSH] * 0.80)
-                                .max(0.58)
                         } else {
                             0.58
                         };
@@ -2928,28 +2924,40 @@ pub fn play(
                             macro_plan::SoftMacroAction::Support(wp),
                         );
                     }
+                    let has_storm = world.upgrades.contains(&research::PSI_STORM);
+                    let storm_in_progress = special_upgrades
+                        .iter()
+                        .find(|p| p.goal.upgrade.id == research::PSI_STORM)
+                        .is_some_and(|p| {
+                            let ab = p.goal.upgrade.ability;
+                            world.allies.values().any(|u| {
+                                u.kind == 68
+                                    && u.health > 0.
+                                    && !world.dead_units.contains(&u.tag)
+                                    && u.orders.iter().any(|o| o.ability == ab)
+                            })
+                        });
                     if has_twilight
                         && let Some(ht) = support_tech::Plan::observe_high_templar(&world, &data)
+                        && protoss_high_templar_allowed(
+                            ht.unit.total_units(),
+                            has_storm,
+                            storm_in_progress,
+                        )
                     {
                         let existing = ht.unit.total_units() as f32;
-                        let pvz_archon_floor =
-                            if resolved_opponent == Some(mothman::transport::game::Sc2Race::Zerg) {
-                                0.62
-                            } else {
-                                0.0
-                            };
+                        // Remove hardcoded pvz_archon_floor / *1.25 override so MacroMeta's
+                        // calibrated COMP_HT_STORM_ARCHON probability steers HT/Archon tech (#787).
                         let p = if meta_adv.active {
                             let ht_cal = macro_meta.calibrated_comp_prob(
                                 mm::COMP_HT_STORM_ARCHON,
                                 meta_adv.comp_probs[mm::COMP_HT_STORM_ARCHON],
                             );
-                            (meta_adv.comp_probs[mm::COMP_HT_STORM_ARCHON] * 1.25)
+                            meta_adv.comp_probs[mm::COMP_HT_STORM_ARCHON]
                                 .max(ht_cal)
                                 .min(0.95)
-                                .max(meta_adv.research_probs[mm::RES_SPLASH_TECH] * 0.85)
-                                .max(pvz_archon_floor)
                         } else {
-                            0.55_f32.max(pvz_archon_floor)
+                            0.55
                         };
                         push_soft(
                             &mut frame,
@@ -3228,7 +3236,11 @@ pub fn play(
                             push_soft(
                                 &mut frame,
                                 "p_twilight",
-                                tw_sig.max(0.74),
+                                if meta_adv.active {
+                                    tw_sig
+                                } else {
+                                    tw_sig.max(0.74)
+                                },
                                 0.0,
                                 1.0,
                                 true,
@@ -3258,7 +3270,6 @@ pub fn play(
                             let p = if meta_adv.active {
                                 meta_adv.research_probs[mm::RES_CORE_UNIT]
                                     .max(meta_adv.comp_probs[mm::COMP_STALKER] * 0.90)
-                                    .max(blink_floor)
                             } else {
                                 blink_floor
                             };
@@ -3282,7 +3293,7 @@ pub fn play(
                             )
                         {
                             let p = if meta_adv.active {
-                                meta_adv.research_probs[mm::RES_CORE_UNIT].max(0.68)
+                                meta_adv.research_probs[mm::RES_CORE_UNIT]
                             } else {
                                 0.68
                             };
@@ -3307,7 +3318,7 @@ pub fn play(
                                 has_robo_bay && has_colossus_or_pending,
                                 "p_lance",
                                 if meta_adv.active {
-                                    meta_adv.research_probs[mm::RES_SPLASH_TECH].max(0.55)
+                                    meta_adv.research_probs[mm::RES_SPLASH_TECH]
                                 } else {
                                     0.60
                                 },
@@ -3318,9 +3329,8 @@ pub fn play(
                                 if meta_adv.active {
                                     meta_adv.comp_probs[mm::COMP_HT_STORM_ARCHON]
                                         .max(meta_adv.research_probs[mm::RES_SPLASH_TECH])
-                                        .max(0.76)
                                 } else {
-                                    0.72
+                                    0.85
                                 },
                             ),
                             _ => (false, "", 0.0),
@@ -4046,7 +4056,6 @@ pub fn play(
                     let p = if meta_adv.active {
                         meta_adv.comp_probs[mm::COMP_BANELING]
                             .max(meta_adv.endgame_probs[mm::EG_STARVE_MAP_SPLIT])
-                            .max(0.56)
                     } else {
                         0.56
                     };
@@ -4070,7 +4079,7 @@ pub fn play(
                             has_hydra_den && hydra_total >= 1,
                             "z_hydra_upg",
                             if meta_adv.active {
-                                meta_adv.research_probs[mm::RES_CORE_UNIT].max(0.62)
+                                meta_adv.research_probs[mm::RES_CORE_UNIT]
                             } else {
                                 0.62
                             },
@@ -4085,7 +4094,7 @@ pub fn play(
                                 }),
                             "z_bane_speed",
                             if meta_adv.active {
-                                meta_adv.comp_probs[mm::COMP_BANELING].max(0.55)
+                                meta_adv.comp_probs[mm::COMP_BANELING]
                             } else {
                                 0.55
                             },
@@ -4096,7 +4105,6 @@ pub fn play(
                             if meta_adv.active {
                                 meta_adv.endgame_probs[mm::EG_STARVE_MAP_SPLIT]
                                     .max(meta_adv.research_probs[mm::RES_CORE_UNIT] * 0.55)
-                                    .max(0.52)
                             } else {
                                 0.52
                             },
@@ -4105,12 +4113,9 @@ pub fn play(
                             has_lair || (world.tick >= 4032 && world.vespene >= 100),
                             "z_ol_speed",
                             if meta_adv.active {
-                                meta_adv.research_probs[mm::RES_OVERLORD_SPEED]
-                                    .max(
-                                        meta_adv.intel_probs[mm::INTEL_VISION_PERIMETER_SPREAD]
-                                            * 0.85,
-                                    )
-                                    .max(0.45)
+                                meta_adv.research_probs[mm::RES_OVERLORD_SPEED].max(
+                                    meta_adv.intel_probs[mm::INTEL_VISION_PERIMETER_SPREAD] * 0.85,
+                                )
                             } else {
                                 0.55
                             },
@@ -4119,7 +4124,7 @@ pub fn play(
                             has_hive,
                             "z_adrenal",
                             if meta_adv.active {
-                                meta_adv.research_probs[mm::RES_HIVE_T3_TECH].max(0.62)
+                                meta_adv.research_probs[mm::RES_HIVE_T3_TECH]
                             } else {
                                 0.62
                             },
@@ -4135,7 +4140,7 @@ pub fn play(
                                 }),
                             "z_lurker_upg",
                             if meta_adv.active {
-                                meta_adv.research_probs[mm::RES_SPLASH_TECH].max(0.62)
+                                meta_adv.research_probs[mm::RES_SPLASH_TECH]
                             } else {
                                 0.62
                             },
@@ -4150,7 +4155,7 @@ pub fn play(
                                 }),
                             "z_ultra_upg",
                             if meta_adv.active {
-                                meta_adv.comp_probs[mm::COMP_VIPER_ULTRA].max(0.62)
+                                meta_adv.comp_probs[mm::COMP_VIPER_ULTRA]
                             } else {
                                 0.62
                             },
@@ -4239,7 +4244,6 @@ pub fn play(
                         meta_adv.research_probs[mm::RES_ATK_ARM_1]
                             .max(meta_adv.research_probs[mm::RES_ATK_ARM_2_3])
                             .max(meta_adv.intent_probs[mm::INTENT_TECH_UPG])
-                            .max(0.62)
                     } else {
                         0.62
                     };
@@ -4371,6 +4375,7 @@ pub fn play(
             auto_pro_book,
             resolved_opponent.is_some(),
             script.release,
+            has_early_production_facility(&world, race),
         );
         frame.set_early_midgame(post_opening);
         // Post-expand `PvZ-ANTI-EARLY-POOL` emergency survival (#670 / #5260172):
@@ -4570,10 +4575,12 @@ pub fn play(
                     census,
                     (&structures, &contacts),
                 );
-                frame.prefer_army = decision.prefer_army;
+                frame.prefer_army |= decision.prefer_army;
+                frame.believed_enemy_army = decision.inference.believed_army;
                 strategy_rows.extend(decision.row);
                 Some((decision.inference, decision.mineral_rate))
             } else {
+                frame.believed_enemy_army = contacts.retained_unweighted();
                 None
             };
             let recommendation = if neural {
@@ -6469,20 +6476,75 @@ fn propose_early_bunker_garrison(
     loaded
 }
 
+/// Map known `Sc2Race` to `ProCombat`'s race index (`0 = Terran, 1 = Protoss, 2 = Zerg`)
+/// so `actor_feats[0..9]` 9-way matchup 1-hot never defaults to Terran when enemy race is known (#787).
+fn sc2_race_to_pro_idx(race: mothman::transport::game::Sc2Race) -> Option<usize> {
+    match race {
+        mothman::transport::game::Sc2Race::Terran => Some(0),
+        mothman::transport::game::Sc2Race::Protoss => Some(1),
+        mothman::transport::game::Sc2Race::Zerg => Some(2),
+        mothman::transport::game::Sc2Race::Random => None,
+    }
+}
+
+/// Minimum tick (`3:30 = 4704L`) at which a `"pressure"` opening-book release may unlock
+/// post-opening midgame macro once early production/tech is down (#786).
+const PRESSURE_POST_OPENING_MIN_TICK: u32 = 4_704;
+
+/// Whether the player has at least one non-hall early production or tech structure
+/// (started or completed) so a `"pressure"` book release at >= 3:30 can cleanly unlock
+/// post-opening macro (#786).
+fn has_early_production_facility(world: &World, race: WorkerRace) -> bool {
+    world.allies.values().any(|u| {
+        u.health > 0.0
+            && !u.hallucination
+            && !world.dead_units.contains(&u.tag)
+            && match race {
+                WorkerRace::Terran => matches!(u.kind, 21 | 46 | 27 | 43 | 28 | 44),
+                WorkerRace::Protoss => matches!(u.kind, 62 | 133 | 71 | 67 | 72),
+                WorkerRace::Zerg => matches!(u.kind, 89 | 96 | 97 | 100 | 101),
+            }
+    })
+}
+
+/// Gate Protoss High Templar warping so un-morphed HT spam never drains 900-1500g and
+/// starves Stalkers/Immortals/Colossi/Storm (#786):
+/// - Without Psi Storm researched or in progress: cap un-morphed HTs at 2 (one Archon pair;
+///   once those 2 merge into an Archon, count drops back to 0 and the next pair can warp).
+/// - With Psi Storm researched or in progress: allow up to 6 active HTs.
+fn protoss_high_templar_allowed(
+    unmorphed_hts: u32,
+    has_storm: bool,
+    storm_in_progress: bool,
+) -> bool {
+    if has_storm || storm_in_progress {
+        unmorphed_hts < 6
+    } else {
+        unmorphed_hts < 2
+    }
+}
+
 /// Single source of truth for opening-to-midgame handoff across macro, ops, squads, and
 /// transports (replaces duplicated `tick >= 6720` clock walls while keeping `openings48`
-/// 48/48 zero-drift on Cheese, explicit books, drills, unresolved Random, and `"pressure"`
-/// early-skirmish releases, #660).
+/// 48/48 zero-drift on Cheese, explicit books, drills, unresolved Random, `"anti_handoff"`,
+/// and `< 3:30` `"pressure"` skirmishes; unlocks `"pressure"` macro cleanly once
+/// `tick >= 4704` (3:30) and early production is down, #660/#786).
 fn is_post_opening(
     tick: u32,
     auto_pro_book: bool,
     resolved_opponent: bool,
     book_release: Option<(u32, &'static str)>,
+    has_early_prod: bool,
 ) -> bool {
     let clean_handoff = auto_pro_book
         && resolved_opponent
         && matches!(book_release, Some((_, "past_opening" | "handoff")));
-    clean_handoff || tick >= mothman::local::macro_meta::MACRO_META_MIN_TICK
+    let pressure_handoff = auto_pro_book
+        && resolved_opponent
+        && has_early_prod
+        && tick >= PRESSURE_POST_OPENING_MIN_TICK
+        && matches!(book_release, Some((_, "pressure")));
+    clean_handoff || pressure_handoff || tick >= mothman::local::macro_meta::MACRO_META_MIN_TICK
 }
 
 /// Compute Protoss Oracle production probability for the unified soft-utility allocator (#764).
@@ -6594,7 +6656,11 @@ fn apply_playstyle_tilt(
         // rather than splintering into runbys/flanks (#648).
         meta_adv.intent_probs[mm::INTENT_TIMING_PUSH] =
             (meta_adv.intent_probs[mm::INTENT_TIMING_PUSH] + 0.15).min(1.0);
-        meta_adv.prefer_army = true;
+        // Force army-first posture through the sharp 2-base push window (<= 7:30 = 10080L),
+        // then let MacroMeta's calibrated posture govern the 3rd/4th-base transition (#786).
+        if tick < TIMING_ATTACK_HOLD_THIRD_UNTIL + 1_344 {
+            meta_adv.prefer_army = true;
+        }
         ops_directives.p_main_push = (ops_directives.p_main_push + 0.15).min(1.0);
         meta_adv.research_probs[mm::RES_CORE_UNIT] =
             (meta_adv.research_probs[mm::RES_CORE_UNIT] + 0.12).min(1.0);
@@ -6616,12 +6682,10 @@ fn apply_playstyle_tilt(
                     (meta_adv.comp_probs[mm::COMP_ORACLE] + 0.08).min(1.0);
             }
         }
-        // Tighter < 8:00 (10752L) 3rd-base eco during the sharp 2-base timing window.
-        let timing_eco_end = if race == WorkerRace::Zerg {
-            10_752
-        } else {
-            11_500
-        };
+        // Align Timing eco throttle with `TIMING_ATTACK_HOLD_THIRD_UNTIL` (6:30 = 8736L)
+        // so 2-base Timing transitions cleanly into a 3rd base and worker growth right after
+        // the push launches instead of deadlocking at 2 bases / 38 workers until 8:33 (#786).
+        let timing_eco_end = TIMING_ATTACK_HOLD_THIRD_UNTIL;
         if tick < timing_eco_end && meta_adv.has_eco_targets {
             meta_adv.eco_targets[mm::ECO_ACTIVE_BASES] =
                 (meta_adv.eco_targets[mm::ECO_ACTIVE_BASES] * 0.88).max(0.25);
@@ -7201,6 +7265,8 @@ fn zerg_heavy_air_threat(
 
 /// Zerg Lurker utility probability: completely suppressed (`0.0`) against heavy capital/pure
 /// air so Zerg never sacrifices Hydralisks into ground-only Lurkers vs Battlecruisers/Carriers.
+/// When `meta_active == true`, honors MacroMeta probabilities directly without hardcoded
+/// matchup floor overrides (`zvp_lurker_floor` applies strictly to the `!meta_active` fallback, #787).
 fn zerg_lurker_comp_prob(
     heavy_air_threat: bool,
     meta_active: bool,
@@ -7213,10 +7279,7 @@ fn zerg_lurker_comp_prob(
         return 0.0;
     }
     if meta_active {
-        comp_lurker
-            .max(res_splash * 0.85)
-            .max(intent_tech * 0.65)
-            .max(zvp_lurker_floor)
+        comp_lurker.max(res_splash * 0.85).max(intent_tech * 0.65)
     } else {
         0.62_f32.max(zvp_lurker_floor)
     }
@@ -8885,50 +8948,136 @@ mod rejection_tests {
     #[test]
     fn w21_is_post_opening_hands_off_cleanly_without_breaking_pressure_or_cheese() {
         // Active book (release = None) stays false before 5:00.
-        assert!(!is_post_opening(5_500, true, true, None));
+        assert!(!is_post_opening(5_500, true, true, None, true));
         // Clean book handoffs unlock immediately at 3:45-4:45.
-        assert!(is_post_opening(5_500, true, true, Some((5_400, "handoff"))));
         assert!(is_post_opening(
             5_500,
             true,
             true,
-            Some((5_400, "past_opening"))
+            Some((5_400, "handoff")),
+            true
         ));
-        // Anti-cheese "anti_handoff" (3:20) and early-skirmish "pressure" releases must NOT
-        // trigger premature mid-game before 5:00 (#679).
+        assert!(is_post_opening(
+            5_500,
+            true,
+            true,
+            Some((5_400, "past_opening")),
+            true
+        ));
+        // Anti-cheese "anti_handoff" (3:20) and early < 3:30 "pressure" skirmishes stay gated.
         assert!(!is_post_opening(
             4_500,
             true,
             true,
-            Some((4_480, "anti_handoff"))
+            Some((4_480, "anti_handoff")),
+            true
         ));
         assert!(!is_post_opening(
             3_000,
             true,
             true,
-            Some((2_900, "pressure"))
+            Some((2_900, "pressure")),
+            true
+        ));
+        // Pressure release >= 3:30 (4704L) unlocks macro cleanly once production is down (#786).
+        assert!(is_post_opening(
+            4_704,
+            true,
+            true,
+            Some((2_900, "pressure")),
+            true
+        ));
+        assert!(!is_post_opening(
+            4_704,
+            true,
+            true,
+            Some((2_900, "pressure")),
+            false
         ));
         // Unresolved Random opponent or non-auto-book (Cheese/explicit study/drills) stay at 6720.
         assert!(!is_post_opening(
             5_500,
             true,
             false,
-            Some((5_400, "handoff"))
+            Some((5_400, "handoff")),
+            true
         ));
         assert!(!is_post_opening(
             5_500,
             false,
             true,
-            Some((5_400, "handoff"))
+            Some((5_400, "handoff")),
+            true
         ));
         // 5:00 backstop (6720L) always activates cleanly.
-        assert!(is_post_opening(6_720, false, false, None));
+        assert!(is_post_opening(6_720, false, false, None, false));
         assert!(is_post_opening(
             6_720,
             true,
             true,
-            Some((2_900, "pressure"))
+            Some((2_900, "pressure")),
+            false
         ));
+    }
+
+    #[test]
+    fn w31_protoss_ht_cap_and_timing_eco_end_alignment() {
+        // Without Storm researched or in progress, cap un-morphed HTs at 2 (one Archon pair).
+        assert!(protoss_high_templar_allowed(0, false, false));
+        assert!(protoss_high_templar_allowed(1, false, false));
+        assert!(!protoss_high_templar_allowed(2, false, false));
+        assert!(!protoss_high_templar_allowed(5, false, false));
+
+        // With Storm in progress or researched, allow up to 6 active HTs.
+        assert!(protoss_high_templar_allowed(2, false, true));
+        assert!(protoss_high_templar_allowed(5, true, false));
+        assert!(!protoss_high_templar_allowed(6, true, false));
+
+        // Timing eco throttle lifts at TIMING_ATTACK_HOLD_THIRD_UNTIL (8736L = 6:30).
+        let mut meta_before = mothman::local::macro_meta::MacroMetaAdvice {
+            active: true,
+            has_eco_targets: true,
+            eco_targets: [0.50; mothman::local::macro_meta::NUM_ECO_TARGETS_V7],
+            ..Default::default()
+        };
+        let mut ops_before = operations::squads::OpsDirectives::default();
+        apply_playstyle_tilt(
+            TIMING_ATTACK_HOLD_THIRD_UNTIL - 1,
+            true,
+            WorkerRace::Protoss,
+            false,
+            false,
+            true,
+            &mut meta_before,
+            &mut ops_before,
+        );
+        assert!(
+            meta_before.eco_targets[mothman::local::macro_meta::ECO_ACTIVE_BASES] < 0.50,
+            "before 6:30 Timing must still tighten 2-base eco targets"
+        );
+
+        let mut meta_after = mothman::local::macro_meta::MacroMetaAdvice {
+            active: true,
+            has_eco_targets: true,
+            eco_targets: [0.50; mothman::local::macro_meta::NUM_ECO_TARGETS_V7],
+            ..Default::default()
+        };
+        let mut ops_after = operations::squads::OpsDirectives::default();
+        apply_playstyle_tilt(
+            TIMING_ATTACK_HOLD_THIRD_UNTIL,
+            true,
+            WorkerRace::Protoss,
+            false,
+            false,
+            true,
+            &mut meta_after,
+            &mut ops_after,
+        );
+        assert!(
+            (meta_after.eco_targets[mothman::local::macro_meta::ECO_ACTIVE_BASES] - 0.50).abs()
+                < 1e-6,
+            "at 6:30 (8736L) Timing eco throttle must lift for 3rd-base transition"
+        );
     }
 
     #[test]
@@ -8949,9 +9098,12 @@ mod rejection_tests {
         assert!(!zerg_heavy_air_threat(0, 200.0, 100.0)); // below 400 value floor
         assert!(!zerg_heavy_air_threat(1, 200.0, 1200.0)); // 1 capital air + heavy ground
 
-        // 3. Normal ground-heavy ZvP keeps z_lurker active cleanly.
+        // 3. Normal ground-heavy ZvP honors MacroMeta directly when active (no hardcoded 0.72 floor),
+        //    retaining the floor only for the !meta_active fallback (#787).
         let p_ground = zerg_lurker_comp_prob(false, true, 0.40, 0.50, 0.30, 0.72);
-        assert!((p_ground - 0.72).abs() < 1e-6);
+        assert!((p_ground - 0.425).abs() < 1e-6);
+        let p_fallback = zerg_lurker_comp_prob(false, false, 0.0, 0.0, 0.0, 0.72);
+        assert!((p_fallback - 0.72).abs() < 1e-6);
     }
 
     #[test]

@@ -157,6 +157,10 @@ impl Runtime {
         self.tactical.configure_pro_policy(config)
     }
 
+    pub fn set_pro_known_enemy_race(&mut self, race: Option<usize>) {
+        self.tactical.set_pro_known_enemy_race(race);
+    }
+
     pub fn has_pro_worker_policy(&self) -> bool {
         self.tactical.has_pro_worker_policy()
     }

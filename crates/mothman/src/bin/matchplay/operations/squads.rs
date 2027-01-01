@@ -1393,15 +1393,32 @@ impl SquadManager {
                 })
                 .collect();
             spent_hts.sort_unstable_by_key(|u| u.tag);
-            if spent_hts.len() >= 2
-                && dist(
-                    (spent_hts[0].x, spent_hts[0].y),
-                    (spent_hts[1].x, spent_hts[1].y),
-                ) <= 14.0
-            {
-                let pair = vec![spent_hts[0].tag, spent_hts[1].tag];
-                owned.insert(pair[0]);
-                owned.insert(pair[1]);
+            // Pick the closest eligible pair rather than only checking `(spent_hts[0], spent_hts[1])`,
+            // so one stranded HT never blocks merging two adjacent HTs (and allow 28t merge radius
+            // pre-Storm so two HTs warped at main/natural Pylons merge reliably, #786).
+            let max_merge_dist = if has_storm { 14.0 } else { 28.0 };
+            let mut best_pair: Option<(f32, u64, u64)> = None;
+            for i in 0..spent_hts.len() {
+                for j in (i + 1)..spent_hts.len() {
+                    let a = spent_hts[i];
+                    let b = spent_hts[j];
+                    let d = dist((a.x, a.y), (b.x, b.y));
+                    if d <= max_merge_dist
+                        && best_pair.is_none_or(|(bd, ba, bb)| {
+                            d.total_cmp(&bd)
+                                .then_with(|| a.tag.cmp(&ba))
+                                .then_with(|| b.tag.cmp(&bb))
+                                .is_lt()
+                        })
+                    {
+                        best_pair = Some((d, a.tag, b.tag));
+                    }
+                }
+            }
+            if let Some((_, a, b)) = best_pair {
+                let pair = vec![a, b];
+                owned.insert(a);
+                owned.insert(b);
                 self.last_archon_tick = now;
                 external.push(Candidate {
                     source: SQUAD_SOURCE,
@@ -3328,5 +3345,62 @@ mod tests {
             mgr.squads.is_empty(),
             "Spot squad must expire past 2016L TTL"
         );
+    }
+
+    #[test]
+    fn w31_archon_morph_picks_closest_eligible_pair_when_first_ht_is_isolated() {
+        let mut mgr = SquadManager::default();
+        let mut data = UnitData::default();
+        data.units.insert(
+            75,
+            UnitType {
+                mineral_cost: 50,
+                vespene_cost: 150,
+                food_required: 2.0,
+                ..Default::default()
+            },
+        );
+        let map = open_map();
+        let mut w = World {
+            tick: 10_000,
+            ..Default::default()
+        };
+        // Tag 1 is stranded far away at (120, 120); tags 2 and 3 are near each other at main/nat.
+        for (tag, x, y) in [(1, 120.0, 120.0), (2, 20.0, 20.0), (3, 38.0, 20.0)] {
+            w.allies.insert(
+                tag,
+                Unit {
+                    tag,
+                    kind: 75,
+                    x,
+                    y,
+                    health: 40.0,
+                    health_max: 40.0,
+                    shield: 40.0,
+                    shield_max: 40.0,
+                    energy: 50.0,
+                    progress: 1.0,
+                    ..Default::default()
+                },
+            );
+        }
+        let mut ext = Vec::new();
+        let owned = mgr.plan(
+            &w,
+            &data,
+            &map,
+            Some((20.0, 20.0)),
+            &[1, 2, 3],
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            OpsDirectives::default(),
+            &mut ext,
+        );
+        let morph = ext
+            .iter()
+            .find(|c| c.ability == MORPH_ARCHON)
+            .expect("closest HT pair (2, 3) must morph into Archon despite isolated HT #1");
+        assert_eq!(morph.tags, vec![2, 3]);
+        assert!(owned.contains(&2) && owned.contains(&3) && !owned.contains(&1));
     }
 }

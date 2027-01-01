@@ -2436,6 +2436,7 @@ struct WorkerV2LogRecord<'a> {
 #[derive(Default)]
 pub struct ProPolicyState {
     config: ProPolicyConfig,
+    known_enemy_race: Option<usize>,
     q_beta_override: Option<[f32; 3]>,
     model: Option<Arc<ProCombatBundle>>,
     weights_sha256: Option<String>,
@@ -2453,6 +2454,10 @@ pub struct ProPolicyState {
 impl ProPolicyState {
     pub fn is_active(&self) -> bool {
         self.config.policy.is_active()
+    }
+
+    pub fn set_known_enemy_race(&mut self, race: Option<usize>) {
+        self.known_enemy_race = race.filter(|&r| r < 3);
     }
 
     pub fn config(&self) -> &ProPolicyConfig {
@@ -3844,7 +3849,10 @@ impl ProPolicyState {
         };
 
         let own_race_idx = detect_own_race_idx(world, data, &sorted_tags);
-        let enemy_race_idx = detect_enemy_race_idx(data, &visible_enemies);
+        let enemy_race_idx = self
+            .known_enemy_race
+            .or_else(|| detect_enemy_race_idx_opt(data, &visible_enemies))
+            .unwrap_or(0);
         let home_halls: Vec<(f32, f32)> = world
             .allies
             .values()
@@ -6216,15 +6224,26 @@ fn detect_own_race_idx(world: &World, data: &UnitData, tags: &[u64]) -> usize {
     0
 }
 
-fn detect_enemy_race_idx(data: &UnitData, enemies: &[&Unit]) -> usize {
+fn detect_enemy_race_idx_opt(data: &UnitData, enemies: &[&Unit]) -> Option<usize> {
     for &e in enemies {
         if let Some(k) = data.units.get(&e.kind)
             && let Some(r) = race_idx_from_unit(k.race)
         {
-            return r;
+            return Some(r);
         }
     }
-    0
+    None
+}
+
+#[cfg(test)]
+fn resolve_enemy_race_idx(
+    known_enemy_race: Option<usize>,
+    data: &UnitData,
+    enemies: &[&Unit],
+) -> usize {
+    known_enemy_race
+        .or_else(|| detect_enemy_race_idx_opt(data, enemies))
+        .unwrap_or(0)
 }
 
 fn nearest_friendly_hall_center(world: &World, tags: &[u64]) -> Option<(f32, f32)> {
@@ -18569,5 +18588,37 @@ mod tests {
         let mut edge_target = unit(5, 126, 50.0 + 5.45, 129.0);
         edge_target.radius = 0.875;
         assert!(immobile_attack_in_range(&roach, &roach_kind, &edge_target));
+    }
+
+    #[test]
+    fn w31_known_enemy_race_prevents_defaulting_matchup_to_terran() {
+        let mut data = UnitData::default();
+        // Neutral / unmapped enemy unit with race == 0 (unknown).
+        data.units.insert(
+            999,
+            crate::world::UnitType {
+                race: 0,
+                ..Default::default()
+            },
+        );
+        let unknown_enemy = unit(1, 999, 30.0, 30.0);
+        // Without known_enemy_race, unknown unit defaults to 0 (Terran).
+        assert_eq!(resolve_enemy_race_idx(None, &data, &[&unknown_enemy]), 0);
+        // With known_enemy_race = Some(2) (Zerg) or Some(1) (Protoss), ProCombat uses exact
+        // opponent race instead of silently defaulting actor_feats[0..9] to Terran (#787).
+        let mut st = ProPolicyState::default();
+        st.set_known_enemy_race(Some(2));
+        assert_eq!(
+            resolve_enemy_race_idx(st.known_enemy_race, &data, &[&unknown_enemy]),
+            2
+        );
+        st.set_known_enemy_race(Some(1));
+        assert_eq!(
+            resolve_enemy_race_idx(st.known_enemy_race, &data, &[&unknown_enemy]),
+            1
+        );
+        // Out-of-range race values are ignored safely.
+        st.set_known_enemy_race(Some(9));
+        assert_eq!(st.known_enemy_race, None);
     }
 }

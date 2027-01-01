@@ -174,6 +174,10 @@ impl Memory {
         self.pro_policy.configure(config)
     }
 
+    pub fn set_pro_known_enemy_race(&mut self, race: Option<usize>) {
+        self.pro_policy.set_known_enemy_race(race);
+    }
+
     pub fn has_pro_worker_policy(&self) -> bool {
         self.pro_policy.has_worker_policy()
     }

@@ -13048,38 +13048,6 @@
           }
         },
         {
-          "count_basis": "live-or-in-progress",
-          "directives": {
-            "chrono": false,
-            "parallel": false,
-            "placement": "auto",
-            "pull_off_gas": 0,
-            "resaturate_gas": false,
-            "swap_addon": null
-          },
-          "index": 3,
-          "kind": "build",
-          "prereqs": [],
-          "producer_slot": "worker",
-          "target_count": 2,
-          "target_sym": "refinery",
-          "tech": {
-            "build_frames": 480,
-            "gas_cost": 0,
-            "mineral_cost": 75,
-            "spawn_count": 1,
-            "supply_cost": 0,
-            "supply_provided": 0,
-            "unique": false
-          },
-          "trigger": {
-            "guard_sexp": null,
-            "kind": "supply",
-            "milestone_sym": null,
-            "threshold": 17
-          }
-        },
-        {
           "count_basis": "produced-or-retire",
           "directives": {
             "chrono": false,
@@ -13089,7 +13057,7 @@
             "resaturate_gas": false,
             "swap_addon": null
           },
-          "index": 4,
+          "index": 3,
           "kind": "train",
           "prereqs": [
             "barracks"
@@ -13123,7 +13091,7 @@
             "resaturate_gas": false,
             "swap_addon": null
           },
-          "index": 5,
+          "index": 4,
           "kind": "morph",
           "prereqs": [
             "barracks"
@@ -13157,7 +13125,7 @@
             "resaturate_gas": false,
             "swap_addon": null
           },
-          "index": 6,
+          "index": 5,
           "kind": "expand",
           "prereqs": [],
           "producer_slot": "worker",
@@ -13189,7 +13157,7 @@
             "resaturate_gas": false,
             "swap_addon": null
           },
-          "index": 7,
+          "index": 6,
           "kind": "train",
           "prereqs": [
             "barracks"
@@ -13223,7 +13191,7 @@
             "resaturate_gas": false,
             "swap_addon": null
           },
-          "index": 8,
+          "index": 7,
           "kind": "build",
           "prereqs": [
             "barracks"
@@ -13245,6 +13213,38 @@
             "kind": "supply",
             "milestone_sym": null,
             "threshold": 20
+          }
+        },
+        {
+          "count_basis": "live-or-in-progress",
+          "directives": {
+            "chrono": false,
+            "parallel": false,
+            "placement": "auto",
+            "pull_off_gas": 0,
+            "resaturate_gas": false,
+            "swap_addon": null
+          },
+          "index": 8,
+          "kind": "build",
+          "prereqs": [],
+          "producer_slot": "worker",
+          "target_count": 2,
+          "target_sym": "refinery",
+          "tech": {
+            "build_frames": 480,
+            "gas_cost": 0,
+            "mineral_cost": 75,
+            "spawn_count": 1,
+            "supply_cost": 0,
+            "supply_provided": 0,
+            "unique": false
+          },
+          "trigger": {
+            "guard_sexp": null,
+            "kind": "supply",
+            "milestone_sym": null,
+            "threshold": 21
           }
         },
         {

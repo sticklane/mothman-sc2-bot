@@ -805,4 +805,31 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn w31_tvt_double_gas_places_second_refinery_after_natural_and_factory() {
+        let book = catalog()
+            .lookup("TvT-DOUBLE-GAS-111-RAVEN-TANK")
+            .expect("TvT-DOUBLE-GAS-111-RAVEN-TANK");
+        let nat = book
+            .steps
+            .iter()
+            .position(|s| s.target_sym == "command-center" && s.target_count == 2)
+            .expect("natural command-center");
+        let fac = book
+            .steps
+            .iter()
+            .position(|s| s.target_sym == "factory" && s.target_count == 1)
+            .expect("factory #1");
+        let gas2 = book
+            .steps
+            .iter()
+            .position(|s| s.target_sym == "refinery" && s.target_count == 2)
+            .expect("refinery #2");
+        assert!(
+            nat < fac && fac < gas2,
+            "TvT-DOUBLE-GAS-111-RAVEN-TANK must build Natural CC ({nat}) and Factory ({fac}) BEFORE Refinery #2 ({gas2})"
+        );
+        assert_eq!(book.steps[gas2].trigger.threshold, 21.0);
+    }
 }

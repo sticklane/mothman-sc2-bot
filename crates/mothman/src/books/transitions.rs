@@ -452,6 +452,20 @@ pub fn evaluate<'a>(
     scouts: Option<&ScoutSignals>,
     lookup: impl Fn(&str) -> Option<&'a Playbook>,
 ) -> BookFront<'a> {
+    evaluate_with_options(book, world, scouts, false, lookup)
+}
+
+/// Evaluate a snapshot with optional `skip_third_expand` (for 2-base timing playbooks):
+/// any `Expand` step with `target_count >= 3` is treated as skipped/satisfied so the
+/// frontier cleanly advances through all remaining non-expand steps instead of stalling
+/// or triggering a premature handoff.
+pub fn evaluate_with_options<'a>(
+    book: &'a Playbook,
+    world: &BookWorld,
+    scouts: Option<&ScoutSignals>,
+    skip_third_expand: bool,
+    lookup: impl Fn(&str) -> Option<&'a Playbook>,
+) -> BookFront<'a> {
     let cheese_switch = book.cheese_meta.as_ref().and_then(|meta| {
         let followup = meta.followup_build_id.as_deref()?;
         if meta.fallback_macro_sec > 0.0 && world.elapsed_sec() >= meta.fallback_macro_sec {
@@ -517,11 +531,17 @@ pub fn evaluate<'a>(
     };
     let swap_reactor = has_swap(SwapAddon::Reactor);
     let swap_tech_lab = has_swap(SwapAddon::Techlab);
-    let is_satisfied = |step| satisfied(step, world, swap_reactor, swap_tech_lab);
+    let is_skipped =
+        |step: &Step| skip_third_expand && step.kind == StepKind::Expand && step.target_count >= 3;
+    let is_satisfied =
+        |step| is_skipped(step) || satisfied(step, world, swap_reactor, swap_tech_lab);
     let mut pending = steps.iter().filter(|step| !is_satisfied(*step));
     let first = pending.next();
     let all_started = first.is_none();
-    let all_done = all_started && steps.iter().all(|step| world.ready(&step.target_sym));
+    let all_done = all_started
+        && steps
+            .iter()
+            .all(|step| is_skipped(step) || world.ready(&step.target_sym));
     let handoff = aborted
         || all_started
         || predicate(&active.handoff.at_sexp, world, None, all_started, all_done);
@@ -787,5 +807,49 @@ mod tests {
                 .as_deref()
         );
         assert!(!front.cancel_unplaced_proxies);
+    }
+
+    #[test]
+    fn w31_skip_third_expand_advances_frontier_to_later_non_expand_steps() {
+        let book = catalog().lookup("ZvT-16-HATCH-MACRO").unwrap();
+        let mut world = BookWorld {
+            frame: 3000,
+            supply_used: 24,
+            supply_cap: 36,
+            workers: 22,
+            ready_bases: 2,
+            total_bases: 2,
+            natural_safe: true,
+            ..BookWorld::default()
+        };
+        world.ready_buildings.insert("hatchery".into(), 2);
+        world.total_buildings.insert("hatchery".into(), 2);
+        world.ready_buildings.insert("extractor".into(), 1);
+        world.total_buildings.insert("extractor".into(), 1);
+        world.ready_buildings.insert("spawning-pool".into(), 1);
+        world.total_buildings.insert("spawning-pool".into(), 1);
+        world.live_units.insert("overlord".into(), 3);
+        world.produced_units.insert("overlord".into(), 3);
+        world.live_units.insert("queen".into(), 2);
+        world.produced_units.insert("queen".into(), 2);
+        world.live_units.insert("zergling".into(), 4);
+        world.produced_units.insert("zergling".into(), 4);
+        world.pending_upgrades.insert("metabolic-boost".into());
+
+        // Without skip_third_expand, step 8 (hatchery x3) is the frontier head.
+        let normal = evaluate(book, &world, None, |id| catalog().lookup(id));
+        assert!(!normal.handoff_active);
+        assert_eq!(normal.frontier[0].target_sym, "hatchery");
+        assert_eq!(normal.frontier[0].target_count, 3);
+
+        // With skip_third_expand = true, step 8 is skipped and frontier cleanly advances
+        // to step 9 (queen x3) without triggering premature handoff.
+        let skipped = evaluate_with_options(book, &world, None, true, |id| catalog().lookup(id));
+        assert!(
+            !skipped.handoff_active,
+            "skip_third_expand must NOT prematurely finish book when later non-expand steps exist"
+        );
+        assert_eq!(skipped.frontier[0].target_sym, "queen");
+        assert_eq!(skipped.frontier[0].target_count, 3);
     }
 }

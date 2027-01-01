@@ -409,11 +409,10 @@ impl Operations {
     fn early_pressure_hold_active(
         &self,
         tick: u32,
-        post_opening_ops: bool,
+        _post_opening_ops: bool,
         force_supply: f32,
     ) -> bool {
-        !post_opening_ops
-            && tick < 6720
+        tick < 6720
             && self.wave.is_none()
             && !self.stage_only
             && self.cohesion.is_none()
@@ -612,8 +611,7 @@ impl Operations {
                 .is_some_and(|k| !k.structure && (k.ground_range > 0.0 || k.air_range > 0.0))
                 && home_halls.iter().any(|&h| distance(h, xy(e)) <= 22.0)
         });
-        if !post_opening_ops
-            && world.tick < 6720
+        if world.tick < 6720
             && self.wave.is_none()
             && !self.stage_only
             && self.cohesion.is_none()
