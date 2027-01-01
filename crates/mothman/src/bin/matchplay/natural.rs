@@ -41,16 +41,9 @@ fn within_window(missing: u32, rate: f64, seconds: f64) -> bool {
         && f64::from(missing) / rate.max(4.) <= seconds
 }
 
-pub fn allow_natural(
-    staffed: bool,
-    safe: bool,
-    available: bool,
-    approved: bool,
-    bank: u32,
-    cost: u32,
-) -> bool {
-    available && approved && safe && staffed && bank >= cost
-}
+#[cfg(test)]
+pub use mothman::economy::may_extend;
+pub use mothman::economy::{allow_natural, expansion_staff};
 
 // A gap in visibility does not restore an undefended mineral line.
 // Current threats also veto building independently of this memory.
@@ -67,14 +60,6 @@ pub fn release_claim(
     !pending && !complete && (matching_error || builder_dead)
 }
 
-// Leave up to one mineral worker per patch on a standard line to train
-// while the next base is being built. The natural keeps its original gate.
-const MINERAL_LINE_HEADROOM: u32 = 8;
-
-pub(super) fn expansion_staff(demand: u32) -> u32 {
-    demand.saturating_sub(MINERAL_LINE_HEADROOM)
-}
-
 // Forecast the jobs available when a new worker would finish. A launched
 // wave still needs reinforcements, so keep its original one-round limit.
 pub(super) fn prepare_workers(
@@ -86,7 +71,16 @@ pub(super) fn prepare_workers(
     use mothman::economy::WorkerRace;
     let Some(hall) = &frame.natural else { return };
     let halls = hall.completed_count();
-    if halls == 0 || (post_wave && halls < 2) || frame.race == WorkerRace::Zerg {
+    let post_opening_midgame = frame.early_midgame && frame.book_order.is_none();
+    let zerg_midgame_expand = frame.race == WorkerRace::Zerg
+        && post_opening_midgame
+        && halls >= 2
+        && !post_wave
+        && hall.observed_pending();
+    if halls == 0
+        || (post_wave && halls < 2)
+        || (frame.race == WorkerRace::Zerg && !zerg_midgame_expand)
+    {
         return;
     }
     let has_defender = frame.combat.completed_units() > 0
@@ -113,18 +107,23 @@ pub(super) fn prepare_workers(
         // On a calm saturated 2-base Protoss economy (38 Probes across 2 Nexuses + 2 gases)
         // approaching 3rd Nexus, allow up to +6 overflow pre-train Probes (cap 44) so both
         // Nexuses stay active during 4:00-4:45 instead of sitting 100% idle for 30+s (#791).
-        if frame.race == WorkerRace::Protoss
-            && halls == 2
+        // Post-opening calm 2-base Terran similarly gets +4 overflow SCVs (cap 42) before 3rd CC.
+        let calm_two_base = halls == 2
             && !post_wave
             && has_defender
             && frame.workers.workers_including_orders() + 4 >= frame.workers_wanted
             && !frame.worker_raid
             && !frame.threatened
             && !frame.shelter
-            && !frame.prefer_army
-            && frame.workers_wanted < 44
-        {
+            && !frame.prefer_army;
+        if calm_two_base && frame.race == WorkerRace::Protoss && frame.workers_wanted < 44 {
             frame.workers_wanted = (frame.workers_wanted + 6).min(44);
+        } else if calm_two_base
+            && post_opening_midgame
+            && frame.race == WorkerRace::Terran
+            && frame.workers_wanted < 42
+        {
+            frame.workers_wanted = (frame.workers_wanted + 4).min(42);
         }
         return;
     }
@@ -134,7 +133,7 @@ pub(super) fn prepare_workers(
         if frame.workers.price().supply_halves >= frame.combat.price().supply_halves {
             return;
         }
-        incoming_jobs(world, hall.kind(), 0.).min(halls)
+        incoming_jobs(world, hall.kind(), 0., halls, false, false).min(halls)
     } else {
         // Calm macro opening books with Gateway/Barracks already completed pre-train natural
         // workers instead of stalling Nexus #1 / CC #1 idle for 40s until a Zealot/Marine finishes (#791).
@@ -143,22 +142,35 @@ pub(super) fn prepare_workers(
             || frame.worker_raid
             || frame.threatened
             || frame.shelter
+            || ((zerg_midgame_expand || (post_opening_midgame && halls >= 2)) && frame.prefer_army)
         {
             return;
         }
-        let Some(worker) = data.units.get(&frame.race.worker_type()) else {
-            return;
+        let advance = if frame.race == WorkerRace::Zerg {
+            0.0
+        } else {
+            let Some(worker) = data.units.get(&frame.race.worker_type()) else {
+                return;
+            };
+            let Some(base) = data.units.get(&hall.kind()) else {
+                return;
+            };
+            if [base.build_loops, worker.build_loops]
+                .iter()
+                .any(|t| !t.is_finite() || *t <= 0.)
+            {
+                return;
+            }
+            worker.build_loops / base.build_loops
         };
-        let Some(base) = data.units.get(&hall.kind()) else {
-            return;
-        };
-        if [base.build_loops, worker.build_loops]
-            .iter()
-            .any(|t| !t.is_finite() || *t <= 0.)
-        {
-            return;
-        }
-        incoming_jobs(world, hall.kind(), worker.build_loops / base.build_loops)
+        incoming_jobs(
+            world,
+            hall.kind(),
+            advance,
+            halls,
+            post_opening_midgame,
+            frame.race == WorkerRace::Zerg,
+        )
     };
 }
 
@@ -187,28 +199,52 @@ pub(super) fn foundations(world: &World, kind: u32) -> impl Iterator<Item = (f32
         })
 }
 
-// Release the expansion headroom gradually as construction progresses.
-fn incoming_jobs(world: &World, kind: u32, advance: f32) -> u32 {
-    foundations(world, kind)
-        .filter(|(_, threatened)| !threatened)
-        .map(|(progress, _)| (MINERAL_LINE_HEADROOM as f32 * (progress + advance).min(1.)) as u32)
-        .max()
-        .unwrap_or(0)
+// Release expansion headroom gradually as construction progresses.
+// Post-opening 3rd/4th+ bases unlock full 16-worker mineral line pre-saturation
+// (capped downstream by `hire_target()` / `MacroMeta`'s learned worker target).
+fn incoming_jobs(
+    world: &World,
+    kind: u32,
+    advance: f32,
+    completed_bases: u32,
+    post_opening_midgame: bool,
+    is_zerg: bool,
+) -> u32 {
+    use mothman::economy::{IDEAL_MINERAL_LINE_WORKERS, constructing_expansion_worker_headroom};
+    if post_opening_midgame && completed_bases >= 2 {
+        foundations(world, kind)
+            .filter(|(_, threatened)| !threatened)
+            .map(|(progress, _)| {
+                constructing_expansion_worker_headroom(
+                    progress,
+                    advance,
+                    completed_bases,
+                    true,
+                    is_zerg,
+                )
+            })
+            .sum::<u32>()
+            .min(2 * IDEAL_MINERAL_LINE_WORKERS)
+    } else {
+        foundations(world, kind)
+            .filter(|(_, threatened)| !threatened)
+            .map(|(progress, _)| {
+                constructing_expansion_worker_headroom(
+                    progress,
+                    advance,
+                    completed_bases,
+                    false,
+                    is_zerg,
+                )
+            })
+            .max()
+            .unwrap_or(0)
+    }
 }
 
 pub(super) const CONFIRM_LOOPS: u32 = 24;
 // If a builder is killed en route, avoid feeding the same unseen threat.
 const LOST_BUILDER_LOOPS: u32 = 224;
-
-pub fn may_extend(
-    defended: bool,
-    threatened: bool,
-    opening: bool,
-    workers: u32,
-    needed: u32,
-) -> bool {
-    defended && !threatened && !opening && workers >= needed
-}
 
 // Cap `Action::Save` stall duration for base >= 3 so continuous mid-game pressure
 // never permanently starves upgrades or extra Gateways while waiting for 400m (#668).
@@ -474,48 +510,26 @@ impl Planner {
             return Ok(Action::Wait);
         }
         let cost = site.price().minerals;
-        let demand = frame.workers_wanted.saturating_add(hidden);
         let hire_cap = frame.hire_target();
-        let effective_demand = if frame.early_midgame {
-            demand.min(hire_cap)
-        } else {
-            demand
-        };
         let inc = mothman::local::income::observe(world, frame.race);
-        // Past 5:00, never let worker trimming/caps (including 2-base Timing caps <= 40 workers)
-        // or mined-out mains stall 3rd-7th expansions, while keeping normal worker-staffing
-        // discipline so 5:00-10:00 macro & Rush profiles never slam down premature bases (#484/#786).
-        let rush_ok = frame.rush.is_none() || bank.minerals >= 600;
-        let sat_ok = inc.active_mining_bases < 3
-            || c.workers >= inc.active_mining_bases.saturating_mul(14)
-            || bank.minerals >= 550;
-        let need_fresh_base = frame.early_midgame
-            && c.bases >= 2
-            && rush_ok
-            && sat_ok
-            && (inc.depleted_bases > 0
-                || frame
-                    .learned_base_target
-                    .is_some_and(|bt| inc.active_mining_bases < bt));
-        let ext_needed = if need_fresh_base
-            && (inc.depleted_bases > 0
-                || (c.workers >= hire_cap.saturating_sub(4) && c.workers >= 28))
-        {
-            expansion_staff(effective_demand).min(hire_cap.saturating_sub(4))
-        } else {
-            expansion_staff(effective_demand)
-        };
-        let staffed = match c.bases {
-            0 => false,
-            1 => c.workers >= demand,
-            _ => may_extend(
+        let (effective_demand, _ext_needed, staffed_gate) =
+            mothman::economy::compute_expansion_staffing(
+                c.bases,
+                c.workers,
+                frame.workers_wanted,
+                hidden,
+                hire_cap,
+                frame.early_midgame,
+                inc.active_mining_bases,
+                inc.depleted_bases,
+                frame.learned_base_target,
+                frame.rush.is_some(),
+                bank.minerals,
                 c.friendly_supply > 0.,
                 frame.threatened,
                 frame.opening.is_some(),
-                c.workers,
-                ext_needed,
-            ),
-        } && c.bases == site.completed_count();
+            );
+        let staffed = staffed_gate && c.bases == site.completed_count();
         if recommendation.is_some() {
             self.exposed = awaiting_defense(self.exposed, c.home_combatant, c.friendly_supply > 0.);
         }
@@ -1041,12 +1055,12 @@ mod tests {
                 },
             );
         }
-        assert_eq!(incoming_jobs(&world, 59, 0.), 4);
-        assert_eq!(incoming_jobs(&world, 18, 0.), 0);
+        assert_eq!(incoming_jobs(&world, 59, 0., 1, false, false), 4);
+        assert_eq!(incoming_jobs(&world, 18, 0., 1, false, false), 0);
         world.dead_units.push(2);
-        assert_eq!(incoming_jobs(&world, 59, 0.), 2);
+        assert_eq!(incoming_jobs(&world, 59, 0., 1, false, false), 2);
         world.allies.get_mut(&3).unwrap().progress = 1.;
-        assert_eq!(incoming_jobs(&world, 59, 0.), 0);
+        assert_eq!(incoming_jobs(&world, 59, 0., 1, false, false), 0);
     }
 
     #[test]
@@ -1427,6 +1441,165 @@ mod tests {
             frame.workers_wanted > before,
             "completed Adept (no Zealot) must unlock natural worker pre-training: before={before} after={}",
             frame.workers_wanted
+        );
+    }
+
+    #[test]
+    fn w34_pre_expansion_oversaturation_scales_constructing_third_and_preserves_openings() {
+        use mothman::economy::WorkerRace;
+        use mothman::world::UnitType;
+        let mut data = UnitData::default();
+        for (kind, ab, m, g, food_req, food_prov, structure, build_loops, gr) in [
+            (18, 318, 400, 0, 0.0, 15.0, true, 1600.0, 0.0),
+            (19, 319, 100, 0, 0.0, 8.0, true, 400.0, 0.0),
+            (21, 321, 150, 0, 0.0, 0.0, true, 1040.0, 0.0),
+            (45, 524, 50, 0, 1.0, 0.0, false, 272.0, 0.1),
+            (48, 560, 50, 0, 1.0, 0.0, false, 400.0, 5.0),
+        ] {
+            data.units.insert(
+                kind,
+                UnitType {
+                    ability: ab,
+                    mineral_cost: m,
+                    vespene_cost: g,
+                    food_required: food_req,
+                    food_provided: food_prov,
+                    structure,
+                    build_loops,
+                    ground_range: gr,
+                    ..Default::default()
+                },
+            );
+        }
+        let mut world = World {
+            tick: 7_200,
+            minerals: 250,
+            food_used: 52,
+            food_cap: 78,
+            ..Default::default()
+        };
+        // Two completed CCs with 16 mineral patches (32 mineral slots) + 3rd CC at 60% progress.
+        world.allies.insert(
+            1,
+            Unit {
+                tag: 1,
+                kind: 18,
+                x: 10.0,
+                y: 10.0,
+                health: 1500.0,
+                progress: 1.0,
+                ..Default::default()
+            },
+        );
+        world.allies.insert(
+            2,
+            Unit {
+                tag: 2,
+                kind: 18,
+                x: 40.0,
+                y: 10.0,
+                health: 1500.0,
+                progress: 1.0,
+                ..Default::default()
+            },
+        );
+        world.allies.insert(
+            3,
+            Unit {
+                tag: 3,
+                kind: 18,
+                x: 70.0,
+                y: 10.0,
+                health: 900.0,
+                progress: 0.60,
+                ..Default::default()
+            },
+        );
+        world.allies.insert(
+            10,
+            Unit {
+                tag: 10,
+                kind: 48,
+                x: 20.0,
+                y: 10.0,
+                health: 45.0,
+                progress: 1.0,
+                ..Default::default()
+            },
+        );
+        for i in 0..8u64 {
+            world.neutral.insert(
+                100 + i,
+                Unit {
+                    tag: 100 + i,
+                    kind: 341,
+                    x: 4.0,
+                    y: 7.0 + i as f32,
+                    mineral_contents: 1500,
+                    ..Default::default()
+                },
+            );
+            world.neutral.insert(
+                200 + i,
+                Unit {
+                    tag: 200 + i,
+                    kind: 341,
+                    x: 46.0,
+                    y: 7.0 + i as f32,
+                    mineral_contents: 1500,
+                    ..Default::default()
+                },
+            );
+        }
+        let structures = mothman::owm::EnemyStructureHistory::default();
+
+        // Post-opening (tick >= 6720): 3rd CC at 60% adds ~12 worker headroom (32 -> 44),
+        // strictly capped by MacroMeta's learned_worker_target in hire_target().
+        let mut mid = super::super::macro_plan::Frame::observe_with_handoff(
+            &world,
+            &data,
+            WorkerRace::Terran,
+            false,
+            true,
+            0,
+            &structures,
+            true,
+        )
+        .unwrap();
+        assert_eq!(mid.workers_wanted, 32);
+        mid.learned_worker_target = Some(58);
+        mid.learned_eco_v6 = true;
+        prepare_workers(&world, &data, &mut mid, false);
+        assert!(
+            mid.workers_wanted >= 43,
+            "post-opening constructing 3rd CC at 60% should lift workers_wanted past 43, got {}",
+            mid.workers_wanted
+        );
+        assert_eq!(mid.hire_target(), mid.workers_wanted.min(58));
+        mid.learned_worker_target = Some(40);
+        assert_eq!(
+            mid.hire_target(),
+            40,
+            "hire_target must remain strictly capped by MacroMeta's learned worker target"
+        );
+
+        // Pre-5:00 opening (tick=4000, post_opening=false): preserves legacy 8-worker headroom (+6).
+        world.tick = 4_000;
+        let mut open = super::super::macro_plan::Frame::observe_with_handoff(
+            &world,
+            &data,
+            WorkerRace::Terran,
+            false,
+            true,
+            0,
+            &structures,
+            false,
+        )
+        .unwrap();
+        prepare_workers(&world, &data, &mut open, false);
+        assert_eq!(
+            open.workers_wanted, 38,
+            "pre-5:00 opening must keep exact legacy 8-worker headroom (+6 at 0.60+0.17)"
         );
     }
 }

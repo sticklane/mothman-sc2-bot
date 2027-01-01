@@ -15,6 +15,27 @@ pub(super) fn supports(kind: u32) -> bool {
     half_width(kind).is_some()
 }
 
+/// High-value/fragile Zerg tech structures stay tucked safely in the main base
+/// (falling back to outer creep layout only when the main is full or exposed).
+/// Sturdy front-flank structures (Evo 90, BaneNest 96, RoachWarren 97) still
+/// prefer the staffed outer natural first when the home is safe.
+pub(super) fn prefer_main(kind: u32) -> bool {
+    matches!(kind, 91 | 92 | 93 | 94 | 504)
+}
+
+/// Whether `find_placement` should try the staffed outer natural Hatchery
+/// before the main base for a supported Zerg tech structure.
+pub(super) fn try_outer_first(kind: u32, home_exposed: bool) -> bool {
+    if !supports(kind) {
+        return false;
+    }
+    if prefer_main(kind) {
+        home_exposed
+    } else {
+        !home_exposed
+    }
+}
+
 fn half_width(kind: u32) -> Option<f32> {
     match kind {
         // Spire. Greater Spire is a morph, not a placement.
@@ -319,5 +340,35 @@ mod tests {
             rank(&world, 90, &hall, &candidates, &[1., 1., 5., 5.]),
             Some((30., 5.))
         );
+    }
+
+    #[test]
+    fn fragile_zerg_tech_prefers_main_unless_home_is_exposed() {
+        // Fragile/high-value tech: HydraDen (91), Spire (92), UltraCavern (93),
+        // InfestationPit (94), LurkerDen (504).
+        for kind in [91, 92, 93, 94, 504] {
+            assert!(supports(kind));
+            assert!(prefer_main(kind));
+            assert!(
+                !try_outer_first(kind, false),
+                "fragile tech {kind} must prefer main when safe"
+            );
+            assert!(
+                try_outer_first(kind, true),
+                "fragile tech {kind} must fall back to outer natural when main is exposed"
+            );
+        }
+        // Sturdy front-flank/early tech keeps outer natural preference when safe.
+        for kind in [90, 96, 97] {
+            assert!(supports(kind));
+            assert!(!prefer_main(kind));
+            assert!(try_outer_first(kind, false));
+            assert!(!try_outer_first(kind, true));
+        }
+        // First Pool (89) stays on main route always.
+        assert!(!supports(89));
+        assert!(!prefer_main(89));
+        assert!(!try_outer_first(89, false));
+        assert!(!try_outer_first(89, true));
     }
 }

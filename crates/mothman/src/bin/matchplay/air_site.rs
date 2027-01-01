@@ -12,6 +12,8 @@ type Point = (f32, f32);
 const HALF_WIDTH: f32 = 1.;
 const LINE_RADIUS: f32 = 10.;
 const LANE_CLEARANCE: f32 = 1.75;
+const ZERG_CLOSE_DEFENSE_RADIUS: f32 = 6.0;
+const ZERG_IDEAL_DEFENSE_DIST: f32 = 5.0;
 
 pub struct Plan {
     pub building: ProductionBuilding,
@@ -319,13 +321,18 @@ fn sites(world: &World, data: &UnitData, base: &Unit, defense: OpeningBuilding) 
     if needs_power && pylons.is_empty() {
         return Vec::new();
     }
+    let tight_zerg_defense = matches!(
+        defense,
+        OpeningBuilding::SporeCrawler | OpeningBuilding::SpineCrawler
+    );
     let reaches = |site, target| distance(site, target) <= range;
     let mut ranked = Vec::new();
     for dx in -10..=10 {
         for dy in -10..=10 {
             // A 2x2 footprint has an integer center.
             let site = (home.0.round() + dx as f32, home.1.round() + dy as f32);
-            if distance(home, site) > LINE_RADIUS
+            let home_dist = distance(home, site);
+            if home_dist > LINE_RADIUS
                 || (needs_power && !pylons.iter().any(|&p| distance(site, p) <= 6.0))
                 || inside(site, base, 2.5)
                 || world
@@ -351,16 +358,33 @@ fn sites(world: &World, data: &UnitData, base: &Unit, defense: OpeningBuilding) 
                 .iter()
                 .filter(|&&(p, r)| distance(site, p) <= r)
                 .count();
+            // Pull Zerg static defense (Spore/Spine Crawlers) into the ~4.5-5.5t mineral-line
+            // / Townhall ring instead of pushing 7.5-9.5t behind the mineral arc, while keeping
+            // active attacking-air firing posts strictly first and falling back if obstructed.
+            let in_close_ring = tight_zerg_defense && home_dist <= ZERG_CLOSE_DEFENSE_RADIUS;
             ranked.push((
                 site,
-                (covered, miners_covered, patches_covered, approaches_covered),
+                (
+                    covered,
+                    in_close_ring,
+                    miners_covered,
+                    patches_covered,
+                    approaches_covered,
+                ),
             ));
         }
     }
     ranked.sort_by(|(a, coverage_a), (b, coverage_b)| {
-        coverage_b
-            .cmp(coverage_a)
-            .then_with(|| distance(home, *a).total_cmp(&distance(home, *b)))
+        coverage_b.cmp(coverage_a).then_with(|| {
+            if tight_zerg_defense {
+                (distance(home, *a) - ZERG_IDEAL_DEFENSE_DIST)
+                    .abs()
+                    .total_cmp(&(distance(home, *b) - ZERG_IDEAL_DEFENSE_DIST).abs())
+                    .then_with(|| distance(home, *a).total_cmp(&distance(home, *b)))
+            } else {
+                distance(home, *a).total_cmp(&distance(home, *b))
+            }
+        })
     });
     ranked.into_iter().map(|(site, _)| site).collect()
 }
@@ -617,6 +641,99 @@ mod tests {
         assert!(
             powered.iter().all(|&p| distance(p, (26., 32.)) <= 6.0),
             "every ShieldBattery candidate must lie strictly inside 6.0t Pylon power radius"
+        );
+    }
+
+    #[test]
+    fn spore_crawler_pulls_into_close_mineral_line_ring_around_townhall() {
+        let mut world = World::default();
+        let mut data = UnitData::default();
+        let base = Unit {
+            tag: 1,
+            kind: 86,
+            x: 30.5,
+            y: 30.5,
+            health: 1500.,
+            progress: 1.,
+            ..Default::default()
+        };
+        world.allies.insert(1, base.clone());
+        data.units.insert(
+            OpeningBuilding::SporeCrawler.kind(),
+            UnitType {
+                air_range: 7.,
+                ..Default::default()
+            },
+        );
+        // Realistic 8-patch crescent mineral arc ~6.0-6.8t west of Hatchery + 2 geysers.
+        for (i, &(x, y)) in [
+            (25.0, 26.0),
+            (24.5, 27.5),
+            (24.0, 29.0),
+            (24.0, 30.5),
+            (24.0, 32.0),
+            (24.5, 33.5),
+            (25.0, 35.0),
+            (26.0, 36.0),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let tag = 10 + i as u64;
+            world.neutral.insert(
+                tag,
+                Unit {
+                    tag,
+                    kind: 341,
+                    x,
+                    y,
+                    mineral_contents: 1500,
+                    ..Default::default()
+                },
+            );
+            // Active Drone mining each patch.
+            let dtag = 100 + i as u64;
+            world.allies.insert(
+                dtag,
+                Unit {
+                    tag: dtag,
+                    kind: 104,
+                    x: x + 2.0,
+                    y,
+                    health: 40.,
+                    progress: 1.,
+                    orders: vec![Order::unit(0, tag)],
+                    ..Default::default()
+                },
+            );
+        }
+        for (tag, x, y) in [(30, 27.5, 23.5), (31, 27.5, 37.5)] {
+            world.neutral.insert(
+                tag,
+                Unit {
+                    tag,
+                    kind: 342,
+                    x,
+                    y,
+                    vespene_contents: 2000,
+                    ..Default::default()
+                },
+            );
+        }
+        let ranked = sites(&world, &data, &base, OpeningBuilding::SporeCrawler);
+        assert!(!ranked.is_empty());
+        let best_dist = distance(point(&base), ranked[0]);
+        assert!(
+            (4.0..=5.8).contains(&best_dist),
+            "Spore Crawler should sit close (~4.5-5.5t) to Hatchery/mineral line, got {best_dist:.2}t at {:?}",
+            ranked[0]
+        );
+        assert!(
+            world
+                .neutral
+                .values()
+                .all(|m| lane_distance(ranked[0], point(&base), point(m)) >= LANE_CLEARANCE),
+            "Spore Crawler must still keep mining lanes clear"
         );
     }
 }

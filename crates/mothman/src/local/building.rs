@@ -263,17 +263,37 @@ impl FirstBuilding {
         let Some(hall) = home_hall(world) else {
             return Ok(None);
         };
-        // Keep the first Pool at home. At a staffed expansion, ask the
-        // engine for legal tech footprints before ranking the open flanks.
-        if super::creep_layout::supports(building.kind())
-            && !exposed_home(world, data)
-            && let Some(outer) = completed_halls(world)
+        // Keep the first Pool at home. Fragile Zerg tech (Spire, LurkerDen,
+        // InfestationPit, HydraDen, UltraCavern) stays tucked safely in the main
+        // base and only falls back to outer creep layout when the main is full
+        // or exposed; sturdy flank tech (Evo, BaneNest, RoachWarren) checks the
+        // staffed outer natural first when home is safe.
+        if super::creep_layout::supports(building.kind()) {
+            let home_exposed = exposed_home(world, data);
+            let outer = completed_halls(world)
                 .filter(|u| u.tag != hall.tag && u.assigned_harvesters > 0)
-                .min_by_key(|u| u.tag)
-            && let Some(site) =
-                self.find_from(game, world, data, building, outer, compare_routes)?
-        {
-            return Ok(Some(site));
+                .min_by_key(|u| u.tag);
+            if super::creep_layout::try_outer_first(building.kind(), home_exposed) {
+                if let Some(outer_hall) = outer
+                    && let Some(site) =
+                        self.find_from(game, world, data, building, outer_hall, compare_routes)?
+                {
+                    return Ok(Some(site));
+                }
+            } else if super::creep_layout::prefer_main(building.kind()) {
+                if let Some(site) =
+                    self.find_from(game, world, data, building, hall, compare_routes)?
+                {
+                    return Ok(Some(site));
+                }
+                if let Some(outer_hall) = outer
+                    && let Some(site) =
+                        self.find_from(game, world, data, building, outer_hall, compare_routes)?
+                {
+                    return Ok(Some(site));
+                }
+                return Ok(None);
+            }
         }
         let found = self.find_from(game, world, data, building, hall, compare_routes)?;
         if found.is_none() && building.is_expansion() && compare_routes && world.tick >= 6720 {
@@ -354,10 +374,14 @@ impl FirstBuilding {
                 .filter_map(|o| o.point_xy())
                 .collect();
             if !pending_targets.is_empty() {
+                let checks_addon_pad =
+                    building.needs_addon_space() || building.prefers_addon_space();
                 site_groups[0].retain(|&(sx, sy)| {
-                    !pending_targets
-                        .iter()
-                        .any(|&(px, py)| (sx - px).hypot(sy - py) < 3.5)
+                    let (ax, ay) = addon_pad((sx, sy));
+                    !pending_targets.iter().any(|&(px, py)| {
+                        (sx - px).hypot(sy - py) < 3.5
+                            || (checks_addon_pad && (ax - px).hypot(ay - py) < 3.0)
+                    })
                 });
             }
         }
@@ -875,7 +899,7 @@ pub(super) fn factory_pads(world: &World) -> impl Iterator<Item = (f32, f32)> + 
             let planned = u
                 .orders
                 .iter()
-                .filter(|o| u.kind == 45 && matches!(o.ability, 318 | 328 | 329))
+                .filter(|o| u.kind == 45 && matches!(o.ability, 321 | 328 | 329))
                 .filter_map(|o| o.point_xy());
             producer.into_iter().chain(planned).map(addon_pad)
         })
@@ -2103,7 +2127,7 @@ mod tests {
     #[test]
     fn barracks_and_starport_preserve_empty_addon_pads_until_attached() {
         let mut w = World::default();
-        // SCV walking to build Barracks (318) at (39.0, 44.0) reserves (41.5, 43.5).
+        // SCV walking to build Command Center (318) does NOT reserve an addon pad.
         w.allies.insert(
             1,
             Unit {
@@ -2111,6 +2135,18 @@ mod tests {
                 kind: 45,
                 health: 45.,
                 orders: vec![crate::world::Order::point(318, 39.0, 44.0)],
+                ..Default::default()
+            },
+        );
+        assert!(factory_pads(&w).next().is_none());
+        // SCV walking to build Barracks (321) at (39.0, 44.0) reserves southeast pad (41.5, 43.5).
+        w.allies.insert(
+            1,
+            Unit {
+                tag: 1,
+                kind: 45,
+                health: 45.,
+                orders: vec![crate::world::Order::point(321, 39.0, 44.0)],
                 ..Default::default()
             },
         );

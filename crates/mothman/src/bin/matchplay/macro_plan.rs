@@ -673,9 +673,6 @@ fn gas_goal(income: Income) -> u32 {
     }
 }
 
-/// Compute urgent parallel supply-provider count (`0..=3`) when supply-blocked or over-capped
-/// (e.g. losing Overlords/Pylons at `104/88` while `threatened == true`, #685/#686).
-/// Preserves strictly `0`/`1` behavior when not over-capped during openings (`openings48` zero-drift).
 /// Whether a macro frame may fall through to non-supply purchases when supply placement
 /// returns `None` (e.g. a creep-blanketed surviving base with no legal Pylon/Depot tile, #774).
 /// Preserves strict `< 5:00` opening supply-first protection (`early_midgame == false`) and
@@ -688,28 +685,6 @@ fn allow_spending_without_supply_site(
     minerals: u32,
 ) -> bool {
     shelter || (early_midgame && (food_used >= food_cap || minerals >= 250))
-}
-
-fn urgent_supply_goal(
-    food_used: u32,
-    food_cap: u32,
-    supply_halves: u32,
-    demand_halves: u32,
-    provider_capacity: u32,
-    cap_target: u32,
-    early_midgame: bool,
-) -> u32 {
-    if supply_halves > demand_halves || food_cap >= cap_target {
-        return 0;
-    }
-    let cap = provider_capacity.max(1);
-    let over_cap = food_used.saturating_sub(food_cap);
-    if over_cap == 0 && !early_midgame {
-        return 1;
-    }
-    let deficit_halves = (2 * over_cap).saturating_add(demand_halves);
-    let max_to_cap = cap_target.saturating_sub(food_cap).div_ceil(cap).min(3);
-    deficit_halves.div_ceil(2 * cap).clamp(1, 3).min(max_to_cap)
 }
 
 /// Decide whether Protoss `Colossus #1-#3` (`RoboticsBay` complete, not pure-air) should
@@ -1100,50 +1075,27 @@ impl Frame {
         self.early_midgame = self.early_midgame || enabled;
     }
 
-    pub(super) fn hire_target(&self) -> u32 {
-        let mut cap = self.workers_wanted.min(self.worker_limit);
-        if self.early_midgame {
-            let race_pro_max = match self.race {
-                WorkerRace::Terran => 66,
-                WorkerRace::Protoss | WorkerRace::Zerg => 76,
-            };
-            if let Some(learned) = self.learned_worker_target {
-                // Honor MacroMeta's learned worker target directly during defensive/army-first
-                // posture (`prefer_army` / `threatened`) and whenever calibrated MacroMeta v6 is
-                // active (#701). Retain the `active_eco_saturation` floor only for legacy v5 calm
-                // midgame (< 180 supply) so v5 never stalls at 31-36 Drones in e05.
-                let effective_cap = if self.trim_workers {
-                    let trim_max = match self.race {
-                        WorkerRace::Terran => 48,
-                        WorkerRace::Protoss | WorkerRace::Zerg => 64,
-                    };
-                    learned.clamp(38, trim_max)
-                } else if self.prefer_army || self.threatened {
-                    learned.clamp(24, race_pro_max)
-                } else if self.learned_eco_v6 {
-                    learned.clamp(38, race_pro_max)
-                } else if self.food_used < 180 {
-                    learned.max(self.active_eco_saturation).min(race_pro_max)
-                } else {
-                    learned.clamp(38, race_pro_max)
-                };
-                cap = cap.min(effective_cap);
-            } else {
-                let pro_cap = match self.race {
-                    WorkerRace::Terran => 64,
-                    WorkerRace::Protoss | WorkerRace::Zerg => 72,
-                };
-                cap = cap.min(pro_cap);
-                if self.trim_workers {
-                    let endgame_cap = match self.race {
-                        WorkerRace::Terran => 42,
-                        WorkerRace::Protoss | WorkerRace::Zerg => 56,
-                    };
-                    cap = cap.min(endgame_cap);
-                }
-            }
+    /// Unlock the second training lane on attached Terran Reactors strictly post-opening.
+    pub(super) fn enable_reactor_lanes(&mut self, world: &World) {
+        if self.early_midgame && self.race == WorkerRace::Terran {
+            self.combat = self.combat.clone().with_reactor_lane(world);
         }
-        cap
+    }
+
+    pub(super) fn hire_target(&self) -> u32 {
+        compute_hire_target(
+            self.race,
+            self.workers_wanted,
+            self.worker_limit,
+            self.early_midgame,
+            self.trim_workers,
+            self.prefer_army,
+            self.threatened,
+            self.learned_eco_v6,
+            self.food_used,
+            self.active_eco_saturation,
+            self.learned_worker_target,
+        )
     }
 
     /// Apply MacroMeta continuous endgame eco targets strictly post-opening,
@@ -1484,7 +1436,10 @@ impl Frame {
                 .ok_or("missing worker data")?;
         protect_worker_starts(world, data, &mut workers);
         let supply = SupplyProduction::observe(world, data, race).ok_or("missing supply data")?;
-        let combat = CombatProduction::observe(world, data, race).ok_or("missing army data")?;
+        let mut combat = CombatProduction::observe(world, data, race).ok_or("missing army data")?;
+        if early_midgame && race == WorkerRace::Terran {
+            combat = combat.with_reactor_lane(world);
+        }
         let queen = if race == WorkerRace::Zerg {
             let mut queens =
                 CombatProduction::observe_queen(world, data).ok_or("missing Queen data")?;
@@ -4071,8 +4026,19 @@ impl Frame {
                 .natural
                 .as_ref()
                 .is_some_and(ProductionBuilding::observed_pending);
+        let calm_midgame_pretrain = self.early_midgame
+            && self.book_order.is_none()
+            && !self.threatened
+            && !self.prefer_army
+            && !self.worker_raid
+            && !self.shelter
+            && self
+                .natural
+                .as_ref()
+                .is_some_and(|h| h.completed_count() >= 2);
         let reserve = partner.or_else(|| {
-            (pretraining && self.defender_due(world, data, next_unit)).then(|| next_unit.price())
+            (pretraining && !calm_midgame_pretrain && self.defender_due(world, data, next_unit))
+                .then(|| next_unit.price())
         });
         let hold_for_morph = pretraining
             && self
@@ -4292,6 +4258,10 @@ impl Frame {
                     }
                     _ => false,
                 };
+                let is_addon = matches!(
+                    &cand.action,
+                    SoftMacroAction::Unit(p) if p.addon_parent().is_some()
+                );
                 let is_tech_or_upg = match &cand.action {
                     SoftMacroAction::Upgrade(_) | SoftMacroAction::Morph(_) => true,
                     SoftMacroAction::Support(p) => !p.building.goal_already_complete(),
@@ -4300,7 +4270,9 @@ impl Frame {
                 if cand_u < core_open_floor * 0.85 {
                     break;
                 }
-                let required_floor = if is_tech_or_upg {
+                let required_floor = if is_addon {
+                    core_open_floor * 0.85
+                } else if is_tech_or_upg {
                     core_open_floor
                 } else {
                     unit_floor
@@ -8128,5 +8100,147 @@ mod tests {
             2,
             0
         ));
+    }
+
+    #[test]
+    fn w34_post_opening_terran_reactor_unlocks_second_marine_lane_and_observe_reactor() {
+        use mothman::world::{Order, UnitType};
+        let mut data = UnitData::default();
+        for (kind, ab, m, g, food_req, food_prov, structure) in [
+            (18, 318, 400, 0, 0.0, 15.0, true),
+            (19, 319, 100, 0, 0.0, 8.0, true),
+            (21, 321, 150, 0, 0.0, 0.0, true),
+            (38, 422, 50, 50, 0.0, 0.0, true),
+            (45, 524, 50, 0, 1.0, 0.0, false),
+            (48, 560, 50, 0, 1.0, 0.0, false),
+        ] {
+            data.units.insert(
+                kind,
+                UnitType {
+                    ability: ab,
+                    mineral_cost: m,
+                    vespene_cost: g,
+                    food_required: food_req,
+                    food_provided: food_prov,
+                    structure,
+                    ..Default::default()
+                },
+            );
+        }
+        let mut world = World {
+            tick: 7_200,
+            minerals: 300,
+            vespene: 150,
+            food_used: 40,
+            food_cap: 70,
+            ..Default::default()
+        };
+        world.allies.insert(
+            1,
+            Unit {
+                tag: 1,
+                kind: 18,
+                x: 10.0,
+                y: 10.0,
+                health: 1500.0,
+                progress: 1.0,
+                ..Default::default()
+            },
+        );
+        // Barracks #2 has a completed Reactor (tag 3) and is currently training 1 Marine.
+        world.allies.insert(
+            2,
+            Unit {
+                tag: 2,
+                kind: 21,
+                x: 16.0,
+                y: 10.0,
+                health: 1000.0,
+                progress: 1.0,
+                add_on_tag: 3,
+                orders: vec![Order::none(560)],
+                ..Default::default()
+            },
+        );
+        world.allies.insert(
+            3,
+            Unit {
+                tag: 3,
+                kind: BARRACKS_REACTOR,
+                x: 18.5,
+                y: 9.5,
+                health: 400.0,
+                progress: 1.0,
+                ..Default::default()
+            },
+        );
+        // Barracks #4 is bare and idle (eligible for observe_barracks_reactor).
+        world.allies.insert(
+            4,
+            Unit {
+                tag: 4,
+                kind: 21,
+                x: 16.0,
+                y: 16.0,
+                health: 1000.0,
+                progress: 1.0,
+                ..Default::default()
+            },
+        );
+        let structures = mothman::owm::EnemyStructureHistory::default();
+
+        let reactor_plan = CombatProduction::observe_barracks_reactor(&world, &data).unwrap();
+        let reactor_slots: Vec<u64> = reactor_plan.open_slots().map(|s| s.producer.0).collect();
+        assert_eq!(
+            reactor_slots,
+            vec![4],
+            "only idle bare Barracks #4 should be eligible to build a Reactor"
+        );
+
+        // Post-opening Frame unlocks Reactor slot index 1 on Barracks #2 (busy with 1 Marine)
+        // in addition to slot index 0 on idle Barracks #4.
+        let post = Frame::observe_with_handoff(
+            &world,
+            &data,
+            WorkerRace::Terran,
+            false,
+            true,
+            0,
+            &structures,
+            true,
+        )
+        .unwrap();
+        let post_slots: Vec<(u64, u8)> = post
+            .combat
+            .open_slots()
+            .map(|s| (s.producer.0, s.index))
+            .collect();
+        assert!(
+            post_slots.contains(&(2, 1)) && post_slots.contains(&(4, 0)),
+            "post-opening combat must expose 2nd Reactor lane on Barracks #2: {post_slots:?}"
+        );
+        // Verify ledger admits the 2nd Reactor lane even though Barracks #2 is occupied with Marine #1.
+        let mut ledger = post.ledger(&world);
+        assert!(post.combat.reserve_idle(&mut ledger).is_some());
+
+        // Pre-5:00 opening Frame keeps legacy 1-lane behavior so <5:00 books have zero drift.
+        world.tick = 3_600;
+        let pre = Frame::observe_with_handoff(
+            &world,
+            &data,
+            WorkerRace::Terran,
+            false,
+            true,
+            0,
+            &structures,
+            false,
+        )
+        .unwrap();
+        let pre_slots: Vec<(u64, u8)> = pre
+            .combat
+            .open_slots()
+            .map(|s| (s.producer.0, s.index))
+            .collect();
+        assert_eq!(pre_slots, vec![(4, 0)]);
     }
 }

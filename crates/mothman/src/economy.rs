@@ -8,6 +8,7 @@ mod escrow;
 mod gas;
 mod harvest;
 mod larva;
+pub mod macro_invariants;
 mod production_building;
 mod supply;
 mod survival;
@@ -19,6 +20,11 @@ pub use harvest::{
     MiningDisruption, idle_mining_orders, mineral_target, select_best_patch_candidate,
 };
 pub use larva::*;
+pub use macro_invariants::{
+    IDEAL_MINERAL_LINE_WORKERS, MINERAL_LINE_HEADROOM, allow_natural, compute_expansion_staffing,
+    compute_hire_target, constructing_expansion_worker_headroom, expansion_staff, may_extend,
+    urgent_supply_goal,
+};
 pub use production_building::*;
 pub use supply::*;
 pub use survival::*;

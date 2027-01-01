@@ -8,7 +8,10 @@ use crate::{
         wave_muster_supply,
     },
     defense::pro_policy::{BatchOrder, deterministic_sample},
-    economy::{Escrow, Resources, select_best_patch_candidate},
+    economy::{
+        Escrow, Resources, WorkerRace, allow_natural, compute_expansion_staffing,
+        compute_hire_target, select_best_patch_candidate, urgent_supply_goal,
+    },
     ids::{AbilityId, FiniteCamera, FinitePoint, UnitTag, ValidatedAction, ValidatedTarget},
     local::{
         macro_meta::{
@@ -483,4 +486,195 @@ fn verify_w21_phase_bucket_and_edge_feat_bounds() {
     assert!(e[3] == 0.0 || e[3] == 1.0);
     assert!(e[4] == 0.0 || e[4] == 1.0);
     assert!(e[5].is_finite() && (0.0..=1.0).contains(&e[5]));
+}
+
+fn any_worker_race() -> WorkerRace {
+    match kani::any::<u8>() % 3 {
+        0 => WorkerRace::Terran,
+        1 => WorkerRace::Protoss,
+        _ => WorkerRace::Zerg,
+    }
+}
+
+#[kani::proof]
+fn verify_cross_module_expansion_hire_anti_deadlock() {
+    let race = any_worker_race();
+    let bases = u32::from(kani::any::<u8>());
+    let workers_committed = u32::from(kani::any::<u8>());
+    let hidden = u32::from(kani::any::<u8>());
+    let workers_wanted = u32::from(kani::any::<u8>());
+    let worker_limit = u32::from(kani::any::<u8>());
+    let early_midgame: bool = kani::any();
+    let trim_workers: bool = kani::any();
+    let prefer_army: bool = kani::any();
+    let learned_eco_v6: bool = kani::any();
+    let food_used = u32::from(kani::any::<u8>());
+    let active_eco_saturation = u32::from(kani::any::<u8>());
+    let has_learned_worker: bool = kani::any();
+    let learned_worker_raw = u32::from(kani::any::<u8>());
+    let active_mining_bases = u32::from(kani::any::<u8>());
+    let depleted_bases = u32::from(kani::any::<u8>());
+    let has_learned_base: bool = kani::any();
+    let learned_base_raw = u32::from(kani::any::<u8>());
+    let rush_active: bool = kani::any();
+    let bank_minerals = u32::from(kani::any::<u16>());
+    let cost: u32 = if kani::any() { 300 } else { 400 };
+
+    kani::assume((1..=8).contains(&bases));
+    kani::assume(workers_committed <= 200);
+    kani::assume(hidden <= 24);
+    kani::assume(workers_wanted <= 200);
+    kani::assume(worker_limit <= 200);
+    kani::assume(food_used <= 200);
+    kani::assume(active_eco_saturation <= 200);
+    kani::assume(learned_worker_raw <= 100);
+    kani::assume(active_mining_bases <= 8);
+    kani::assume(depleted_bases <= 8);
+    kani::assume((1..=8).contains(&learned_base_raw));
+    kani::assume(bank_minerals <= 10_000);
+
+    let learned_worker_target = has_learned_worker.then_some(learned_worker_raw);
+    let learned_base_target = has_learned_base.then_some(learned_base_raw);
+    // In matchplay `strategy::census`, `c.workers` includes hidden gas workers.
+    let workers = workers_committed + hidden;
+    let demand = workers_wanted + hidden;
+
+    let hire_cap = compute_hire_target(
+        race,
+        workers_wanted,
+        worker_limit,
+        early_midgame,
+        trim_workers,
+        prefer_army,
+        false,
+        learned_eco_v6,
+        food_used,
+        active_eco_saturation,
+        learned_worker_target,
+    );
+    assert!(hire_cap <= workers_wanted);
+    assert!(hire_cap <= worker_limit);
+
+    // Calm, defended, post-opening state: neither threatened nor inside a scripted opening.
+    let (effective_demand, ext_needed, staffed) = compute_expansion_staffing(
+        bases,
+        workers,
+        workers_wanted,
+        hidden,
+        hire_cap,
+        early_midgame,
+        active_mining_bases,
+        depleted_bases,
+        learned_base_target,
+        rush_active,
+        bank_minerals,
+        true,
+        false,
+        false,
+    );
+
+    assert!(effective_demand <= demand);
+    assert!(effective_demand <= hire_cap + hidden);
+    if early_midgame {
+        assert!(effective_demand <= hire_cap);
+    }
+    assert!(ext_needed <= effective_demand);
+
+    // W28 Catch-22 anti-deadlock theorem: across all reachable `(workers, bases, hire_target,
+    // demand, bank)` states, the economy can NEVER be saturated at or below `demand` while
+    // simultaneously unable to hire (`workers_committed >= hire_cap`) AND unable to expand
+    // (`!staffed`).
+    let can_hire = workers_committed < hire_cap;
+    assert!(can_hire || staffed);
+
+    // Once saturated at `hire_cap` and funded, `allow_natural` must admit the expansion.
+    if !can_hire && bank_minerals >= cost {
+        assert!(allow_natural(
+            staffed,
+            true,
+            true,
+            true,
+            bank_minerals,
+            cost
+        ));
+    }
+}
+
+#[kani::proof]
+fn verify_urgent_supply_headroom_and_forced_overcap_recovery() {
+    let food_used = u32::from(kani::any::<u8>());
+    let food_cap = u32::from(kani::any::<u8>());
+    let demand_halves = u32::from(kani::any::<u8>());
+    let half_rem = u32::from(kani::any::<bool>());
+    let provider_capacity = u32::from(kani::any::<u8>());
+    let cap_target: u32 = if kani::any() { 200 } else { 216 };
+    let pending = u32::from(kani::any::<u8>());
+    let early_midgame: bool = kani::any();
+
+    kani::assume(food_used <= 250);
+    kani::assume(food_cap <= 250);
+    kani::assume(demand_halves <= 128);
+    kani::assume((1..=16).contains(&provider_capacity));
+    kani::assume(pending <= 4);
+
+    // Mirror `Resources::opening_bank` supply headroom accounting (including Zerg 0.5-supply parity).
+    let supply_halves = food_cap
+        .min(200)
+        .saturating_sub(food_used)
+        .saturating_mul(2)
+        .saturating_sub(half_rem);
+
+    let goal = urgent_supply_goal(
+        food_used,
+        food_cap,
+        supply_halves,
+        demand_halves,
+        provider_capacity,
+        cap_target,
+        early_midgame,
+    );
+
+    let max_to_cap = cap_target
+        .saturating_sub(food_cap)
+        .div_ceil(provider_capacity)
+        .min(3);
+    assert!(goal <= 3);
+    assert!(goal <= max_to_cap);
+
+    if supply_halves > demand_halves || food_cap >= cap_target {
+        assert_eq!(goal, 0);
+    }
+
+    // 1. Whenever `used + demand > cap` (or equal at boundary) below 200, guarantee `>= 1` provider.
+    let used_plus_demand_halves = 2 * food_used + demand_halves;
+    if food_cap < 200 && used_plus_demand_halves >= 2 * food_cap {
+        assert!(goal >= 1);
+    }
+
+    // 2. Forced over-cap recovery (`food_used > food_cap` after a Pylon/Depot/Overlord snipe):
+    //    must order `>= 1` provider even with zero immediate demand and even during openings,
+    //    and must exceed `pending` whenever `used + demand > cap + pending` below cap.
+    if food_cap < cap_target && food_used > food_cap {
+        assert!(goal >= 1);
+        let cap_with_pending = food_cap + pending * provider_capacity;
+        if pending < 3
+            && cap_with_pending < cap_target
+            && used_plus_demand_halves > 2 * cap_with_pending
+        {
+            assert!(goal > pending);
+        }
+    }
+
+    // 3. Post-opening supply headroom: whenever `used + demand > cap + pending` below 200
+    //    (with `pending < 3`), `urgent_supply_goal` strictly exceeds `pending` so `can_start(goal)`
+    //    admits at least one additional supply provider.
+    let cap_with_pending = food_cap + pending * provider_capacity;
+    if early_midgame
+        && food_cap < 200
+        && pending < 3
+        && cap_with_pending < cap_target
+        && used_plus_demand_halves > 2 * cap_with_pending
+    {
+        assert!(goal > pending);
+    }
 }

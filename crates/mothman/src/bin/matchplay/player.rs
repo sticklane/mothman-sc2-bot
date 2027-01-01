@@ -1652,6 +1652,7 @@ pub fn play(
             frame.macro_tech_priority = true;
         }
         frame.set_early_midgame(past_opening);
+        frame.enable_reactor_lanes(&world);
         if race == WorkerRace::Terran
             && let Some(mg) = map_graph.as_ref()
         {
@@ -2193,7 +2194,8 @@ pub fn play(
                         })
                         .sum();
 
-                    if let Some(med) = support_tech::Plan::observe_medivac(&world, &data) {
+                    if let Some(mut med) = support_tech::Plan::observe_medivac(&world, &data) {
+                        med.unit = med.unit.with_reactor_lane(&world);
                         let existing = med.unit.total_units() as f32;
                         let bio_scale = (bio_count / 6.0).clamp(1.5, 4.5);
                         let p = if meta_adv.active {
@@ -2223,7 +2225,8 @@ pub fn play(
                         })
                         .count() as u32;
                     let mut mine_total = mine_count as u32;
-                    if let Some(vik) = support_tech::Plan::observe_viking(&world, &data) {
+                    if let Some(mut vik) = support_tech::Plan::observe_viking(&world, &data) {
+                        vik.unit = vik.unit.with_reactor_lane(&world);
                         let existing = vik.unit.total_units() as f32;
                         let meta_aa = if meta_adv.active {
                             meta_adv.comp_probs[mm::COMP_VIKING_AA]
@@ -2271,7 +2274,8 @@ pub fn play(
                             macro_plan::SoftMacroAction::Support(cyc),
                         );
                     }
-                    if let Some(hel) = support_tech::Plan::observe_hellion(&world, &data) {
+                    if let Some(mut hel) = support_tech::Plan::observe_hellion(&world, &data) {
+                        hel.unit = hel.unit.with_reactor_lane(&world);
                         for u in world.allies.values() {
                             if matches!(u.kind, 53 | 484)
                                 && u.health > 0.
@@ -2384,7 +2388,8 @@ pub fn play(
                             macro_plan::SoftMacroAction::Support(gh),
                         );
                     }
-                    if let Some(wm) = support_tech::Plan::observe_widow_mine(&world, &data) {
+                    if let Some(mut wm) = support_tech::Plan::observe_widow_mine(&world, &data) {
+                        wm.unit = wm.unit.with_reactor_lane(&world);
                         mine_total = mine_total.max(wm.unit.total_units());
                         let existing = wm.unit.total_units() as f32;
                         let wm_scale = (bio_count / 14.0).clamp(1.0, 2.2);
@@ -2403,7 +2408,8 @@ pub fn play(
                             macro_plan::SoftMacroAction::Support(wm),
                         );
                     }
-                    if let Some(lib) = support_tech::Plan::observe_liberator(&world, &data) {
+                    if let Some(mut lib) = support_tech::Plan::observe_liberator(&world, &data) {
+                        lib.unit = lib.unit.with_reactor_lane(&world);
                         let existing = lib.unit.total_units() as f32;
                         let lib_p = macro_meta.calibrated_comp_prob(
                             mm::COMP_LIBERATOR,
@@ -2959,13 +2965,33 @@ pub fn play(
                                     || (u.kind == 21 && u.orders.iter().any(|o| o.ability == 421)))
                         })
                         .count();
-                    let meta_lab_p = if meta_adv.active {
-                        meta_adv.comp_probs[mm::COMP_MARAUDER]
-                            .max(meta_adv.endgame_probs[mm::EG_REMAX_INFRA])
-                            .max(meta_adv.intent_probs[mm::INTENT_ARMY_DEF] * 0.65)
+                    let rax_reactors = world
+                        .allies
+                        .values()
+                        .filter(|u| {
+                            !u.hallucination
+                                && u.health > 0.
+                                && !world.dead_units.contains(&u.tag)
+                                && (u.kind == mothman::economy::BARRACKS_REACTOR
+                                    || (u.kind == 21 && u.orders.iter().any(|o| o.ability == 422)))
+                        })
+                        .count();
+                    let meta_marauder_p = if meta_adv.active {
+                        macro_meta.calibrated_comp_prob(
+                            mm::COMP_MARAUDER,
+                            meta_adv.comp_probs[mm::COMP_MARAUDER],
+                        )
                     } else {
                         0.32
                     };
+                    let meta_prod_p = if meta_adv.active {
+                        meta_adv.endgame_probs[mm::EG_REMAX_INFRA]
+                            .max(meta_adv.intent_probs[mm::INTENT_ARMY_DEF])
+                            .max(meta_adv.intent_probs[mm::INTENT_TIMING_PUSH])
+                    } else {
+                        0.50
+                    };
+                    let meta_lab_p = meta_marauder_p.max(meta_prod_p * 0.75);
                     if let Some((p, scale)) = terran_rax_lab_plan(
                         rax_total,
                         rax_labs,
@@ -2983,6 +3009,26 @@ pub fn play(
                             scale,
                             false,
                             macro_plan::SoftMacroAction::Unit(lab),
+                        );
+                    }
+                    if let Some((p, scale)) = terran_rax_reactor_plan(
+                        rax_total,
+                        rax_labs,
+                        rax_reactors,
+                        meta_marauder_p,
+                        meta_prod_p,
+                        frame.core_army_prob,
+                    ) && let Some(reactor) =
+                        mothman::economy::CombatProduction::observe_barracks_reactor(&world, &data)
+                    {
+                        push_soft(
+                            &mut frame,
+                            "t_rax_reactor",
+                            p,
+                            0.0,
+                            scale,
+                            false,
+                            macro_plan::SoftMacroAction::Unit(reactor),
                         );
                     }
                 }
@@ -4857,6 +4903,7 @@ pub fn play(
             has_early_production_facility(&world, race),
         );
         frame.set_early_midgame(post_opening);
+        frame.enable_reactor_lanes(&world);
         // Post-expand `PvZ-ANTI-EARLY-POOL` emergency survival (#670 / #5260172):
         // when switching after expanding with only an exposed natural-wall Pylon, drop a safe
         // main-base backup Pylon immediately and hold Gas #2 while < 3 combat units exist.
@@ -7536,6 +7583,41 @@ fn terran_rax_lab_plan(
     Some((p, scale))
 }
 
+/// Model-driven Barracks Reactor attachment plan (zero hardcoded matchup branches):
+/// splits total Barracks cleanly between Tech Labs (driven by MacroMeta's `COMP_MARAUDER`
+/// probability) and Reactors on all remaining bare Barracks so Barracks throughput scales
+/// to ~1.0 addon/producer post-opening without starving Barracks #1's Tech Lab.
+fn terran_rax_reactor_plan(
+    rax_total: usize,
+    rax_labs: usize,
+    rax_reactors: usize,
+    comp_marauder_p: f32,
+    meta_prod_p: f32,
+    core_army_prob: f32,
+) -> Option<(f32, f32)> {
+    let rax_bare = rax_total.saturating_sub(rax_labs.saturating_add(rax_reactors));
+    if rax_total < 2 || rax_bare == 0 {
+        return None;
+    }
+    let lab_share = (0.25 + 0.35 * comp_marauder_p.clamp(0.0, 1.0)).clamp(0.25, 0.60);
+    let desired_labs =
+        ((rax_total as f32 * lab_share).round() as usize).clamp(1, rax_total.saturating_sub(1));
+    let missing_labs = desired_labs.saturating_sub(rax_labs);
+    let target_reactors = rax_total.saturating_sub(desired_labs);
+    if rax_reactors >= target_reactors {
+        return None;
+    }
+    // Always protect Tech Lab #1 when only one bare Barracks is open, and let missing
+    // Tech Labs attach before consuming the final bare slot with a Reactor.
+    if (rax_labs == 0 && rax_bare <= 1) || rax_bare <= missing_labs {
+        return None;
+    }
+    let missing_frac = (rax_bare as f32 / rax_total as f32).clamp(0.0, 1.0);
+    let base_p = meta_prod_p.max(core_army_prob).clamp(0.0, 1.0);
+    let p = (base_p + 0.22 + 0.10 * missing_frac).clamp(0.55, 0.98);
+    Some((p, 1.0))
+}
+
 /// Viking air-control probability & diminishing-returns scale driven by observed enemy air
 /// (including recent memory so fogged Liberators/Vikings stay countered) and MacroMeta AA.
 fn terran_viking_comp_params(
@@ -8763,6 +8845,20 @@ mod rejection_tests {
         assert!(tvp_lab3.is_some());
         assert!(tvp_lab3.unwrap().0 >= 0.75);
         assert!(terran_rax_lab_plan(8, 4, Some(Sc2Race::Protoss), 4, 0.30).is_none());
+
+        // W34: Model-driven Barracks Reactors cover remaining bare Barracks without stealing Tech Lab #1.
+        assert!(terran_rax_reactor_plan(1, 0, 0, 0.30, 0.60, 0.55).is_none());
+        assert!(terran_rax_reactor_plan(2, 0, 1, 0.30, 0.60, 0.55).is_none());
+        // 2 Rax with 1 Tech Lab -> 1 bare Rax wants a Reactor with strong utility.
+        let r2 = terran_rax_reactor_plan(2, 1, 0, 0.30, 0.60, 0.55);
+        assert!(r2.is_some() && r2.unwrap().0 >= 0.80);
+        // 5 Rax with low Marauder prob (0.25 -> 2 TL, 3 Reactors): 2 TL + 0 R -> attaches Reactor.
+        assert!(terran_rax_reactor_plan(5, 2, 0, 0.25, 0.65, 0.60).is_some());
+        assert!(terran_rax_reactor_plan(5, 2, 2, 0.25, 0.65, 0.60).is_some());
+        assert!(terran_rax_reactor_plan(5, 2, 3, 0.25, 0.65, 0.60).is_none());
+        // High Marauder prob (0.85 -> 3 TL, 2 Reactors on 5 Rax): reserves 3rd TL before 3rd Reactor.
+        assert!(terran_rax_reactor_plan(5, 2, 2, 0.85, 0.65, 0.60).is_none());
+        assert!(terran_rax_reactor_plan(5, 3, 1, 0.85, 0.65, 0.60).is_some());
 
         // Deliverable #3B: Vikings scale cleanly past 3 against Liberator swarms & Ravens unlock in TvT.
         let (vp, vs) = terran_viking_comp_params(9000, Some(Sc2Race::Terran), 10, 0.50);

@@ -13,6 +13,7 @@ use super::{
 const COMPLETE_PROGRESS: f32 = 1.0;
 const BARRACKS: u32 = 21;
 pub const BARRACKS_TECH_LAB: u32 = 37;
+pub const BARRACKS_REACTOR: u32 = 38;
 const FACTORY: u32 = 27;
 const STARPORT: u32 = 28;
 const GHOST_ACADEMY: u32 = 26;
@@ -866,6 +867,11 @@ impl CombatProduction {
 
     pub fn observe_barracks_lab(world: &World, data: &UnitData) -> Option<Self> {
         Self::observe_unit(world, data, BARRACKS_TECH_LAB, BARRACKS, WorkerRace::Terran)
+    }
+
+    /// An idle, grounded bare Barracks can attach a Reactor to double Marine output.
+    pub fn observe_barracks_reactor(world: &World, data: &UnitData) -> Option<Self> {
+        Self::observe_unit(world, data, BARRACKS_REACTOR, BARRACKS, WorkerRace::Terran)
     }
 
     /// An idle, grounded Factory can build its own Tech Lab.
