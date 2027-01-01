@@ -1419,6 +1419,15 @@ impl ProducerPocketCheck {
     }
 }
 
+fn footprint_on_creep(world: &World, (x, y): (f32, f32), half: f32) -> bool {
+    let d = (half - 0.5).max(0.0);
+    world.on_creep(x, y)
+        || (d > 0.0
+            && [(-d, -d), (d, -d), (-d, d), (d, d)]
+                .into_iter()
+                .any(|(ox, oy)| world.on_creep(x + ox, y + oy)))
+}
+
 pub(super) fn home_grid(
     hall: &Unit,
     world: &World,
@@ -1426,6 +1435,7 @@ pub(super) fn home_grid(
     footprint: Footprint,
 ) -> Vec<(f32, f32)> {
     let half = footprint.half_width();
+    let zerg_hall = matches!(hall.kind, 86 | 100 | 101);
     let (cx, cy) = match footprint {
         Footprint::Supply => (hall.x.round(), hall.y.round()),
         Footprint::Production => (hall.x, hall.y),
@@ -1452,6 +1462,7 @@ pub(super) fn home_grid(
             let y = cy + dy as f32;
             let d = (x - hall.x).hypot(y - hall.y);
             if ((3.5 + half)..=HOME_RADIUS as f32).contains(&d)
+                && (zerg_hall || !footprint_on_creep(world, (x, y), half))
                 && world.wall.as_ref().is_none_or(|w| w.clear((x, y), half))
                 && clear_of_pads((x, y), half, &pads)
                 && exp_pads.iter().all(|&(ex, ey)| {
@@ -1465,6 +1476,51 @@ pub(super) fn home_grid(
                 })
                 && !pocket_check.seals((x, y), half)
                 && resources.iter().all(|r| (x - r.x).hypot(y - r.y) > 5.)
+            {
+                sites.push(((x, y), d));
+            }
+        }
+    }
+    sites.sort_by(|a, b| a.1.total_cmp(&b.1));
+    sites.into_iter().map(|(p, _)| p).collect()
+}
+
+/// Emergency post-opening outer ring (`15..=24` tiles around `hall`, step 2) for non-Zerg
+/// supply placement when enemy creep blankets 100% of `HOME_RADIUS = 14` around the last
+/// surviving base (`end#02` 4th Nexus creep wipe, #774).
+pub(super) fn outer_supply_ring(hall: &Unit, world: &World, data: &UnitData) -> Vec<(f32, f32)> {
+    const OUTER_RADIUS: i32 = 24;
+    let half = Footprint::Supply.half_width();
+    let (cx, cy) = (hall.x.round(), hall.y.round());
+    let pads: Vec<_> = factory_pads(world).collect();
+    let threats = ground_threats(world, data);
+    let resources: Vec<_> = world
+        .neutral
+        .values()
+        .filter(|r| r.mineral_contents > 0 || r.vespene_contents > 0)
+        .collect();
+    let exp_pads: Vec<(f32, f32)> = expansion_sites(hall, world, data)
+        .into_iter()
+        .filter_map(|group| group.first().copied())
+        .collect();
+    let mut sites = Vec::new();
+    for dx in (-OUTER_RADIUS..=OUTER_RADIUS).step_by(2) {
+        for dy in (-OUTER_RADIUS..=OUTER_RADIUS).step_by(2) {
+            let x = cx + dx as f32;
+            let y = cy + dy as f32;
+            let d = (x - hall.x).hypot(y - hall.y);
+            if d > HOME_RADIUS as f32
+                && d <= OUTER_RADIUS as f32
+                && !footprint_on_creep(world, (x, y), half)
+                && clear_of_pads((x, y), half, &pads)
+                && exp_pads.iter().all(|&(ex, ey)| {
+                    (x - ex).abs() >= HALL_WIDTH * 0.5 + half
+                        || (y - ey).abs() >= HALL_WIDTH * 0.5 + half
+                })
+                && resources.iter().all(|r| (x - r.x).hypot(y - r.y) > 5.)
+                && threats
+                    .iter()
+                    .all(|t| (x - t.x).hypot(y - t.y) > t.reach + half + 2.0)
             {
                 sites.push(((x, y), d));
             }
@@ -2823,6 +2879,59 @@ mod tests {
             production_exits(&w_exit, &data)[0].len(),
             base_count,
             "lowered SupplyDepot (47) does not block production exits"
+        );
+    }
+
+    #[test]
+    fn w30_non_zerg_home_grid_skips_creep_and_outer_supply_ring_recovers_blanketed_base() {
+        let mut pixels = vec![0u8; 80 * 80];
+        // Blanket 100% of HOME_RADIUS=14 around Nexus (40.5, 40.5) in Zerg creep.
+        for y in 24..=56 {
+            for x in 24..=56 {
+                pixels[y * 80 + x] = 1;
+            }
+        }
+        let mut w = World {
+            creep_map: crate::world::CreepMap::from_pixels(80, 80, pixels),
+            ..Default::default()
+        };
+        let nexus = Unit {
+            tag: 1,
+            kind: 59,
+            x: 40.5,
+            y: 40.5,
+            radius: 2.75,
+            health: 1000.0,
+            progress: 1.0,
+            ..Default::default()
+        };
+        w.allies.insert(1, nexus.clone());
+        let data = UnitData::default();
+
+        // 1. Protoss home_grid skips all creep-covered tiles inside HOME_RADIUS=14.
+        assert!(
+            home_grid(&nexus, &w, &data, Footprint::Supply).is_empty(),
+            "Protoss home_grid must skip creep-blanketed tiles"
+        );
+        // 2. Zerg Hatchery is unaffected by creep.
+        let hatch = Unit {
+            kind: 86,
+            ..nexus.clone()
+        };
+        assert!(!home_grid(&hatch, &w, &data, Footprint::Production).is_empty());
+
+        // 3. Emergency outer_supply_ring finds safe non-creep sites in 15..=24t around the Nexus.
+        let outer = outer_supply_ring(&nexus, &w, &data);
+        assert!(
+            !outer.is_empty(),
+            "outer_supply_ring must offer non-creep emergency sites beyond HOME_RADIUS=14"
+        );
+        assert!(
+            outer.iter().all(|&(x, y)| {
+                let d = (x - nexus.x).hypot(y - nexus.y);
+                d > HOME_RADIUS as f32 && d <= 24.0 && !w.on_creep(x, y)
+            }),
+            "every outer_supply_ring site must lie in (14, 24] and off creep"
         );
     }
 }

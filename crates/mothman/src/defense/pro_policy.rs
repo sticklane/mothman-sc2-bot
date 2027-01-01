@@ -4266,7 +4266,7 @@ impl ProPolicyState {
                     e.kind == 9
                         && targetable(e)
                         && in_reach(unit, kind, e)
-                        && sieged_tank_in_range(unit, e)
+                        && immobile_attack_in_range(unit, kind, e)
                         && splash::projected_contact(frame, data, e, kind.ground_range).is_some()
                 })
             {
@@ -4363,7 +4363,7 @@ impl ProPolicyState {
                     && slot_enemies.iter().take(K_ENEMIES).any(|e| {
                         targetable(e)
                             && in_reach(unit, kind, e)
-                            && sieged_tank_in_range(unit, e)
+                            && immobile_attack_in_range(unit, kind, e)
                             && !sieged_tank_friendly_splash_unsafe(
                                 world,
                                 data,
@@ -4748,7 +4748,7 @@ impl ProPolicyState {
                         .iter()
                         .copied()
                         .filter_map(|e| {
-                            if !targetable(e) || !sieged_tank_in_range(unit, e) {
+                            if !targetable(e) || !immobile_attack_in_range(unit, kind, e) {
                                 return None;
                             }
                             let wr = weapon_range(kind, e);
@@ -5305,7 +5305,7 @@ impl ProPolicyState {
                             .filter(|e| {
                                 targetable(e)
                                     && in_reach(unit, kind, e)
-                                    && sieged_tank_in_range(unit, e)
+                                    && immobile_attack_in_range(unit, kind, e)
                             })
                             .or_else(|| {
                                 local_enemies
@@ -5314,7 +5314,7 @@ impl ProPolicyState {
                                     .filter(|e| {
                                         targetable(e)
                                             && in_reach(unit, kind, e)
-                                            && sieged_tank_in_range(unit, e)
+                                            && immobile_attack_in_range(unit, kind, e)
                                             && {
                                                 let emax = (e.health_max + e.shield_max).max(1.0);
                                                 (e.health + e.shield) / emax <= 0.30
@@ -5407,7 +5407,7 @@ impl ProPolicyState {
                 && let Some(raider) = local_enemies.iter().copied().find(|e| {
                     targetable(e)
                         && in_reach(unit, kind, e)
-                        && sieged_tank_in_range(unit, e)
+                        && immobile_attack_in_range(unit, kind, e)
                         && !sieged_tank_friendly_splash_unsafe(
                             world,
                             data,
@@ -7561,6 +7561,26 @@ fn sieged_tank_in_range(unit: &Unit, enemy: &Unit) -> bool {
     edge >= 2.25 && dist <= 13.0
 }
 
+/// Strict range envelope for immobile deployed attackers (`SiegeTankSieged (32)` and
+/// `LurkerMPBurrowed (503)`) that cannot walk forward even 0.1t if a target steps away
+/// during the 4-loop command pipeline (`ActionResult(209) TargetIsOutOfRange`, #774).
+/// Leaves razor-edge shots (`within 0.40t` of max range) to SC2 auto-fire so DPS is
+/// preserved with zero `23/209` rejects.
+fn immobile_attack_in_range(unit: &Unit, kind: &crate::world::UnitType, enemy: &Unit) -> bool {
+    if !sieged_tank_in_range(unit, enemy) {
+        return false;
+    }
+    if unit.kind == 503 {
+        let range = weapon_range(kind, enemy);
+        if range <= 0.0 {
+            return false;
+        }
+        let dist = (enemy.x - unit.x).hypot(enemy.y - unit.y);
+        return dist <= range + unit.radius + enemy.radius - 0.40;
+    }
+    true
+}
+
 /// Guard transport `UNLOADALLAT` (`396` / `913` / `1408`) and `UNLOADALL` (`3664`) landing points
 /// against unpathable tiles, cliff edges, buildings, mineral patches, geysers, rocks, and Force
 /// Fields (`ActionResult(68) CantUnloadUnitsThere`, #679).
@@ -8291,10 +8311,9 @@ fn coordinate_focus_volleys(
                 .iter()
                 .copied()
                 .filter(|u| {
-                    data.units
-                        .get(&u.kind)
-                        .is_some_and(|k| in_reach(u, k, enemy))
-                        && super::split_fire::volley(data, enemy, &[u]).is_some()
+                    data.units.get(&u.kind).is_some_and(|k| {
+                        in_reach(u, k, enemy) && immobile_attack_in_range(u, k, enemy)
+                    }) && super::split_fire::volley(data, enemy, &[u]).is_some()
                 })
                 .collect();
             if in_range.len() < 2 {
@@ -9899,7 +9918,7 @@ fn execute_action(
                 .filter(|(_, e)| {
                     targetable(e)
                         && in_reach(unit, kind, e)
-                        && sieged_tank_in_range(unit, e)
+                        && immobile_attack_in_range(unit, kind, e)
                         && !sieged_tank_friendly_splash_unsafe(
                             world,
                             data,
@@ -18512,5 +18531,43 @@ mod tests {
         assert_eq!(fi_ramp.actor_feats_v5[3], 1.0); // on_ramp_flag
         assert!(fi_ramp.actor_feats_v5[2] < 0.65); // tight 3-tile ramp choke openness
         assert_eq!(fi_ramp.actor_feats_v5[6], 1.0); // unknown enemy_base_pos -> 1.0
+    }
+
+    #[test]
+    fn w30_immobile_lurker_trims_outer_range_margin_to_prevent_23_209_rejects() {
+        let mut lurker = unit(1, 503, 50.0, 129.0);
+        lurker.radius = 0.75;
+        lurker.is_burrowed = true;
+        let lurker_kind = crate::world::UnitType {
+            ground_range: 8.0,
+            movement_speed: 0.0,
+            ..Default::default()
+        };
+        let mut edge_queen = unit(2, 126, 50.0 + 9.55, 129.0);
+        edge_queen.radius = 0.875;
+        let mut safe_queen = unit(3, 126, 50.0 + 9.00, 129.0);
+        safe_queen.radius = 0.875;
+
+        // Edge shot at 9.55t (<= 9.625 in_reach) triggered ActionResult(209) TargetIsOutOfRange
+        // when Queen stepped away -> must be filtered out and left to SC2 auto-fire.
+        assert!(in_reach(&lurker, &lurker_kind, &edge_queen));
+        assert!(!immobile_attack_in_range(
+            &lurker,
+            &lurker_kind,
+            &edge_queen
+        ));
+        assert!(immobile_attack_in_range(&lurker, &lurker_kind, &safe_queen));
+
+        // Mobile units are completely unaffected.
+        let mut roach = unit(4, 110, 50.0, 129.0);
+        roach.radius = 0.625;
+        let roach_kind = crate::world::UnitType {
+            ground_range: 4.0,
+            movement_speed: 3.15,
+            ..Default::default()
+        };
+        let mut edge_target = unit(5, 126, 50.0 + 5.45, 129.0);
+        edge_target.radius = 0.875;
+        assert!(immobile_attack_in_range(&roach, &roach_kind, &edge_target));
     }
 }

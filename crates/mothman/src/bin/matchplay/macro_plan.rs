@@ -576,6 +576,20 @@ fn gas_goal(income: Income) -> u32 {
 /// Compute urgent parallel supply-provider count (`0..=3`) when supply-blocked or over-capped
 /// (e.g. losing Overlords/Pylons at `104/88` while `threatened == true`, #685/#686).
 /// Preserves strictly `0`/`1` behavior when not over-capped during openings (`openings48` zero-drift).
+/// Whether a macro frame may fall through to non-supply purchases when supply placement
+/// returns `None` (e.g. a creep-blanketed surviving base with no legal Pylon/Depot tile, #774).
+/// Preserves strict `< 5:00` opening supply-first protection (`early_midgame == false`) and
+/// low-mineral supply savings (`food_used < food_cap && minerals < 250`).
+fn allow_spending_without_supply_site(
+    shelter: bool,
+    early_midgame: bool,
+    food_used: u32,
+    food_cap: u32,
+    minerals: u32,
+) -> bool {
+    shelter || (early_midgame && (food_used >= food_cap || minerals >= 250))
+}
+
 fn urgent_supply_goal(
     food_used: u32,
     food_cap: u32,
@@ -3236,7 +3250,13 @@ impl Frame {
                     .reserve_to(ledger, target, goal)
                     .map(PurchasePlan::Supply));
             }
-            if !self.shelter {
+            if !allow_spending_without_supply_site(
+                self.shelter,
+                self.early_midgame,
+                world.food_used,
+                world.food_cap,
+                bank.minerals,
+            ) {
                 return Ok(None);
             }
         }
@@ -7810,5 +7830,24 @@ mod tests {
         );
         assert_eq!(fz.learned_queen_target, Some(4));
         assert!(fz.macro_hatch.is_some());
+    }
+
+    #[test]
+    fn w30_allow_spending_without_supply_site_unblocks_creep_covered_base_not_openings() {
+        // Openings (<5:00, early_midgame=false) preserve strict supply-first waiting.
+        assert!(!allow_spending_without_supply_site(
+            false, false, 43, 23, 1400
+        ));
+        assert!(allow_spending_without_supply_site(true, false, 23, 23, 100));
+
+        // Post-opening: tight minerals while not yet supply-blocked keeps saving for supply.
+        assert!(!allow_spending_without_supply_site(
+            false, true, 60, 70, 180
+        ));
+
+        // Post-opening: over-capped (43/23) or banked (>=250m) with zero legal supply tiles
+        // unblocks non-supply purchases instead of freezing the entire macro frame.
+        assert!(allow_spending_without_supply_site(false, true, 43, 23, 150));
+        assert!(allow_spending_without_supply_site(false, true, 60, 70, 300));
     }
 }

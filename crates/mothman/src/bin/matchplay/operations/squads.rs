@@ -296,7 +296,8 @@ impl SquadManager {
                             });
                         !cleared && now.saturating_sub(sq.created_tick) <= 1568
                     }
-                    _ => true,
+                    SquadRole::Spot => now.saturating_sub(sq.created_tick) <= 2016,
+                    SquadRole::BurrowBlock => now.saturating_sub(sq.created_tick) <= 1344,
                 }
         });
 
@@ -1174,6 +1175,7 @@ impl SquadManager {
             } else {
                 (ATTACK, sq.goal)
             };
+            let arrive_dist = if sq.role == SquadRole::Spot { 4.5 } else { 3.5 };
             let need_cmd: Vec<u64> = free_members
                 .into_iter()
                 .filter(|t| {
@@ -1183,10 +1185,11 @@ impl SquadManager {
                             .get(&u.kind)
                             .is_some_and(|k| k.ground_range > 0.0 || k.air_range > 0.0);
                         (ability != ATTACK || has_weapon)
-                            && dist((u.x, u.y), target_pt) > 3.5
+                            && dist((u.x, u.y), target_pt) > arrive_dist
                             && u.orders.first().is_none_or(|o| {
                                 o.ability != ability
-                                    || o.point_xy().is_none_or(|p| dist(p, target_pt) > 3.5)
+                                    || o.point_xy()
+                                        .is_none_or(|p| dist(p, target_pt) > arrive_dist)
                             })
                     })
                 })
@@ -3258,5 +3261,72 @@ mod tests {
         nexus.radius = 2.5;
         w.allies.insert(20, nexus);
         assert!(!stasis_ward_site_clear(&w, &data, &map, 8.5, 8.5));
+    }
+
+    #[test]
+    fn w30_spot_squad_stops_within_4_5_tiles_and_expires_after_ttl() {
+        let mut data = UnitData::default();
+        data.units.insert(
+            105,
+            UnitType {
+                race: 2,
+                ground_range: 0.1,
+                movement_speed: 4.13,
+                food_required: 0.5,
+                ..Default::default()
+            },
+        );
+        let map = open_map();
+        let mut w = World {
+            tick: 10_000,
+            ..Default::default()
+        };
+        // Spotter Zergling parked 4.0t from its Spot goal (e.g. edge of destroyed base pad).
+        w.allies.insert(1, unit(1, 105, 44.0, 40.0));
+        let mut mgr = SquadManager::default();
+        mgr.squads.push(Squad {
+            id: 1,
+            role: SquadRole::Spot,
+            goal: (40.0, 40.0),
+            waypoint: None,
+            members: vec![1],
+            created_tick: 10_000,
+        });
+        let mut ext = Vec::new();
+        mgr.plan(
+            &w,
+            &data,
+            &map,
+            Some((10.0, 10.0)),
+            &[1],
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            OpsDirectives::default(),
+            &mut ext,
+        );
+        assert!(
+            ext.is_empty(),
+            "Spotter within 4.5t must not spam repeated MOVE orders: {ext:?}"
+        );
+        assert_eq!(mgr.squads.len(), 1);
+
+        // After 2016L (90s) TTL, Spot squad expires cleanly so stuck spotters are released.
+        w.tick = 12_017;
+        ext.clear();
+        mgr.plan(
+            &w,
+            &data,
+            &map,
+            Some((10.0, 10.0)),
+            &[1],
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            OpsDirectives::default(),
+            &mut ext,
+        );
+        assert!(
+            mgr.squads.is_empty(),
+            "Spot squad must expire past 2016L TTL"
+        );
     }
 }

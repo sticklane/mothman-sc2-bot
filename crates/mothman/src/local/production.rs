@@ -205,6 +205,30 @@ impl FirstSupply {
                 return Ok(Some(SupplyTarget::Placement { builder, x, y }));
             }
         }
+        // Post-opening creep-blanketed base recovery (#774): when every tile inside HOME_RADIUS
+        // is covered by enemy creep or obstructed, fall back to safe off-creep tiles in 15..=24t.
+        if world.tick >= 6720 {
+            let mut outer = super::building::outer_supply_ring(hall, world, data);
+            world
+                .placement_failures
+                .exclude(supply.ability(), &mut outer);
+            if !outer.is_empty() {
+                let candidates = &outer[..outer.len().min(96)];
+                let answers = game.placements(supply.ability(), builder.0, candidates)?;
+                self.placements_checked += candidates.len();
+                if let Some(BuildingPlacement { builder, x, y }) =
+                    super::building::ranked_placement(
+                        game,
+                        &world.allies[&builder.0],
+                        candidates,
+                        answers,
+                    )?
+                {
+                    self.placement = Some((x, y));
+                    return Ok(Some(SupplyTarget::Placement { builder, x, y }));
+                }
+            }
+        }
         Ok(None)
     }
 

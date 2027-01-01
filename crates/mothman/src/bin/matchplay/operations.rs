@@ -927,6 +927,7 @@ impl Operations {
                         u.health > 0.
                             && !u.hallucination
                             && u.cloak != 1
+                            && !is_creep_tumor(u.kind)
                             && !world.dead_units.contains(&u.tag)
                             && data.units.get(&u.kind).is_some_and(|k| k.structure)
                             && can_engage(u.flying, xy(u))
@@ -937,6 +938,7 @@ impl Operations {
             .or_else(|| {
                 visible
                     .iter()
+                    .filter(|u| u.cloak != 1 && !is_creep_tumor(u.kind))
                     .filter(|u| !covered.contains(&u.tag))
                     .filter(|u| !melee_only || !self.spines.covered(origin, xy(u)))
                     .filter(|u| can_engage(u.flying, xy(u)))
@@ -1381,15 +1383,21 @@ fn supported_departure(force: &[&Unit], data: &UnitData) -> bool {
     initial_assault_ready(!melee.is_empty(), nearby_ranged)
 }
 
+fn is_creep_tumor(kind: u32) -> bool {
+    matches!(kind, 87 | 137 | 138)
+}
+
 fn in_local_combat(unit: &Unit, data: &UnitData, enemies: &[&Unit]) -> bool {
     let kind = &data.units[&unit.kind];
     enemies.iter().any(|enemy| {
-        let ours = if enemy.flying {
-            kind.air_range
-        } else {
-            kind.ground_range
-        };
-        ours > 0.0 && distance(xy(unit), xy(enemy)) <= ours + unit.radius + enemy.radius
+        enemy.cloak != 1 && !is_creep_tumor(enemy.kind) && {
+            let ours = if enemy.flying {
+                kind.air_range
+            } else {
+                kind.ground_range
+            };
+            ours > 0.0 && distance(xy(unit), xy(enemy)) <= ours + unit.radius + enemy.radius
+        }
     })
 }
 
@@ -4718,6 +4726,90 @@ mod tests {
                 Target::Point { x, y } if (x - 42.0).hypot(y - 42.0) < 5.0
             )),
             "without early_pressure_release, Operations must be a strict no-op: {orders:?}"
+        );
+    }
+
+    #[test]
+    fn w30_detected_creep_tumors_never_freeze_main_army_or_hijack_objective() {
+        let mut bytes = vec![
+            0x4a, 0xb1, 2, 0x22, 0xae, 2, 0x12, 0xab, 2, 8, 1, 0x12, 4, 8, 48, 16, 48, 0x1a, 0xa0,
+            2,
+        ];
+        bytes.extend(std::iter::repeat_n(0xffu8, 48 * 6));
+        let mut map = MapInfo::decode(&bytes).unwrap();
+        map.start_locations = vec![(6.0, 6.0), (42.0, 42.0)];
+
+        let mut data = UnitData::default();
+        data.units.insert(
+            86,
+            UnitType {
+                race: 2,
+                structure: true,
+                ..Default::default()
+            },
+        );
+        data.units.insert(
+            137,
+            UnitType {
+                race: 2,
+                structure: true,
+                ..Default::default()
+            },
+        );
+        data.units.insert(
+            110,
+            UnitType {
+                race: 2,
+                ground_range: 4.0,
+                movement_speed: 3.15,
+                food_required: 2.0,
+                ..Default::default()
+            },
+        );
+
+        let mut world = World {
+            tick: 22_000,
+            food_used: 199,
+            ..Default::default()
+        };
+        world.allies.insert(1, unit(1, 86, 6.0, 6.0));
+        // Main Roach army standing at (20, 20) surrounded by detected CreepTumorBurrowed (137).
+        let mut army = Vec::new();
+        for tag in 10..20 {
+            world.allies.insert(tag, unit(tag, 110, 20.0, 20.0));
+            army.push(tag);
+        }
+        let mut tumor = unit(200, 137, 21.0, 20.0);
+        tumor.cloak = 2; // Detected by Overseer
+        world.enemies.insert(200, tumor);
+
+        // 1. Even with zero remembered enemy structures, Operations must NOT lock onto the
+        //    CreepTumorBurrowed at (21, 20) or freeze the Roaches via in_local_combat; it must
+        //    sweep onward toward the enemy start / scout_target (42, 42).
+        let mut ops = Operations {
+            first_departed: true,
+            departed: true,
+            ..Default::default()
+        };
+        let mut orders = Vec::new();
+        ops.plan(&world, &data, &map, &army, &mut orders);
+        assert!(
+            orders.iter().any(|c| c.ability == ATTACK
+                && c.tags.len() == 10
+                && matches!(c.target, Target::Point { x, y } if (x - 42.0).hypot(y - 42.0) < 5.0)),
+            "detected CreepTumorBurrowed must not freeze main army or hijack objective: {orders:?}"
+        );
+
+        // 2. When a real enemy Hatchery exists at (38, 30), main army marches straight to it
+        //    despite standing directly on top of detected CreepTumorBurrowed (137).
+        world.enemies.insert(201, unit(201, 86, 38.0, 30.0));
+        orders.clear();
+        ops.plan(&world, &data, &map, &army, &mut orders);
+        assert!(
+            orders.iter().any(|c| c.ability == ATTACK
+                && c.tags.len() == 10
+                && matches!(c.target, Target::Point { x, y } if (x - 38.0).hypot(y - 30.0) < 2.0)),
+            "main army on CreepTumorBurrowed must march straight to real enemy Hatchery: {orders:?}"
         );
     }
 }

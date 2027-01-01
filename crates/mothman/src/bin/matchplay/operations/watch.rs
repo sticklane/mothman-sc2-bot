@@ -164,9 +164,11 @@ impl Operations {
         let mut bases: Vec<_> = working_bases(world).collect();
         bases.sort_by_key(|u| u.tag);
         let (active, quiet): (Vec<_>, Vec<_>) = bases.into_iter().partition(|base| {
-            visible
-                .iter()
-                .any(|e| distance(xy(base), xy(e)) <= HOME_RADIUS)
+            visible.iter().any(|e| {
+                e.cloak != 1
+                    && !matches!(e.kind, 87 | 137 | 138)
+                    && distance(xy(base), xy(e)) <= HOME_RADIUS
+            })
         });
         let threatened = !active.is_empty();
         self.reinforce(&active, data, visible, force, external);
