@@ -3075,35 +3075,67 @@ pub fn play(
                             );
                         }
                     }
-                    if (has_stargate || meta_adv.comp_probs[mm::COMP_ORACLE] >= 0.45)
-                        && let Some(ora) = support_tech::Plan::observe_oracle(&world, &data)
-                    {
-                        let existing = ora.unit.total_units() as f32;
-                        let p = if meta_adv.active {
-                            meta_adv.comp_probs[mm::COMP_ORACLE]
-                                .max(
-                                    meta_adv.intel_probs[mm::INTEL_ADEPT_SHADE_OR_ORACLE_RECON]
-                                        * 0.80,
-                                )
-                                .max(if has_stargate {
-                                    meta_adv.cloak_or_burrow_prob * 0.70
-                                } else {
-                                    0.0
+                    if has_stargate || meta_adv.comp_probs[mm::COMP_ORACLE] >= 0.45 {
+                        let stargate_count = world
+                            .allies
+                            .values()
+                            .filter(|u| {
+                                u.kind == 67
+                                    && u.health > 0.
+                                    && u.progress >= 1.
+                                    && !u.hallucination
+                                    && !world.dead_units.contains(&u.tag)
+                            })
+                            .count();
+                        let live_observers = world
+                            .allies
+                            .values()
+                            .filter(|u| {
+                                matches!(u.kind, 82 | 1911)
+                                    && u.health > 0.
+                                    && !u.hallucination
+                                    && !world.dead_units.contains(&u.tag)
+                            })
+                            .count()
+                            + world
+                                .allies
+                                .values()
+                                .filter(|u| {
+                                    u.kind == 71
+                                        && u.health > 0.
+                                        && !u.hallucination
+                                        && !world.dead_units.contains(&u.tag)
                                 })
-                        } else if has_stargate {
-                            0.45
-                        } else {
-                            0.0
-                        };
-                        push_soft(
-                            &mut frame,
-                            "p_oracle",
-                            p,
-                            existing,
-                            0.9,
-                            true,
-                            macro_plan::SoftMacroAction::Support(ora),
+                                .flat_map(|u| &u.orders)
+                                .filter(|o| o.ability == 977)
+                                .count();
+                        let oracles_ordered = stats.army_by_kind.get(&495).copied().unwrap_or(0);
+                        let p = protoss_oracle_comp_prob(
+                            world.tick,
+                            has_stargate,
+                            stargate_count,
+                            has_robo,
+                            live_observers,
+                            oracles_ordered,
+                            meta_adv.active,
+                            meta_adv.comp_probs[mm::COMP_ORACLE],
+                            meta_adv.intel_probs[mm::INTEL_ADEPT_SHADE_OR_ORACLE_RECON],
+                            meta_adv.cloak_or_burrow_prob,
                         );
+                        if p >= 0.12
+                            && let Some(ora) = support_tech::Plan::observe_oracle(&world, &data)
+                        {
+                            let existing = ora.unit.total_units() as f32;
+                            push_soft(
+                                &mut frame,
+                                "p_oracle",
+                                p,
+                                existing,
+                                0.9,
+                                true,
+                                macro_plan::SoftMacroAction::Support(ora),
+                            );
+                        }
                     }
                     if (has_stargate || meta_adv.comp_probs[mm::COMP_PHOENIX] >= 0.45)
                         && meta_adv.comp_probs[mm::COMP_PHOENIX] >= 0.30
@@ -4853,8 +4885,7 @@ pub fn play(
                 && (frame.threatened || frame.worker_raid || frame.shelter);
             chrono.propose(&world, reserve_recall, &mut external);
         }
-        let constrained_rallies =
-            rallies.propose(&world, &data, &map, Some(&routes), &mut external);
+        let constrained_rallies = rallies.propose(&world, &data, &map, &mut external);
         if let Some(hub) = ops_directives.rally_hub {
             rallies.propose_dynamic_hub(&world, hub, &constrained_rallies, &mut external);
         }
@@ -5041,6 +5072,11 @@ pub fn play(
         let mut excluded_from_legacy = active_front_tags.clone();
         excluded_from_legacy.extend(&transport_owned);
         excluded_from_legacy.extend(&squad_owned);
+        let early_pressure_release = match script.release {
+            Some((t, "pressure" | "anti_handoff")) => Some(t),
+            _ => None,
+        };
+        operations.set_early_pressure_release(early_pressure_release);
         if midgame_ops_ready {
             let observed_enemy_supply: f32 = world
                 .enemies
@@ -6447,6 +6483,59 @@ fn is_post_opening(
         && resolved_opponent
         && matches!(book_release, Some((_, "past_opening" | "handoff")));
     clean_handoff || tick >= mothman::local::macro_meta::MACRO_META_MIN_TICK
+}
+
+/// Compute Protoss Oracle production probability for the unified soft-utility allocator (#764).
+/// Preserves early 1-3 Oracle scout/harass/Stasis Ward value (`tick < 10_752` and `< 3` Oracles
+/// ordered), while stopping endless late-game Oracle rebuilds off `cloak_or_burrow_prob`,
+/// `intel_recon`, or low baseline `comp_oracle_prob` once friendly Observers exist or past the
+/// early harass window when Stargate is not a multi-Stargate air commitment.
+#[allow(clippy::too_many_arguments)]
+fn protoss_oracle_comp_prob(
+    tick: u32,
+    has_stargate: bool,
+    stargate_count: usize,
+    has_robo: bool,
+    live_observers: usize,
+    oracles_ordered: u32,
+    meta_active: bool,
+    comp_oracle_prob: f32,
+    intel_recon_prob: f32,
+    cloak_or_burrow_prob: f32,
+) -> f32 {
+    let multi_stargate = stargate_count >= 2;
+    if !has_stargate && comp_oracle_prob < 0.45 {
+        return 0.0;
+    }
+    if !meta_active {
+        return if has_stargate && oracles_ordered < 2 {
+            0.45
+        } else {
+            0.0
+        };
+    }
+    let early_harass = tick < 10_752 && oracles_ordered < 3;
+    let strong_oracle_comp = comp_oracle_prob >= 0.45 && oracles_ordered < 4;
+    let comp_p = if early_harass || multi_stargate || strong_oracle_comp {
+        comp_oracle_prob
+    } else {
+        0.0
+    };
+    let recon_p = if early_harass || multi_stargate {
+        intel_recon_prob * 0.80
+    } else {
+        0.0
+    };
+    let cloak_p = if has_stargate
+        && live_observers == 0
+        && (!has_robo || oracles_ordered < 2)
+        && oracles_ordered < 3
+    {
+        cloak_or_burrow_prob * 0.70
+    } else {
+        0.0
+    };
+    comp_p.max(recon_p).max(cloak_p)
 }
 
 /// Opt-in post-opening playstyle tilts for the 16-bot Rust AI Arena fleet (`--macro-greed` and
@@ -8915,6 +9004,61 @@ mod rejection_tests {
         assert_eq!(
             blocked_pad_clear_target(&w, WorkerRace::Zerg, (30.5, 30.5), Some((10.0, 10.0))),
             (30.5, 30.5)
+        );
+    }
+
+    #[test]
+    fn w30_protoss_oracle_comp_prob_stops_late_rebuild_leak_and_preserves_early_harass() {
+        // 1. Early harass/recon window (< 8:00, < 3 Oracles ordered) preserves 1-3 Oracle value.
+        let p_early = protoss_oracle_comp_prob(7_000, true, 1, false, 0, 1, true, 0.25, 0.70, 0.10);
+        assert!(
+            (p_early - 0.56).abs() < 1e-6,
+            "early single-Stargate Oracle harass/recon must stay active: {p_early}"
+        );
+
+        // 2. Late-game (>= 8:00) with 1 Stargate + Robo + live Observer: must stop rebuilding
+        //    Oracles off cloak/burrow (e.g. Creep Tumors), intel_recon, or baseline comp_oracle.
+        let p_late_with_obs =
+            protoss_oracle_comp_prob(16_000, true, 1, true, 1, 3, true, 0.30, 0.80, 0.95);
+        assert_eq!(
+            p_late_with_obs, 0.0,
+            "late-game single-Stargate with Observer must not bleed Oracles"
+        );
+
+        // 3. Even if the Observer just died (live_observers == 0) with Robo already built and
+        //    3+ Oracles already ordered, let Robo make a cheap Observer instead of a 4th+ Oracle.
+        let p_late_no_obs_robo =
+            protoss_oracle_comp_prob(16_000, true, 1, true, 0, 3, true, 0.25, 0.60, 0.95);
+        assert_eq!(
+            p_late_no_obs_robo, 0.0,
+            "late-game with Robo and 3+ Oracles ordered must not rebuild Oracles"
+        );
+
+        // 4. Emergency cloak detection: 1 Stargate, NO Robo, 0 Observers, < 3 Oracles ordered
+        //    still allows Revelation Oracle production.
+        let p_emergency =
+            protoss_oracle_comp_prob(12_000, true, 1, false, 0, 1, true, 0.10, 0.20, 0.90);
+        assert!(
+            (p_emergency - 0.63).abs() < 1e-6,
+            "emergency cloak detection without Robo/Observer must allow Oracle: {p_emergency}"
+        );
+
+        // 5. True multi-Stargate air commitment (2+ Stargates) keeps Oracle production unlocked.
+        let p_multi_sg =
+            protoss_oracle_comp_prob(16_000, true, 2, true, 2, 4, true, 0.35, 0.60, 0.90);
+        assert!(
+            (p_multi_sg - 0.48).abs() < 1e-6,
+            "multi-Stargate air commitment must preserve Oracle comp/recon: {p_multi_sg}"
+        );
+
+        // 6. Fallback (!meta_active) caps single-Stargate Oracles cleanly at 2.
+        assert_eq!(
+            protoss_oracle_comp_prob(8_000, true, 1, false, 0, 1, false, 0.0, 0.0, 0.0),
+            0.45
+        );
+        assert_eq!(
+            protoss_oracle_comp_prob(8_000, true, 1, false, 0, 2, false, 0.0, 0.0, 0.0),
+            0.0
         );
     }
 }

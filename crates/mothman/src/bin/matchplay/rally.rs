@@ -87,7 +87,6 @@ impl Rallies {
         world: &World,
         data: &UnitData,
         map: &MapInfo,
-        routes: Option<&super::operations::routes::Routes>,
         external: &mut Vec<Candidate>,
     ) -> BTreeSet<u64> {
         let mut constrained = BTreeSet::new();
@@ -101,11 +100,7 @@ impl Rallies {
             .allies
             .values()
             .filter(|u| {
-                let crowded_factory =
-                    u.kind == FACTORY && routes.is_some_and(|r| r.near_exit(world, u));
-                (matches!(u.kind, GATEWAY | ROBOTICS_FACILITY)
-                    || crowded_factory
-                    || wall_at(u).is_some())
+                (matches!(u.kind, GATEWAY | ROBOTICS_FACILITY | FACTORY) || wall_at(u).is_some())
                     && u.health > 0.
                     && !u.hallucination
                     && !u.flying
@@ -321,7 +316,7 @@ mod tests {
         let rallies = Rallies::default();
         let mut proposals = vec![];
         w.allies.get_mut(&1).unwrap().kind = BARRACKS;
-        rallies.propose(&w, &data, &map, None, &mut proposals);
+        rallies.propose(&w, &data, &map, &mut proposals);
         assert!(proposals.is_empty());
         w.wall = Some(Wall {
             supply: vec![(3., 7.), (3., 9.)],
@@ -329,23 +324,23 @@ mod tests {
             passage: vec![(3.5, 4.5), (3.5, 12.5)],
             gap: None,
         });
-        rallies.propose(&w, &data, &map, None, &mut proposals);
+        rallies.propose(&w, &data, &map, &mut proposals);
         assert!(proposals.is_empty());
 
         // The first unit can emerge before the second Depot is started.
         w.wall.as_mut().unwrap().supply[1] = (6., 5.);
-        rallies.propose(&w, &data, &map, None, &mut proposals);
+        rallies.propose(&w, &data, &map, &mut proposals);
         assert_eq!(proposals.len(), 1);
         assert_eq!(proposals[0].target, Target::Point { x: 5.5, y: 9.75 });
         assert_eq!(proposals[0].ability, RALLY);
         proposals.clear();
         foundation(&mut w, 2, 6., 5.);
         w.allies.get_mut(&2).unwrap().kind = LOWERED_DEPOT;
-        rallies.propose(&w, &data, &map, None, &mut proposals);
+        rallies.propose(&w, &data, &map, &mut proposals);
         assert_eq!(proposals[0].target, Target::Point { x: 5.5, y: 9.75 });
         proposals.clear();
         foundation(&mut w, 3, 5., 10.);
-        rallies.propose(&w, &data, &map, None, &mut proposals);
+        rallies.propose(&w, &data, &map, &mut proposals);
         assert!(proposals.is_empty());
     }
 
@@ -362,7 +357,7 @@ mod tests {
         foundation(&mut world, 2, 3., 7.);
         world.allies.get_mut(&2).unwrap().kind = LOWERED_DEPOT;
         let mut proposals = vec![];
-        Rallies::default().propose(&world, &data, &map, None, &mut proposals);
+        Rallies::default().propose(&world, &data, &map, &mut proposals);
         assert!(proposals.is_empty());
     }
 
@@ -371,14 +366,14 @@ mod tests {
         let (mut world, data, map) = fixture();
         let mut rallies = Rallies::default();
         let mut proposals = vec![];
-        rallies.propose(&world, &data, &map, None, &mut proposals);
+        rallies.propose(&world, &data, &map, &mut proposals);
         assert!(proposals.is_empty());
         foundation(&mut world, 2, 3., 7.);
-        rallies.propose(&world, &data, &map, None, &mut proposals);
+        rallies.propose(&world, &data, &map, &mut proposals);
         let target = Target::Point { x: 7.75, y: 7.5 };
         assert_eq!(proposals[0].target, target);
         proposals.clear();
-        rallies.propose(&world, &data, &map, None, &mut proposals);
+        rallies.propose(&world, &data, &map, &mut proposals);
         assert_eq!(proposals[0].target, target);
         rallies.record(
             100,
@@ -390,16 +385,16 @@ mod tests {
             },
         );
         proposals.clear();
-        rallies.propose(&world, &data, &map, None, &mut proposals);
+        rallies.propose(&world, &data, &map, &mut proposals);
         assert!(proposals.is_empty());
         // The tile next to the producer stays open, but its corridor closes.
         foundation(&mut world, 3, 10., 7.);
-        rallies.propose(&world, &data, &map, None, &mut proposals);
+        rallies.propose(&world, &data, &map, &mut proposals);
         assert_eq!(proposals[0].target, Target::Point { x: 5.5, y: 9.75 });
         foundation(&mut world, 4, 5., 10.);
         foundation(&mut world, 5, 5., 5.);
         proposals.clear();
-        rallies.propose(&world, &data, &map, None, &mut proposals);
+        rallies.propose(&world, &data, &map, &mut proposals);
         assert!(proposals.is_empty());
     }
 
@@ -424,7 +419,7 @@ mod tests {
         );
         let mut rallies = Rallies::default();
         let mut proposals = vec![];
-        let constrained = rallies.propose(&world, &data, &map, None, &mut proposals);
+        let constrained = rallies.propose(&world, &data, &map, &mut proposals);
         assert!(constrained.contains(&1));
         assert!(!constrained.contains(&20));
         rallies.propose_dynamic_hub(&world, (40., 40.), &constrained, &mut proposals);
@@ -447,14 +442,14 @@ mod tests {
         // 48L cooldown holds unconstrained Barracks 20 until tick >= 6768!
         world.tick += 4;
         proposals.clear();
-        let constrained = rallies.propose(&world, &data, &map, None, &mut proposals);
+        let constrained = rallies.propose(&world, &data, &map, &mut proposals);
         rallies.propose_dynamic_hub(&world, (50., 50.), &constrained, &mut proposals);
         assert!(proposals.is_empty());
 
         // After 48L cooldown expires, unconstrained Barracks 20 cleanly updates to new hub,
         // while constrained Gateway 1 STILL never ping-pongs!
         world.tick += DYNAMIC_RALLY_COOLDOWN_LOOPS;
-        let constrained = rallies.propose(&world, &data, &map, None, &mut proposals);
+        let constrained = rallies.propose(&world, &data, &map, &mut proposals);
         rallies.propose_dynamic_hub(&world, (50., 50.), &constrained, &mut proposals);
         assert_eq!(proposals.len(), 1);
         assert_eq!(proposals[0].tags, vec![20]);
@@ -467,16 +462,37 @@ mod tests {
         let rallies = Rallies::default();
         let mut proposals = vec![];
         world.allies.get_mut(&1).unwrap().kind = ROBOTICS_FACILITY;
-        rallies.propose(&world, &data, &map, None, &mut proposals);
+        rallies.propose(&world, &data, &map, &mut proposals);
         proposals[0].ability = 979;
-        rallies.propose(&world, &data, &map, None, &mut proposals);
+        rallies.propose(&world, &data, &map, &mut proposals);
         assert_eq!(proposals.len(), 1);
         proposals.clear();
         world.allies.get_mut(&1).unwrap().kind = 59;
-        rallies.propose(&world, &data, &map, None, &mut proposals);
+        rallies.propose(&world, &data, &map, &mut proposals);
         world.allies.get_mut(&1).unwrap().kind = GATEWAY;
         world.allies.get_mut(&1).unwrap().orders.clear();
-        rallies.propose(&world, &data, &map, None, &mut proposals);
+        rallies.propose(&world, &data, &map, &mut proposals);
         assert!(proposals.is_empty());
+    }
+
+    #[test]
+    fn w30_crowded_interior_factory_rallies_to_open_face() {
+        let (mut world, data, map) = fixture();
+        world.allies.get_mut(&1).unwrap().kind = FACTORY;
+        let rallies = Rallies::default();
+        let mut proposals = vec![];
+        // Open Factory emits zero constrained-exit rally orders.
+        let constrained = rallies.propose(&world, &data, &map, &mut proposals);
+        assert!(constrained.is_empty());
+        assert!(proposals.is_empty());
+
+        // Block south face of Factory (5.5, 7.5) with a Tech Lab / neighboring structure ->
+        // Factory rallies cleanly to an open face and is marked constrained.
+        foundation(&mut world, 2, 5.5, 5.0);
+        let constrained = rallies.propose(&world, &data, &map, &mut proposals);
+        assert!(constrained.contains(&1));
+        assert_eq!(proposals.len(), 1);
+        assert_eq!(proposals[0].ability, RALLY);
+        assert_eq!(proposals[0].tags, vec![1]);
     }
 }

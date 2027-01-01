@@ -59,6 +59,8 @@ pub(super) const ESCORT: u32 = 6;
 const ATTACK: u32 = 23;
 const DEPARTURE_SUPPLY: f32 = 4.0;
 const HOME_RADIUS: f32 = 14.5;
+const HOME_PRESSURE_HOLD_LOOPS: u32 = 336;
+const EARLY_PRESSURE_COUNTER_SUPPLY: f32 = 18.0;
 const ARRIVAL_RADIUS: f32 = 4.0;
 const MELEE_RANGE: f32 = 2.0;
 const ASSEMBLY_RADIUS: f32 = 2.0 * ARRIVAL_RADIUS;
@@ -116,6 +118,8 @@ pub struct Operations {
     ops_directives: squads::OpsDirectives,
     observed_enemy_supply: f32,
     disengage_until: BTreeMap<u64, u32>,
+    early_pressure_release: Option<u32>,
+    recent_home_pressure_until: u32,
     pub post_opening: bool,
     pub timing_attack: bool,
     pub timing_upgrade_ready: bool,
@@ -398,6 +402,26 @@ impl Operations {
         self.observed_enemy_supply = observed_enemy_supply;
     }
 
+    pub fn set_early_pressure_release(&mut self, release_tick: Option<u32>) {
+        self.early_pressure_release = release_tick;
+    }
+
+    fn early_pressure_hold_active(
+        &self,
+        tick: u32,
+        post_opening_ops: bool,
+        force_supply: f32,
+    ) -> bool {
+        !post_opening_ops
+            && tick < 6720
+            && self.wave.is_none()
+            && !self.stage_only
+            && self.cohesion.is_none()
+            && self.early_pressure_release.is_some()
+            && tick < self.recent_home_pressure_until
+            && force_supply < EARLY_PRESSURE_COUNTER_SUPPLY
+    }
+
     pub fn set_ops_context_with_handoff(
         &mut self,
         post_opening: bool,
@@ -588,6 +612,31 @@ impl Operations {
                 .is_some_and(|k| !k.structure && (k.ground_range > 0.0 || k.air_range > 0.0))
                 && home_halls.iter().any(|&h| distance(h, xy(e)) <= 22.0)
         });
+        if !post_opening_ops
+            && world.tick < 6720
+            && self.wave.is_none()
+            && !self.stage_only
+            && self.cohesion.is_none()
+            && let Some(rel_tick) = self.early_pressure_release
+        {
+            self.recent_home_pressure_until = self
+                .recent_home_pressure_until
+                .max(rel_tick.saturating_add(HOME_PRESSURE_HOLD_LOOPS));
+            let near_home_attacker = visible.iter().any(|e| {
+                is_staging_interrupt_threat(e, data)
+                    && (home_halls
+                        .iter()
+                        .any(|&h| distance(h, xy(e)) <= 2.0 * HOME_RADIUS)
+                        || self
+                            .home
+                            .is_some_and(|h| distance(h, xy(e)) <= 2.0 * HOME_RADIUS))
+            });
+            if near_home_attacker {
+                self.recent_home_pressure_until = self
+                    .recent_home_pressure_until
+                    .max(world.tick.saturating_add(HOME_PRESSURE_HOLD_LOOPS));
+            }
+        }
         // Honor `OpsPointer` `REINFORCE_DIVERT_HOME` + `defend_anchor` when an owned base
         // is actively under attack post-5:00 so the army recalls to save outer bases instead
         // of leaving them undefended while marching across the map (#605 Targets #1/#4).
@@ -910,6 +959,15 @@ impl Operations {
         } else {
             target
         };
+        let force_supply: f32 = force
+            .iter()
+            .map(|u| data.units[&u.kind].food_required)
+            .sum();
+        if self.early_pressure_hold_active(world.tick, post_opening_ops, force_supply)
+            && target.is_none_or(|pt| distance(origin, pt) > 2.0 * HOME_RADIUS)
+        {
+            return groups;
+        }
         self.objective = target;
         let Some((x, y)) = target.and_then(|point| approach(map, point, ground_force)) else {
             return groups;
@@ -4538,6 +4596,128 @@ mod tests {
             !orders_off.iter().any(|c| c.intent == Intent::Reinforce
                 && matches!(c.target, Target::Point { x, y } if (x - 8.0).hypot(y - 6.0) <= 3.0)),
             "anti_handoff/pressure/Cheese (post_opening=false) at L5600 must not fire DIVERT_HOME: {orders_off:?}"
+        );
+    }
+
+    #[test]
+    fn w30_early_pressure_release_holds_defenders_during_brief_fog_dip() {
+        let mut bytes = vec![
+            0x4a, 0xb1, 2, 0x22, 0xae, 2, 0x12, 0xab, 2, 8, 1, 0x12, 4, 8, 48, 16, 48, 0x1a, 0xa0,
+            2,
+        ];
+        bytes.extend(std::iter::repeat_n(0xffu8, 48 * 6));
+        let mut map = MapInfo::decode(&bytes).unwrap();
+        map.start_locations = vec![(6.0, 6.0), (42.0, 42.0)];
+
+        let mut data = UnitData::default();
+        data.units.insert(
+            18,
+            UnitType {
+                race: 1,
+                structure: true,
+                ..Default::default()
+            },
+        );
+        data.units.insert(
+            48,
+            UnitType {
+                race: 1,
+                ground_range: 5.0,
+                air_range: 5.0,
+                movement_speed: 3.15,
+                food_required: 1.0,
+                ..Default::default()
+            },
+        );
+        data.units.insert(
+            51,
+            UnitType {
+                race: 1,
+                ground_range: 6.0,
+                movement_speed: 3.15,
+                food_required: 2.0,
+                ..Default::default()
+            },
+        );
+
+        let mut world = World {
+            tick: 3_972,
+            ..Default::default()
+        };
+        world.allies.insert(1, unit(1, 18, 6.0, 6.0));
+        // 4 Marines + 1 Marauder (6 supply) at home after book_release = "pressure" at tick 3968.
+        let mut army = Vec::new();
+        for tag in 2..=5 {
+            world.allies.insert(tag, unit(tag, 48, 8.0, 8.0));
+            army.push(tag);
+        }
+        world.allies.insert(6, unit(6, 51, 9.0, 8.0));
+        army.push(6);
+
+        // 1. With early_pressure_release = Some(3968) and proxy Marauder momentarily in fog,
+        //    Operations must NOT march defenders cross-map to (42, 42).
+        let mut ops = Operations {
+            first_departed: true,
+            departed: true,
+            ..Default::default()
+        };
+        ops.set_early_pressure_release(Some(3_968));
+        let mut orders = Vec::new();
+        ops.plan(&world, &data, &map, &army, &mut orders);
+        assert!(
+            !orders.iter().any(|c| matches!(
+                c.target,
+                Target::Point { x, y } if (x - 42.0).hypot(y - 42.0) < 5.0
+            )),
+            "early pressure hold must suppress cross-map march during brief fog dip: {orders:?}"
+        );
+
+        // 2. When a proxy attacker reappears near home, the hold timer refreshes and local
+        //    defense still engages immediately.
+        world.tick = 4_200;
+        world.enemies.insert(100, unit(100, 51, 14.0, 14.0));
+        orders.clear();
+        ops.plan(&world, &data, &map, &army, &mut orders);
+        assert!(
+            ops.recent_home_pressure_until >= 4_200 + HOME_PRESSURE_HOLD_LOOPS,
+            "reappearing proxy attacker near home must refresh hold timer"
+        );
+        assert!(
+            orders.iter().any(|c| matches!(
+                c.target,
+                Target::Point { x, y } if (x - 14.0).hypot(y - 14.0) < 5.0
+            )),
+            "local defense must still engage visible threat near home: {orders:?}"
+        );
+
+        // 3. Once the hold expires (> 336L with zero enemies near home), cross-map attack resumes.
+        world.enemies.clear();
+        world.tick = 4_200 + HOME_PRESSURE_HOLD_LOOPS + 1;
+        orders.clear();
+        ops.plan(&world, &data, &map, &army, &mut orders);
+        assert!(
+            orders.iter().any(|c| matches!(
+                c.target,
+                Target::Point { x, y } if (x - 42.0).hypot(y - 42.0) < 5.0
+            )),
+            "after 336L clear window, army must resume normal attack: {orders:?}"
+        );
+
+        // 4. Without early_pressure_release (normal non-pressure games), strict no-op.
+        world.tick = 3_972;
+        let mut ops_none = Operations {
+            first_departed: true,
+            departed: true,
+            ..Default::default()
+        };
+        orders.clear();
+        ops_none.plan(&world, &data, &map, &army, &mut orders);
+        assert!(
+            orders.iter().any(|c| matches!(
+                c.target,
+                Target::Point { x, y } if (x - 42.0).hypot(y - 42.0) < 5.0
+            )),
+            "without early_pressure_release, Operations must be a strict no-op: {orders:?}"
         );
     }
 }

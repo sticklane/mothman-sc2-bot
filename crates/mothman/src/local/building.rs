@@ -1197,21 +1197,37 @@ impl Footprint {
 // fills. Look for a two-tile square along each face of a three-tile
 // producer. A square can wrap a corner if it shares at least one edge
 // tile. Ignore mobile units so a passing army cannot close a lane.
-fn production_exits(world: &World, data: &UnitData) -> Vec<Vec<(f32, f32)>> {
-    let buildings: Vec<_> = world
+// Count raised non-wall Supply Depots as solid blockers while still allowing
+// lowered Depots (47) and ramp wall Depots (`world.wall.supply`) to open.
+fn exit_blocking_buildings<'a>(world: &'a World, data: &UnitData) -> Vec<&'a Unit> {
+    world
         .allies
         .values()
         .filter(|u| {
             u.health > 0.
                 && !u.flying
                 && !u.hallucination
-                && !matches!(u.kind, 19 | 47) // Depots can open for a completed unit.
+                && u.kind != 47
+                && !(u.kind == 19
+                    && world
+                        .wall
+                        .as_ref()
+                        .is_some_and(|w| w.supply.contains(&(u.x, u.y))))
                 && !world.dead_units.contains(&u.tag)
                 && data.units.get(&u.kind).is_some_and(|k| k.structure)
         })
-        .collect();
+        .collect()
+}
+
+#[cfg(test)]
+fn production_exits(world: &World, data: &UnitData) -> Vec<Vec<(f32, f32)>> {
+    let buildings = exit_blocking_buildings(world, data);
+    production_exits_from(&buildings)
+}
+
+fn production_exits_from(buildings: &[&Unit]) -> Vec<Vec<(f32, f32)>> {
     let mut exits = Vec::new();
-    for &producer in &buildings {
+    for &producer in buildings {
         // Reserve wide exits for Tanks and Immortals. Smaller units
         // trained by Barracks and Gateways can use narrower spaces.
         if !matches!(producer.kind, 27 | 71) {
@@ -1241,6 +1257,168 @@ fn production_exits(world: &World, data: &UnitData) -> Vec<Vec<(f32, f32)>> {
     exits
 }
 
+const POCKET_WIN: i32 = 7;
+const POCKET_SIDE: usize = (2 * POCKET_WIN + 1) as usize;
+
+struct ProducerPocket {
+    px: f32,
+    py: f32,
+    ox: i32,
+    oy: i32,
+    base_blocked: [[bool; POCKET_SIDE]; POCKET_SIDE],
+    any_before: bool,
+    south_before: bool,
+}
+
+/// Precomputed local 15x15 2x2-wide corridor check around each `Factory (27)` or
+/// `RoboticsFacility (71)` so `home_grid` rejects any candidate structure that cuts off
+/// either ALL 2x2-passable producer exits or the producer's south default-spawn corridor
+/// from the local rim (preventing courtyard pockets like `end#04`).
+struct ProducerPocketCheck {
+    producers: Vec<ProducerPocket>,
+}
+
+impl ProducerPocketCheck {
+    fn new(buildings: &[&Unit]) -> Self {
+        let mut producers = Vec::new();
+        for &producer in buildings {
+            if !matches!(producer.kind, 27 | 71) {
+                continue;
+            }
+            let ox = producer.x.floor() as i32 - POCKET_WIN;
+            let oy = producer.y.floor() as i32 - POCKET_WIN;
+            let mut base_blocked = [[false; POCKET_SIDE]; POCKET_SIDE];
+            for (gy, row) in base_blocked.iter_mut().enumerate() {
+                let ty = (oy + gy as i32) as f32 + 0.5;
+                for (gx, cell) in row.iter_mut().enumerate() {
+                    let tx = (ox + gx as i32) as f32 + 0.5;
+                    *cell = buildings.iter().any(|u| {
+                        let half = (u.radius * 2.).floor() / 2.;
+                        (tx - u.x).abs() < half && (ty - u.y).abs() < half
+                    });
+                }
+            }
+            let (any_before, south_before) =
+                Self::reach_flags(&base_blocked, producer.x, producer.y, ox, oy);
+            if any_before || south_before {
+                producers.push(ProducerPocket {
+                    px: producer.x,
+                    py: producer.y,
+                    ox,
+                    oy,
+                    base_blocked,
+                    any_before,
+                    south_before,
+                });
+            }
+        }
+        Self { producers }
+    }
+
+    fn reach_flags(
+        blocked: &[[bool; POCKET_SIDE]; POCKET_SIDE],
+        px: f32,
+        py: f32,
+        ox: i32,
+        oy: i32,
+    ) -> (bool, bool) {
+        let open2 = |gx: usize, gy: usize| -> bool {
+            gx + 1 < POCKET_SIDE
+                && gy + 1 < POCKET_SIDE
+                && !blocked[gy][gx]
+                && !blocked[gy][gx + 1]
+                && !blocked[gy + 1][gx]
+                && !blocked[gy + 1][gx + 1]
+        };
+        let mut vis = [[false; POCKET_SIDE]; POCKET_SIDE];
+        let mut queue = [(0u8, 0u8); POCKET_SIDE * POCKET_SIDE];
+        let mut head = 0usize;
+        let mut tail = 0usize;
+        let last = POCKET_SIDE - 2;
+        for (gy, row) in vis.iter_mut().enumerate().take(last + 1) {
+            for (gx, cell) in row.iter_mut().enumerate().take(last + 1) {
+                if (gx == 0 || gy == 0 || gx == last || gy == last) && open2(gx, gy) {
+                    *cell = true;
+                    queue[tail] = (gx as u8, gy as u8);
+                    tail += 1;
+                }
+            }
+        }
+        while head < tail {
+            let (x, y) = queue[head];
+            head += 1;
+            for (dx, dy) in [(-1i32, 0), (1, 0), (0, -1), (0, 1)] {
+                let nx = x as i32 + dx;
+                let ny = y as i32 + dy;
+                if nx >= 0 && ny >= 0 {
+                    let (nx, ny) = (nx as usize, ny as usize);
+                    if nx <= last && ny <= last && !vis[ny][nx] && open2(nx, ny) {
+                        vis[ny][nx] = true;
+                        queue[tail] = (nx as u8, ny as u8);
+                        tail += 1;
+                    }
+                }
+            }
+        }
+        let mut any_reach = false;
+        let mut south_reach = false;
+        for (dx, dy) in [(1., 0.), (-1., 0.), (0., 1.), (0., -1.)] {
+            for slide in [-1.5, -0.5, 0.5, 1.5] {
+                let ex = px + 2.5 * dx + slide * dy;
+                let ey = py + 2.5 * dy + slide * dx;
+                let gx = (ex - 1.0).round() as i32 - ox;
+                let gy = (ey - 1.0).round() as i32 - oy;
+                if gx >= 0
+                    && gy >= 0
+                    && (gx as usize) <= last
+                    && (gy as usize) <= last
+                    && vis[gy as usize][gx as usize]
+                {
+                    any_reach = true;
+                    if dy < 0.0 {
+                        south_reach = true;
+                    }
+                }
+            }
+        }
+        (any_reach, south_reach)
+    }
+
+    fn seals(&self, cand: (f32, f32), cand_half: f32) -> bool {
+        for p in &self.producers {
+            if (cand.0 - p.px).abs() > (POCKET_WIN as f32) + cand_half
+                || (cand.1 - p.py).abs() > (POCKET_WIN as f32) + cand_half
+            {
+                continue;
+            }
+            let mut blocked = p.base_blocked;
+            let gx_min = ((cand.0 - cand_half).floor() as i32 - p.ox).max(0) as usize;
+            let gx_max = (((cand.0 + cand_half).ceil() as i32 - p.ox).min(POCKET_SIDE as i32))
+                .max(0) as usize;
+            let gy_min = ((cand.1 - cand_half).floor() as i32 - p.oy).max(0) as usize;
+            let gy_max = (((cand.1 + cand_half).ceil() as i32 - p.oy).min(POCKET_SIDE as i32))
+                .max(0) as usize;
+            for (gy, row) in blocked.iter_mut().enumerate().take(gy_max).skip(gy_min) {
+                let ty = (p.oy + gy as i32) as f32 + 0.5;
+                if (ty - cand.1).abs() >= cand_half {
+                    continue;
+                }
+                for (gx, cell) in row.iter_mut().enumerate().take(gx_max).skip(gx_min) {
+                    let tx = (p.ox + gx as i32) as f32 + 0.5;
+                    if (tx - cand.0).abs() < cand_half {
+                        *cell = true;
+                    }
+                }
+            }
+            let (any_after, south_after) = Self::reach_flags(&blocked, p.px, p.py, p.ox, p.oy);
+            if (p.any_before && !any_after) || (p.south_before && !south_after) {
+                return true;
+            }
+        }
+        false
+    }
+}
+
 pub(super) fn home_grid(
     hall: &Unit,
     world: &World,
@@ -1253,12 +1431,9 @@ pub(super) fn home_grid(
         Footprint::Production => (hall.x, hall.y),
     };
     let pads: Vec<_> = factory_pads(world).collect();
-    let exits =
-        if matches!(footprint, Footprint::Supply) && hall.kind != OpeningBuilding::Nexus.kind() {
-            Vec::new()
-        } else {
-            production_exits(world, data)
-        };
+    let buildings = exit_blocking_buildings(world, data);
+    let exits = production_exits_from(&buildings);
+    let pocket_check = ProducerPocketCheck::new(&buildings);
     let resources: Vec<_> = world
         .neutral
         .values()
@@ -1288,6 +1463,7 @@ pub(super) fn home_grid(
                         .iter()
                         .any(|&pad| clear_of_pads((x, y), half, &[pad]))
                 })
+                && !pocket_check.seals((x, y), half)
                 && resources.iter().all(|r| (x - r.x).hypot(y - r.y) > 5.)
             {
                 sites.push(((x, y), d));
@@ -2515,5 +2691,138 @@ mod tests {
                 "non-hall home_grid site must not overlap unoccupied 5x5 expansion footprint"
             );
         }
+    }
+
+    #[test]
+    fn w30_factory_courtyard_pocket_rejected_and_raised_depots_block_exits() {
+        let mut data = UnitData::default();
+        for kind in [18, 19, 21, 27, 28, 37, 39, 47] {
+            data.units.insert(
+                kind,
+                UnitType {
+                    structure: true,
+                    ..Default::default()
+                },
+            );
+        }
+        let hall = Unit {
+            tag: 1,
+            kind: 18,
+            x: 42.5,
+            y: 40.5,
+            radius: 2.75,
+            health: 1500.0,
+            progress: 1.0,
+            ..Default::default()
+        };
+        let mut world = World::default();
+        // Reproduce end#04 geometry before Barracks #2 / SupplyDepot seals the Factory south corridor.
+        for (tag, kind, x, y, radius) in [
+            (1, 18, 42.5, 40.5, 2.75),   // CommandCenter
+            (2, 21, 39.5, 44.5, 1.8125), // Barracks #1
+            (3, 37, 42.0, 44.0, 1.25),   // BarracksTechLab
+            (4, 27, 42.5, 46.5, 1.8125), // Factory
+            (5, 39, 45.0, 46.0, 1.25),   // FactoryTechLab
+            (6, 28, 37.5, 47.5, 1.8125), // Starport
+        ] {
+            world.allies.insert(
+                tag,
+                Unit {
+                    tag,
+                    kind,
+                    x,
+                    y,
+                    radius,
+                    health: 1000.0,
+                    progress: 1.0,
+                    ..Default::default()
+                },
+            );
+        }
+        // 1. Placing Barracks #2 at (47.5, 42.5) pinches the 2x2 Factory south corridor -> rejected.
+        let prod_sites = home_grid(&hall, &world, &data, Footprint::Production);
+        assert!(
+            !prod_sites.contains(&(47.5, 42.5)),
+            "Barracks at (47.5, 42.5) must not pinch Factory south courtyard to <2 tiles"
+        );
+        assert!(!prod_sites.is_empty());
+
+        // 2. With Barracks #2 shifted 1 tile south at (47.5, 41.5), a 2-tile east corridor stays open,
+        //    and a SupplyDepot at (47.0, 45.0) would seal that corridor -> rejected by home_grid(Supply).
+        world.allies.insert(
+            7,
+            Unit {
+                tag: 7,
+                kind: 21,
+                x: 47.5,
+                y: 41.5,
+                radius: 1.8125,
+                health: 1000.0,
+                progress: 1.0,
+                ..Default::default()
+            },
+        );
+        let supply_sites = home_grid(&hall, &world, &data, Footprint::Supply);
+        assert!(
+            !supply_sites.contains(&(47.0, 45.0)),
+            "SupplyDepot at (47.0, 45.0) must not seal Factory south courtyard pocket"
+        );
+        assert!(
+            supply_sites.contains(&(51.0, 45.0)),
+            "open SupplyDepot placements outside the corridor must remain legal"
+        );
+
+        // 3. Raised non-wall SupplyDepot counts as exit blocker, while lowered Depot (47) and
+        //    ramp wall Depots (`world.wall.supply`) do not.
+        let mut w_exit = World::default();
+        w_exit.allies.insert(
+            10,
+            Unit {
+                tag: 10,
+                kind: 27,
+                x: 20.5,
+                y: 20.5,
+                radius: 1.8125,
+                health: 1250.0,
+                progress: 1.0,
+                ..Default::default()
+            },
+        );
+        let base_count = production_exits(&w_exit, &data)[0].len();
+        w_exit.allies.insert(
+            11,
+            Unit {
+                tag: 11,
+                kind: 19,
+                x: 23.0,
+                y: 20.0,
+                radius: 1.125,
+                health: 400.0,
+                progress: 1.0,
+                ..Default::default()
+            },
+        );
+        assert!(
+            production_exits(&w_exit, &data)[0].len() < base_count,
+            "raised interior SupplyDepot must be treated as a production-exit blocker"
+        );
+        w_exit.wall = Some(crate::world::Wall {
+            supply: vec![(23.0, 20.0)],
+            production: vec![],
+            passage: vec![],
+            gap: None,
+        });
+        assert_eq!(
+            production_exits(&w_exit, &data)[0].len(),
+            base_count,
+            "ramp wall SupplyDepot stays exempt from interior exit blocking"
+        );
+        w_exit.wall = None;
+        w_exit.allies.get_mut(&11).unwrap().kind = 47;
+        assert_eq!(
+            production_exits(&w_exit, &data)[0].len(),
+            base_count,
+            "lowered SupplyDepot (47) does not block production exits"
+        );
     }
 }

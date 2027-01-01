@@ -6,7 +6,6 @@ use mothman::world::Order;
 pub(crate) struct Routes {
     open_on_retry: bool,
     attempts: BTreeMap<u64, Attempt>,
-    opened: BTreeSet<u64>,
     closed: BTreeSet<u64>,
     depot_commands: BTreeMap<u64, (u32, u32)>,
     guard: Option<(u64, Point)>,
@@ -38,8 +37,6 @@ impl Routes {
     }
 
     pub(crate) fn filter(&mut self, world: &World, orders: &mut Vec<Candidate>) {
-        self.opened
-            .retain(|tag| world.allies.contains_key(tag) && !world.dead_units.contains(tag));
         self.closed
             .retain(|tag| world.allies.contains_key(tag) && !world.dead_units.contains(tag));
         self.depot_commands.retain(|tag, (_, sent)| {
@@ -85,12 +82,10 @@ impl Routes {
         for tag in tags {
             match *ability {
                 LOWER => {
-                    self.opened.insert(*tag);
                     self.closed.remove(tag);
                     self.depot_commands.insert(*tag, (LOWER, world.tick));
                 }
                 RAISE => {
-                    self.opened.remove(tag);
                     self.closed.insert(*tag);
                     self.depot_commands.insert(*tag, (RAISE, world.tick));
                 }
@@ -138,6 +133,7 @@ const DEPOT_CLEAR_DISTANCE: f32 = 15.5;
 const IMMINENT_BREACH: f32 = 5.5;
 const TRANSIT_DISTANCE: f32 = 4.2;
 const DEPOT_HALF_WIDTH: f32 = 1.;
+const TRAPPED_POCKET_DEPOT_RADIUS: f32 = 7.0;
 
 /// A raid can already be inside the wall. Let allies cross with the
 /// same clearance used to keep a lowered gate open. Routine openings
@@ -191,14 +187,6 @@ fn ground_contact(world: &World, point: Point, threatening: impl Fn(&Unit) -> bo
 }
 
 impl Routes {
-    pub(crate) fn near_exit(&self, world: &World, producer: &Unit) -> bool {
-        self.opened.iter().any(|tag| {
-            world.allies.get(tag).is_some_and(|depot| {
-                depot.kind == LOWERED && distance(xy(depot), xy(producer)) <= HOME_RADIUS
-            })
-        })
-    }
-
     pub(crate) fn exits(
         &self,
         world: &World,
@@ -291,16 +279,24 @@ impl Routes {
                     mobile(u) && distance(xy(u), point) <= depot.radius + 2. * u.radius + 1.
                 })
             };
-            let requested = world
+            let is_wall_depot = world
                 .wall
                 .as_ref()
-                .is_some_and(|wall| wall.supply.contains(&point))
+                .is_some_and(|wall| wall.supply.contains(&point));
+            let near_trapped_pocket = |tag: u64| {
+                world.allies.get(&tag).is_some_and(|u| {
+                    mobile(u) && distance(xy(u), point) <= TRAPPED_POCKET_DEPOT_RADIUS
+                })
+            };
+            let requested = is_wall_depot
                 || self.closed.contains(&depot.tag)
                 || blocked_home.is_some_and(|home| distance(home, point) <= HOME_RADIUS)
                 || waiting
                     .clone()
                     .any(|site| distance(xy(site), point) <= site.radius + depot.radius + 1.)
-                || trapped.clone().any(near_depot)
+                || trapped
+                    .clone()
+                    .any(|tag| near_depot(tag) || (!is_wall_depot && near_trapped_pocket(tag)))
                 || (self.open_on_retry
                     && self.attempts.iter().any(|(&tag, a)| {
                         a.delay > 0
@@ -1695,5 +1691,98 @@ mod tests {
         };
         assert_eq!(orders[0].ability, MOVE);
         assert!(x >= 35.5 && y > gap.1);
+    }
+
+    #[test]
+    fn w30_trapped_tank_lowers_interior_pocket_depot_within_7_tiles_not_wall_depot() {
+        let mut world = World::default();
+        let mut data = UnitData::default();
+        data.units.insert(
+            DEPOT,
+            mothman::world::UnitType {
+                structure: true,
+                ..Default::default()
+            },
+        );
+        // Reproduce end#04 trapped Tank at (43, 44) and interior SupplyDepot at (47, 45) (dist 4.12t).
+        world.allies.insert(
+            10,
+            Unit {
+                tag: 10,
+                kind: 33, // SiegeTank
+                x: 43.0,
+                y: 44.0,
+                radius: 0.875,
+                progress: 1.0,
+                health: 175.0,
+                ..Unit::default()
+            },
+        );
+        world.allies.insert(
+            20,
+            Unit {
+                tag: 20,
+                kind: DEPOT,
+                x: 47.0,
+                y: 45.0,
+                radius: 1.125,
+                progress: 1.0,
+                health: 400.0,
+                ..Unit::default()
+            },
+        );
+        let routes = Routes::default();
+        let mut orders = Vec::new();
+
+        // 1. Safe interior Depot within 7.0 tiles of a confirmed trapped mobile unit lowers cleanly.
+        routes.exits(&world, &data, None, &mut orders, std::iter::once(10));
+        assert_eq!(orders.len(), 1);
+        assert_eq!(orders[0].ability, LOWER);
+        assert_eq!(orders[0].tags, [20]);
+
+        // 2. When a visible ground enemy is within DEPOT_CLEAR_DISTANCE (15.5t), stay raised.
+        orders.clear();
+        world.enemies.insert(99, ground_unit(99, 73, 55.0, 45.0));
+        routes.exits(&world, &data, None, &mut orders, std::iter::once(10));
+        assert!(orders.is_empty());
+
+        // 3. A ramp wall Depot (`world.wall.supply`) stays raised under enemy contact, and an
+        //    interior Depot beyond TRAPPED_POCKET_DEPOT_RADIUS (7.0t) does not open.
+        world.wall = Some(mothman::world::Wall {
+            supply: vec![(47.0, 45.0)],
+            production: vec![],
+            passage: vec![],
+            gap: None,
+        });
+        orders.clear();
+        routes.exits(&world, &data, None, &mut orders, std::iter::once(10));
+        assert!(
+            orders.is_empty(),
+            "wall depot must stay raised under enemy contact"
+        );
+
+        world.enemies.clear();
+        world.wall = None;
+        world.allies.insert(
+            21,
+            Unit {
+                tag: 21,
+                kind: DEPOT,
+                x: 52.0,
+                y: 44.0,
+                radius: 1.125,
+                progress: 1.0,
+                health: 400.0,
+                ..Unit::default()
+            },
+        );
+        orders.clear();
+        routes.exits(&world, &data, None, &mut orders, std::iter::once(10));
+        assert_eq!(orders.len(), 1);
+        assert_eq!(
+            orders[0].tags,
+            [20],
+            "only interior Depot within 7.0t lowers"
+        );
     }
 }
