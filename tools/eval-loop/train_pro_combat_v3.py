@@ -2430,38 +2430,107 @@ def build_v3_golden_vectors(
                     has_max = True
                 break
 
-    # Ensure both early-exit and max-loop paths are covered when present in validation.
+    # Ensure both early-exit and max-loop paths are covered when present in validation,
+    # preserving exact selector count (21 real + 2 synthetic = 23 cases on v4) so Rust
+    # golden-parity tests see both adaptive branches without changing case count.
     if (not has_early or not has_max) and eps > 0.0 and max_l > min_l:
-        scan_lim = min(len(race_np), 512)
-        for idx in range(scan_lim):
-            if idx in used:
-                continue
-            ref_probe = reference_v3_forward(
-                bundle,
-                int(val_data["race_idx"][idx]),
-                int(val_data["actor_kind_idx"][idx]),
-                val_data["prev_orders"][idx].tolist(),
-                val_data["actor_feats"][idx].numpy(),
-                val_data["enemy_kind_idx"][idx].tolist(),
-                val_data["enemy_mask"][idx].tolist(),
-                val_data["enemy_feats"][idx].numpy(),
-                val_data["ally_kind_idx"][idx].tolist(),
-                val_data["ally_mask"][idx].tolist(),
-                val_data["ally_feats"][idx].numpy(),
-                adaptive=True,
-            )
-            if _near_fixedpt_boundary(ref_probe["step_rels"], eps, min_l):
-                continue
-            if not has_early and ref_probe["loops_used"] < max_l:
-                chosen.append(("adaptive_early_exit", idx))
-                used.add(idx)
-                has_early = True
-            elif not has_max and ref_probe["loops_used"] == max_l:
-                chosen.append(("adaptive_max_loop", idx))
-                used.add(idx)
-                has_max = True
-            if has_early and has_max:
-                break
+        n_val = len(race_np)
+        batch_sz = 4096
+        mutated_labels = {"T_attack_near", "P_blink_point"}
+        fallback_early: int | None = None
+        fallback_max: int | None = None
+        with torch.no_grad():
+            for start in range(0, n_val, batch_sz):
+                end = min(n_val, start + batch_sz)
+                out_b = net_cpu.forward_adaptive(
+                    val_data["race_idx"][start:end],
+                    val_data["actor_kind_idx"][start:end],
+                    val_data["prev_orders"][start:end],
+                    val_data["actor_feats"][start:end],
+                    val_data["enemy_kind_idx"][start:end],
+                    val_data["enemy_mask"][start:end],
+                    val_data["enemy_feats"][start:end],
+                    val_data["ally_kind_idx"][start:end],
+                    val_data["ally_mask"][start:end],
+                    val_data["ally_feats"][start:end],
+                    adaptive=True,
+                    fixedpt_eps=eps,
+                    kl_thresh=kl_th,
+                    min_loops=min_l,
+                )
+                lu_b = out_b["loops_used"].numpy()
+                want_mask = np.zeros(end - start, dtype=bool)
+                if not has_early:
+                    want_mask |= lu_b < max_l
+                if not has_max:
+                    want_mask |= lu_b == max_l
+                for off in np.flatnonzero(want_mask):
+                    idx = start + int(off)
+                    if idx in used:
+                        continue
+                    ref_probe = reference_v3_forward(
+                        bundle,
+                        int(val_data["race_idx"][idx]),
+                        int(val_data["actor_kind_idx"][idx]),
+                        val_data["prev_orders"][idx].tolist(),
+                        val_data["actor_feats"][idx].numpy(),
+                        val_data["enemy_kind_idx"][idx].tolist(),
+                        val_data["enemy_mask"][idx].tolist(),
+                        val_data["enemy_feats"][idx].numpy(),
+                        val_data["ally_kind_idx"][idx].tolist(),
+                        val_data["ally_mask"][idx].tolist(),
+                        val_data["ally_feats"][idx].numpy(),
+                        adaptive=True,
+                    )
+                    if _near_fixedpt_boundary(ref_probe["step_rels"], eps, min_l):
+                        continue
+                    is_early = ref_probe["loops_used"] < max_l
+                    if is_early and not has_early:
+                        if len(chosen) < len(selectors):
+                            chosen.append(("adaptive_early_exit", idx))
+                            used.add(idx)
+                            has_early = True
+                        else:
+                            replaced = False
+                            for j, (lbl, cond) in enumerate(selectors):
+                                if lbl in mutated_labels or not bool(cond[idx]):
+                                    continue
+                                chosen[j] = (lbl, idx)
+                                used.add(idx)
+                                has_early = True
+                                replaced = True
+                                break
+                            if not replaced and fallback_early is None:
+                                fallback_early = idx
+                    elif (not is_early) and not has_max:
+                        if len(chosen) < len(selectors):
+                            chosen.append(("adaptive_max_loop", idx))
+                            used.add(idx)
+                            has_max = True
+                        else:
+                            replaced = False
+                            for j, (lbl, cond) in enumerate(selectors):
+                                if lbl in mutated_labels or not bool(cond[idx]):
+                                    continue
+                                chosen[j] = (lbl, idx)
+                                used.add(idx)
+                                has_max = True
+                                replaced = True
+                                break
+                            if not replaced and fallback_max is None:
+                                fallback_max = idx
+                    if has_early and has_max:
+                        break
+                if has_early and has_max:
+                    break
+        if not has_early and fallback_early is not None and chosen:
+            chosen[-1] = ("adaptive_early_exit", fallback_early)
+            used.add(fallback_early)
+            has_early = True
+        if not has_max and fallback_max is not None and chosen:
+            chosen[-1] = ("adaptive_max_loop", fallback_max)
+            used.add(fallback_max)
+            has_max = True
 
     q_net_cpu = None
     if bundle.get("q_critic") is not None:
@@ -2698,11 +2767,17 @@ def train_v3(
     fixedpt_eps: float = DEFAULT_FIXEDPT_EPS,
     min_loops: int = DEFAULT_MIN_LOOPS,
     use_step_emb: bool = True,
+    ema_decay: float = 0.0,
+    worker_v2_wvw_flee_boost: float = 1.0,
+    worker_v2_wvw_escape_boost: float = 1.0,
+    cpu_threads: int = 4,
     seed: int = 2026,
     device_str: str = "auto",
 ) -> dict[str, Any]:
     """End-to-end Stage-1 training, validation calibration, export, and golden verification."""
     t0 = time.monotonic()
+    if cpu_threads > 0:
+        torch.set_num_threads(int(cpu_threads))
     device = (
         torch.device("cuda" if torch.cuda.is_available() else "cpu")
         if device_str == "auto"
@@ -2785,6 +2860,11 @@ def train_v3(
     best_val = float("inf")
     best_epoch = 0
     best_state = copy.deepcopy(net.state_dict())
+    live_params: list[torch.Tensor] = [p for p in net.parameters() if p.is_floating_point()]
+    ema_params: list[torch.Tensor] | None = (
+        [p.detach().clone() for p in live_params] if ema_decay > 0.0 else None
+    )
+    global_step = 0
     history: list[dict[str, Any]] = []
 
     for epoch in range(1, epochs + 1):
@@ -2809,9 +2889,22 @@ def train_v3(
             torch.nn.utils.clip_grad_norm_(net.parameters(), 2.0)
             opt.step()
             net.zero_stage1_live_columns()
+            global_step += 1
+            if ema_params is not None:
+                d_eff = min(float(ema_decay), float(1 + global_step) / float(10 + global_step))
+                with torch.no_grad():
+                    torch._foreach_lerp_(ema_params, live_params, 1.0 - d_eff)
             tr_loss += float(loss.detach())
             steps += 1
         sched.step()
+
+        saved_live_params: list[torch.Tensor] | None = None
+        if ema_params is not None:
+            with torch.no_grad():
+                saved_live_params = [p.detach().clone() for p in live_params]
+                for p, ep in zip(live_params, ema_params):
+                    p.copy_(ep)
+            net.zero_stage1_live_columns()
 
         net.eval()
         with torch.no_grad():
@@ -2854,7 +2947,11 @@ def train_v3(
             best_val = v_tot
             best_epoch = epoch
             best_state = copy.deepcopy(net.state_dict())
-        elif epoch - best_epoch >= 5:
+        if saved_live_params is not None:
+            with torch.no_grad():
+                for p, sp in zip(live_params, saved_live_params):
+                    p.copy_(sp)
+        if epoch - best_epoch >= 5:
             print(f"Early stopping at epoch {epoch} (best={best_epoch})", flush=True)
             break
 
@@ -2896,7 +2993,12 @@ def train_v3(
 
     w2_dir = worker_v2_data_dir if worker_v2_data_dir is not None else data_dir
     worker_v2_net, worker_v2_report = train_worker_policy_v2(
-        w2_dir, net.unit_emb.weight, device
+        w2_dir,
+        net.unit_emb.weight,
+        device,
+        wvw_flee_boost=worker_v2_wvw_flee_boost,
+        wvw_escape_boost=worker_v2_wvw_escape_boost,
+        seed=seed,
     )
 
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -3016,6 +3118,10 @@ def main() -> None:
     parser.add_argument("--fixedpt-eps", type=float, default=DEFAULT_FIXEDPT_EPS)
     parser.add_argument("--min-loops", type=int, default=DEFAULT_MIN_LOOPS)
     parser.add_argument("--no-step-emb", action="store_true")
+    parser.add_argument("--ema-decay", type=float, default=0.0)
+    parser.add_argument("--worker-v2-wvw-flee-boost", type=float, default=1.0)
+    parser.add_argument("--worker-v2-wvw-escape-boost", type=float, default=1.0)
+    parser.add_argument("--cpu-threads", type=int, default=4)
     parser.add_argument("--seed", type=int, default=2026)
     parser.add_argument("--device", default="auto")
     args = parser.parse_args()
@@ -3038,6 +3144,10 @@ def main() -> None:
         fixedpt_eps=args.fixedpt_eps,
         min_loops=args.min_loops,
         use_step_emb=not args.no_step_emb,
+        ema_decay=args.ema_decay,
+        worker_v2_wvw_flee_boost=args.worker_v2_wvw_flee_boost,
+        worker_v2_wvw_escape_boost=args.worker_v2_wvw_escape_boost,
+        cpu_threads=args.cpu_threads,
         seed=args.seed,
         device_str=args.device,
     )

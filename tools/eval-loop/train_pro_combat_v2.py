@@ -1132,6 +1132,8 @@ def train_worker_policy_v2(
     stack_boost: float = 5.0,
     focus_boost: float = 1.0,
     attack_boost: float = 1.5,
+    wvw_flee_boost: float = 1.0,
+    wvw_escape_boost: float = 1.0,
     race_swap_prob: float = 1.0,
     seed: int = 2026,
 ) -> tuple[WorkerPolicyV2Net | None, dict[str, Any]]:
@@ -1153,6 +1155,7 @@ def train_worker_policy_v2(
     tr_wvw = tr["is_mass_wvw"].astype(np.bool_)
 
     # Mildly balance rare micro classes (MineralStackDrill, RepairOrSupport, AttackMoveCluster)
+    # and optionally rebalance mass-WvW FleeAway/MineralWalkEscape (49:1 under-represented vs FocusLowHpWorker)
     # while keeping pro mineral-line defense and mass worker-rush well calibrated.
     tr_w_adj = tr_w_raw.copy()
     tr_w_adj[tr_wvw] *= float(wvw_boost)
@@ -1160,6 +1163,10 @@ def train_worker_policy_v2(
     tr_w_adj[tr["worker_v2_label"] == 3] *= float(focus_boost)
     tr_w_adj[tr["worker_v2_label"] == 4] *= float(attack_boost)
     tr_w_adj[tr["worker_v2_label"] == 6] *= float(repair_boost)
+    if abs(wvw_flee_boost - 1.0) > 1e-6:
+        tr_w_adj[tr_wvw & (tr["worker_v2_label"] == 5)] *= float(wvw_flee_boost)
+    if abs(wvw_escape_boost - 1.0) > 1e-6:
+        tr_w_adj[tr_wvw & (tr["worker_v2_label"] == 1)] *= float(wvw_escape_boost)
     tr_w = torch.from_numpy(tr_w_adj).to(device)
     tr_wvw_t = torch.from_numpy(tr_wvw).to(device)
 
@@ -1178,6 +1185,9 @@ def train_worker_policy_v2(
     )
 
     torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+    np.random.seed(seed)
     wnet = WorkerPolicyV2Net().to(device)
     wnet.zero_stage1_live_columns()
     opt = torch.optim.AdamW(wnet.parameters(), lr=2.5e-3, weight_decay=1e-2)
