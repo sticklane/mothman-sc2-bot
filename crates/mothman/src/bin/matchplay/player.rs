@@ -472,6 +472,11 @@ pub fn play(
     let mut weapons_chain: Vec<research::Project> = Vec::new();
     let mut melee_chain: Vec<research::Project> = Vec::new();
     let mut armor_chain: Vec<research::Project> = Vec::new();
+    let mut mech_weapons_chain: Vec<research::Project> = Vec::new();
+    let mut ship_weapons_chain: Vec<research::Project> = Vec::new();
+    let mut mech_armor_chain: Vec<research::Project> = Vec::new();
+    let mut air_weapons_chain: Vec<research::Project> = Vec::new();
+    let mut air_armor_chain: Vec<research::Project> = Vec::new();
     let mut special_upgrades: Vec<research::Project> = Vec::new();
     let mut warp_gate_research: Option<research::Project> = None;
     let mut glial = None;
@@ -670,6 +675,26 @@ pub fn play(
                             ));
                         }
                     }
+                    for id in [
+                        research::ZERG_FLYER_WEAPONS_1,
+                        research::ZERG_FLYER_WEAPONS_2,
+                        research::ZERG_FLYER_WEAPONS_3,
+                    ] {
+                        if let Ok(u) = game.upgrade(id) {
+                            air_weapons_chain
+                                .push(research::Project::new(research::Site::ZergSpire, u));
+                        }
+                    }
+                    for id in [
+                        research::ZERG_FLYER_ARMORS_1,
+                        research::ZERG_FLYER_ARMORS_2,
+                        research::ZERG_FLYER_ARMORS_3,
+                    ] {
+                        if let Ok(u) = game.upgrade(id) {
+                            air_armor_chain
+                                .push(research::Project::new(research::Site::ZergSpire, u));
+                        }
+                    }
                     for id in [research::GROOVED_SPINES, research::MUSCULAR_AUGMENTS] {
                         if let Ok(u) = game.upgrade(id) {
                             special_upgrades.push(research::Project::new(
@@ -759,6 +784,42 @@ pub fn play(
                         ));
                     }
                 }
+                for id in [
+                    research::TERRAN_VEHICLE_WEAPONS_1,
+                    research::TERRAN_VEHICLE_WEAPONS_2,
+                    research::TERRAN_VEHICLE_WEAPONS_3,
+                ] {
+                    if let Ok(u) = game.upgrade(id) {
+                        mech_weapons_chain.push(research::Project::new(
+                            research::Site::Structure(OpeningBuilding::Armory),
+                            u,
+                        ));
+                    }
+                }
+                for id in [
+                    research::TERRAN_SHIP_WEAPONS_1,
+                    research::TERRAN_SHIP_WEAPONS_2,
+                    research::TERRAN_SHIP_WEAPONS_3,
+                ] {
+                    if let Ok(u) = game.upgrade(id) {
+                        ship_weapons_chain.push(research::Project::new(
+                            research::Site::Structure(OpeningBuilding::Armory),
+                            u,
+                        ));
+                    }
+                }
+                for id in [
+                    research::TERRAN_VEHICLE_AND_SHIP_ARMORS_1,
+                    research::TERRAN_VEHICLE_AND_SHIP_ARMORS_2,
+                    research::TERRAN_VEHICLE_AND_SHIP_ARMORS_3,
+                ] {
+                    if let Ok(u) = game.upgrade(id) {
+                        mech_armor_chain.push(research::Project::new(
+                            research::Site::Structure(OpeningBuilding::Armory),
+                            u,
+                        ));
+                    }
+                }
             } else if own == WorkerRace::Protoss
                 && (support_tech || (rush_goal && use_gas && expand))
             {
@@ -795,6 +856,30 @@ pub fn play(
                     if let Ok(u) = game.upgrade(id) {
                         armor_chain.push(research::Project::new(
                             research::Site::Structure(OpeningBuilding::Forge),
+                            u,
+                        ));
+                    }
+                }
+                for id in [
+                    research::PROTOSS_AIR_WEAPONS_1,
+                    research::PROTOSS_AIR_WEAPONS_2,
+                    research::PROTOSS_AIR_WEAPONS_3,
+                ] {
+                    if let Ok(u) = game.upgrade(id) {
+                        air_weapons_chain.push(research::Project::new(
+                            research::Site::Structure(OpeningBuilding::CyberneticsCore),
+                            u,
+                        ));
+                    }
+                }
+                for id in [
+                    research::PROTOSS_AIR_ARMORS_1,
+                    research::PROTOSS_AIR_ARMORS_2,
+                    research::PROTOSS_AIR_ARMORS_3,
+                ] {
+                    if let Ok(u) = game.upgrade(id) {
+                        air_armor_chain.push(research::Project::new(
+                            research::Site::Structure(OpeningBuilding::CyberneticsCore),
                             u,
                         ));
                     }
@@ -2483,6 +2568,163 @@ pub fn play(
                             macro_plan::SoftMacroAction::Upgrade(step),
                         );
                     }
+                    if has_armory {
+                        let (
+                            mut mech_air_cnt,
+                            mut veh_invest,
+                            mut ship_invest,
+                            mut support_ship_invest,
+                        ) = (0u32, 0u32, 0u32, 0u32);
+                        let ability_is = |ab: u32, kind: u32| {
+                            data.units.get(&kind).is_some_and(|t| t.ability == ab)
+                        };
+                        for u in world.allies.values().filter(|u| {
+                            u.health > 0. && !u.hallucination && !world.dead_units.contains(&u.tag)
+                        }) {
+                            match u.kind {
+                                32 | 33 => {
+                                    mech_air_cnt += 1;
+                                    veh_invest += 275;
+                                }
+                                692 => {
+                                    mech_air_cnt += 1;
+                                    veh_invest += 250;
+                                }
+                                53 | 484 | 498 | 500 => {
+                                    mech_air_cnt += 1;
+                                    veh_invest += 100;
+                                }
+                                52 | 691 => {
+                                    mech_air_cnt += 1;
+                                    veh_invest += 500;
+                                }
+                                34 | 35 => {
+                                    mech_air_cnt += 1;
+                                    ship_invest += 225;
+                                }
+                                689 | 734 => {
+                                    mech_air_cnt += 1;
+                                    ship_invest += 300;
+                                }
+                                55 => {
+                                    mech_air_cnt += 1;
+                                    ship_invest += 250;
+                                }
+                                57 => {
+                                    mech_air_cnt += 1;
+                                    ship_invest += 700;
+                                }
+                                54 => {
+                                    mech_air_cnt += 1;
+                                    support_ship_invest += 200;
+                                }
+                                56 => {
+                                    mech_air_cnt += 1;
+                                    support_ship_invest += 300;
+                                }
+                                27 => {
+                                    for o in &u.orders {
+                                        if ability_is(o.ability, 33) {
+                                            mech_air_cnt += 1;
+                                            veh_invest += 275;
+                                        } else if ability_is(o.ability, 692) {
+                                            mech_air_cnt += 1;
+                                            veh_invest += 250;
+                                        } else if ability_is(o.ability, 53)
+                                            || ability_is(o.ability, 484)
+                                            || ability_is(o.ability, 498)
+                                        {
+                                            mech_air_cnt += 1;
+                                            veh_invest += 100;
+                                        } else if ability_is(o.ability, 52) {
+                                            mech_air_cnt += 1;
+                                            veh_invest += 500;
+                                        }
+                                    }
+                                }
+                                28 => {
+                                    for o in &u.orders {
+                                        if ability_is(o.ability, 34) {
+                                            mech_air_cnt += 1;
+                                            ship_invest += 225;
+                                        } else if ability_is(o.ability, 689) {
+                                            mech_air_cnt += 1;
+                                            ship_invest += 300;
+                                        } else if ability_is(o.ability, 55) {
+                                            mech_air_cnt += 1;
+                                            ship_invest += 250;
+                                        } else if ability_is(o.ability, 57) {
+                                            mech_air_cnt += 1;
+                                            ship_invest += 700;
+                                        } else if ability_is(o.ability, 54) {
+                                            mech_air_cnt += 1;
+                                            support_ship_invest += 200;
+                                        } else if ability_is(o.ability, 56) {
+                                            mech_air_cnt += 1;
+                                            support_ship_invest += 300;
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        let total_mech_air = veh_invest + ship_invest + support_ship_invest;
+                        if mech_air_cnt >= 2 && total_mech_air >= 300 {
+                            let step = if veh_invest >= ship_invest && veh_invest >= 250 {
+                                pick_ready_upgrade_chain_step(
+                                    &mut mech_weapons_chain,
+                                    &mut mech_armor_chain,
+                                    &world,
+                                    &mut stats,
+                                    true,
+                                    true,
+                                    total_mech_air,
+                                    false,
+                                )
+                            } else if ship_invest >= 250 {
+                                pick_ready_upgrade_chain_step(
+                                    &mut ship_weapons_chain,
+                                    &mut mech_armor_chain,
+                                    &world,
+                                    &mut stats,
+                                    true,
+                                    true,
+                                    total_mech_air,
+                                    false,
+                                )
+                            } else {
+                                pick_ready_upgrade_chain_step(
+                                    &mut mech_armor_chain,
+                                    &mut mech_weapons_chain,
+                                    &world,
+                                    &mut stats,
+                                    true,
+                                    true,
+                                    total_mech_air,
+                                    false,
+                                )
+                            };
+                            if let Some(step) = step {
+                                let p = if meta_adv.active {
+                                    meta_adv.research_probs[mm::RES_ATK_ARM_1]
+                                        .max(meta_adv.research_probs[mm::RES_ATK_ARM_2_3])
+                                        .max(meta_adv.research_probs[mm::RES_AIR_AA_TECH])
+                                        .max(meta_adv.intent_probs[mm::INTENT_TECH_UPG])
+                                } else {
+                                    0.55
+                                };
+                                push_soft(
+                                    &mut frame,
+                                    "t_armory_upg",
+                                    p,
+                                    0.0,
+                                    1.0,
+                                    true,
+                                    macro_plan::SoftMacroAction::Upgrade(step),
+                                );
+                            }
+                        }
+                    }
                     if has_armory
                         && let Some(step) = research::Step::build_only(
                             OpeningBuilding::EngineeringBay,
@@ -2853,6 +3095,102 @@ pub fn play(
                             true,
                             macro_plan::SoftMacroAction::Upgrade(step),
                         );
+                    }
+                    if world.upgrades.contains(&research::WARP_GATE_RESEARCH) {
+                        let has_fleet_beacon = world.allies.values().any(|u| {
+                            u.kind == 64
+                                && u.health > 0.
+                                && u.progress >= 1.
+                                && u.powered
+                                && !u.hallucination
+                                && !world.dead_units.contains(&u.tag)
+                        });
+                        let (mut air_cnt, mut air_invest) = (0u32, 0u32);
+                        let ability_is = |ab: u32, kind: u32| {
+                            data.units.get(&kind).is_some_and(|t| t.ability == ab)
+                        };
+                        for u in world.allies.values().filter(|u| {
+                            u.health > 0. && !u.hallucination && !world.dead_units.contains(&u.tag)
+                        }) {
+                            match u.kind {
+                                78 => {
+                                    air_cnt += 1;
+                                    air_invest += 250;
+                                }
+                                80 => {
+                                    air_cnt += 1;
+                                    air_invest += 400;
+                                }
+                                495 => {
+                                    air_cnt += 1;
+                                    air_invest += 300;
+                                }
+                                79 => {
+                                    air_cnt += 1;
+                                    air_invest += 600;
+                                }
+                                496 => {
+                                    air_cnt += 1;
+                                    air_invest += 425;
+                                }
+                                10 => {
+                                    air_cnt += 1;
+                                    air_invest += 800;
+                                }
+                                67 => {
+                                    for o in &u.orders {
+                                        if ability_is(o.ability, 78) {
+                                            air_cnt += 1;
+                                            air_invest += 250;
+                                        } else if ability_is(o.ability, 80) {
+                                            air_cnt += 1;
+                                            air_invest += 400;
+                                        } else if ability_is(o.ability, 495) {
+                                            air_cnt += 1;
+                                            air_invest += 300;
+                                        } else if ability_is(o.ability, 79) {
+                                            air_cnt += 1;
+                                            air_invest += 600;
+                                        } else if ability_is(o.ability, 496) {
+                                            air_cnt += 1;
+                                            air_invest += 425;
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        if air_cnt >= 2
+                            && air_invest >= 450
+                            && let Some(step) = pick_ready_upgrade_chain_step(
+                                &mut air_weapons_chain,
+                                &mut air_armor_chain,
+                                &world,
+                                &mut stats,
+                                has_fleet_beacon,
+                                has_fleet_beacon,
+                                air_invest,
+                                false,
+                            )
+                        {
+                            let p = if meta_adv.active {
+                                meta_adv.research_probs[mm::RES_ATK_ARM_1]
+                                    .max(meta_adv.research_probs[mm::RES_ATK_ARM_2_3])
+                                    .max(meta_adv.research_probs[mm::RES_AIR_AA_TECH])
+                                    .max(meta_adv.intent_probs[mm::INTENT_TECH_UPG])
+                            } else {
+                                0.55
+                            };
+                            push_soft(
+                                &mut frame,
+                                "p_air_upg",
+                                p,
+                                0.0,
+                                1.0,
+                                true,
+                                macro_plan::SoftMacroAction::Upgrade(step),
+                            );
+                        }
                     }
                     if has_twilight
                         && let Some(step) =
@@ -4257,6 +4595,79 @@ pub fn play(
                         macro_plan::SoftMacroAction::Upgrade(step),
                     );
                 }
+                let has_spire = world.allies.values().any(|u| {
+                    matches!(u.kind, 92 | 102)
+                        && u.health > 0.
+                        && u.progress >= 1.
+                        && !u.hallucination
+                        && !world.dead_units.contains(&u.tag)
+                });
+                if has_spire {
+                    let (mut flyer_cnt, mut flyer_invest) = (0u32, 0u32);
+                    let ability_is =
+                        |ab: u32, kind: u32| data.units.get(&kind).is_some_and(|t| t.ability == ab);
+                    for u in world.allies.values().filter(|u| {
+                        u.health > 0. && !u.hallucination && !world.dead_units.contains(&u.tag)
+                    }) {
+                        match u.kind {
+                            108 => {
+                                flyer_cnt += 1;
+                                flyer_invest += 200;
+                            }
+                            112 => {
+                                flyer_cnt += 1;
+                                flyer_invest += 250;
+                            }
+                            113 | 114 => {
+                                flyer_cnt += 1;
+                                flyer_invest += 400;
+                            }
+                            103 => {
+                                if let Some(o) = u.orders.first() {
+                                    if ability_is(o.ability, 108) {
+                                        flyer_cnt += 1;
+                                        flyer_invest += 200;
+                                    } else if ability_is(o.ability, 112) {
+                                        flyer_cnt += 1;
+                                        flyer_invest += 250;
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    if flyer_cnt >= 2
+                        && flyer_invest >= 300
+                        && let Some(step) = pick_ready_upgrade_chain_step(
+                            &mut air_weapons_chain,
+                            &mut air_armor_chain,
+                            &world,
+                            &mut stats,
+                            has_lair,
+                            has_hive,
+                            flyer_invest,
+                            false,
+                        )
+                    {
+                        let p = if meta_adv.active {
+                            meta_adv.research_probs[mm::RES_ATK_ARM_1]
+                                .max(meta_adv.research_probs[mm::RES_ATK_ARM_2_3])
+                                .max(meta_adv.research_probs[mm::RES_AIR_AA_TECH])
+                                .max(meta_adv.intent_probs[mm::INTENT_TECH_UPG])
+                        } else {
+                            0.55
+                        };
+                        push_soft(
+                            &mut frame,
+                            "z_spire_upg",
+                            p,
+                            0.0,
+                            1.0,
+                            false,
+                            macro_plan::SoftMacroAction::Upgrade(step),
+                        );
+                    }
+                }
                 if has_lair
                     && let Some(step) = research::Step::build_only(
                         OpeningBuilding::EvolutionChamber,
@@ -4885,12 +5296,58 @@ pub fn play(
                 }
             }
         }
+        if macro_boost && !frame.threatened && !frame.worker_raid && !frame.shelter {
+            // Keep actively training Probes and WarpGateResearch registered in Chrono so Nexus
+            // energy never sits idle between production ticks (#791).
+            for u in world.allies.values() {
+                if u.health > 0.
+                    && u.progress >= 1.
+                    && !u.hallucination
+                    && !world.dead_units.contains(&u.tag)
+                {
+                    if u.kind == 59
+                        && u.orders.first().is_some_and(|o| o.ability == 1006)
+                        && u.order_progress <= 0.70
+                    {
+                        chrono.request(u.tag, 1006);
+                    } else if u.kind == 72
+                        && u.powered
+                        && u.orders.first().is_some_and(|o| o.ability == 1568)
+                    {
+                        chrono.request(u.tag, 1568);
+                    }
+                }
+            }
+        }
         if boost_pair || macro_boost || (pvz_anti_early_pool && army.len() < 2) {
             let reserve_recall = macro_boost
                 && !army.is_empty()
                 && !(pvz_anti_early_pool && army.len() < 2)
                 && (frame.threatened || frame.worker_raid || frame.shelter);
-            chrono.propose(&world, reserve_recall, &mut external);
+            let live_probes = world
+                .allies
+                .values()
+                .filter(|u| {
+                    u.kind == 84
+                        && u.health > 0.
+                        && !u.hallucination
+                        && !world.dead_units.contains(&u.tag)
+                })
+                .count();
+            let early_probe_priority = macro_boost
+                && !boost_pair
+                && !frame.threatened
+                && !frame.worker_raid
+                && !frame.shelter
+                && !(pvz_anti_early_pool && army.len() < 2)
+                && live_probes < 36
+                && world.tick < 6_048;
+            chrono.propose_with_priority(
+                &world,
+                reserve_recall,
+                early_probe_priority,
+                &mut external,
+            );
         }
         let constrained_rallies = rallies.propose(&world, &data, &map, &mut external);
         if let Some(hub) = ops_directives.rally_hub {
@@ -5147,15 +5604,18 @@ pub fn play(
                 &free_queens,
                 &mut external,
             );
-            let inject_queens: Vec<u64> = if recent_pro_combat {
-                free_queens
-                    .iter()
-                    .copied()
-                    .filter(|t| world.allies.get(t).is_some_and(|q| q.energy >= 75.0))
-                    .collect()
-            } else {
-                free_queens.clone()
-            };
+            let inject_queens: Vec<u64> = free_queens
+                .iter()
+                .copied()
+                .filter(|t| {
+                    world.allies.get(t).is_some_and(|q| {
+                        // Only hold 75 energy for Transfuse on Queens actually near combat
+                        // (<= 18t of an active front or visible enemy combatant); safe home
+                        // Hatchery Queens keep injecting at >= 25 energy continuously (#791).
+                        q.energy >= 75.0 || !queen_near_combat(&world, &data, q, &active_front_tags)
+                    })
+                })
+                .collect();
             if !inject_queens.is_empty() {
                 inject::propose_with_drill(
                     &world,
@@ -6077,6 +6537,11 @@ pub fn play(
                     .chain(weapons_chain.iter_mut())
                     .chain(melee_chain.iter_mut())
                     .chain(armor_chain.iter_mut())
+                    .chain(mech_weapons_chain.iter_mut())
+                    .chain(ship_weapons_chain.iter_mut())
+                    .chain(mech_armor_chain.iter_mut())
+                    .chain(air_weapons_chain.iter_mut())
+                    .chain(air_armor_chain.iter_mut())
                     .chain(special_upgrades.iter_mut())
                     .chain(blink.iter_mut())
                     .find(|p| p.goal.upgrade.id == id.0)
@@ -6304,6 +6769,78 @@ fn pick_upgrade_chain_step(
         }
     }
     None
+}
+
+/// Pick the next available upgrade on an ALREADY-COMPLETED idle upgrade facility
+/// (Terran Armory, Zerg Spire/GreaterSpire, Protoss CyberCore Air) without ever forcing
+/// construction of a new facility solely for upgrades (#791).
+#[allow(clippy::too_many_arguments)]
+fn pick_ready_upgrade_chain_step(
+    weapons: &mut [research::Project],
+    armor: &mut [research::Project],
+    world: &World,
+    stats: &mut Stats,
+    tier2_ready: bool,
+    tier3_ready: bool,
+    investment: u32,
+    prefer_armor_first: bool,
+) -> Option<research::Step> {
+    let wep = next_upgrade_project(weapons, world, stats, tier2_ready, tier3_ready);
+    let arm = next_upgrade_project(armor, world, stats, tier2_ready, tier3_ready);
+    let ordered = match (wep, arm) {
+        (Some((wi, wg)), Some((ai, ag))) => {
+            if prefer_armor_first {
+                if ai <= wi {
+                    [Some(ag), Some(wg)]
+                } else {
+                    [Some(wg), Some(ag)]
+                }
+            } else if wi <= ai {
+                [Some(wg), Some(ag)]
+            } else {
+                [Some(ag), Some(wg)]
+            }
+        }
+        (Some((_, wg)), None) => [Some(wg), None],
+        (None, Some((_, ag))) => [Some(ag), None],
+        (None, None) => [None, None],
+    };
+    for goal in ordered.into_iter().flatten() {
+        if let Some(step) = research::Step::observe_ready_facility(goal, world, investment) {
+            return Some(step);
+        }
+    }
+    None
+}
+
+/// Whether a Queen is within 18 tiles of an active combat front or visible enemy combatant
+/// (warranting a 75-energy Transfuse reserve rather than blocking distant home Hatchery injects).
+fn queen_near_combat(
+    world: &World,
+    data: &UnitData,
+    queen: &mothman::world::Unit,
+    active_front_tags: &std::collections::BTreeSet<u64>,
+) -> bool {
+    const QUEEN_COMBAT_RADIUS: f32 = 18.0;
+    if active_front_tags.iter().any(|t| {
+        world
+            .allies
+            .get(t)
+            .is_some_and(|a| (a.x - queen.x).hypot(a.y - queen.y) <= QUEEN_COMBAT_RADIUS)
+    }) {
+        return true;
+    }
+    world.enemies.values().any(|e| {
+        e.health > 0.0
+            && !e.hallucination
+            && !world.dead_units.contains(&e.tag)
+            && !mothman::perception::worker(e)
+            && data
+                .units
+                .get(&e.kind)
+                .is_some_and(|k| !k.structure && (k.ground_range > 0.0 || k.air_range > 0.0))
+            && (e.x - queen.x).hypot(e.y - queen.y) <= QUEEN_COMBAT_RADIUS
+    })
 }
 
 fn terminal_clock_valid(tick: u32, expected: u32) -> bool {
@@ -9212,5 +9749,117 @@ mod rejection_tests {
             protoss_oracle_comp_prob(8_000, true, 1, false, 0, 2, false, 0.0, 0.0, 0.0),
             0.0
         );
+    }
+
+    #[test]
+    fn w32_queen_near_combat_scopes_transfuse_reserve_locally_and_ready_upgrades_select_cleanly() {
+        let mut data = UnitData::default();
+        data.units.insert(
+            48,
+            mothman::world::UnitType {
+                ground_range: 5.0,
+                ..Default::default()
+            },
+        );
+        let mut w = World::default();
+        let home_queen = mothman::world::Unit {
+            tag: 1,
+            kind: 126,
+            x: 15.0,
+            y: 15.0,
+            health: 175.0,
+            progress: 1.0,
+            energy: 30.0,
+            ..Default::default()
+        };
+        let distant_ally = mothman::world::Unit {
+            tag: 2,
+            kind: 105,
+            x: 120.0,
+            y: 120.0,
+            health: 35.0,
+            progress: 1.0,
+            ..Default::default()
+        };
+        w.allies.insert(1, home_queen.clone());
+        w.allies.insert(2, distant_ally);
+        let front = std::collections::BTreeSet::from([2u64]);
+
+        // Distant skirmish 148t away does NOT block home Queen inject at 30 energy.
+        assert!(!queen_near_combat(&w, &data, &home_queen, &front));
+
+        // Enemy Marine 12t away triggers local combat Transfuse reserve.
+        w.enemies.insert(
+            99,
+            mothman::world::Unit {
+                tag: 99,
+                kind: 48,
+                x: 27.0,
+                y: 15.0,
+                health: 45.0,
+                progress: 1.0,
+                ..Default::default()
+            },
+        );
+        assert!(queen_near_combat(&w, &data, &home_queen, &front));
+
+        // Terran Armory ready-upgrade chain picks level 1 only when Armory is already built & idle.
+        let mut veh_wep = vec![research::Project::new(
+            research::Site::Structure(OpeningBuilding::Armory),
+            mothman::world::Upgrade {
+                id: research::TERRAN_VEHICLE_WEAPONS_1,
+                ability: 855,
+                minerals: 100,
+                gas: 100,
+            },
+        )];
+        let mut veh_arm = vec![research::Project::new(
+            research::Site::Structure(OpeningBuilding::Armory),
+            mothman::world::Upgrade {
+                id: research::TERRAN_VEHICLE_AND_SHIP_ARMORS_1,
+                ability: 864,
+                minerals: 100,
+                gas: 100,
+            },
+        )];
+        let mut stats = Stats::default();
+        assert!(
+            pick_ready_upgrade_chain_step(
+                &mut veh_wep,
+                &mut veh_arm,
+                &w,
+                &mut stats,
+                true,
+                true,
+                550,
+                false
+            )
+            .is_none(),
+            "must never force building an Armory when none exists"
+        );
+        w.allies.insert(
+            50,
+            mothman::world::Unit {
+                tag: 50,
+                kind: 29, // Armory
+                health: 750.0,
+                progress: 1.0,
+                ..Default::default()
+            },
+        );
+        let Some(research::Step::Study(goal, slot)) = pick_ready_upgrade_chain_step(
+            &mut veh_wep,
+            &mut veh_arm,
+            &w,
+            &mut stats,
+            true,
+            true,
+            550,
+            false,
+        ) else {
+            panic!("expected Armory vehicle weapons 1 study step");
+        };
+        assert_eq!(goal.upgrade.id, research::TERRAN_VEHICLE_WEAPONS_1);
+        assert_eq!(slot.producer.0, 50);
     }
 }

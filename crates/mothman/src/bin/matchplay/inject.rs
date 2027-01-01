@@ -11,9 +11,22 @@ use std::{collections::BTreeSet, num::NonZeroU32};
 
 const QUEEN: u32 = 126;
 const INJECT: u32 = QUEEN_INJECT_ABILITY; // SC2 Effect Inject Larva, lib/sc2-game-constants.rkt.
+const MOVE: u32 = 16;
 const TIMER: u32 = 11; // Queen Spawn Larva Timer, lib/sc2-protobuf-ws.rkt.
 const ENERGY: f32 = 25.0;
 const LOCAL_RADIUS: f32 = 4.0;
+const MAX_MIGRATE_RADIUS: f32 = 64.0;
+
+fn hall_safe(world: &World, hall: &Unit) -> bool {
+    !world
+        .enemies
+        .values()
+        .any(|u| (u.x - hall.x).hypot(u.y - hall.y) <= BASE_RESOURCE_RADIUS)
+}
+
+fn queen_available_for_inject(queen: &Unit) -> bool {
+    queen.orders.is_empty() || (queen.orders.len() == 1 && queen.orders[0].ability == MOVE)
+}
 
 // An idle Queen can be displaced from the town hall by combat or
 // friendly traffic. Resume at her own base only when the area is quiet.
@@ -80,17 +93,17 @@ pub fn propose(world: &World, queens: &[u64], external: &mut Vec<Candidate>) {
 
     // The controlled hall is the local creep anchor. World has no creep
     // image, so stay within its immediate neighborhood and avoid known fog.
-    let halls: Vec<_> = world
+    let all_ready_halls: Vec<_> = world
         .allies
         .values()
-        .filter(|hall| {
-            matches!(hall.kind, 86 | 100 | 101)
-                && ready(world, hall)
-                && !hall.buffs.contains(&TIMER)
-                && !pending.contains(&hall.tag)
-        })
+        .filter(|hall| matches!(hall.kind, 86 | 100 | 101) && ready(world, hall))
         .collect();
-    let mut eligible: Vec<_> = queens
+    let halls: Vec<_> = all_ready_halls
+        .iter()
+        .copied()
+        .filter(|hall| !hall.buffs.contains(&TIMER) && !pending.contains(&hall.tag))
+        .collect();
+    let ready_queens: Vec<_> = queens
         .iter()
         .copied()
         .collect::<BTreeSet<_>>()
@@ -100,9 +113,13 @@ pub fn propose(world: &World, queens: &[u64], external: &mut Vec<Candidate>) {
             queen.kind == QUEEN
                 && ready(world, queen)
                 && queen.energy >= ENERGY
-                && queen.orders.is_empty()
+                && queen_available_for_inject(queen)
                 && !claimed.contains(&queen.tag)
         })
+        .collect();
+    let mut eligible: Vec<_> = ready_queens
+        .iter()
+        .copied()
         .map(|queen| {
             let mut sites: Vec<_> = halls
                 .iter()
@@ -119,17 +136,81 @@ pub fn propose(world: &World, queens: &[u64], external: &mut Vec<Candidate>) {
     // Give a Queen with fewer local options the first choice. Each target
     // belongs to at most one Queen in the emitted proposals.
     eligible.sort_unstable_by_key(|(tag, sites)| (sites.len(), *tag));
+    let mut assigned_queens: BTreeSet<u64> = BTreeSet::new();
     for (queen, sites) in eligible {
         if let Some((_, hall)) = sites.into_iter().find(|&(_, tag)| pending.insert(tag)) {
+            assigned_queens.insert(queen);
             external.push(Candidate {
                 source: super::operations::QUEENS,
                 intent: Intent::Routine,
                 ability: INJECT,
                 tags: vec![queen],
                 target: Target::Unit(hall),
-                value: 1,
+                value: 3,
                 events: NonZeroU32::MIN,
             });
+        }
+    }
+
+    // Tier 2 (Outer-Hatchery Migration, #791): in multi-base games (>= 2 completed Hatcheries),
+    // assign spare idle/moving Queens to safe un-injected outer Hatcheries (e.g. Hatch #3-#5
+    // with 0 local Queens) without ever stripping the sole dedicated Queen from another base.
+    if all_ready_halls.len() >= 2 {
+        let home_radius = BASE_RESOURCE_RADIUS + 1.0;
+        let all_live_queens: Vec<_> = world
+            .allies
+            .values()
+            .filter(|q| q.kind == QUEEN && ready(world, q))
+            .collect();
+        let queens_at_hall = |hall: &Unit| -> usize {
+            all_live_queens
+                .iter()
+                .filter(|q| (q.x - hall.x).hypot(q.y - hall.y) <= home_radius)
+                .count()
+        };
+        let mut uncovered_halls: Vec<_> = halls
+            .iter()
+            .copied()
+            .filter(|hall| {
+                !pending.contains(&hall.tag) && hall_safe(world, hall) && queens_at_hall(hall) == 0
+            })
+            .collect();
+        uncovered_halls.sort_unstable_by_key(|h| h.tag);
+        for hall in uncovered_halls {
+            let best_spare = ready_queens
+                .iter()
+                .copied()
+                .filter(|q| {
+                    !assigned_queens.contains(&q.tag)
+                        && !world
+                            .enemies
+                            .values()
+                            .any(|e| (e.x - q.x).hypot(e.y - q.y) <= BASE_RESOURCE_RADIUS)
+                        && !all_ready_halls.iter().any(|other| {
+                            other.tag != hall.tag
+                                && (q.x - other.x).hypot(q.y - other.y) <= home_radius
+                                && queens_at_hall(other) <= 1
+                        })
+                })
+                .filter_map(|q| {
+                    let d = (hall.x - q.x).hypot(hall.y - q.y);
+                    (d <= MAX_MIGRATE_RADIUS).then_some((d, q.tag))
+                })
+                .min_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+            if let Some((_, qtag)) = best_spare
+                && pending.insert(hall.tag)
+            {
+                assigned_queens.insert(qtag);
+                external.push(Candidate {
+                    source: super::operations::QUEENS,
+                    intent: Intent::Routine,
+                    ability: INJECT,
+                    tags: vec![qtag],
+                    target: Target::Unit(hall.tag),
+                    value: 3,
+                    events: NonZeroU32::MIN,
+                });
+            }
         }
     }
 }
@@ -298,5 +379,36 @@ mod tests {
         assert_eq!(game_cmds[0].ability, INJECT);
         assert_eq!(game_cmds[0].tags, [1]);
         assert_eq!(game_cmds[0].target, Target::Unit(2));
+    }
+
+    #[test]
+    fn w32_spare_queen_migrates_to_uncovered_outer_hatchery_and_moving_queen_injects() {
+        let mut world = World::default();
+        // Main Hatch (10) at x=10 has 2 Queens (1, 2); outer 3rd Hatch (20) at x=36 has 0 Queens.
+        let mut main = unit(10, 86, 10.0);
+        main.buffs.push(TIMER);
+        world.allies.insert(10, main);
+        world.allies.insert(20, unit(20, 86, 36.0));
+        world.allies.insert(1, unit(1, QUEEN, 11.0));
+        let mut spare = unit(2, QUEEN, 13.0);
+        // Routine single MOVE order does not block inject assignment.
+        spare.orders.push(Order::point(MOVE, 15.0, 2.0));
+        world.allies.insert(2, spare);
+
+        let mut cmds = Vec::new();
+        propose(&world, &[1, 2], &mut cmds);
+        assert_eq!(cmds.len(), 1);
+        assert_eq!(cmds[0].ability, INJECT);
+        assert_eq!(cmds[0].tags, [2]);
+        assert_eq!(cmds[0].target, Target::Unit(20));
+
+        // If only 1 Queen guards Main (10), she MUST NOT abandon Main for outer Hatch (20).
+        world.allies.remove(&2);
+        cmds.clear();
+        propose(&world, &[1], &mut cmds);
+        assert!(
+            cmds.is_empty(),
+            "sole Queen at Main must stay home rather than abandoning her base: {cmds:?}"
+        );
     }
 }

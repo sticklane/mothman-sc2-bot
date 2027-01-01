@@ -9,8 +9,12 @@ use serde::Serialize;
 use std::{collections::BTreeMap, num::NonZeroU32};
 
 const NEXUS: u32 = 59;
+const CYBERNETICS_CORE: u32 = 72;
 #[cfg(test)]
 const GATEWAY: u32 = 62;
+const TRAIN_PROBE: u32 = 1006;
+const WARP_GATE_RESEARCH_ABILITY: u32 = 1568;
+const DEFAULT_RESEARCH_DURATION_LOOPS: f32 = 1600.0;
 // SC2 4.10 ChronoBoostEnergyCost and its visible target buff.
 pub(super) const BOOST: u32 = 3755;
 const BUFF: u32 = 281;
@@ -69,17 +73,38 @@ impl Chrono {
             {
                 self.request(*tag, *ability);
                 self.durations.entry(*ability).or_insert_with(|| {
-                    data.units
+                    let unit_dur = data
+                        .units
                         .values()
                         .filter(|u| u.ability == *ability && u.build_loops.is_finite())
                         .map(|u| u.build_loops)
-                        .fold(0., f32::max)
+                        .fold(0., f32::max);
+                    if unit_dur > 0.0 {
+                        unit_dur
+                    } else {
+                        DEFAULT_RESEARCH_DURATION_LOOPS
+                    }
                 });
             }
         }
     }
 
+    #[cfg(test)]
     pub fn propose(&mut self, world: &World, reserve_recall: bool, external: &mut Vec<Candidate>) {
+        self.propose_with_priority(world, reserve_recall, false, external);
+    }
+
+    /// Propose Chrono Boost casts. When `early_probe_priority` is true (calm early Protoss
+    /// economy: `< 36` Probes, `< 4:30`, not threatened), prioritize actively training Nexus
+    /// Probes (tier 2) first, then WarpGateResearch (tier 1) when Nexuses are already boosted
+    /// or idle, ahead of routine Gateway units (tier 0) (#791).
+    pub fn propose_with_priority(
+        &mut self,
+        world: &World,
+        reserve_recall: bool,
+        early_probe_priority: bool,
+        external: &mut Vec<Candidate>,
+    ) {
         for cast in &mut self.casts {
             if cast.buff_tick.is_none()
                 && world.tick == cast.tick.saturating_add(4)
@@ -147,9 +172,24 @@ impl Chrono {
                 .unwrap_or(0.);
             duration * (1. - progress)
         };
+        let priority_tier = |tag: &u64| -> u8 {
+            if !early_probe_priority {
+                return 0;
+            }
+            let unit = &world.allies[tag];
+            let ability = self.requested[tag];
+            if unit.kind == NEXUS && ability == TRAIN_PROBE {
+                2
+            } else if unit.kind == CYBERNETICS_CORE && ability == WARP_GATE_RESEARCH_ABILITY {
+                1
+            } else {
+                0
+            }
+        };
         targets.sort_by(|a, b| {
-            work(b)
-                .total_cmp(&work(a))
+            priority_tier(b)
+                .cmp(&priority_tier(a))
+                .then_with(|| work(b).total_cmp(&work(a)))
                 .then_with(|| {
                     world.allies[a]
                         .order_progress
@@ -164,7 +204,7 @@ impl Chrono {
                 ability: BOOST,
                 tags: vec![caster.tag],
                 target: Target::Unit(tag),
-                value: 1,
+                value: 2,
                 events: NonZeroU32::MIN,
             });
         }
@@ -361,5 +401,62 @@ mod tests {
         out.clear();
         c.propose(&w, false, &mut out);
         assert!(out.is_empty());
+    }
+
+    #[test]
+    fn w32_early_probe_priority_boosts_warpgate_and_probes_ahead_of_routine_gateway() {
+        let (mut w, _) = fixture();
+        let mut c = Chrono::default();
+        w.allies.get_mut(&2).unwrap().energy = 0.0;
+        let mut data = UnitData::default();
+        for (tag, structure, kind, ability, duration) in [
+            (1, NEXUS, 84, TRAIN_PROBE, 272.0),
+            (3, GATEWAY, 74, 917, 608.0),
+        ] {
+            data.units.entry(structure).or_default().structure = true;
+            let unit = data.units.entry(kind).or_default();
+            unit.ability = ability;
+            unit.build_loops = duration;
+            c.production(
+                &w,
+                &data,
+                &Action::UnitCommand {
+                    ability,
+                    tags: vec![tag],
+                    target: Target::None,
+                    queue: false,
+                },
+            );
+        }
+        // Under early_probe_priority, Nexus Probe (tier 2) beats both WarpGateResearch (tier 1)
+        // and routine Stalker Gateway (tier 0) so Nexus Probes are never starved by WarpGate spam.
+        w.allies.insert(
+            5,
+            Unit {
+                tag: 5,
+                kind: CYBERNETICS_CORE,
+                progress: 1.0,
+                health: 550.0,
+                powered: true,
+                orders: vec![Order {
+                    ability: WARP_GATE_RESEARCH_ABILITY,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        );
+        c.request(5, WARP_GATE_RESEARCH_ABILITY);
+        let mut out = vec![];
+        c.propose_with_priority(&w, false, true, &mut out);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].target, Target::Unit(1));
+
+        // Once the training Nexus is already Chrono Boosted, WarpGateResearch (tier 1) beats
+        // routine Gateway Stalker (tier 0).
+        w.allies.get_mut(&1).unwrap().buffs.push(BUFF);
+        out.clear();
+        c.propose_with_priority(&w, false, true, &mut out);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].target, Target::Unit(5));
     }
 }

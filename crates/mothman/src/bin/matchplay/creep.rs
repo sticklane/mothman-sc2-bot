@@ -19,6 +19,7 @@ type Tile = (i32, i32);
 
 const QUEEN: u32 = 126;
 const MATURE_TUMOR: u32 = 137;
+const INJECT_TIMER: u32 = 11;
 const QUEEN_TUMOR: u32 = QUEEN_TUMOR_ABILITY;
 const SPREAD_TUMOR: u32 = SPREAD_TUMOR_ABILITY;
 const TUMOR_ENERGY: f32 = 25.;
@@ -71,6 +72,29 @@ fn hostile_ground_near(world: &World, data: &UnitData, site: Point, margin: f32)
     })
 }
 
+/// Keep at least 1 dedicated home Queen focused on injecting an unbuffed completed Hatchery
+/// before walking away to drop a Creep Tumor (#791).
+fn sole_queen_for_unbuffed_hatchery(world: &World, queen: &Unit) -> bool {
+    world.allies.values().any(|hall| {
+        matches!(hall.kind, 86 | 100 | 101)
+            && alive(world, hall)
+            && hall.progress >= 1.0
+            && !hall.buffs.contains(&INJECT_TIMER)
+            && distance(point(queen), point(hall)) <= BASE_RESOURCE_RADIUS
+            && world
+                .allies
+                .values()
+                .filter(|other| {
+                    other.kind == QUEEN
+                        && alive(world, other)
+                        && other.progress >= 1.0
+                        && distance(point(other), point(hall)) <= BASE_RESOURCE_RADIUS
+                })
+                .count()
+                <= 1
+    })
+}
+
 fn ability(world: &World, data: &UnitData, unit: &Unit, threatened: bool) -> Option<u32> {
     if !alive(world, unit) || unit.progress < 1. || !unit.orders.is_empty() {
         return None;
@@ -80,6 +104,7 @@ fn ability(world: &World, data: &UnitData, unit: &Unit, threatened: bool) -> Opt
         QUEEN
             if !threatened
                 && unit.energy >= TUMOR_ENERGY + INJECT_RESERVE
+                && !sole_queen_for_unbuffed_hatchery(world, unit)
                 && !hostile_ground_near(world, data, point(unit), BASE_RESOURCE_RADIUS) =>
         {
             Some(QUEEN_TUMOR)
@@ -475,5 +500,52 @@ mod tests {
             clears_expansion_pad((14.0, 10.0), (10.0, 10.0)),
             "tumor 4.0t from expansion center clears 5x5 footprint with full safety margin"
         );
+    }
+
+    #[test]
+    fn w32_sole_queen_prioritizes_unbuffed_hatchery_inject_over_creep_tumor() {
+        let mut world = World::default();
+        let data = UnitData::default();
+        let queen = Unit {
+            tag: 1,
+            kind: QUEEN,
+            x: 12.0,
+            y: 10.0,
+            energy: 55.0,
+            health: 175.0,
+            progress: 1.0,
+            ..Default::default()
+        };
+        let mut hall = Unit {
+            tag: 2,
+            kind: 86,
+            x: 10.0,
+            y: 10.0,
+            health: 1500.0,
+            progress: 1.0,
+            ..Default::default()
+        };
+        world.allies.insert(1, queen.clone());
+        world.allies.insert(2, hall.clone());
+
+        // Sole Queen next to unbuffed Hatchery holds off on Creep Tumor so inject runs first.
+        assert_eq!(ability(&world, &data, &queen, false), None);
+
+        // Once the Hatchery has active inject buff (11), excess >= 50 energy may cast tumor.
+        hall.buffs.push(INJECT_TIMER);
+        world.allies.insert(2, hall.clone());
+        assert_eq!(ability(&world, &data, &queen, false), Some(QUEEN_TUMOR));
+
+        // Or if a 2nd Queen covers the unbuffed Hatchery, creep Queen is free to spread creep.
+        hall.buffs.clear();
+        world.allies.insert(2, hall);
+        world.allies.insert(
+            3,
+            Unit {
+                tag: 3,
+                ..queen.clone()
+            },
+        );
+        assert_eq!(ability(&world, &data, &queen, false), Some(QUEEN_TUMOR));
     }
 }

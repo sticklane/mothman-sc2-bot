@@ -2962,6 +2962,8 @@ impl Frame {
     fn has_defender(&self) -> bool {
         std::iter::once(&self.combat)
             .chain(&self.advanced)
+            .chain(self.support.as_ref().map(|s| &s.unit))
+            .chain(&self.continuation)
             .any(|line| line.completed_units() > 0)
     }
 
@@ -4086,7 +4088,12 @@ impl Frame {
             && !zerg_drone_burns_hatch_save
             && reserve.is_none_or(|price| Escrow::now(price).permits(bank, self.workers.price()))
             && !can_reinforce
-            && ((self.rush.is_none() && self.has_defender())
+            && ((self.rush.is_none()
+                && (self.has_defender()
+                    || (self.book_order.is_some()
+                        && !self.threatened
+                        && !self.worker_raid
+                        && !self.shelter)))
                 || !self.combat.prerequisites_ready()
                 || self.combat.open_slots().next().is_none())
         {

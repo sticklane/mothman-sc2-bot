@@ -17,6 +17,15 @@ pub const TERRAN_INFANTRY_WEAPONS_3: u32 = 9;
 pub const TERRAN_INFANTRY_ARMOR_1: u32 = 11;
 pub const TERRAN_INFANTRY_ARMOR_2: u32 = 12;
 pub const TERRAN_INFANTRY_ARMOR_3: u32 = 13;
+pub const TERRAN_VEHICLE_WEAPONS_1: u32 = 30;
+pub const TERRAN_VEHICLE_WEAPONS_2: u32 = 31;
+pub const TERRAN_VEHICLE_WEAPONS_3: u32 = 32;
+pub const TERRAN_SHIP_WEAPONS_1: u32 = 36;
+pub const TERRAN_SHIP_WEAPONS_2: u32 = 37;
+pub const TERRAN_SHIP_WEAPONS_3: u32 = 38;
+pub const TERRAN_VEHICLE_AND_SHIP_ARMORS_1: u32 = 116;
+pub const TERRAN_VEHICLE_AND_SHIP_ARMORS_2: u32 = 117;
+pub const TERRAN_VEHICLE_AND_SHIP_ARMORS_3: u32 = 118;
 pub const WARP_GATE_RESEARCH: u32 = 84;
 pub const PROTOSS_GROUND_WEAPONS_1: u32 = 39;
 pub const PROTOSS_GROUND_WEAPONS_2: u32 = 40;
@@ -27,6 +36,12 @@ pub const PROTOSS_GROUND_ARMOR_3: u32 = 44;
 pub const PROTOSS_SHIELDS_1: u32 = 45;
 pub const PROTOSS_SHIELDS_2: u32 = 46;
 pub const PROTOSS_SHIELDS_3: u32 = 47;
+pub const PROTOSS_AIR_WEAPONS_1: u32 = 78;
+pub const PROTOSS_AIR_WEAPONS_2: u32 = 79;
+pub const PROTOSS_AIR_WEAPONS_3: u32 = 80;
+pub const PROTOSS_AIR_ARMORS_1: u32 = 81;
+pub const PROTOSS_AIR_ARMORS_2: u32 = 82;
+pub const PROTOSS_AIR_ARMORS_3: u32 = 83;
 pub const EXTENDED_THERMAL_LANCE: u32 = 50;
 pub const PSI_STORM: u32 = 52;
 pub const CHARGE: u32 = 86;
@@ -48,6 +63,12 @@ pub const ZERG_CARAPACE_3: u32 = 58;
 pub const ZERG_MISSILE_1: u32 = 59;
 pub const ZERG_MISSILE_2: u32 = 60;
 pub const ZERG_MISSILE_3: u32 = 61;
+pub const ZERG_FLYER_WEAPONS_1: u32 = 68;
+pub const ZERG_FLYER_WEAPONS_2: u32 = 69;
+pub const ZERG_FLYER_WEAPONS_3: u32 = 70;
+pub const ZERG_FLYER_ARMORS_1: u32 = 71;
+pub const ZERG_FLYER_ARMORS_2: u32 = 72;
+pub const ZERG_FLYER_ARMORS_3: u32 = 73;
 pub const LURKER_RANGE: u32 = 127;
 pub const ADAPTIVE_TALONS: u32 = 293;
 pub const GROOVED_SPINES: u32 = 134;
@@ -60,6 +81,7 @@ pub enum Site {
     FactoryLab,
     StarportLab,
     ZergHall,
+    ZergSpire,
 }
 
 impl Site {
@@ -70,12 +92,14 @@ impl Site {
             Self::FactoryLab => 39,
             Self::StarportLab => STARPORT_TECH_LAB,
             Self::ZergHall => OpeningBuilding::Hatchery.kind(),
+            Self::ZergSpire => OpeningBuilding::Spire.kind(),
         }
     }
 
     fn matches_unit(self, kind: u32) -> bool {
         match self {
             Self::ZergHall => matches!(kind, 86 | 100 | 101),
+            Self::ZergSpire => matches!(kind, 92 | 102),
             _ => kind == self.kind(),
         }
     }
@@ -261,7 +285,7 @@ impl Step {
         let Site::Structure(building) = goal.facility else {
             if matches!(
                 goal.facility,
-                Site::FactoryLab | Site::StarportLab | Site::ZergHall
+                Site::FactoryLab | Site::StarportLab | Site::ZergHall | Site::ZergSpire
             ) {
                 return None;
             }
@@ -282,6 +306,15 @@ impl Step {
             && lab.prerequisites_ready()
             && lab.open_slots().next().is_some())
         .then_some(Self::Build(building, lab))
+    }
+
+    /// Research on an ALREADY-COMPLETED idle upgrade building (Armory, Spire/GreaterSpire,
+    /// CyberCore) without ever constructing a new facility solely for upgrades (#791).
+    pub fn observe_ready_facility(goal: Goal, world: &World, investment: u32) -> Option<Self> {
+        if investment < goal.upgrade.minerals {
+            return None;
+        }
+        goal.slot(world).map(|slot| Self::Study(goal, slot))
     }
 
     /// Construct a prerequisite/extra upgrade structure (e.g. Armory for Terran +2/+3,
@@ -336,7 +369,16 @@ pub enum Status {
 }
 
 impl Project {
-    pub fn new(facility: Site, upgrade: Upgrade) -> Self {
+    pub fn new(facility: Site, mut upgrade: Upgrade) -> Self {
+        // SC2 Base75689 ResponseData.upgrades maps TerranVehicleAndShipArmors 1-3 (116..118)
+        // to HotS Swarm abilities 2297..2299, which LotV Armory rejects with Error (2);
+        // remap to the live LotV Armory abilities 864..866 (#791).
+        upgrade.ability = match upgrade.ability {
+            2297 => 864,
+            2298 => 865,
+            2299 => 866,
+            other => other,
+        };
         Self {
             goal: Goal { facility, upgrade },
             pending: None,
@@ -613,5 +655,63 @@ mod tests {
         assert_eq!(project.observe(&w, &mut stats), Status::Complete);
         assert_eq!(stats.charge_complete, Some(56));
         assert_eq!(stats.speed_complete, None);
+    }
+
+    #[test]
+    fn w32_zerg_spire_site_matches_spire_and_greater_spire_and_ready_facility_never_builds() {
+        let mut w = World::default();
+        let goal = Goal {
+            facility: Site::ZergSpire,
+            upgrade: Upgrade {
+                id: ZERG_FLYER_WEAPONS_1,
+                ability: 1312,
+                minerals: 100,
+                gas: 100,
+            },
+        };
+        // No Spire built -> observe_ready_facility returns None (never builds a Spire).
+        assert!(Step::observe_ready_facility(goal, &w, 500).is_none());
+
+        // Completed Spire (92) unlocks study once investment >= upgrade cost.
+        w.allies.insert(
+            10,
+            Unit {
+                tag: 10,
+                kind: 92,
+                health: 850.0,
+                progress: 1.0,
+                ..Default::default()
+            },
+        );
+        assert!(Step::observe_ready_facility(goal, &w, 50).is_none());
+        let Some(Step::Study(_, slot)) = Step::observe_ready_facility(goal, &w, 300) else {
+            panic!("expected Spire study slot");
+        };
+        assert_eq!(slot.producer.0, 10);
+
+        // Morphed Greater Spire (102) also matches Site::ZergSpire cleanly.
+        w.allies.get_mut(&10).unwrap().kind = 102;
+        let Some(Step::Study(_, gs_slot)) = Step::observe_ready_facility(goal, &w, 300) else {
+            panic!("expected GreaterSpire study slot");
+        };
+        assert_eq!(gs_slot.producer.0, 10);
+
+        // LotV Armory VehicleAndShipArmors 1-3 remap HotS 2297..2299 -> live LotV 864..866.
+        for (id, swarm_ab, lotv_ab) in [
+            (TERRAN_VEHICLE_AND_SHIP_ARMORS_1, 2297, 864),
+            (TERRAN_VEHICLE_AND_SHIP_ARMORS_2, 2298, 865),
+            (TERRAN_VEHICLE_AND_SHIP_ARMORS_3, 2299, 866),
+        ] {
+            let p = Project::new(
+                Site::Structure(OpeningBuilding::Armory),
+                Upgrade {
+                    id,
+                    ability: swarm_ab,
+                    minerals: 100,
+                    gas: 100,
+                },
+            );
+            assert_eq!(p.goal.upgrade.ability, lotv_ab);
+        }
     }
 }

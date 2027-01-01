@@ -86,11 +86,46 @@ pub(super) fn prepare_workers(
     use mothman::economy::WorkerRace;
     let Some(hall) = &frame.natural else { return };
     let halls = hall.completed_count();
-    if halls == 0
-        || (post_wave && halls < 2)
-        || !hall.observed_pending()
-        || frame.race == WorkerRace::Zerg
-    {
+    if halls == 0 || (post_wave && halls < 2) || frame.race == WorkerRace::Zerg {
+        return;
+    }
+    let has_defender = frame.combat.completed_units() > 0
+        || frame
+            .advanced
+            .as_ref()
+            .is_some_and(|a| a.completed_units() > 0)
+        || frame
+            .support
+            .as_ref()
+            .is_some_and(|s| s.unit.completed_units() > 0)
+        || world.allies.values().any(|u| {
+            u.health > 0.
+                && u.progress >= 1.
+                && !u.hallucination
+                && !world.dead_units.contains(&u.tag)
+                && !mothman::perception::worker(u)
+                && data
+                    .units
+                    .get(&u.kind)
+                    .is_some_and(|k| !k.structure && (k.ground_range > 0. || k.air_range > 0.))
+        });
+    if !hall.observed_pending() {
+        // On a calm saturated 2-base Protoss economy (38 Probes across 2 Nexuses + 2 gases)
+        // approaching 3rd Nexus, allow up to +6 overflow pre-train Probes (cap 44) so both
+        // Nexuses stay active during 4:00-4:45 instead of sitting 100% idle for 30+s (#791).
+        if frame.race == WorkerRace::Protoss
+            && halls == 2
+            && !post_wave
+            && has_defender
+            && frame.workers.workers_including_orders() + 4 >= frame.workers_wanted
+            && !frame.worker_raid
+            && !frame.threatened
+            && !frame.shelter
+            && !frame.prefer_army
+            && frame.workers_wanted < 44
+        {
+            frame.workers_wanted = (frame.workers_wanted + 6).min(44);
+        }
         return;
     }
     frame.workers_wanted += if post_wave {
@@ -101,7 +136,10 @@ pub(super) fn prepare_workers(
         }
         incoming_jobs(world, hall.kind(), 0.).min(halls)
     } else {
-        if frame.combat.completed_units() == 0
+        // Calm macro opening books with Gateway/Barracks already completed pre-train natural
+        // workers instead of stalling Nexus #1 / CC #1 idle for 40s until a Zealot/Marine finishes (#791).
+        let safe_macro_book = frame.book_order.is_some() && frame.sites > 0;
+        if (!has_defender && !safe_macro_book)
             || frame.worker_raid
             || frame.threatened
             || frame.shelter
@@ -1296,6 +1334,99 @@ mod tests {
                 .unwrap(),
             Action::Build,
             "2-base 38-worker Timing cap must build 3rd Nexus at 400m"
+        );
+    }
+
+    #[test]
+    fn w32_prepare_workers_recognizes_adept_or_stalker_without_zealot() {
+        use mothman::economy::WorkerRace;
+        use mothman::world::UnitType;
+        let mut data = UnitData::default();
+        for (kind, ab, m, g, food_req, food_prov, structure, build_loops, gr) in [
+            (59, 880, 400, 0, 0.0, 15.0, true, 1600.0, 0.0),
+            (60, 881, 100, 0, 0.0, 8.0, true, 400.0, 0.0),
+            (62, 883, 150, 0, 0.0, 0.0, true, 1040.0, 0.0),
+            (84, 1006, 50, 0, 1.0, 0.0, false, 272.0, 0.1),
+            (73, 916, 100, 0, 2.0, 0.0, false, 608.0, 0.1),
+            (311, 922, 100, 25, 2.0, 0.0, false, 608.0, 4.0),
+        ] {
+            data.units.insert(
+                kind,
+                UnitType {
+                    ability: ab,
+                    mineral_cost: m,
+                    vespene_cost: g,
+                    food_required: food_req,
+                    food_provided: food_prov,
+                    structure,
+                    build_loops,
+                    ground_range: gr,
+                    ..Default::default()
+                },
+            );
+        }
+        let mut world = World {
+            tick: 3_500,
+            minerals: 100,
+            food_used: 22,
+            food_cap: 31,
+            ..Default::default()
+        };
+        world.allies.insert(
+            1,
+            Unit {
+                tag: 1,
+                kind: 59,
+                x: 10.0,
+                y: 10.0,
+                health: 1000.0,
+                progress: 1.0,
+                ..Default::default()
+            },
+        );
+        // Natural Nexus #2 half-built (progress = 0.5)
+        world.allies.insert(
+            2,
+            Unit {
+                tag: 2,
+                kind: 59,
+                x: 35.0,
+                y: 10.0,
+                health: 500.0,
+                progress: 0.5,
+                ..Default::default()
+            },
+        );
+        // Completed Adept (311), ZERO Zealots (73)!
+        world.allies.insert(
+            10,
+            Unit {
+                tag: 10,
+                kind: 311,
+                x: 20.0,
+                y: 10.0,
+                health: 70.0,
+                progress: 1.0,
+                ..Default::default()
+            },
+        );
+        let structures = mothman::owm::EnemyStructureHistory::default();
+        let mut frame = super::super::macro_plan::Frame::observe(
+            &world,
+            &data,
+            WorkerRace::Protoss,
+            false,
+            true,
+            0,
+            &structures,
+        )
+        .unwrap();
+        let before = frame.workers_wanted;
+        prepare_workers(&world, &data, &mut frame, false);
+        assert!(
+            frame.workers_wanted > before,
+            "completed Adept (no Zealot) must unlock natural worker pre-training: before={before} after={}",
+            frame.workers_wanted
         );
     }
 }
