@@ -504,6 +504,8 @@ pub struct Frame {
     pub(super) learned_worker_target: Option<u32>,
     pub(super) learned_gas_target: Option<u32>,
     pub(super) learned_oc_pf_target: Option<u32>,
+    pub(super) learned_eco_v6: bool,
+    pub(super) macro_hatch: Option<ProductionBuilding>,
     pub(super) spotter_points: Vec<(f32, f32)>,
     pub(super) spotter_depot_prob: Option<f32>,
     active_eco_saturation: u32,
@@ -742,6 +744,65 @@ fn tank_gas_reserve(world: &World, data: &UnitData, line: &CombatProduction) -> 
     line.price().gas.saturating_sub(earned as u32)
 }
 
+/// Unified MacroMeta-driven Barracks/Gateway production site target for Terran and Protoss
+/// derived directly from `MacroMeta`'s `(bt, wt, remax_infra)` without race-specific clamps (#701).
+fn learned_production_sites_goal(
+    bt: u32,
+    wt: u32,
+    active_mining_bases: u32,
+    minerals: u32,
+    food_used: u32,
+    remax_infra: bool,
+) -> u32 {
+    let effective_bases = active_mining_bases.max(2).min(bt);
+    let eco_sites = (wt / 7).max(
+        effective_bases
+            .saturating_mul(2)
+            .saturating_add(u32::from(remax_infra) * 2),
+    );
+    let bank_boost = minerals / 450;
+    let remax_boost = if remax_infra || food_used >= 165 {
+        bt / 2
+    } else {
+        0
+    };
+    let cap = bt.saturating_mul(3).clamp(6, 18);
+    eco_sites
+        .saturating_add(bank_boost)
+        .saturating_add(remax_boost)
+        .clamp(4, cap)
+}
+
+/// MacroMeta-driven Zerg in-base macro Hatchery target when Larva-constrained with mineral bank (#701, #703).
+/// Prioritizes 150m injecting Queens on existing Hatcheries before 300m macro Hatcheries:
+/// requires `live_queens >= total_halls` unless floating >= 950m (where both are affordable).
+/// Never triggers below 3 bases or when open Larva already exceed Hatchery count.
+fn zerg_macro_hatch_target(
+    bt: u32,
+    active_mining_bases: u32,
+    total_halls: u32,
+    live_queens: u32,
+    open_larva: u32,
+    minerals: u32,
+    remax_infra: bool,
+) -> Option<u32> {
+    if total_halls < 3 || open_larva > total_halls {
+        return None;
+    }
+    if live_queens < total_halls && minerals < 950 {
+        return None;
+    }
+    let funded = minerals >= 650 || (remax_infra && minerals >= 450);
+    if !funded {
+        return None;
+    }
+    let mut target = bt.max(active_mining_bases.saturating_add(1)).min(8);
+    if remax_infra && minerals >= 800 {
+        target = target.max(total_halls.saturating_add(1)).min(8);
+    }
+    (target > total_halls).then_some(target)
+}
+
 // See tools/verification/Supply.lean. Replacing a basic purchase uses
 // its slot and charges only the difference in supply, in half units.
 fn shared_demand(slots: u32, basic: u32, advanced: u32, gas: u32, cost: u32) -> u32 {
@@ -789,17 +850,20 @@ impl Frame {
                 WorkerRace::Protoss | WorkerRace::Zerg => 76,
             };
             if let Some(learned) = self.learned_worker_target {
-                // MacroMeta v4's `eco_targets[ECO_WORKERS]` is a 60s-ahead target conditioned on
-                // current worker count: never clamp an under-saturated mid-game economy
-                // (`food_used < 180 && !trim_workers`) below its active-base saturation need
-                // (fixes Zerg 31-36 Drone lock in e05!), while honoring endgame trimming when
-                // maxed & banking (`trim_workers`, #475/#485).
+                // Honor MacroMeta's learned worker target directly during defensive/army-first
+                // posture (`prefer_army` / `threatened`) and whenever calibrated MacroMeta v6 is
+                // active (#701). Retain the `active_eco_saturation` floor only for legacy v5 calm
+                // midgame (< 180 supply) so v5 never stalls at 31-36 Drones in e05.
                 let effective_cap = if self.trim_workers {
                     let trim_max = match self.race {
                         WorkerRace::Terran => 48,
                         WorkerRace::Protoss | WorkerRace::Zerg => 64,
                     };
                     learned.clamp(38, trim_max)
+                } else if self.prefer_army || self.threatened {
+                    learned.clamp(24, race_pro_max)
+                } else if self.learned_eco_v6 {
+                    learned.clamp(38, race_pro_max)
                 } else if self.food_used < 180 {
                     learned.max(self.active_eco_saturation).min(race_pro_max)
                 } else {
@@ -824,14 +888,26 @@ impl Frame {
         cap
     }
 
-    /// Apply MacroMeta v4 continuous endgame eco targets strictly past tick 6720 (5:00),
-    /// replacing hardcoded worker/gas/base/OC caps while keeping 0-5m openings 100% verbatim.
+    /// Apply MacroMeta continuous endgame eco targets strictly post-opening,
+    /// replacing hardcoded worker/gas/base/OC/production caps while keeping 0-5m openings verbatim.
+    #[cfg(test)]
     pub(super) fn apply_learned_eco(
         &mut self,
         world: &World,
         data: &UnitData,
         structures: &mothman::owm::EnemyStructureHistory,
         targets: [u32; 4],
+    ) {
+        self.apply_learned_eco_with_schema(world, data, structures, targets, false);
+    }
+
+    pub(super) fn apply_learned_eco_with_schema(
+        &mut self,
+        world: &World,
+        data: &UnitData,
+        structures: &mothman::owm::EnemyStructureHistory,
+        targets: [u32; 4],
+        is_v6: bool,
     ) {
         if !self.early_midgame {
             return;
@@ -864,6 +940,7 @@ impl Frame {
         self.learned_worker_target = Some(wt);
         self.learned_gas_target = Some(gt);
         self.learned_oc_pf_target = Some(oct);
+        self.learned_eco_v6 = is_v6;
         self.active_eco_saturation = inc
             .active_mining_bases
             .max(1)
@@ -873,7 +950,7 @@ impl Frame {
                     .saturating_mul(GasProduction::WORKERS_PER_SITE),
             );
 
-        // Lift gas target dynamically up to MacroMeta v4's learned active-geyser target
+        // Lift gas target dynamically up to MacroMeta's learned active-geyser target
         // (capped physically by available geysers on completed bases, never stuck at 4).
         if self.gas.is_some()
             && self.natural.is_some()
@@ -883,42 +960,90 @@ impl Frame {
         {
             self.gas = Some(new_gas);
         }
-        // Scale Protoss Gateway / Terran Barracks remax capacity cleanly toward pro 9..16 sites
-        // when MacroMeta v4 calls for active bases / remax infrastructure.
-        if self.race != WorkerRace::Zerg && self.natural.is_some() {
-            let max_sites = if self.remax_infra || world.minerals >= 800 || world.food_used >= 155 {
-                if self.race == WorkerRace::Protoss {
-                    18
-                } else {
-                    14
+        // Unified MacroMeta-driven production capacity scaling across ALL three races (#701):
+        // - Zerg: scales in-base macro Hatcheries from `bt` / `remax_infra` when Larva-constrained
+        //   with surplus minerals (removing the old `race != Zerg` exclusion!).
+        // - Terran & Protoss: drives Barracks/Gateway target uniformly from `MacroMeta`'s
+        //   `(bt, wt, remax_infra)` without race-specific ad-hoc clamps.
+        if self.natural.is_some() {
+            match self.race {
+                WorkerRace::Zerg => {
+                    let total_halls = world
+                        .allies
+                        .values()
+                        .filter(|u| {
+                            matches!(u.kind, 86 | 100 | 101)
+                                && u.health > 0.
+                                && !u.hallucination
+                                && !world.dead_units.contains(&u.tag)
+                        })
+                        .count() as u32;
+                    let open_larva = world
+                        .allies
+                        .values()
+                        .filter(|u| {
+                            u.kind == 151
+                                && u.health > 0.
+                                && !u.hallucination
+                                && !world.dead_units.contains(&u.tag)
+                        })
+                        .count() as u32;
+                    let completed_queens = world
+                        .allies
+                        .values()
+                        .filter(|u| {
+                            u.kind == 126
+                                && u.health > 0.
+                                && !u.hallucination
+                                && !world.dead_units.contains(&u.tag)
+                        })
+                        .count() as u32;
+                    let pending_queens = self.queen.as_ref().map_or(0, |plan| {
+                        world
+                            .allies
+                            .values()
+                            .filter(|u| mothman::perception::town_hall(u, world))
+                            .flat_map(|u| &u.orders)
+                            .filter(|o| o.ability == plan.ability())
+                            .count() as u32
+                    });
+                    let live_queens = completed_queens.saturating_add(pending_queens);
+                    self.macro_hatch = zerg_macro_hatch_target(
+                        bt,
+                        inc.active_mining_bases,
+                        total_halls,
+                        live_queens,
+                        open_larva,
+                        world.minerals,
+                        self.remax_infra,
+                    )
+                    .and_then(|goal| {
+                        ProductionBuilding::observe_goal(
+                            world,
+                            data,
+                            OpeningBuilding::Hatchery,
+                            goal,
+                        )
+                    });
                 }
-            } else if self.race == WorkerRace::Protoss {
-                12
-            } else {
-                10
-            };
-            let live_bases = inc.active_mining_bases.max(2).min(bt);
-            let (denom, bank_div, base_floor) = if self.race == WorkerRace::Protoss {
-                let floor = if live_bases >= 3 || self.remax_infra {
-                    live_bases.saturating_mul(3)
-                } else {
-                    live_bases.saturating_mul(2).saturating_add(1)
-                };
-                (5, 325, floor)
-            } else {
-                (8, 550, live_bases.saturating_mul(2))
-            };
-            let goal = (self.workers.workers_including_orders() / denom)
-                .saturating_add(world.minerals / bank_div)
-                .max(base_floor)
-                .clamp(4, max_sites);
-            let updated = if self.sites >= 3 && goal > self.sites + 1 {
-                ProductionBuilding::observe_batch(world, data, self.tech, goal)
-            } else {
-                ProductionBuilding::observe_goal(world, data, self.tech, goal)
-            };
-            if let Some(b) = updated {
-                self.building = b;
+                WorkerRace::Terran | WorkerRace::Protoss => {
+                    let goal = learned_production_sites_goal(
+                        bt,
+                        wt,
+                        inc.active_mining_bases,
+                        world.minerals,
+                        world.food_used,
+                        self.remax_infra,
+                    );
+                    let updated = if self.sites >= 3 && goal > self.sites + 1 {
+                        ProductionBuilding::observe_batch(world, data, self.tech, goal)
+                    } else {
+                        ProductionBuilding::observe_goal(world, data, self.tech, goal)
+                    };
+                    if let Some(b) = updated {
+                        self.building = b;
+                    }
+                }
             }
         }
     }
@@ -1249,6 +1374,8 @@ impl Frame {
             learned_worker_target: None,
             learned_gas_target: None,
             learned_oc_pf_target: None,
+            learned_eco_v6: false,
+            macro_hatch: None,
             spotter_points: Vec::new(),
             spotter_depot_prob: None,
             active_eco_saturation: 0,
@@ -3464,6 +3591,27 @@ impl Frame {
                     .map(|order| PurchasePlan::Building(self.tech, order)));
             }
             // No safe construction this frame. Keep producing from surviving sites.
+        }
+        // Zerg macro Hatchery driven by MacroMeta's `active_bases_target` / `want_remax_infra`
+        // when Larva-constrained with mineral bank (#701). Real mineral-line expansions still
+        // take priority above when `build_natural == Action::Build`.
+        if has_home
+            && self.race == WorkerRace::Zerg
+            && build_natural != super::natural::Action::Build
+            && !self.threatened
+            && !self.shelter
+            && !self.building_placement_blocked
+            && let Some(mh) = &self.macro_hatch
+            && mh.needs_site()
+            && !mh.observed_pending()
+            && mh.producer_tags().next().is_some()
+            && bank.minerals >= mh.price().minerals + 150
+            && let Some(place) =
+                FirstBuilding::default().find_macro_hatchery(game, world, data, mh)?
+        {
+            return Ok(mh
+                .reserve(ledger, place)
+                .map(|order| PurchasePlan::Building(OpeningBuilding::Hatchery, order)));
         }
         if let Some(Step::Study(goal, slot)) = &self.mobility
             && !counter_air
@@ -7011,5 +7159,219 @@ mod tests {
         frame3.threatened = true;
         frame3.prefer_army = true;
         assert_eq!(frame3.supply_goal(&w, &data, bank, 6, Action::Save), 0);
+    }
+
+    #[test]
+    fn w25_macrometa_worker_target_honors_defensive_posture_and_v6_and_scales_zerg_macro_hatch() {
+        let mut data = UnitData::default();
+        for (kind, ability, m, g, food, structure, cap) in [
+            (104u32, 1342u32, 50u32, 0u32, 1.0f32, false, 0.0f32),
+            (86, 1152, 350, 0, 0.0, true, 6.0),
+            (88, 1154, 75, 0, 0.0, true, 0.0),
+            (89, 1155, 250, 0, 0.0, true, 0.0),
+            (97, 1165, 200, 0, 0.0, true, 0.0),
+            (105, 1343, 50, 0, 0.5, false, 0.0),
+            (106, 1344, 100, 0, 0.0, false, 8.0),
+            (110, 1351, 75, 25, 2.0, false, 0.0),
+            (126, 1632, 150, 0, 2.0, false, 0.0),
+            (151, 0, 0, 0, 0.0, false, 0.0),
+        ] {
+            data.units.insert(
+                kind,
+                mothman::world::UnitType {
+                    ability,
+                    mineral_cost: m,
+                    vespene_cost: g,
+                    food_required: food,
+                    food_provided: cap,
+                    structure,
+                    ..Default::default()
+                },
+            );
+        }
+
+        let mut wz = World {
+            tick: 10_000,
+            food_used: 120,
+            minerals: 750,
+            ..Default::default()
+        };
+        for (i, x) in [(1u64, 10.0f32), (2, 35.0), (3, 60.0)] {
+            wz.allies.insert(
+                i,
+                Unit {
+                    tag: i,
+                    kind: 86,
+                    x,
+                    y: 10.0,
+                    health: 1500.0,
+                    progress: 1.0,
+                    assigned_harvesters: 16,
+                    ..Default::default()
+                },
+            );
+            wz.neutral.insert(
+                100 + i,
+                Unit {
+                    tag: 100 + i,
+                    kind: 341,
+                    x: x + 3.0,
+                    y: 10.0,
+                    mineral_contents: 1500,
+                    ..Default::default()
+                },
+            );
+        }
+        wz.allies.insert(
+            20,
+            Unit {
+                tag: 20,
+                kind: 104,
+                x: 12.0,
+                y: 10.0,
+                health: 40.0,
+                progress: 1.0,
+                ..Default::default()
+            },
+        );
+        // Only 2 open Larva across 3 Hatcheries with 750 minerals -> Larva-constrained!
+        wz.allies.insert(
+            30,
+            Unit {
+                tag: 30,
+                kind: 151,
+                health: 25.0,
+                progress: 1.0,
+                ..Default::default()
+            },
+        );
+        wz.allies.insert(
+            31,
+            Unit {
+                tag: 31,
+                kind: 151,
+                health: 25.0,
+                progress: 1.0,
+                ..Default::default()
+            },
+        );
+        let structures = mothman::owm::EnemyStructureHistory::default();
+
+        // 1. Under MacroMeta v6 (`is_v6 == true`), `hire_target()` honors `learned_worker_target`
+        //    directly without unconditional `.max(active_eco_saturation)` override; AND under
+        //    `prefer_army` / `threatened`, both v5 and v6 honor `learned_worker_target` directly.
+        let mut fz =
+            Frame::observe(&wz, &data, WorkerRace::Zerg, true, true, 0, &structures).unwrap();
+        fz.workers_wanted = 72;
+        fz.worker_limit = 80;
+        fz.remax_infra = true;
+        // active_eco_saturation = 3 * 16 = 48, learned_worker_target = 42.
+        fz.apply_learned_eco_with_schema(&wz, &data, &structures, [4, 42, 4, 0], true);
+        assert_eq!(
+            fz.hire_target(),
+            42,
+            "MacroMeta v6 ECO_WORKERS must be honored directly without active_eco_saturation override"
+        );
+        // Legacy v5 keeps active_eco_saturation floor ONLY in calm macro, NEVER when prefer_army/threatened!
+        fz.apply_learned_eco_with_schema(&wz, &data, &structures, [4, 42, 4, 0], false);
+        assert_eq!(fz.hire_target(), 48);
+        fz.prefer_army = true;
+        assert_eq!(
+            fz.hire_target(),
+            42,
+            "prefer_army defensive posture must honor learned_worker_target without saturation override"
+        );
+        fz.prefer_army = false;
+        fz.threatened = true;
+        assert_eq!(
+            fz.hire_target(),
+            42,
+            "threatened defensive posture must honor learned_worker_target without saturation override"
+        );
+
+        // 2. Zerg macro Hatchery prioritizes 150m injecting Queens on existing Hatcheries first:
+        //    with 0 Queens (< 3 halls) and 750m (< 950m), macro Hatchery stays gated (#703).
+        assert!(
+            fz.macro_hatch.is_none(),
+            "uncovered Hatcheries (live_queens < total_halls) at 750m must prioritize injecting Queens first"
+        );
+        assert_eq!(zerg_macro_hatch_target(4, 3, 3, 2, 2, 750, true), None);
+        assert_eq!(zerg_macro_hatch_target(4, 3, 3, 2, 2, 950, true), Some(4)); // >= 950m huge bank allows both
+        assert_eq!(zerg_macro_hatch_target(4, 3, 2, 2, 1, 800, true), None); // < 3 bases -> None
+        assert_eq!(zerg_macro_hatch_target(4, 3, 3, 3, 6, 800, true), None); // abundant Larva -> None
+
+        // Once all 3 existing Hatcheries have live Queens (3 >= 3), macro Hatchery unlocks cleanly!
+        for q in 40..43u64 {
+            wz.allies.insert(
+                q,
+                Unit {
+                    tag: q,
+                    kind: 126,
+                    x: 10.0 + (q - 40) as f32 * 25.0,
+                    y: 12.0,
+                    health: 175.0,
+                    energy: 25.0,
+                    progress: 1.0,
+                    ..Default::default()
+                },
+            );
+        }
+        fz.apply_learned_eco_with_schema(&wz, &data, &structures, [4, 62, 4, 0], true);
+        assert!(
+            fz.macro_hatch
+                .as_ref()
+                .is_some_and(|mh| mh.needs_site() && !mh.goal_already_complete()),
+            "Larva-constrained 3-base Zerg with 3 live Queens, 750m, and bt=4 must observe a macro Hatchery target"
+        );
+
+        // Once an in-base macro Hatchery completes (tag 4, no adjacent minerals), it counts in
+        // `natural.completed_count()` for the 1-Queen-per-Hatchery policy AND `inject::propose`
+        // assigns a nearby idle Queen directly to it (#703).
+        wz.allies.insert(
+            4,
+            Unit {
+                tag: 4,
+                kind: 86,
+                x: 16.0,
+                y: 18.0,
+                health: 1500.0,
+                progress: 1.0,
+                ..Default::default()
+            },
+        );
+        wz.allies.insert(
+            43,
+            Unit {
+                tag: 43,
+                kind: 126,
+                x: 16.5,
+                y: 19.5,
+                health: 175.0,
+                energy: 25.0,
+                progress: 1.0,
+                ..Default::default()
+            },
+        );
+        let fz4 = Frame::observe(&wz, &data, WorkerRace::Zerg, true, true, 0, &structures).unwrap();
+        let bases_with_macro = fz4.natural.as_ref().unwrap().completed_count();
+        assert_eq!(bases_with_macro, 4);
+        assert_eq!(
+            zerg_urgent_queen_policy(bases_with_macro, false, false, false, false, 3).0,
+            4
+        );
+        let mut inject_orders = Vec::new();
+        super::super::inject::propose(&wz, &[40, 41, 42, 43], &mut inject_orders);
+        assert!(
+            inject_orders
+                .iter()
+                .any(|c| c.target == mothman::actions::Target::Unit(4) && c.tags == vec![43]),
+            "inject.rs must assign a Queen to the completed in-base macro Hatchery: {inject_orders:?}"
+        );
+
+        // 3. Unified Terran/Protoss production scaling driven purely by MacroMeta `(bt, wt, remax_infra)`.
+        let g_mid = learned_production_sites_goal(4, 68, 3, 400, 120, false);
+        let g_remax = learned_production_sites_goal(5, 72, 4, 1200, 175, true);
+        assert!((9..=12).contains(&g_mid));
+        assert!((14..=15).contains(&g_remax));
     }
 }

@@ -1470,7 +1470,13 @@ pub fn play(
                 let wt = (meta_adv.eco_targets[mm::ECO_WORKERS] * 100.0).round() as u32;
                 let gt = (meta_adv.eco_targets[mm::ECO_ACTIVE_GAS] * 12.0).round() as u32;
                 let oct = (meta_adv.eco_targets[mm::ECO_OC_PF] * 8.0).round() as u32;
-                frame.apply_learned_eco(&world, &data, &structures, [bt, wt, gt, oct]);
+                frame.apply_learned_eco_with_schema(
+                    &world,
+                    &data,
+                    &structures,
+                    [bt, wt, gt, oct],
+                    macro_meta.schema() == Some(mm::MACRO_META_SCHEMA_V6),
+                );
             }
         }
         let support_tech = support_tech

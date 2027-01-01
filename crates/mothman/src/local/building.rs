@@ -617,6 +617,72 @@ impl FirstBuilding {
         Ok(None)
     }
 
+    /// Place an in-base Zerg macro Hatchery on open home ground clear of mineral lines,
+    /// unoccupied 5x5 expansion pads, and recent placement failures (#701).
+    pub fn find_macro_hatchery(
+        &mut self,
+        game: &mut LocalGame,
+        world: &World,
+        data: &UnitData,
+        building: &ProductionBuilding,
+    ) -> Result<Option<BuildingPlacement>, Box<dyn Error>> {
+        if !self.can_place(world, building) {
+            return Ok(None);
+        }
+        let builders: Vec<_> = building
+            .producer_tags()
+            .filter(|p| can_leave_line(world, &world.allies[&p.0]))
+            .collect();
+        if builders.is_empty() {
+            return Ok(None);
+        }
+        let pending_targets: Vec<(f32, f32)> = world
+            .allies
+            .values()
+            .filter(|u| u.kind == 104 && u.health > 0.0 && !world.dead_units.contains(&u.tag))
+            .flat_map(|u| u.orders.iter())
+            .filter(|o| o.ability == building.ability())
+            .filter_map(|o| o.point_xy())
+            .collect();
+        for hall in production_halls(world) {
+            let exp_pads: Vec<(f32, f32)> = expansion_sites(hall, world, data)
+                .into_iter()
+                .filter_map(|group| group.first().copied())
+                .collect();
+            let mut sites = home_sites(hall, world, data);
+            world
+                .placement_failures
+                .exclude(building.ability(), &mut sites);
+            sites.retain(|&(sx, sy)| {
+                exp_pads
+                    .iter()
+                    .all(|&(ex, ey)| (sx - ex).abs() >= HALL_WIDTH || (sy - ey).abs() >= HALL_WIDTH)
+                    && pending_targets
+                        .iter()
+                        .all(|&(px, py)| (sx - px).hypot(sy - py) >= HALL_WIDTH)
+            });
+            let Some(&first) = sites.first() else {
+                continue;
+            };
+            let Some(builder) = nearby_builder(world, first, builders.iter().copied()) else {
+                continue;
+            };
+            let answers = check_placements(
+                game,
+                building.ability(),
+                builder,
+                &sites,
+                AddonSpace::None,
+                &mut self.placements_checked,
+            )?;
+            if let Some(place) = ranked_placement(game, &world.allies[&builder.0], &sites, answers)?
+            {
+                return Ok(Some(place));
+            }
+        }
+        Ok(None)
+    }
+
     fn can_place(&self, world: &World, building: &ProductionBuilding) -> bool {
         let cost = building.price();
         self.accepted.is_none()
