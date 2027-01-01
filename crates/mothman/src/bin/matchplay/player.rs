@@ -1630,9 +1630,11 @@ pub fn play(
         if meta_adv.need_aa {
             frame.trigger_air_warning();
         }
-        if meta_adv.prefer_army {
-            frame.prefer_army = true;
-        }
+        frame.prefer_army = mothman::local::macro_meta::combine_prefer_army(
+            frame.prefer_army,
+            meta_adv.prefer_army,
+            false,
+        );
         frame.core_army_prob = if meta_adv.active {
             let base_p = meta_adv.intent_probs[mothman::local::macro_meta::INTENT_ARMY_DEF]
                 .max(meta_adv.intent_probs[mothman::local::macro_meta::INTENT_TIMING_PUSH])
@@ -4373,16 +4375,20 @@ pub fn play(
                         macro_plan::SoftMacroAction::Support(inf),
                     );
                 }
-                let bl_thr = macro_meta.comp_threshold_or(mm::COMP_BROODLORD, 0.28);
+                let bl_p = macro_meta.gated_comp_prob(
+                    mm::COMP_BROODLORD,
+                    meta_adv.active,
+                    meta_adv.comp_probs[mm::COMP_BROODLORD],
+                    0.28,
+                    false,
+                    0.0,
+                    0.0,
+                );
                 if has_hive
-                    && meta_adv.comp_probs[mm::COMP_BROODLORD] >= bl_thr
+                    && bl_p > 0.0
                     && let Some(bl) = support_tech::Plan::observe_brood_lord(&world, &data)
                 {
                     let existing = bl.unit.total_units() as f32;
-                    let bl_p = macro_meta.calibrated_comp_prob(
-                        mm::COMP_BROODLORD,
-                        meta_adv.comp_probs[mm::COMP_BROODLORD],
-                    );
                     push_soft(
                         &mut frame,
                         "z_broodlord",
@@ -5101,7 +5107,11 @@ pub fn play(
                     census,
                     (&structures, &contacts),
                 );
-                frame.prefer_army |= decision.prefer_army;
+                frame.prefer_army = mothman::local::macro_meta::combine_prefer_army(
+                    frame.prefer_army,
+                    false,
+                    decision.prefer_army,
+                );
                 frame.believed_enemy_army = decision.inference.believed_army;
                 strategy_rows.extend(decision.row);
                 Some((decision.inference, decision.mineral_rate))

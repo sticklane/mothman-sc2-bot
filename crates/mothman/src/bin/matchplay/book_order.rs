@@ -3,6 +3,49 @@
 use super::*;
 use mothman::books::{Step as Instruction, StepKind, TriggerKind, symbols};
 
+/// Advance a book's own scheduled post-1st-provider supply building when remaining
+/// headroom can no longer absorb one worker plus one basic unit (`combat_supply_halves + 2`),
+/// curing the unforced Protoss `23/23` supply block (`PvT` 22-Pylon, `PvZ`/`PvP` 21-Pylon
+/// queued behind Assimilator #2 while a Chrono-Boosted Probe + 2-supply Adept/Stalker fill
+/// 23/23 during the 20s Pylon walk+build window).
+///
+/// Strictly requires `forecasting == true` (1st provider already completed, leaving 13/14
+/// openings verbatim) and never invents extra buildings beyond the book's own next supply step.
+fn advance_scheduled_supply(
+    forecasting: bool,
+    race: WorkerRace,
+    food_used: u32,
+    food_cap: u32,
+    job: Job,
+    supply_ability: u32,
+    combat_supply_halves: u32,
+) -> bool {
+    if !forecasting {
+        return false;
+    }
+    let trigger = &job.step.trigger;
+    let below = trigger.kind == TriggerKind::Supply && f64::from(food_used) < trigger.threshold;
+    if !below {
+        return false;
+    }
+    let free_halves = food_cap.saturating_sub(food_used).saturating_mul(2);
+    let tight_headroom = free_halves <= combat_supply_halves.saturating_add(2);
+    if !tight_headroom {
+        return false;
+    }
+    if symbols::command(&job.step.target_sym) == Some(supply_ability) {
+        return true;
+    }
+    // For Protoss (`20/23` waiting on `#5 supply@21 assimilator` right before `#6 pylon #2`),
+    // start the immediately following scheduled Pylon while still below the gas trigger so
+    // Pylon #2 finishes before Chrono Probes + Adept/Stalker hit `23/23`.
+    race == WorkerRace::Protoss
+        && job
+            .following
+            .first()
+            .is_some_and(|next| symbols::command(&next.target_sym) == Some(supply_ability))
+}
+
 /// Whether a supply-triggered opening book step is far enough ahead in mid-opening
 /// (`threshold > 24` and >= 4 supply remaining) that busy town halls must NOT freeze
 /// non-worker production (`Factory`/`Starport`/`Robo`/`Stargate`/`Gateway`/`Barracks`
@@ -711,7 +754,16 @@ impl Frame {
             && symbols::command(&job.step.target_sym) == Some(self.supply.ability()))
             || (below
                 && (f64::from(world.food_cap) < trigger.threshold
-                    || job.needs_room(world.food_cap)));
+                    || job.needs_room(world.food_cap)))
+            || advance_scheduled_supply(
+                self.forecasting,
+                self.race,
+                world.food_used,
+                world.food_cap,
+                job,
+                self.supply.ability(),
+                self.combat.price().supply_halves,
+            );
         let save = |price: Resources| {
             bank.minerals < price.minerals
                 && bank.gas >= price.gas
@@ -1250,5 +1302,138 @@ mod tests {
         assert!(below_wide_supply_gap(34, 44.0));
         assert!(below_wide_supply_gap(38, 46.0));
         assert!(below_wide_supply_gap(42, 50.0));
+    }
+
+    #[test]
+    fn w34_protoss_scheduled_pylon_advances_before_23_23_supply_block() {
+        let pylon_ab = symbols::command("pylon").unwrap();
+        let ov_ab = symbols::command("overlord").unwrap();
+
+        // PvT-19-NEXUS-BLINK-COLOSSUS: #5 @21 assimilator -> #6 @22 pylon.
+        let pvt = mothman::books::catalog()
+            .lookup("PvT-19-NEXUS-BLINK-COLOSSUS")
+            .unwrap();
+        let pvt_job = |idx: usize| Job {
+            step: &pvt.steps[idx],
+            following: &pvt.steps[idx + 1..],
+            triggered: false,
+            ready: true,
+        };
+        // Never advances 1st Pylon before forecasting is active.
+        assert!(!advance_scheduled_supply(
+            false,
+            WorkerRace::Protoss,
+            13,
+            15,
+            pvt_job(0),
+            pylon_ab,
+            4,
+        ));
+        // At 19/23 (4 free supply) on #5 @21 assimilator: still plenty of headroom -> waits.
+        assert!(!advance_scheduled_supply(
+            true,
+            WorkerRace::Protoss,
+            19,
+            23,
+            pvt_job(5),
+            pylon_ab,
+            4,
+        ));
+        // At 20/23 (3 free supply) on #5 @21 assimilator (next step is #6 @22 pylon): advances Pylon #2!
+        assert!(advance_scheduled_supply(
+            true,
+            WorkerRace::Protoss,
+            20,
+            23,
+            pvt_job(5),
+            pylon_ab,
+            4,
+        ));
+        // At 21/23 on #6 @22 pylon directly: advances Pylon #2 instead of waiting for 22/23!
+        assert!(advance_scheduled_supply(
+            true,
+            WorkerRace::Protoss,
+            21,
+            23,
+            pvt_job(6),
+            pylon_ab,
+            4,
+        ));
+
+        // PvZ-19-NEXUS-STARGATE-ORACLE-ARCHON: #5 @21 assimilator -> #6 @21 pylon.
+        let pvz = mothman::books::catalog()
+            .lookup("PvZ-19-NEXUS-STARGATE-ORACLE-ARCHON")
+            .unwrap();
+        let pvz_gas2 = Job {
+            step: &pvz.steps[5],
+            following: &pvz.steps[6..],
+            triggered: false,
+            ready: true,
+        };
+        assert!(advance_scheduled_supply(
+            true,
+            WorkerRace::Protoss,
+            20,
+            23,
+            pvz_gas2,
+            pylon_ab,
+            4,
+        ));
+
+        // PvP-2GATE-EXPAND-BLINK-IMMORTAL: #6 @20 assimilator fires at 20 (not below),
+        // then #7 @21 pylon immediately advances at 20/23!
+        let pvp = mothman::books::catalog()
+            .lookup("PvP-2GATE-EXPAND-BLINK-IMMORTAL")
+            .unwrap();
+        let pvp_gas2 = Job {
+            step: &pvp.steps[6],
+            following: &pvp.steps[7..],
+            triggered: true,
+            ready: true,
+        };
+        assert!(!advance_scheduled_supply(
+            true,
+            WorkerRace::Protoss,
+            20,
+            23,
+            pvp_gas2,
+            pylon_ab,
+            4,
+        ));
+        let pvp_pylon2 = Job {
+            step: &pvp.steps[7],
+            following: &pvp.steps[8..],
+            triggered: false,
+            ready: true,
+        };
+        assert!(advance_scheduled_supply(
+            true,
+            WorkerRace::Protoss,
+            20,
+            23,
+            pvp_pylon2,
+            pylon_ab,
+            4,
+        ));
+
+        // Zerg #4 @19 overlord at 18/22 (4 free supply) is untouched.
+        let zvt = mothman::books::catalog()
+            .lookup("ZvT-16-HATCH-MACRO")
+            .unwrap();
+        let zvt_ov3 = Job {
+            step: &zvt.steps[4],
+            following: &zvt.steps[5..],
+            triggered: false,
+            ready: true,
+        };
+        assert!(!advance_scheduled_supply(
+            true,
+            WorkerRace::Zerg,
+            18,
+            22,
+            zvt_ov3,
+            ov_ab,
+            2,
+        ));
     }
 }

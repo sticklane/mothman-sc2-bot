@@ -513,7 +513,7 @@ fn protoss(
 
 impl Wall {
     // An empty door is useless if the next building cuts off its approach.
-    pub(super) fn clear(&self, (x, y): Point, half: f32) -> bool {
+    pub(crate) fn clear(&self, (x, y): Point, half: f32) -> bool {
         let apart =
             |(a, b): Point, size| (a - x).abs() >= half + size || (b - y).abs() >= half + size;
         self.gap.is_none_or(|p| apart(p, 0.5))

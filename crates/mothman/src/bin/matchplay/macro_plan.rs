@@ -382,6 +382,49 @@ fn covers_shortfall(world: &World, data: &UnitData, base: u32, horizon: f32, mis
     })
 }
 
+/// Decide whether `supply_goal` may pre-empt `book_purchase` with an implicit
+/// supply provider once all explicit opening providers in `job` are done.
+///
+/// Previously `implicit` required `!workers.open_slots().any(|w| w.producer == provider.producer)`,
+/// which was always `false` for Zerg because Drones and Overlords share Larva (kind 151).
+/// That forced Zerg macro books (whose last explicit Overlord is at 19 supply -> cap 36) to
+/// stall at 36/36 and 44/44 until `book_purchase`'s reactive `food_cap <= threshold` check.
+#[allow(clippy::too_many_arguments)]
+fn allow_implicit_book_supply(
+    race: WorkerRace,
+    sites: u32,
+    goal: u32,
+    can_start: bool,
+    has_open_slot: bool,
+    has_spare_slot: bool,
+    shares_worker_producer: bool,
+    completed_halls: u32,
+    free_supply_halves: u32,
+    job: book_order::Job,
+    supply_ability: u32,
+) -> bool {
+    if sites == 0 || goal == 0 || !can_start || !has_open_slot || job.schedules(supply_ability) {
+        return false;
+    }
+    if !shares_worker_producer {
+        return true;
+    }
+    if race != WorkerRace::Zerg || completed_halls < 2 {
+        return false;
+    }
+    // Protect a pending 3rd-Hatchery Expand step while >= 4 free supply remains so an
+    // early Overlord does not delay 28-supply Hatchery #3, and avoid taking the sole
+    // Larva away from an already-triggered Larva army step while > 4 free supply remains.
+    let protect_expand =
+        job.step.kind == mothman::books::StepKind::Expand && free_supply_halves >= 8;
+    let protect_triggered_larva = job.triggered
+        && job.ready
+        && job.step.producer_slot == "larva"
+        && !has_spare_slot
+        && free_supply_halves > 8;
+    !protect_expand && !protect_triggered_larva
+}
+
 /// A blocked supply purchase can coexist with a funded purchase from a
 /// different producer. Never borrow minerals reserved for the provider.
 pub fn parallel_purchase(ready: bool, blocked: bool, funded: bool, pending: bool) -> bool {
@@ -3203,16 +3246,28 @@ impl Frame {
         if self.forecasting
             && let Some(job) = self.book_order
         {
-            let implicit = self.sites > 0
-                && goal > 0
-                && self.supply.can_start(goal)
-                && self.supply.open_slots().next().is_some_and(|provider| {
-                    !self
-                        .workers
-                        .open_slots()
-                        .any(|w| w.producer == provider.producer)
-                })
-                && !job.schedules(self.supply.ability());
+            let mut supply_slots = self.supply.open_slots();
+            let first_slot = supply_slots.next();
+            let has_spare_slot = supply_slots.next().is_some();
+            let shares_worker_producer = first_slot.is_some_and(|provider| {
+                self.workers
+                    .open_slots()
+                    .any(|w| w.producer == provider.producer)
+            });
+            let completed_halls = self.natural.as_ref().map_or(1, |n| n.completed_count());
+            let implicit = allow_implicit_book_supply(
+                self.race,
+                self.sites,
+                goal,
+                self.supply.can_start(goal),
+                first_slot.is_some(),
+                has_spare_slot,
+                shares_worker_producer,
+                completed_halls,
+                bank.supply_halves,
+                job,
+                self.supply.ability(),
+            );
             if implicit {
                 decision.book = Some("forecast");
             } else if let Some(order) =
@@ -8242,5 +8297,105 @@ mod tests {
             .map(|s| (s.producer.0, s.index))
             .collect();
         assert_eq!(pre_slots, vec![(4, 0)]);
+    }
+
+    #[test]
+    fn w34_zerg_implicit_book_supply_prevents_36_and_44_blocks_without_delaying_third_hatch() {
+        let book = mothman::books::catalog()
+            .lookup("ZvT-16-HATCH-MACRO")
+            .unwrap();
+        let ov_ability = 1344u32;
+        let step_job = |idx: usize, triggered: bool| book_order::Job {
+            step: &book.steps[idx],
+            following: &book.steps[idx + 1..],
+            triggered,
+            ready: true,
+        };
+        // Step #3 (17 pool) still has explicit Overlord #3 at #4 -> never preempted.
+        assert!(!allow_implicit_book_supply(
+            WorkerRace::Zerg,
+            1,
+            1,
+            true,
+            true,
+            true,
+            true,
+            2,
+            8,
+            step_job(3, false),
+            ov_ability,
+        ));
+        // Step #8 (28 expand Hatchery #3) at 28/36 (16 free halves): protect 3rd Hatchery!
+        assert!(!allow_implicit_book_supply(
+            WorkerRace::Zerg,
+            1,
+            1,
+            true,
+            true,
+            true,
+            true,
+            2,
+            16,
+            step_job(8, true),
+            ov_ability,
+        ));
+        // Step #9 (31 Queen #3) at 30/36 (12 free halves): 2 completed Hatches, no explicit
+        // Overlord left -> allows implicit Overlord #4 before 36/36!
+        assert!(allow_implicit_book_supply(
+            WorkerRace::Zerg,
+            1,
+            1,
+            true,
+            true,
+            false,
+            true,
+            2,
+            12,
+            step_job(9, false),
+            ov_ability,
+        ));
+        // Step #13 (38 Zergling) at 40/44 (8 free halves): even with 1 Larva, morphs Overlord #5
+        // ahead of 44/44 supply block!
+        assert!(allow_implicit_book_supply(
+            WorkerRace::Zerg,
+            1,
+            1,
+            true,
+            true,
+            false,
+            true,
+            2,
+            8,
+            step_job(13, true),
+            ov_ability,
+        ));
+        // Step #13 (38 Zergling) at 38/44 (12 free halves) with only 1 Larva lets triggered Ling go first,
+        // while >= 2 Larva allows implicit Overlord #5 cleanly.
+        assert!(!allow_implicit_book_supply(
+            WorkerRace::Zerg,
+            1,
+            1,
+            true,
+            true,
+            false,
+            true,
+            2,
+            12,
+            step_job(13, true),
+            ov_ability,
+        ));
+        assert!(allow_implicit_book_supply(
+            WorkerRace::Zerg,
+            1,
+            1,
+            true,
+            true,
+            true,
+            true,
+            2,
+            12,
+            step_job(13, true),
+            ov_ability,
+        ));
     }
 }

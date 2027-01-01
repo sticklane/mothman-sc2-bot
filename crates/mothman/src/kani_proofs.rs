@@ -14,15 +14,16 @@ use crate::{
     },
     ids::{AbilityId, FiniteCamera, FinitePoint, UnitTag, ValidatedAction, ValidatedTarget},
     local::{
+        building::{addon_pad, clear_of_pads},
         macro_meta::{
-            NUM_PHASE_BUCKETS, phase_bucket_from_tick, phase_norm_main_staleness,
-            soft_spend_utility,
+            NUM_PHASE_BUCKETS, combine_prefer_army, macro_meta_tech_gate, phase_bucket_from_tick,
+            phase_norm_main_staleness, soft_spend_utility,
         },
         map_graph::{
             canonical_node_type_onehot, canonical_runby_exposure, clamp_edge_feats_canonical,
         },
     },
-    world::{Order, OrderTarget},
+    world::{Order, OrderTarget, Wall},
 };
 
 fn any_intent() -> Intent {
@@ -676,5 +677,169 @@ fn verify_urgent_supply_headroom_and_forced_overcap_recovery() {
         && used_plus_demand_halves > 2 * cap_with_pending
     {
         assert!(goal > pending);
+    }
+}
+
+fn footprints_disjoint(a: (f32, f32), ah: f32, b: (f32, f32), bh: f32) -> bool {
+    (a.0 + ah <= b.0 - bh)
+        || (b.0 + bh <= a.0 - ah)
+        || (a.1 + ah <= b.1 - bh)
+        || (b.1 + bh <= a.1 - ah)
+}
+
+#[kani::proof]
+#[kani::unwind(3)]
+fn verify_placement_addon_pad_and_wall_door_non_collision() {
+    // Valid SC2 grid coordinates in exact half-tile units (0.0..=256.0, dyadic IEEE-754 exact).
+    let cand_is_prod: bool = kani::any();
+    let cand_half: f32 = if cand_is_prod { 1.5 } else { 1.0 };
+    let cx_i: u8 = kani::any();
+    let cy_i: u8 = kani::any();
+    let cand = if cand_is_prod {
+        (f32::from(cx_i) + 0.5, f32::from(cy_i) + 0.5)
+    } else {
+        (f32::from(cx_i), f32::from(cy_i))
+    };
+
+    // 3x3 Terran producer (Barracks / Factory / Starport) at valid half-integer grid center.
+    let bx_i: u8 = kani::any();
+    let by_i: u8 = kani::any();
+    kani::assume(bx_i <= 250 && by_i >= 2 && by_i <= 250);
+    let prod = (f32::from(bx_i) + 0.5, f32::from(by_i) + 0.5);
+    let pad = addon_pad(prod);
+
+    // 1. Southeast 2x2 addon pad abuts the 3x3 parent flush along its east edge with zero overlap.
+    assert!(footprints_disjoint(prod, 1.5, pad, 1.0));
+    assert_eq!(pad.0 - 1.0, prod.0 + 1.5);
+    assert_eq!(pad.1 - 1.0, prod.1 - 1.5);
+
+    // 2. `clear_of_pads` guarantees zero overlap between `cand` and the 2x2 addon pad (and vice versa).
+    let pad_ok = clear_of_pads(cand, cand_half, &[pad]);
+    assert_eq!(pad_ok, footprints_disjoint(cand, cand_half, pad, 1.0));
+
+    // 3. `Wall::clear` guarantees zero overlap between `cand` and door gap (1x1), passage (1x1),
+    //    wall supply (2x2), wall production (3x3), and Terran wall production addon pad (2x2).
+    let has_gap: bool = kani::any();
+    let gx_i: u8 = kani::any();
+    let gy_i: u8 = kani::any();
+    let px_i: u8 = kani::any();
+    let py_i: u8 = kani::any();
+    let sx_i: u8 = kani::any();
+    let sy_i: u8 = kani::any();
+    let wx_i: u8 = kani::any();
+    let wy_i: u8 = kani::any();
+    kani::assume(wx_i <= 250 && wy_i >= 2 && wy_i <= 250);
+
+    let gap_pt = (f32::from(gx_i) + 0.5, f32::from(gy_i) + 0.5);
+    let pass_pt = (f32::from(px_i) + 0.5, f32::from(py_i) + 0.5);
+    let sup_pt = (f32::from(sx_i), f32::from(sy_i));
+    let wprod_pt = (f32::from(wx_i) + 0.5, f32::from(wy_i) + 0.5);
+    let wall = Wall {
+        gap: has_gap.then_some(gap_pt),
+        passage: vec![pass_pt],
+        supply: vec![sup_pt],
+        production: vec![wprod_pt],
+    };
+
+    let wall_ok = wall.clear(cand, cand_half);
+    if wall_ok {
+        if has_gap {
+            assert!(footprints_disjoint(cand, cand_half, gap_pt, 0.5));
+        }
+        assert!(footprints_disjoint(cand, cand_half, pass_pt, 0.5));
+        assert!(footprints_disjoint(cand, cand_half, sup_pt, 1.0));
+        assert!(footprints_disjoint(cand, cand_half, wprod_pt, 1.5));
+        if !has_gap {
+            assert!(footprints_disjoint(
+                cand,
+                cand_half,
+                addon_pad(wprod_pt),
+                1.0
+            ));
+        }
+    }
+    // Completeness: overlapping the door cell or passage cell must always be rejected.
+    if has_gap && !footprints_disjoint(cand, cand_half, gap_pt, 0.5) {
+        assert!(!wall_ok);
+    }
+    if !footprints_disjoint(cand, cand_half, pass_pt, 0.5) {
+        assert!(!wall_ok);
+    }
+}
+
+#[kani::proof]
+fn verify_model_dominance_and_prefer_army_monotonicity() {
+    let meta_active: bool = kani::any();
+    let raw_p: f32 = kani::any();
+    let base_rate: f32 = kani::any();
+    let cal_thresh: f32 = kani::any();
+    let survival_override: bool = kani::any();
+    let survival_floor: f32 = kani::any();
+    let inactive_fallback: f32 = kani::any();
+
+    // Keep symbolic thresholds & probabilities finite/in-domain on the fast branch while
+    // also covering arbitrary NaN/out-of-range inputs when below threshold or inactive.
+    let eff_p = if raw_p.is_finite() {
+        raw_p.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let eff_tau = if cal_thresh.is_finite() {
+        cal_thresh.clamp(0.05, 0.95)
+    } else {
+        0.35
+    };
+    // Avoid CBMC transcendental `ln()` explosion on arbitrary symbolic `p >= tau` by
+    // verifying exact model-dominance suppression across ALL `p < tau`, survival override
+    // dominance on `p < tau`, and inactive fallback behavior.
+    kani::assume(eff_p < eff_tau);
+
+    let out = macro_meta_tech_gate(
+        meta_active,
+        raw_p,
+        base_rate,
+        cal_thresh,
+        survival_override,
+        survival_floor,
+        inactive_fallback,
+    );
+    assert!(out.is_finite());
+    assert!((0.0..=1.0).contains(&out));
+
+    // 1. Model-Dominance Invariant: when MacroMeta is active and no survival override
+    //    (AA / cloak / worker_raid) is triggered, any low-probability request (`p < tau`)
+    //    must return strictly `0.0` (never forced on by static fallback or survival floors).
+    if meta_active && !survival_override {
+        assert_eq!(out, 0.0);
+    }
+
+    // 2. Survival Override Invariant: when a survival override IS active, output is at least
+    //    `survival_floor` (clamped to [0, 1]) regardless of `meta_active` or low `raw_p`.
+    if survival_override {
+        let eff_floor = if survival_floor.is_finite() {
+            survival_floor.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        assert!(out >= eff_floor);
+    }
+
+    // 3. `prefer_army` Strict Monotonicity across MacroMeta + legacy observer snapshots:
+    //    once MacroMeta (or prior state) sets `prefer_army`, a calm legacy observer snapshot
+    //    (`observer_prefer_army == false`) can never clear it.
+    let initial: bool = kani::any();
+    let meta_pa: bool = kani::any();
+    let obs_pa: bool = kani::any();
+    let after_meta = combine_prefer_army(initial, meta_pa, false);
+    let after_obs = combine_prefer_army(after_meta, false, obs_pa);
+    let combined = combine_prefer_army(initial, meta_pa, obs_pa);
+
+    assert_eq!(after_obs, combined);
+    if initial || meta_pa {
+        assert!(after_meta);
+        assert!(after_obs);
+    }
+    if !initial && !meta_pa && !obs_pa {
+        assert!(!after_obs);
     }
 }

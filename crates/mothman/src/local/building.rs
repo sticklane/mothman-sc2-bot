@@ -878,7 +878,7 @@ pub fn available_lab(
     Ok((!allowed.is_empty()).then_some(lab))
 }
 
-fn addon_pad((x, y): (f32, f32)) -> (f32, f32) {
+pub(crate) fn addon_pad((x, y): (f32, f32)) -> (f32, f32) {
     (x + 2.5, y - 0.5)
 }
 
@@ -905,7 +905,7 @@ pub(super) fn factory_pads(world: &World) -> impl Iterator<Item = (f32, f32)> + 
         })
 }
 
-pub(super) fn clear_of_pads((x, y): (f32, f32), half_width: f32, pads: &[(f32, f32)]) -> bool {
+pub(crate) fn clear_of_pads((x, y): (f32, f32), half_width: f32, pads: &[(f32, f32)]) -> bool {
     let edge = half_width + 1.;
     pads.iter()
         .all(|&(px, py)| (x - px).abs() >= edge || (y - py).abs() >= edge)

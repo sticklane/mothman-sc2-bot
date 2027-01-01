@@ -1941,6 +1941,65 @@ pub fn calibrated_comp_signal(raw_p: f32, base_rate: f32, cal_thresh: f32) -> f3
     (0.55 + 0.30 * above + lift_bonus).max(p).clamp(0.0, 0.95)
 }
 
+/// Model-dominance gate for learned composition/tech requests:
+/// - When `survival_override` (`AA`/`cloak`/`worker_raid`) is active, guarantees at least
+///   `survival_floor` while still respecting a higher calibrated model probability.
+/// - When `meta_active && !survival_override`, strictly suppresses requests below the
+///   calibrated activation threshold (`p < tau -> 0.0`) so static floors never force on
+///   low-probability tech/units.
+/// - When `!meta_active && !survival_override`, returns `inactive_fallback`.
+pub fn macro_meta_tech_gate(
+    meta_active: bool,
+    raw_p: f32,
+    base_rate: f32,
+    cal_thresh: f32,
+    survival_override: bool,
+    survival_floor: f32,
+    inactive_fallback: f32,
+) -> f32 {
+    let p = if raw_p.is_finite() {
+        raw_p.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let tau = if cal_thresh.is_finite() {
+        cal_thresh.clamp(0.05, 0.95)
+    } else {
+        0.35
+    };
+    let s_floor = if survival_floor.is_finite() {
+        survival_floor.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let fallback = if inactive_fallback.is_finite() {
+        inactive_fallback.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    if survival_override {
+        return calibrated_comp_signal(p, base_rate, tau).max(s_floor);
+    }
+    if !meta_active {
+        return fallback;
+    }
+    if p < tau {
+        return 0.0;
+    }
+    calibrated_comp_signal(p, base_rate, tau)
+}
+
+/// Monotonic `prefer_army` combination across `MacroMeta` and legacy observer snapshots:
+/// once set by `MacroMeta` (or prior state), a calm legacy observer snapshot can never clear it.
+#[inline]
+pub const fn combine_prefer_army(
+    current: bool,
+    meta_prefer_army: bool,
+    observer_prefer_army: bool,
+) -> bool {
+    current || meta_prefer_army || observer_prefer_army
+}
+
 /// General economic-physics soft-utility scorer for post-5:00 macro/tech/unit allocation (#424).
 /// Maps a calibrated learned probability `model_prob` into a comparable spend utility using ONLY
 /// universal economic physics (zero hardcoded priority ladders or magic supply cutoffs):
@@ -2130,6 +2189,36 @@ impl MacroMetaController {
             .and_then(|v| v.get(comp_idx))
             .copied()
             .unwrap_or(v5_fallback)
+    }
+
+    /// Evaluate `macro_meta_tech_gate` using this controller's active per-matchup/global
+    /// base rate and calibrated threshold for `comp_idx`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gated_comp_prob(
+        &self,
+        comp_idx: usize,
+        meta_active: bool,
+        raw_p: f32,
+        v5_fallback_thresh: f32,
+        survival_override: bool,
+        survival_floor: f32,
+        inactive_fallback: f32,
+    ) -> f32 {
+        let tau = self.comp_threshold_or(comp_idx, v5_fallback_thresh);
+        let br = self
+            .comp_base_rates()
+            .and_then(|v| v.get(comp_idx))
+            .copied()
+            .unwrap_or(0.15);
+        macro_meta_tech_gate(
+            meta_active,
+            raw_p,
+            br,
+            tau,
+            survival_override,
+            survival_floor,
+            inactive_fallback,
+        )
     }
 
     /// Return `(prev_posture_one_hot, time_in_posture_norm)` for `MacroMeta v7` slots `103..108`:
@@ -6935,5 +7024,30 @@ mod tests {
             unrevealed_count,
             max_diff
         );
+    }
+
+    #[test]
+    fn w34_model_dominance_tech_gate_and_prefer_army_monotonicity() {
+        // Active MacroMeta without survival override strictly suppresses p < tau (no static floor).
+        assert_eq!(
+            macro_meta_tech_gate(true, 0.12, 0.10, 0.30, false, 0.90, 0.65),
+            0.0
+        );
+        // Active MacroMeta above tau lifts cleanly via calibrated_comp_signal.
+        let above = macro_meta_tech_gate(true, 0.35, 0.10, 0.30, false, 0.90, 0.0);
+        assert!((0.55..=0.95).contains(&above));
+        // Survival override (AA / cloak / worker_raid) always enforces at least survival_floor.
+        let surv = macro_meta_tech_gate(true, 0.05, 0.10, 0.30, true, 0.88, 0.0);
+        assert!(surv >= 0.88);
+        // Inactive MacroMeta without survival override falls back to inactive_fallback.
+        assert!(
+            (macro_meta_tech_gate(false, 0.05, 0.10, 0.30, false, 0.88, 0.42) - 0.42).abs() < 1e-6
+        );
+
+        // `combine_prefer_army` is strictly monotonic: a calm legacy observer snapshot cannot clear it.
+        let after_meta = combine_prefer_army(false, true, false);
+        assert!(after_meta);
+        assert!(combine_prefer_army(after_meta, false, false));
+        assert!(!combine_prefer_army(false, false, false));
     }
 }
