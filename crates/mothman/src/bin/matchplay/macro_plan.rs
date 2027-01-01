@@ -1913,6 +1913,98 @@ impl Frame {
             )
     }
 
+    /// Expected supply consumption (in supply halves, 2 = 1 supply) over one supply-provider
+    /// construction cycle (`horizon` loops) across ALL live active production structures:
+    /// town halls (worker training / Zerg Hatcheries + Larva + Injects), Gateways/WarpGates,
+    /// Robotics Facilities, Stargates, Barracks, Factories, and Starports (with Reactor/TechLab).
+    /// Scales smoothly with total production capacity instead of only `self.sites` (#701).
+    fn expected_production_supply_halves(
+        world: &World,
+        race: WorkerRace,
+        horizon: f32,
+        workers_missing: u32,
+        gas: u32,
+    ) -> u32 {
+        if race == WorkerRace::Zerg {
+            let halls = world
+                .allies
+                .values()
+                .filter(|u| {
+                    matches!(u.kind, 86 | 100 | 101)
+                        && u.health > 0.
+                        && u.progress >= 1.
+                        && !u.hallucination
+                        && !world.dead_units.contains(&u.tag)
+                })
+                .count() as u32;
+            if halls == 0 {
+                return 0;
+            }
+            let open_larva = world
+                .allies
+                .values()
+                .filter(|u| {
+                    u.kind == 151
+                        && u.health > 0.
+                        && !u.hallucination
+                        && !world.dead_units.contains(&u.tag)
+                })
+                .count() as u32;
+            // Count live idle Larva (minus 1 spent on the Overlord) + natural spawns + arriving Injects.
+            let slots =
+                open_larva.saturating_sub(1) + 2 * halls + super::inject::arriving(world, horizon);
+            let drones = slots.min(workers_missing);
+            let army_slots = slots.saturating_sub(drones);
+            let army_halves = if gas >= 25 {
+                shared_demand(army_slots, 2, 4, gas, 25)
+            } else {
+                army_slots * 2
+            };
+            return drones * 2 + army_halves;
+        }
+
+        let mut halls: u32 = 0;
+        let mut army_halves: u32 = 0;
+        for u in world.allies.values() {
+            if u.health <= 0.
+                || u.flying
+                || u.hallucination
+                || u.progress < 0.65
+                || world.dead_units.contains(&u.tag)
+            {
+                continue;
+            }
+            let ready = u.progress >= 1.0;
+            let addon_kind = (u.add_on_tag != 0)
+                .then(|| world.allies.get(&u.add_on_tag))
+                .flatten()
+                .filter(|a| a.health > 0. && a.progress >= 1. && !world.dead_units.contains(&a.tag))
+                .map(|a| a.kind);
+            let has_reactor = addon_kind.is_some_and(|k| matches!(k, 6 | 38 | 40 | 42));
+            let has_tech_lab = addon_kind.is_some_and(|k| matches!(k, 5 | 37 | 39 | 41));
+            match u.kind {
+                18 | 59 | 130 | 132 if ready => halls = halls.saturating_add(1),
+                // Protoss Gateways (powered) and WarpGates: 2 supply (4 halves) per warp/train cycle.
+                62 if u.powered || !ready => army_halves = army_halves.saturating_add(4),
+                133 => army_halves = army_halves.saturating_add(4),
+                // Protoss Robotics Facilities & Stargates: 4 supply (8 halves) per Immortal/Colossus/VoidRay.
+                71 | 67 if u.powered || !ready => army_halves = army_halves.saturating_add(8),
+                // Terran Barracks: 2 halves bare, 4 halves with Reactor (2 Marines) or Tech Lab (Marauder).
+                21 => {
+                    army_halves =
+                        army_halves.saturating_add(if has_reactor || has_tech_lab { 4 } else { 2 });
+                }
+                // Terran Factory: 6 halves (Tank) or 8 halves with Reactor (2x Hellion/Mine/Cyclone).
+                27 => army_halves = army_halves.saturating_add(if has_reactor { 8 } else { 6 }),
+                // Terran Starport: 6 halves (Medivac/Lib/Raven) or 8 halves with Reactor (2x Medivac/Viking).
+                28 => army_halves = army_halves.saturating_add(if has_reactor { 8 } else { 6 }),
+                _ => {}
+            }
+        }
+        let worker_halves = halls.min(workers_missing) * 2;
+        worker_halves.saturating_add(army_halves)
+    }
+
     // Compare production through the next delivery with the room already
     // available or on order. The ledger only spends actual supply.
     fn supply_goal(
@@ -1942,14 +2034,14 @@ impl Frame {
         };
         let pending = self.supply.started_count();
         let capacity = self.supply.capacity() * pending;
-        if (pending == 0 && urgent >= 1)
-            || urgent > pending
+        if (pending == 0 && urgent >= 1 && !self.early_midgame)
+            || (urgent > pending && !self.early_midgame)
             || !self.supply.can_start(pending + 1)
             || world.food_cap + capacity >= cap_target
             || self.opening.is_some()
             || self.shelter
             || self.worker_raid
-            || self.threatened
+            || (self.threatened && !self.early_midgame)
         {
             return urgent;
         }
@@ -1961,6 +2053,48 @@ impl Frame {
         let Some(provider) = self.supply.open_slots().next() else {
             return urgent;
         };
+        // General post-opening expected-production headroom (#701):
+        // Counts ALL active production structures (town halls/Larva, Gateways/WarpGates,
+        // Robos, Stargates, Barracks, Factories, Starports + Reactors), scales parallel
+        // supply builds cleanly with no `pending < 2` cap, and stays ACTIVE during
+        // `threatened`, `prefer_army`, and `expansion != Wait` while preserving <5:00 openings.
+        if self.early_midgame && self.rush.is_none() && horizon > 0. {
+            let workers_missing = self
+                .hire_target()
+                .saturating_sub(self.workers.workers_including_orders());
+            let expected = Self::expected_production_supply_halves(
+                world,
+                self.race,
+                horizon,
+                workers_missing,
+                bank.gas,
+            );
+            let provider_halves = 2 * self.supply.capacity().max(1);
+            let over_cap_halves = world.food_used.saturating_sub(world.food_cap) * 2;
+            let desired = expected
+                .saturating_add(over_cap_halves)
+                .max(demand + provider_halves / 2);
+            let free = bank.supply_halves + pending * provider_halves;
+            if free < desired
+                && !covers_shortfall(world, data, base.kind(), horizon, desired - free)
+            {
+                let max_providers = cap_target
+                    .saturating_sub(world.food_cap)
+                    .div_ceil(self.supply.capacity().max(1));
+                let shortfall = desired.saturating_sub(free);
+                let needed = pending.saturating_add(shortfall.div_ceil(provider_halves).max(1));
+                let goal = needed.min(max_providers).max(urgent);
+                if goal > pending {
+                    return goal;
+                }
+            }
+            if self.threatened || urgent > pending {
+                return urgent;
+            }
+        }
+        if urgent > pending {
+            return urgent;
+        }
         let sharing = self
             .workers
             .open_slots()
@@ -6772,5 +6906,110 @@ mod tests {
             midgame_gas_target_for_race(1, WorkerRace::Zerg, 6_720, false, mk(2, 1, 22, 3)),
             2
         );
+    }
+
+    #[test]
+    fn w25_expected_production_supply_goal_scales_across_all_structures_and_stays_active_under_threat()
+     {
+        use super::super::natural::Action;
+        let mut data = UnitData::default();
+        for (kind, ability, m, g, food, build_loops, structure, cap) in [
+            (84u32, 1006u32, 50u32, 0u32, 1.0f32, 272.0f32, false, 0.0f32), // Probe
+            (59, 880, 400, 0, 0.0, 1600.0, true, 15.0),                     // Nexus
+            (60, 881, 100, 0, 0.0, 403.0, true, 8.0),                       // Pylon
+            (61, 882, 75, 0, 0.0, 480.0, true, 0.0),                        // Assimilator
+            (62, 883, 150, 0, 0.0, 1040.0, true, 0.0),                      // Gateway
+            (133, 883, 150, 0, 0.0, 1040.0, true, 0.0),                     // WarpGate
+            (71, 892, 150, 100, 0.0, 1040.0, true, 0.0),                    // RoboticsFacility
+            (67, 889, 150, 150, 0.0, 960.0, true, 0.0),                     // Stargate
+            (72, 894, 150, 0, 0.0, 800.0, true, 0.0),                       // CyberneticsCore
+            (73, 916, 100, 0, 2.0, 608.0, false, 0.0),                      // Zealot
+            (74, 917, 125, 50, 2.0, 672.0, false, 0.0),                     // Stalker
+        ] {
+            data.units.insert(
+                kind,
+                mothman::world::UnitType {
+                    ability,
+                    mineral_cost: m,
+                    vespene_cost: g,
+                    food_required: food,
+                    food_provided: cap,
+                    build_loops,
+                    structure,
+                    ..Default::default()
+                },
+            );
+        }
+
+        // Protoss 3-base midgame: 3 Nexuses, 6 WarpGates, 2 Robos, 1 Stargate ->
+        // expected demand = 6 (workers) + 24 (WarpGates) + 16 (Robos) + 8 (Stargate) = 54 halves (27 supply).
+        let mut w = World {
+            tick: 9_000,
+            food_used: 110,
+            food_cap: 116,
+            minerals: 500,
+            vespene: 300,
+            ..Default::default()
+        };
+        let mk_u = |tag, kind, x, progress| Unit {
+            tag,
+            kind,
+            x,
+            y: 10.0,
+            health: 400.0,
+            progress,
+            powered: true,
+            ..Default::default()
+        };
+        for i in 1..=3 {
+            w.allies.insert(i, mk_u(i, 59, 10.0 * i as f32, 1.0));
+        }
+        w.allies.insert(4, mk_u(4, 84, 12.0, 1.0)); // Probe builder
+        w.allies.insert(5, mk_u(5, 72, 14.0, 1.0)); // CyberCore
+        for i in 10..16 {
+            w.allies
+                .insert(i, mk_u(i, 133, 15.0 + (i - 10) as f32, 1.0)); // 6 WarpGates
+        }
+        w.allies.insert(20, mk_u(20, 71, 22.0, 1.0)); // Robo #1
+        w.allies.insert(21, mk_u(21, 71, 24.0, 1.0)); // Robo #2
+        w.allies.insert(22, mk_u(22, 67, 26.0, 1.0)); // Stargate #1
+        // 2 Pylons already pending (previously capped by `pending < 2`!).
+        w.allies.insert(30, mk_u(30, 60, 16.0, 0.2));
+        w.allies.insert(31, mk_u(31, 60, 18.0, 0.2));
+
+        let expected =
+            Frame::expected_production_supply_halves(&w, WorkerRace::Protoss, 403.0, 10, 300);
+        assert_eq!(
+            expected, 54,
+            "3 Nexuses + 6 WarpGates + 2 Robos + 1 Stargate must yield 54 supply halves"
+        );
+
+        let structures = mothman::owm::EnemyStructureHistory::default();
+        let mut frame =
+            Frame::observe(&w, &data, WorkerRace::Protoss, true, true, 0, &structures).unwrap();
+        frame.workers_wanted = 60;
+        // Even with threatened = true, prefer_army = true, expansion = Save, AND 2 Pylons already
+        // pending, free = 12 + 32 = 44 < 54 -> must scale cleanly to goal == 3 (no pending < 2 cap!).
+        frame.threatened = true;
+        frame.prefer_army = true;
+        let bank = Resources {
+            minerals: 500,
+            gas: 300,
+            supply_halves: 12,
+        };
+        let goal = frame.supply_goal(&w, &data, bank, 6, Action::Save);
+        assert_eq!(
+            goal, 3,
+            "post-opening supply_goal must scale past pending=2 under threat/prefer_army/Save"
+        );
+
+        // Once 3 Pylons are pending (free = 12 + 48 = 60 >= 54), no excess Pylon is requested.
+        w.allies.insert(32, mk_u(32, 60, 20.0, 0.2));
+        let mut frame3 =
+            Frame::observe(&w, &data, WorkerRace::Protoss, true, true, 0, &structures).unwrap();
+        frame3.workers_wanted = 60;
+        frame3.threatened = true;
+        frame3.prefer_army = true;
+        assert_eq!(frame3.supply_goal(&w, &data, bank, 6, Action::Save), 0);
     }
 }
