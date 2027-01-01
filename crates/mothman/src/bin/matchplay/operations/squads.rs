@@ -30,7 +30,7 @@ const MORPH_WARP_GATE: u32 = 1518;
 const MORPH_ARCHON: u32 = 1766;
 const VIPER_CONSUME: u32 = 2073;
 const ORACLE_REVELATION: u32 = 2146;
-const STASIS_WARD: u32 = 2503;
+const STASIS_WARD: u32 = 2505; // Live SC2 BUILD_STASISTRAP (`2503` returns ActionResult(2) NotSupported, #711)
 const ADEPT_PHASE_SHIFT: u32 = 2544;
 const ADEPT_SHADE_COOLDOWN_LOOPS: u32 = 264; // 11.79s > SC2 11.0s (247L) Psionic Transfer cooldown (#675)
 const ORACLE_REVELATION_COOLDOWN_LOOPS: u32 = 232; // 10.36s > SC2 10.0s (224L) Revelation cooldown
@@ -1764,7 +1764,7 @@ impl SquadManager {
         }
 
         // (i) Protoss Adept Shade (`2544` / `801`) & Oracle (`495`) Revelation (`2146`) /
-        //     Stasis Ward (`2503`) periodic recon driven by MacroMeta v4 `intel_shade_oracle`.
+        //     Stasis Ward (`2505`) periodic recon driven by MacroMeta v4 `intel_shade_oracle`.
         self.adept_shade_ready_at
             .retain(|tag, _| world.allies.contains_key(tag) && !world.dead_units.contains(tag));
         if directives.intel_shade_oracle >= 0.35
@@ -1845,7 +1845,7 @@ impl SquadManager {
             }
 
             // Idle non-front Oracle (495): cast Revelation (2146) on visible enemy army cluster
-            // or place Stasis Ward (2503) at unguarded `spot_target` chokepoint/expansion.
+            // or place Stasis Ward (2505) at a clear unguarded `spot_target` chokepoint/expansion.
             if (self.last_oracle_recon_tick == 0
                 || now.saturating_sub(self.last_oracle_recon_tick)
                     >= ORACLE_REVELATION_COOLDOWN_LOOPS)
@@ -1859,6 +1859,10 @@ impl SquadManager {
                             && !active_front_tags.contains(&u.tag)
                             && !transport_owned.contains(&u.tag)
                             && !owned.contains(&u.tag)
+                            && !u
+                                .orders
+                                .iter()
+                                .any(|o| o.ability == ORACLE_REVELATION || o.ability == STASIS_WARD)
                     })
                     .min_by_key(|u| u.tag)
             {
@@ -1873,7 +1877,12 @@ impl SquadManager {
                             && dist((e.x, e.y), (oracle.x, oracle.y)) <= 9.0
                     })
                     .min_by_key(|e| e.tag);
-                if let Some(et) = rev_target {
+                if let Some(et) = rev_target
+                    && oracle
+                        .ready
+                        .as_ref()
+                        .is_none_or(|r| r.contains(&ORACLE_REVELATION))
+                {
                     self.last_oracle_recon_tick = now;
                     external.push(Candidate {
                         source: SQUAD_SOURCE,
@@ -1886,10 +1895,17 @@ impl SquadManager {
                     });
                 } else if let Some(sgoal) = directives.spot_target
                     && dist((oracle.x, oracle.y), sgoal) <= 6.0
+                    && !oracle.buffs.contains(&110)
+                    && oracle
+                        .ready
+                        .as_ref()
+                        .is_none_or(|r| r.contains(&STASIS_WARD))
                     && !world
                         .allies
                         .values()
                         .any(|t| t.kind == 732 && alive(world, t) && dist((t.x, t.y), sgoal) <= 6.0)
+                    && let Some(place_pt) =
+                        find_stasis_ward_site(world, data, map, (oracle.x, oracle.y), sgoal)
                 {
                     self.last_oracle_recon_tick = now;
                     external.push(Candidate {
@@ -1898,8 +1914,8 @@ impl SquadManager {
                         ability: STASIS_WARD,
                         tags: vec![oracle.tag],
                         target: Target::Point {
-                            x: sgoal.0,
-                            y: sgoal.1,
+                            x: place_pt.0,
+                            y: place_pt.1,
                         },
                         value: 2,
                         events: NonZeroU32::MIN,
@@ -1940,6 +1956,61 @@ fn changeling_spawn_clear(world: &World, data: &UnitData, map: &MapInfo, x: f32,
     !world.allies.values().any(blocks_landing)
         && !world.enemies.values().any(blocks_landing)
         && !world.neutral.values().any(blocks_landing)
+}
+
+/// Guard `BUILD_STASISTRAP (2505)` against unbuildable/unpathable tiles, ramps, buildings,
+/// ground units, minerals, geysers, and existing Stasis Wards so Oracle recon placement never
+/// triggers `2503/2` or `2505/44` rejects (#711, #729).
+fn stasis_ward_site_clear(world: &World, data: &UnitData, map: &MapInfo, x: f32, y: f32) -> bool {
+    if !map.buildable_or_pathable(x, y) || !map.pathable(x, y) {
+        return false;
+    }
+    for (dx, dy) in [(0.75_f32, 0.0), (-0.75, 0.0), (0.0, 0.75), (0.0, -0.75)] {
+        if !map.pathable(x + dx, y + dy) {
+            return false;
+        }
+    }
+    let blocks_ward = |u: &Unit| -> bool {
+        !u.flying
+            && !u.lifted()
+            && !world.dead_units.contains(&u.tag)
+            && (u.health > 0.0
+                || u.mineral_contents > 0
+                || u.vespene_contents > 0
+                || data.units.get(&u.kind).is_some_and(|k| k.structure))
+            && (u.x - x).hypot(u.y - y) < u.radius.max(0.5) + 0.75
+    };
+    !world.allies.values().any(blocks_ward)
+        && !world.enemies.values().any(blocks_ward)
+        && !world.neutral.values().any(blocks_ward)
+}
+
+fn find_stasis_ward_site(
+    world: &World,
+    data: &UnitData,
+    map: &MapInfo,
+    oracle_pos: Point,
+    goal: Point,
+) -> Option<Point> {
+    const OFFSETS: [(f32, f32); 9] = [
+        (0.0, 0.0),
+        (1.0, 0.0),
+        (-1.0, 0.0),
+        (0.0, 1.0),
+        (0.0, -1.0),
+        (1.0, 1.0),
+        (-1.0, 1.0),
+        (1.0, -1.0),
+        (-1.0, -1.0),
+    ];
+    for (dx, dy) in OFFSETS {
+        let cx = (goal.0 + dx).floor() + 0.5;
+        let cy = (goal.1 + dy).floor() + 0.5;
+        if dist(oracle_pos, (cx, cy)) <= 6.5 && stasis_ward_site_clear(world, data, map, cx, cy) {
+            return Some((cx, cy));
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -3082,5 +3153,110 @@ mod tests {
             "post-opening army >= 1400 at L5600 must unlock offensive squads without waiting for 6720L: {:?}",
             mgr_strong.squads
         );
+    }
+
+    #[test]
+    fn w28_oracle_stasis_ward_uses_live_2505_and_guards_ready_beam_and_placement() {
+        let mut data = UnitData::default();
+        data.units.insert(
+            495,
+            UnitType {
+                movement_speed: 5.6,
+                ..Default::default()
+            },
+        );
+        data.units.insert(
+            59,
+            UnitType {
+                structure: true,
+                ..Default::default()
+            },
+        );
+        let map = open_map();
+        let mut w = World {
+            tick: 8000,
+            ..Default::default()
+        };
+        let mut oracle = unit(10, 495, 8.0, 8.0);
+        oracle.flying = true;
+        oracle.energy = 60.0;
+        oracle.ready = Some(vec![1, 16, 2146, 2375, 2505]);
+        w.allies.insert(10, oracle);
+        let dirs = OpsDirectives {
+            intel_shade_oracle: 0.60,
+            active_recon_target: Some((12.0, 12.0)),
+            spot_target: Some((8.5, 8.5)),
+            ..Default::default()
+        };
+
+        // 1. Clean open site + 2505 in ready -> emits live SC2 BUILD_STASISTRAP (2505, never 2503!).
+        let mut mgr = SquadManager::default();
+        let mut ext = Vec::new();
+        mgr.plan_with_handoff(
+            &w,
+            &data,
+            &map,
+            Some((4.0, 4.0)),
+            &[10],
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            dirs,
+            true,
+            &mut ext,
+        );
+        let ward_cmd = ext
+            .iter()
+            .find(|c| c.tags.contains(&10))
+            .expect("ready Oracle at clear spot_target must emit Stasis Ward");
+        assert_eq!(ward_cmd.ability, 2505);
+
+        // 2. When 2505 is absent from `oracle.ready` (cooldown/energy/unsupported) -> zero emit!
+        w.allies.get_mut(&10).unwrap().ready = Some(vec![1, 16, 2146, 2375]);
+        let mut mgr2 = SquadManager::default();
+        ext.clear();
+        mgr2.plan_with_handoff(
+            &w,
+            &data,
+            &map,
+            Some((4.0, 4.0)),
+            &[10],
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            dirs,
+            true,
+            &mut ext,
+        );
+        assert!(
+            !ext.iter().any(|c| c.ability == 2505 || c.ability == 2503),
+            "Oracle without 2505 in ready list must not emit Stasis Ward: {ext:?}"
+        );
+
+        // 3. When Pulsar Beam buff (110) is active or Nexus obstructs entire spot -> zero emit!
+        w.allies.get_mut(&10).unwrap().ready = Some(vec![1, 16, 2146, 2375, 2505]);
+        w.allies.get_mut(&10).unwrap().buffs.push(110);
+        let mut mgr3 = SquadManager::default();
+        ext.clear();
+        mgr3.plan_with_handoff(
+            &w,
+            &data,
+            &map,
+            Some((4.0, 4.0)),
+            &[10],
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            dirs,
+            true,
+            &mut ext,
+        );
+        assert!(
+            !ext.iter().any(|c| c.ability == 2505),
+            "Oracle with active Pulsar Beam (buff 110) must not emit Stasis Ward"
+        );
+
+        w.allies.get_mut(&10).unwrap().buffs.clear();
+        let mut nexus = unit(20, 59, 8.5, 8.5);
+        nexus.radius = 2.5;
+        w.allies.insert(20, nexus);
+        assert!(!stasis_ward_site_clear(&w, &data, &map, 8.5, 8.5));
     }
 }

@@ -115,6 +115,7 @@ const TAC_NUKE_STRIKE_ABILITY: u32 = 1622;
 const HALLUCINATE_SCOUT_ABILITY: u32 = 154;
 const HALLUCINATE_COMBAT_ABILITY: u32 = 146;
 const STASIS_WARD_ABILITY: u32 = 2503;
+const STASIS_WARD_EMIT_ABILITY: u32 = 2505; // Live SC2 BUILD_STASISTRAP (`2503` returns NotSupported/2)
 const NEXUS_RECALL_ABILITY: u32 = 3757;
 const BATTERY_OVERCHARGE_ABILITY: u32 = 4107;
 const VIPER_CONSUME_ABILITY: u32 = 2073;
@@ -441,9 +442,13 @@ pub fn active_front_clusters_for_policy(
     let mut is_seed = vec![false; n];
     let mut queen_allowed = vec![true; n];
     for (idx, unit) in members.iter().enumerate() {
-        // Under ProHybrid, pure utility detectors/transports (Observer 82, Overseer 129,
-        // Overlord Transport 893) never seed a solo front without armed allies.
-        if hybrid_guards && matches!(unit.kind, 82 | 129 | 893) {
+        // Under ProHybrid, pure utility detectors and empty transports (Observer 82, Overseer 129,
+        // empty Overlord Transport 893) never seed a solo front without armed allies.
+        // A loaded Overlord Transport (`cargo_space_taken > 0`) carries live combat payload and
+        // MUST seed a front so it still unloads over target workers if escorts fall (#728).
+        if hybrid_guards
+            && (matches!(unit.kind, 82 | 129) || (unit.kind == 893 && unit.cargo_space_taken == 0))
+        {
             continue;
         }
         // Under ProHybrid, Queens (126) only join a front when a real combat threat is within
@@ -3542,10 +3547,11 @@ impl ProPolicyState {
         // combat range, preventing reveal-then-flee re-cloak oscillation (#571 pg34-07).
         let mut detector_decisions = Vec::new();
         let mut detector_seen = BTreeSet::new();
-        let mut detect_targets: Vec<(Point, bool)> = Vec::new();
+        // `(pos, revealed, is_flying)` for cloaked/burrowed detection clustering (#571, #728).
+        let mut detect_targets: Vec<(Point, bool, bool)> = Vec::new();
         for e in world.hidden_enemies.values() {
             if !e.hallucination && !world.dead_units.contains(&e.tag) {
-                detect_targets.push((xy(e), false));
+                detect_targets.push((xy(e), false, e.flying || e.kind == 55));
             }
         }
         for ef in &world.effects {
@@ -3556,26 +3562,32 @@ impl ProPolicyState {
                 let lp = (f64::from(lx), f64::from(ly));
                 if !detect_targets
                     .iter()
-                    .any(|&(p, _)| distance_sq(p, lp) <= 9.0)
+                    .any(|&(p, _, _)| distance_sq(p, lp) <= 9.0)
                 {
-                    detect_targets.push((lp, false));
+                    detect_targets.push((lp, false, false));
                 }
             }
         }
-        let combat_ally_pts: Vec<Point> = sorted_tags
-            .iter()
-            .filter_map(|t| world.allies.get(t))
-            .filter(|a| {
-                a.health > 0.0
-                    && !a.hallucination
-                    && !matches!(a.kind, 56 | 82 | 129)
-                    && !worker(a)
-                    && data.units.get(&a.kind).is_some_and(|k| {
-                        !k.structure && (k.ground_range > 0.0 || k.air_range > 0.0)
-                    })
-            })
-            .map(xy)
-            .collect();
+        let mut combat_ally_pts: Vec<Point> = Vec::new();
+        let mut aa_ally_pts: Vec<Point> = Vec::new();
+        for t in &sorted_tags {
+            let Some(a) = world.allies.get(t) else {
+                continue;
+            };
+            if a.health <= 0.0 || a.hallucination || matches!(a.kind, 56 | 82 | 129) || worker(a) {
+                continue;
+            }
+            if let Some(k) = data.units.get(&a.kind)
+                && !k.structure
+                && (k.ground_range > 0.0 || k.air_range > 0.0)
+            {
+                let ap = xy(a);
+                combat_ally_pts.push(ap);
+                if k.air_range > 0.0 {
+                    aa_ally_pts.push(ap);
+                }
+            }
+        }
         for &e in &visible_enemies {
             let needs_detection = e.is_burrowed
                 || e.cloak == 2
@@ -3589,7 +3601,7 @@ impl ProPolicyState {
                     .iter()
                     .any(|&ap| distance_sq(ap, ep) <= 18.0_f64.powi(2));
             if in_combat_range {
-                detect_targets.push((ep, true));
+                detect_targets.push((ep, true, e.flying || e.kind == 55));
             }
         }
         if !detect_targets.is_empty() {
@@ -3613,16 +3625,58 @@ impl ProPolicyState {
                     continue;
                 }
                 let up = xy(u);
-                if let Some(&(dt, revealed)) = detect_targets
+                if let Some(&(dt0, _, _)) = detect_targets
                     .iter()
-                    .filter(|&&(p, _)| distance_sq(up, p) <= 28.0_f64.powi(2))
+                    .filter(|&&(p, _, _)| distance_sq(up, p) <= 28.0_f64.powi(2))
                     .min_by(|a, b| distance_sq(up, a.0).total_cmp(&distance_sq(up, b.0)))
                 {
-                    let d = distance_sq(up, dt).sqrt();
-                    let desired_r = if revealed { 8.5 } else { 7.5 };
-                    let base_dir = if let Some(&ally_pt) = combat_ally_pts
+                    // Cluster nearby cloaked/burrowed units (<= 10t of nearest) so groups like 3
+                    // cloaked Banshees stay jointly inside 11.0t detection radius without dropping
+                    // trailing raiders back into cloak (#728 cliff29-02).
+                    let cluster: Vec<(Point, bool, bool)> = detect_targets
                         .iter()
-                        .min_by(|&&a, &&b| distance_sq(dt, a).total_cmp(&distance_sq(dt, b)))
+                        .copied()
+                        .filter(|&(p, _, _)| distance_sq(dt0, p) <= 100.0)
+                        .collect();
+                    let inv_c = 1.0 / cluster.len().max(1) as f64;
+                    let dt = cluster.iter().fold((0.0, 0.0), |(ax, ay), &(p, _, _)| {
+                        (ax + p.0 * inv_c, ay + p.1 * inv_c)
+                    });
+                    let cluster_r = cluster
+                        .iter()
+                        .map(|&(p, _, _)| distance_sq(dt, p).sqrt())
+                        .fold(0.0_f64, f64::max)
+                        .min(5.0);
+                    let any_unrevealed = cluster.iter().any(|&(_, rev, _)| !rev);
+                    let any_flying = cluster.iter().any(|&(_, _, fly)| fly);
+                    let revealed = !any_unrevealed;
+                    let d = distance_sq(up, dt).sqrt();
+                    let desired_r = if enemy_aa.is_empty() {
+                        (8.5 - cluster_r).clamp(4.5, 7.5)
+                    } else if revealed {
+                        8.5
+                    } else {
+                        7.5
+                    };
+                    // Anchor standoff side toward friendly AA-capable defenders (Queens/Hydras/
+                    // Marines/Stalkers) when detecting flying cloaked raiders, else combat ally
+                    // centroid -- never a single flanking melee unit on the far side (#728).
+                    let ally_centroid = |pts: &[Point]| -> Option<Point> {
+                        let (sx, sy, n) = pts
+                            .iter()
+                            .copied()
+                            .filter(|&ap| distance_sq(dt, ap) <= 400.0)
+                            .fold((0.0_f64, 0.0_f64, 0usize), |(ax, ay, c), p| {
+                                (ax + p.0, ay + p.1, c + 1)
+                            });
+                        (n > 0).then(|| (sx / n as f64, sy / n as f64))
+                    };
+                    let preferred_anchor = if any_flying {
+                        ally_centroid(&aa_ally_pts).or_else(|| ally_centroid(&combat_ally_pts))
+                    } else {
+                        ally_centroid(&combat_ally_pts)
+                    };
+                    let base_dir = if let Some(ally_pt) = preferred_anchor
                         && distance_sq(dt, ally_pt) > 0.25
                     {
                         direction(dt, ally_pt)
@@ -3698,14 +3752,25 @@ impl ProPolicyState {
                     detector_seen.insert(tag);
                     let in_aa_danger = up_aa_margin < 0.0;
                     let best_r = distance_sq(dt, best_pt).sqrt();
-                    let max_hold_r = (best_r + 0.7)
-                        .max(if revealed { 9.2 } else { 8.5 })
-                        .min(10.6);
-                    let aa_peel = in_aa_danger && best_margin > up_aa_margin + 0.25;
-                    let need_reposition = if revealed {
-                        d > max_hold_r || d < 7.0 || aa_peel
+                    let min_hold_r = if enemy_aa.is_empty() { 4.0 } else { 7.0 };
+                    let max_hold_r = if enemy_aa.is_empty() {
+                        (desired_r + 1.0)
+                            .min(10.0 - cluster_r)
+                            .max(min_hold_r + 1.0)
                     } else {
-                        d > max_hold_r || aa_peel
+                        (best_r + 0.7)
+                            .max(if revealed { 9.2 } else { 8.5 })
+                            .min(10.6)
+                    };
+                    let aa_peel = in_aa_danger && best_margin > up_aa_margin + 0.25;
+                    let cluster_edge_out = best_margin >= 0.0
+                        && cluster
+                            .iter()
+                            .any(|&(p, _, _)| distance_sq(up, p) > 10.2_f64.powi(2));
+                    let need_reposition = if revealed {
+                        d > max_hold_r || d < min_hold_r || aa_peel || cluster_edge_out
+                    } else {
+                        d > max_hold_r || aa_peel || cluster_edge_out
                     };
                     if need_reposition {
                         let target = Target::Point {
@@ -3961,9 +4026,25 @@ impl ProPolicyState {
             }
 
             // Preserve in-flight or channeling combat casts (Snipe, EMP, Storm, Bile, etc.)
-            // unless the caster is standing inside an AoE hazard.
+            // AND active race-specific transport unload orders (396 Medivac, 913 WarpPrism,
+            // 1408 OverlordTransport, 3664/3669) so transports do not cancel their own drop
+            // with MOVE (16) or target-thrash every 8-16 loops before arriving (#728 harass30-02).
             let in_hazard = !unit.flying && overlapping(unit, hazards);
-            if has_active_cast_order(bundle, unit) && !in_hazard {
+            let has_active_unload = unit.cargo_space_taken > 0
+                && unit.orders.first().is_some_and(|o| {
+                    matches!(o.ability, 396 | 913 | 1408 | 3664 | 3669)
+                        && o.point_xy().is_none_or(|(px, py)| {
+                            let pt = (f64::from(px), f64::from(py));
+                            let hp_frac = (unit.health + unit.shield)
+                                / (unit.health_max + unit.shield_max).max(1.0);
+                            let emergency_too_far =
+                                hp_frac <= 0.30 && distance_sq(xy(unit), pt) > 9.0;
+                            !emergency_too_far
+                                && transport_unload_site_clear(world, data, map, pt)
+                                && !point_in_hazards(pt, 0.75, hazards)
+                        })
+                });
+            if (has_active_cast_order(bundle, unit) || has_active_unload) && !in_hazard {
                 continue;
             }
             // If a ground unit is already walking cleanly out of all AoE hazards, let that
@@ -7039,6 +7120,7 @@ fn ability_is_legal(world: &World, unit: &Unit, meta: &AbilityMeta) -> bool {
                 || (api == TRANSPORT_LOAD_ABILITY && matches!(id, 394 | 407 | 911 | 1406 | 1437))
                 || (api == TRANSPORT_UNLOAD_AT_ABILITY && matches!(id, 396 | 913 | 1408))
                 || (api == TRANSPORT_UNLOAD_SELF_ABILITY && matches!(id, 395 | 408 | 912 | 1407))
+                || (api == STASIS_WARD_ABILITY && id == STASIS_WARD_EMIT_ABILITY)
                 || (api == NEXUS_RECALL_ABILITY && id == 3686)
                 || (api == THOR_AP_MODE_ABILITY
                     && unit.kind == 691
@@ -7658,6 +7740,7 @@ fn is_targeted_combat_spell(ability: u32) -> bool {
             | 2350
             | 2358
             | 2503
+            | 2505
             | 2542
             | 2544
             | 2558
@@ -10061,12 +10144,14 @@ fn execute_action(
                     let mut chosen_pt = None;
                     for len_scale in [1.0_f64, 0.65] {
                         for off in [0, 1, -1, 2, -2, 3, -3, 4] {
-                            let cand = step(
+                            let raw = step(
                                 start,
                                 dir + f64::from(off) * FRAC_PI_8,
                                 desired_len * len_scale,
                             );
-                            if kd8_placement_valid(world, data, map, cand)
+                            let cand = (raw.0.floor() + 0.5, raw.1.floor() + 0.5);
+                            if map.buildable_or_pathable(cand.0 as f32, cand.1 as f32)
+                                && kd8_placement_valid(world, data, map, cand)
                                 && !front_ctx
                                     .reserved_aoe_points
                                     .iter()
@@ -10248,6 +10333,8 @@ fn execute_action(
                     893 => 1408,
                     _ => TRANSPORT_UNLOAD_AT_ABILITY,
                 }
+            } else if meta.base75689_api_id == STASIS_WARD_ABILITY {
+                STASIS_WARD_EMIT_ABILITY
             } else {
                 meta.base75689_api_id
             };
@@ -17689,6 +17776,159 @@ mod tests {
                 .iter()
                 .any(|p| p.tags.contains(&50) && p.order.ability == MOVE),
             "slow off-creep Roach must not emit MoveBackRetreat when caught by faster Stalkers: {props:?}"
+        );
+    }
+
+    #[test]
+    fn w28_dropperlord_preserves_unload_1408_seeds_loaded_front_and_overseer_anchors_on_aa_defenders()
+     {
+        let mut data = UnitData::default();
+        for &(id, gr, ar, spd, st) in &[
+            (74u32, 6.0f32, 6.0f32, 4.13f32, false), // Stalker
+            (84, 0.1, 0.0, 3.94, false),             // Probe
+            (893, 0.0, 0.0, 1.27, false),            // OverlordTransport
+            (105, 0.1, 0.0, 6.58, false),            // Zergling
+            (107, 6.0, 6.0, 3.15, false),            // Hydralisk
+            (126, 5.0, 7.0, 1.31, false),            // Queen
+            (129, 0.0, 0.0, 2.62, false),            // Overseer
+            (55, 6.0, 0.0, 3.85, false),             // Banshee (air, 0 air_range)
+            (53, 5.0, 0.0, 5.95, false),             // Hellion (0 air_range)
+            (495, 4.0, 0.0, 5.60, false),            // Oracle
+        ] {
+            data.units.insert(
+                id,
+                UnitType {
+                    ground_range: gr,
+                    air_range: ar,
+                    movement_speed: spd,
+                    structure: st,
+                    ..Default::default()
+                },
+            );
+        }
+        let mut map = test_map([0xff; 32]);
+        map.playable = ((0, 0), (40, 40));
+
+        // 1. Loaded OverlordTransport (893, cargo=8) MUST seed a ProHybrid combat front even
+        //    with zero allied Zerglings left, while empty OverlordTransport (cargo=0) does NOT!
+        let mut w_drop = World {
+            tick: 480,
+            ..Default::default()
+        };
+        let mut loaded_ov = unit(10, 893, 6.0, 8.0);
+        loaded_ov.flying = true;
+        loaded_ov.cargo_space_taken = 8;
+        loaded_ov.cargo_space_max = 8;
+        w_drop.allies.insert(10, loaded_ov.clone());
+        w_drop.enemies.insert(20, unit(20, 84, 10.0, 8.0)); // Probe (cleanly inside 16x16 pathing)
+        w_drop.enemies.insert(21, unit(21, 74, 12.0, 8.0)); // Stalker
+        let fronts_loaded =
+            active_front_clusters_for_policy(&w_drop, &data, &[10], CombatPolicy::ProHybrid);
+        assert_eq!(
+            fronts_loaded.len(),
+            1,
+            "loaded OverlordTransport must seed a ProHybrid combat front"
+        );
+        w_drop.allies.get_mut(&10).unwrap().cargo_space_taken = 0;
+        let fronts_empty =
+            active_front_clusters_for_policy(&w_drop, &data, &[10], CombatPolicy::ProHybrid);
+        assert!(
+            fronts_empty.is_empty(),
+            "empty OverlordTransport must stay excluded from solo ProHybrid front seeding"
+        );
+
+        // 2. Active OVERLORD_UNLOAD_ALL_AT (1408) on loaded OverlordTransport MUST be preserved
+        //    (zero MOVE 16 cancellation or 1408 target-thrashing!) until cargo empties.
+        let mut move_bias = [-10.0_f32; NUM_ACTIONS];
+        move_bias[4] = 8.0; // neural policy strongly prefers Move
+        let st = state_with_synthetic_bundle(CombatPolicy::ProHybrid, 1, None, move_bias, None);
+        w_drop.allies.get_mut(&10).unwrap().cargo_space_taken = 8;
+        w_drop
+            .allies
+            .get_mut(&10)
+            .unwrap()
+            .orders
+            .push(crate::world::Order::point(1408, 10.0, 8.0));
+        let props_keep = st.plan_front(
+            &FramePerception::new(&w_drop),
+            &data,
+            &map,
+            &[10],
+            &[],
+            true,
+        );
+        assert!(
+            !props_keep.iter().any(|p| p.tags.contains(&10)),
+            "in-flight 1408 unload order to a clear point must not be cancelled by MOVE or re-targeted: {props_keep:?}"
+        );
+
+        // 3. cliff29-02 geometry: Overseer detecting 3 cloaked Banshees with 2 Queens at Hatchery
+        //    (south-east) and 1 lone Zergling flanking NORTH-WEST behind the Banshees MUST stay
+        //    anchored on the Queen/AA side (south-east), NEVER flying north-west across Banshees!
+        let mut w_ban = World {
+            tick: 260,
+            ..Default::default()
+        };
+        let mut ov = unit(10, 129, 20.0, 15.0);
+        ov.flying = true;
+        w_ban.allies.insert(10, ov);
+        w_ban.allies.insert(11, unit(11, 126, 20.5, 15.0)); // Queen 1 (AA)
+        w_ban.allies.insert(12, unit(12, 126, 21.0, 16.0)); // Queen 2 (AA)
+        w_ban.allies.insert(13, unit(13, 105, 14.0, 26.0)); // Lone flanking Zergling NORTH of Banshees!
+        for (idx, (bx, by)) in [(15.0, 20.0), (16.0, 21.0), (17.0, 22.0)]
+            .into_iter()
+            .enumerate()
+        {
+            let mut b = unit(100 + idx as u64, 55, bx, by);
+            b.flying = true;
+            b.cloak = 2; // CloakedDetected
+            w_ban.enemies.insert(b.tag, b);
+        }
+        let props_ov = st.plan_front(
+            &FramePerception::new(&w_ban),
+            &data,
+            &map,
+            &[10, 11, 12, 13],
+            &[],
+            true,
+        );
+        if let Some(ov_cmd) = props_ov.iter().find(|p| p.tags.contains(&10)) {
+            let (gx, gy) = ov_cmd.order.point_xy().expect("move point");
+            assert!(
+                gy < 21.0 && gx > 16.0,
+                "Overseer must stay on Queen AA defender side (SE), not follow lone Zergling NW: ({gx:.2}, {gy:.2})"
+            );
+            for &(bx, by) in &[(15.0_f32, 20.0_f32), (16.0, 21.0), (17.0, 22.0)] {
+                assert!(
+                    (gx - bx).hypot(gy - by) <= 10.5,
+                    "Overseer ({gx:.2}, {gy:.2}) must keep all 3 Banshees inside 11t detection"
+                );
+            }
+        }
+
+        // 4. Stasis Ward: ProCombat ability_ready matches live SC2 2505 and emits 2505 (never 2503!).
+        let stasis_meta = AbilityMeta {
+            index: 43,
+            name: "StasisWard".into(),
+            target_kind: "point".into(),
+            base75689_api_id: STASIS_WARD_ABILITY,
+            actor_unit_ids: vec![495],
+            cast_range: 4.0,
+            energy_cost: 50,
+            upgrade_id: 0,
+        };
+        let mut oracle = unit(30, 495, 10.0, 10.0);
+        oracle.flying = true;
+        oracle.energy = 60.0;
+        oracle.ready = Some(vec![1, 16, 2146, 2375, 2505]);
+        assert!(
+            ability_is_legal(&w_drop, &oracle, &stasis_meta),
+            "ability_is_legal must recognize live SC2 BUILD_STASISTRAP (2505) for StasisWard (2503)"
+        );
+        oracle.ready = Some(vec![1, 16, 2146, 2375]);
+        assert!(
+            !ability_is_legal(&w_drop, &oracle, &stasis_meta),
+            "ability_is_legal must reject StasisWard when SC2 ready list omits 2505"
         );
     }
 }

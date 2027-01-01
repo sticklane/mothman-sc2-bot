@@ -5156,10 +5156,11 @@ pub fn play(
                         let db = (b.0 - det.x).hypot(b.1 - det.y);
                         da.total_cmp(&db)
                     });
-                    // Active AA-threat retreat guard (fixes e05 16-Overseer recon feed):
-                    // peel away from nearby Queen/Spore/Turret/Stalker AA before hovering to die,
-                    // unless strictly required to illuminate a live hidden threat with friendly
-                    // army actively fighting next to it.
+                    // Active AA-threat protection + safe detection-edge standoff (#728):
+                    // never fly a detector to 3t inside enemy AA kill range! Hold the safest
+                    // 8.0-9.8t point inside 11.0t detection radius anchored toward friendly AA
+                    // defenders (or home), and peel out via `detector_aa_retreat_point` whenever
+                    // no AA-safe point exists inside detection range or the detector isn't needed.
                     let needed_over_hidden = hidden_anchor.is_some_and(|(hx, hy)| {
                         (hx - det.x).hypot(hy - det.y) <= 13.0
                             && army
@@ -5167,10 +5168,77 @@ pub fn play(
                                 .filter_map(|t| world.allies.get(t))
                                 .any(|a| a.health > 0.0 && (a.x - hx).hypot(a.y - hy) <= 12.0)
                     });
-                    if !needed_over_hidden
-                        && let Some((rx, ry)) =
-                            detector_aa_retreat_point(&world, &data, &map, det, home_pt)
-                    {
+                    let aa_peel = detector_aa_retreat_point(&world, &data, &map, det, home_pt);
+                    if let Some(hpt) = hidden_anchor {
+                        let friendly_anchor = {
+                            let (ax, ay, an) = army
+                                .iter()
+                                .filter_map(|t| world.allies.get(t))
+                                .filter(|a| {
+                                    a.health > 0.0
+                                        && !a.hallucination
+                                        && !world.dead_units.contains(&a.tag)
+                                        && (a.x - hpt.0).hypot(a.y - hpt.1) <= 20.0
+                                        && data
+                                            .units
+                                            .get(&a.kind)
+                                            .is_some_and(|k| k.air_range > 0.0)
+                                })
+                                .fold((0.0_f32, 0.0_f32, 0usize), |(sx, sy, c), a| {
+                                    (sx + a.x, sy + a.y, c + 1)
+                                });
+                            if an > 0 {
+                                Some((ax / an as f32, ay / an as f32))
+                            } else {
+                                army_center.or(home_pt)
+                            }
+                        };
+                        let safe_standoff = detector_hidden_standoff_point(
+                            &world,
+                            &data,
+                            &map,
+                            det,
+                            hpt,
+                            friendly_anchor,
+                            home_pt,
+                        );
+                        let det_dest = if !needed_over_hidden && let Some(rp) = aa_peel {
+                            Some((rp, 1.5_f32, mothman::arbitration::Intent::Escape))
+                        } else if let Some(sp) = safe_standoff {
+                            Some((
+                                sp,
+                                if aa_peel.is_some() { 1.5_f32 } else { 3.5_f32 },
+                                if aa_peel.is_some() {
+                                    mothman::arbitration::Intent::Escape
+                                } else {
+                                    mothman::arbitration::Intent::Routine
+                                },
+                            ))
+                        } else {
+                            aa_peel.map(|rp| (rp, 1.5_f32, mothman::arbitration::Intent::Escape))
+                        };
+                        if let Some(((gx, gy), far_thresh, intent)) = det_dest {
+                            let far = (det.x - gx).hypot(det.y - gy) > far_thresh;
+                            let already_heading = det.orders.first().is_some_and(|o| {
+                                o.ability == 16
+                                    && o.point_xy()
+                                        .is_some_and(|(px, py)| (px - gx).hypot(py - gy) <= 3.5)
+                            });
+                            if far && !already_heading {
+                                external.push(Candidate {
+                                    source: operations::ESCORT,
+                                    intent,
+                                    ability: 16,
+                                    target: Target::Point { x: gx, y: gy },
+                                    tags: vec![det.tag],
+                                    value: 2,
+                                    events: std::num::NonZeroU32::MIN,
+                                });
+                            }
+                        }
+                        continue;
+                    }
+                    if let Some((rx, ry)) = aa_peel {
                         let already_peeling = det.orders.first().is_some_and(|o| {
                             o.ability == 16
                                 && o.point_xy()
@@ -5201,9 +5269,7 @@ pub fn play(
                     } else {
                         None
                     };
-                    let (anchor, standoff) = if let Some(pt) = hidden_anchor {
-                        (Some(pt), 3.0_f32)
-                    } else if let Some(rgoal) = recon_anchor {
+                    let (anchor, standoff) = if let Some(rgoal) = recon_anchor {
                         (Some(rgoal), 6.0_f32)
                     } else {
                         (
@@ -5401,7 +5467,9 @@ pub fn play(
                             u.orders.is_empty()
                                 && !u.lifted()
                                 && !mothman::defense::pro_policy::is_immobile_unit(u, &data)
-                                && (!is_hybrid || !matches!(u.kind, 82 | 126 | 129 | 893))
+                                && (!is_hybrid
+                                    || !(matches!(u.kind, 82 | 126 | 129)
+                                        || (u.kind == 893 && u.cargo_space_taken == 0)))
                         })
                 })
                 .collect();
@@ -6491,6 +6559,101 @@ fn detector_aa_retreat_point(
     ))
 }
 
+/// Compute an AA-safe detection-edge standoff point (`8.0..9.8t`, strictly inside `11.0t`
+/// detector sight radius) around `hidden_pt`, biased toward `friendly_anchor` / `home_pt`.
+/// Returns `None` if visible enemy AA covers the entire `10.0t` disk around `hidden_pt`
+/// so callers peel away alive instead of diving inside AA kill range (#728).
+fn detector_hidden_standoff_point(
+    world: &World,
+    data: &UnitData,
+    map: &MapInfo,
+    det: &mothman::world::Unit,
+    hidden_pt: (f32, f32),
+    friendly_anchor: Option<(f32, f32)>,
+    home_pt: Option<(f32, f32)>,
+) -> Option<(f32, f32)> {
+    let enemy_aa: Vec<((f32, f32), f32)> = world
+        .enemies
+        .values()
+        .filter(|e| {
+            e.health > 0.0
+                && !e.hallucination
+                && !world.dead_units.contains(&e.tag)
+                && mothman::perception::enemy_visible(world, e)
+        })
+        .filter_map(|e| {
+            let k = data.units.get(&e.kind)?;
+            (k.air_range > 0.0).then(|| {
+                (
+                    (e.x, e.y),
+                    (k.air_range + det.radius + e.radius + 1.5).max(7.5),
+                )
+            })
+        })
+        .collect();
+    let ((lo_x, lo_y), (hi_x, hi_y)) = map.playable;
+    let x_min = (lo_x as f32 + 1.5).min(hi_x as f32 - 1.5);
+    let x_max = (hi_x as f32 - 1.5).max(x_min);
+    let y_min = (lo_y as f32 + 1.5).min(hi_y as f32 - 1.5);
+    let y_max = (hi_y as f32 - 1.5).max(y_min);
+    let clamp_pt =
+        |(x, y): (f32, f32)| -> (f32, f32) { (x.clamp(x_min, x_max), y.clamp(y_min, y_max)) };
+
+    let anchor = friendly_anchor.or(home_pt).unwrap_or((det.x, det.y));
+    let adx = anchor.0 - hidden_pt.0;
+    let ady = anchor.1 - hidden_pt.1;
+    let base_angle = if adx.hypot(ady) > 0.5 {
+        ady.atan2(adx)
+    } else {
+        (det.y - hidden_pt.1).atan2(det.x - hidden_pt.0)
+    };
+
+    if enemy_aa.is_empty() {
+        return Some(clamp_pt((
+            hidden_pt.0 + base_angle.cos() * 8.0,
+            hidden_pt.1 + base_angle.sin() * 8.0,
+        )));
+    }
+
+    let min_margin = |pt: (f32, f32)| -> f32 {
+        enemy_aa
+            .iter()
+            .map(|&(aa, req_r)| (pt.0 - aa.0).hypot(pt.1 - aa.1) - req_r)
+            .fold(f32::INFINITY, f32::min)
+    };
+    const ANGLES: [f32; 12] = [
+        0.0,
+        std::f32::consts::FRAC_PI_6,
+        -std::f32::consts::FRAC_PI_6,
+        std::f32::consts::FRAC_PI_3,
+        -std::f32::consts::FRAC_PI_3,
+        std::f32::consts::FRAC_PI_2,
+        -std::f32::consts::FRAC_PI_2,
+        2.0 * std::f32::consts::FRAC_PI_3,
+        -2.0 * std::f32::consts::FRAC_PI_3,
+        5.0 * std::f32::consts::FRAC_PI_6,
+        -5.0 * std::f32::consts::FRAC_PI_6,
+        std::f32::consts::PI,
+    ];
+    let mut best: Option<((f32, f32), f32)> = None;
+    for r in [8.0_f32, 9.0, 9.8] {
+        for off in ANGLES {
+            let ang = base_angle + off;
+            let cand = clamp_pt((hidden_pt.0 + ang.cos() * r, hidden_pt.1 + ang.sin() * r));
+            if (cand.0 - hidden_pt.0).hypot(cand.1 - hidden_pt.1) > 10.2 {
+                continue;
+            }
+            if min_margin(cand) >= 0.25 {
+                let cost = (cand.0 - det.x).hypot(cand.1 - det.y) + (r - 8.0) * 0.5 + off.abs();
+                if best.is_none_or(|(_, bc)| cost < bc) {
+                    best = Some((cand, cost));
+                }
+            }
+        }
+    }
+    best.map(|(pt, _)| pt)
+}
+
 /// Gate specialist Terran upgrades on real unit commitments so Ghost Cloaking is
 /// never researched for 0-1 Ghosts and Drilling Claws is never researched for 1-2 Mines.
 fn terran_special_upgrade_eligible(
@@ -7544,6 +7707,58 @@ mod rejection_tests {
         // Move Queen far outside danger margin (25t away) -> no retreat.
         world.enemies.get_mut(&20).unwrap().x = 75.0;
         assert!(detector_aa_retreat_point(&world, &data, &map, &det, Some((20.0, 50.0))).is_none());
+
+        // W28 (#728): detector_hidden_standoff_point holds ~8.0-9.8t detection edge outside AA
+        // (never diving to 3t!) and returns None when enemy AA blankets the full 10t disk.
+        let standoff_aa_far = detector_hidden_standoff_point(
+            &world,
+            &data,
+            &map,
+            &det,
+            (60.0, 50.0),
+            Some((45.0, 50.0)),
+            Some((20.0, 50.0)),
+        )
+        .expect("distant Queen must allow 8.0-9.8t standoff toward friendly anchor");
+        let d_far = (standoff_aa_far.0 - 60.0).hypot(standoff_aa_far.1 - 50.0);
+        assert!(
+            (7.8..=10.2).contains(&d_far),
+            "standoff must hold 8-10t detection edge, not 3t: {standoff_aa_far:?} (d={d_far:.2})"
+        );
+
+        // Place enemy Queen (air_range 8.0 -> req_r ~11.4t) directly on the hidden threat:
+        // entire 10t disk is inside AA kill range -> must return None so detector peels out alive!
+        world.enemies.get_mut(&20).unwrap().x = 60.0;
+        assert!(
+            detector_hidden_standoff_point(
+                &world,
+                &data,
+                &map,
+                &det,
+                (60.0, 50.0),
+                Some((45.0, 50.0)),
+                Some((20.0, 50.0)),
+            )
+            .is_none(),
+            "AA blanketing the entire 10t detection disk must return None so detector peels safely"
+        );
+
+        // With zero visible enemy AA, holds exact 8.0t detection-edge standoff toward friendly anchor.
+        world.enemies.clear();
+        let standoff_clear = detector_hidden_standoff_point(
+            &world,
+            &data,
+            &map,
+            &det,
+            (60.0, 50.0),
+            Some((45.0, 50.0)),
+            Some((20.0, 50.0)),
+        )
+        .expect("clear hidden threat must yield exact 8.0t standoff");
+        assert!(
+            ((standoff_clear.0 - 60.0).hypot(standoff_clear.1 - 50.0) - 8.0).abs() < 0.2,
+            "zero-AA hidden standoff must hold 8.0t, not 3.0t: {standoff_clear:?}"
+        );
     }
 
     #[test]
