@@ -1,5 +1,12 @@
 # Mothman SC2 Bot Workspace Agent Rules
 
+## 0. Codebase Design Guidelines & Anti-Band-Aid Policy (Authoritative in `docs/DESIGN_GUIDELINES.md`)
+
+- **Read [docs/DESIGN_GUIDELINES.md](docs/DESIGN_GUIDELINES.md) and [ARCHITECTURE-INVARIANTS.md](ARCHITECTURE-INVARIANTS.md) before modifying bot code, model interfaces, or evaluation pipelines.**
+- **Strict Rust vs. Model boundary:** Keep SC2 physics, legality masks, exact mechanics, resource accounting, and formally verified invariants in Rust; keep strategic priorities (upgrades, tech timing, unit mix, map rotations, combat micro) in learned models via direct concrete action heads rather than coarse-bucket translation glue.
+- **Anti-band-aid gate:** Never add a strategic priority `if` guard or symptom patch in Rust when the root cause belongs in a model head, feature, calibration, or training dataset. Tag any temporary migration fallback with `TEMP_MIGRATION_FALLBACK(remove_after:<schema>)` and delete it immediately after `<schema>` ships.
+- **Model & module discipline:** Maintain `3 live actors (MacroMeta, OpsPointer, ProCombat) + 1 unified offline multi-head critic`, retain at most 2 active schemas per loader (current + 1 fallback), and keep matchplay modules split cleanly along `observation -> policy -> legality_and_escrow -> execution`.
+
 ## Keep long training runs efficient
 
 - Start with the current entry in `~/sc2-local-arena/AGENT-HANDOFF.md`. Stop at the next heading. Verify the live job, current revision and relevant results. Read older entries only to answer a specific question. Keep the latest entry short with the revision, evidence path, open process handles and next decision.
