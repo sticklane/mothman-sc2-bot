@@ -2,3 +2,4 @@ import MothmanProofs.Arbitration
 import MothmanProofs.Economy
 import MothmanProofs.Batching
 import MothmanProofs.Rally
+import MothmanProofs.MacroSafety

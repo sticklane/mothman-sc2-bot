@@ -38,6 +38,60 @@ pub fn allow_natural(
     available && approved && safe && staffed && bank >= cost
 }
 
+/// Pure anti-deadlock guard for `Operations::wait_for_support`: preserves opening and
+/// early-midgame ranged support staging while guaranteeing a near-maxed army
+/// (`food_used >= 185` or `force_supply_halves >= 220`, i.e. 110 combat supply) can never
+/// stall waiting on delayed or lost support tech.
+pub const fn should_wait_for_support(
+    wait_for_support: bool,
+    first_departed: bool,
+    reserve: bool,
+    guard_expansion: bool,
+    food_used: u32,
+    force_supply_halves: u32,
+) -> bool {
+    wait_for_support
+        && !first_departed
+        && !reserve
+        && !guard_expansion
+        && food_used < 185
+        && force_supply_halves < 220
+}
+
+/// Race-agnostic calm 3rd+ base mineral reservation guard shared between `macro_plan` and
+/// formal proofs. Never reserves minerals while threatened, raided, sheltered, army-first,
+/// or outmatched on the ground; for Terran/Protoss (400m Command Center / Nexus), reserves
+/// minerals once a healthy standing army exists (>= 16 combat supply) or a mining base is
+/// depleting so continuous WarpGate/Barracks cycling cannot permanently cap at 2 bases.
+#[allow(clippy::too_many_arguments)]
+pub const fn should_protect_third_plus_expansion_minerals(
+    saving_third_plus: bool,
+    threatened: bool,
+    shelter: bool,
+    worker_raid: bool,
+    prefer_army: bool,
+    enemy_ground_exceeds_ours: bool,
+    is_zerg: bool,
+    zerg_army_priority: bool,
+    living_combat_supply_halves: u32,
+    depleted_bases: u32,
+) -> bool {
+    if !saving_third_plus
+        || threatened
+        || shelter
+        || worker_raid
+        || prefer_army
+        || enemy_ground_exceeds_ours
+    {
+        return false;
+    }
+    if is_zerg {
+        !zerg_army_priority
+    } else {
+        living_combat_supply_halves >= 32 || depleted_bases > 0
+    }
+}
+
 /// Compute the effective worker hire target, honoring both physical line limits and
 /// post-opening `MacroMeta` learned worker targets without breaking `<5:00` openings.
 #[allow(clippy::too_many_arguments)]

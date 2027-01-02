@@ -536,11 +536,16 @@ impl Operations {
             {
                 assembled = false;
             }
+            let supply_halves = (supply * 2.0).round() as u32;
             if assembled
-                && self.wait_for_support
-                && !self.first_departed
-                && !self.reserve
-                && !self.guard_expansion
+                && mothman::economy::should_wait_for_support(
+                    self.wait_for_support,
+                    self.first_departed,
+                    self.reserve,
+                    self.guard_expansion,
+                    world.food_used,
+                    supply_halves,
+                )
             {
                 assembled = supported_departure(&force, data);
                 waiting_for_support = !assembled;
@@ -937,6 +942,12 @@ impl Operations {
                 visible
                     .iter()
                     .filter(|u| u.cloak != 1 && !is_creep_tumor(u.kind))
+                    .filter(|u| {
+                        !u.flying
+                            || data.units.get(&u.kind).is_none_or(|k| {
+                                k.structure || k.ground_range > 0.0 || k.air_range > 0.0
+                            })
+                    })
                     .filter(|u| !covered.contains(&u.tag))
                     .filter(|u| !melee_only || !self.spines.covered(origin, xy(u)))
                     .filter(|u| can_engage(u.flying, xy(u)))
@@ -4808,6 +4819,94 @@ mod tests {
                 && c.tags.len() == 10
                 && matches!(c.target, Target::Point { x, y } if (x - 38.0).hypot(y - 30.0) < 2.0)),
             "main army on CreepTumorBurrowed must march straight to real enemy Hatchery: {orders:?}"
+        );
+    }
+
+    #[test]
+    fn w36_maxed_army_never_deadlocks_on_wait_for_support_and_skips_unarmed_overlord() {
+        let mut world = World {
+            tick: 18_000,
+            food_used: 192,
+            ..Default::default()
+        };
+        let mut data = UnitData::default();
+        data.units.insert(
+            86,
+            UnitType {
+                structure: true,
+                ..Default::default()
+            },
+        );
+        data.units.insert(
+            105, // Zergling (melee only)
+            UnitType {
+                ground_range: 0.1,
+                food_required: 0.5,
+                ..Default::default()
+            },
+        );
+        data.units.insert(
+            126, // Queen (air_range > 0, ranged)
+            UnitType {
+                ground_range: 5.0,
+                air_range: 7.0,
+                food_required: 2.0,
+                ..Default::default()
+            },
+        );
+        data.units.insert(
+            106, // Overlord (unarmed flyer)
+            UnitType {
+                ground_range: 0.0,
+                air_range: 0.0,
+                food_required: 0.0,
+                ..Default::default()
+            },
+        );
+        let mut bytes = vec![
+            0x4a, 0xb1, 2, 0x22, 0xae, 2, 0x12, 0xab, 2, 8, 1, 0x12, 4, 8, 48, 16, 48, 0x1a, 0xa0,
+            2,
+        ];
+        bytes.extend(std::iter::repeat_n(0xffu8, 48 * 6));
+        let mut map = MapInfo::decode(&bytes).unwrap();
+        map.start_locations = vec![(8.0, 8.0), (42.0, 42.0)];
+        world.allies.insert(1, unit(1, 86, 8.0, 8.0));
+        // Pure-melee army at 192/200 supply with wait_for_support=true and first_departed=false.
+        let mut army = Vec::new();
+        for tag in 10..26 {
+            world.allies.insert(tag, unit(tag, 105, 10.0, 10.0));
+            army.push(tag);
+        }
+        let mut ops = Operations {
+            wait_for_support: true,
+            first_departed: false,
+            departed: false,
+            ..Default::default()
+        };
+        let mut orders = Vec::new();
+        ops.plan(&world, &data, &map, &army, &mut orders);
+        assert!(
+            ops.first_departed && ops.departed,
+            "near-maxed army (>= 185 supply) must never stay frozen on wait_for_support"
+        );
+        assert!(
+            orders.iter().any(|c| c.ability == ATTACK),
+            "departed near-maxed army must issue an attack route"
+        );
+
+        // With 1 Queen in force plus ground army and ONLY an unarmed enemy Overlord at (16, 16)
+        // (zero structures left), Operations must skip the Overlord and sweep toward (42, 42).
+        world.allies.insert(30, unit(30, 126, 9.0, 9.0));
+        army.push(30);
+        let mut ovie = unit(200, 106, 16.0, 16.0);
+        ovie.flying = true;
+        world.enemies.insert(200, ovie);
+        orders.clear();
+        ops.plan(&world, &data, &map, &army, &mut orders);
+        assert!(
+            orders.iter().any(|c| c.ability == ATTACK
+                && matches!(c.target, Target::Point { x, y } if (x - 42.0).hypot(y - 42.0) < 5.0)),
+            "unarmed Overlord must not hijack sweep away from unscouted enemy start: {orders:?}"
         );
     }
 }

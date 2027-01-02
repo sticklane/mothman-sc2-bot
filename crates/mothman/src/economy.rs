@@ -23,7 +23,7 @@ pub use larva::*;
 pub use macro_invariants::{
     IDEAL_MINERAL_LINE_WORKERS, MINERAL_LINE_HEADROOM, allow_natural, compute_expansion_staffing,
     compute_hire_target, constructing_expansion_worker_headroom, expansion_staff, may_extend,
-    urgent_supply_goal,
+    should_protect_third_plus_expansion_minerals, should_wait_for_support, urgent_supply_goal,
 };
 pub use production_building::*;
 pub use supply::*;

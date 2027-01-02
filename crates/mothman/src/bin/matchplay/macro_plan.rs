@@ -501,10 +501,84 @@ fn ready_study_gas_escrow_utility(cand_u: f32, bank: Resources, price: Resources
     (cand_u / cur_aff) * gas_ready_aff
 }
 
+/// Count active in-flight research orders across completed upgrade structures (excluding
+/// Town Halls and unit producers so unit training never inflates concurrent research count).
+fn active_research_count(world: &World) -> u32 {
+    world
+        .allies
+        .values()
+        .filter(|u| {
+            u.health > 0.0
+                && u.progress >= 1.0
+                && !u.hallucination
+                && !world.dead_units.contains(&u.tag)
+                && !u.orders.is_empty()
+                && matches!(
+                    u.kind,
+                    22 | 26
+                        | 29
+                        | 30
+                        | 37
+                        | 39
+                        | 41
+                        | 63
+                        | 64
+                        | 65
+                        | 68
+                        | 69
+                        | 70
+                        | 72
+                        | 89
+                        | 90
+                        | 91
+                        | 92
+                        | 93
+                        | 94
+                        | 96
+                        | 97
+                        | 102
+                        | 504
+                )
+        })
+        .count() as u32
+}
+
+/// Sum `(total_combat_supply_halves, gas_combat_supply_halves)` across completed alive
+/// friendly combat units (excluding workers, structures, Overlords, Eggs, and Larvae).
+fn living_combat_supply_halves(world: &World, data: &UnitData) -> (u32, u32) {
+    let mut total_halves = 0u32;
+    let mut gas_halves = 0u32;
+    for u in world.allies.values() {
+        if u.health <= 0.0
+            || u.progress < 1.0
+            || u.hallucination
+            || world.dead_units.contains(&u.tag)
+            || matches!(u.kind, 45 | 84 | 103 | 104 | 106 | 128 | 129 | 151)
+        {
+            continue;
+        }
+        let Some(k) = data.units.get(&u.kind) else {
+            continue;
+        };
+        if k.structure || k.food_required <= 0.0 {
+            continue;
+        }
+        let halves = (k.food_required * 2.0).round() as u32;
+        total_halves = total_halves.saturating_add(halves);
+        if k.vespene_cost > 0 {
+            gas_halves = gas_halves.saturating_add(halves);
+        }
+    }
+    (total_halves, gas_halves)
+}
+
+use mothman::local::macro_meta::allows_ready_study_gas_escrow;
+
 pub(super) struct SoftMacroCandidate {
     pub(super) label: &'static str,
     pub(super) utility: f32,
     pub(super) allow_when_threatened: bool,
+    pub(super) allow_gas_escrow: bool,
     pub(super) action: SoftMacroAction,
 }
 
@@ -3625,6 +3699,22 @@ impl Frame {
             hard_save_natural(self.race, build_natural, completed_bases, self.threatened);
         let saving_third_plus =
             saving_third_plus_base(self.race, build_natural, completed_bases, self.threatened);
+        let (living_combat_halves_early, _) = living_combat_supply_halves(world, data);
+        let depleted_bases_early = income::observe(world, self.race).depleted_bases;
+        let enemy_outmatches_ground = enemy_ground_exceeds_ours(world, data);
+        let calm_non_zerg_third_plus_save = self.race != WorkerRace::Zerg
+            && should_protect_third_plus_expansion_minerals(
+                saving_third_plus,
+                self.threatened,
+                self.shelter,
+                self.worker_raid,
+                self.prefer_army,
+                enemy_outmatches_ground,
+                false,
+                false,
+                living_combat_halves_early,
+                depleted_bases_early,
+            );
         // Protoss late-game splash priority: once Robotics Bay is complete and Colossus
         // (either legacy `self.splash` or soft-utility `p_colossus`) is live (< 3 Colossi,
         // not pure-air), protect `200g` gas-only escrow and defer Immortal on the sole open
@@ -3633,6 +3723,7 @@ impl Frame {
         let mut defer_immortal_for_colossus = false;
         let soft_colossus = if self.race == WorkerRace::Protoss
             && !counter_air
+            && !calm_non_zerg_third_plus_save
             && (!self.threatened || midgame_tech_ready)
             && (build_natural == super::natural::Action::Wait || saving_third_plus)
         {
@@ -3653,6 +3744,7 @@ impl Frame {
         };
         if self.race == WorkerRace::Protoss
             && !counter_air
+            && !calm_non_zerg_third_plus_save
             && (!self.threatened || midgame_tech_ready)
             && (build_natural == super::natural::Action::Wait || saving_third_plus)
             && let Some(splash) = self.splash.as_ref().or(soft_colossus)
@@ -3714,6 +3806,7 @@ impl Frame {
         if let Some(plan) = &self.support
             && !(defer_immortal_for_colossus && plan.unit.kind() == 83)
             && !saving_natural
+            && !calm_non_zerg_third_plus_save
             && !need_first
             && !self.pair_due
             && !self.pair_budget
@@ -4171,6 +4264,16 @@ impl Frame {
         if saving_natural {
             return Ok(None);
         }
+        // Calm, unthreatened Terran/Protoss 3rd+ base expansion mineral reservation: once a
+        // healthy standing army exists (>= 16 supply) or a mineral line is depleting, protect
+        // expansion minerals (400m) for ~12s so continuous WarpGate/Barracks cycling cannot
+        // permanently cap the economy at 2 bases (`end#01`/`lad#18`, W36).
+        if calm_non_zerg_third_plus_save && let Some(site) = &self.natural {
+            ledger.protect(Resources {
+                minerals: site.price().minerals,
+                ..Resources::default()
+            });
+        }
         if let Some((step, preserve)) = &self.blink
             && !counter_air
             && (build_natural == super::natural::Action::Wait
@@ -4314,7 +4417,34 @@ impl Frame {
                 .map_or(0.0_f32, |i| self.soft_candidates[i].utility)
                 .max(core_open_floor);
 
-            let gas_income = income::observe(world, self.race).gas;
+            let mining = income::observe(world, self.race);
+            let gas_income = mining.gas;
+            let active_research = active_research_count(world);
+            let (living_combat_halves, gas_combat_halves) =
+                living_combat_supply_halves(world, data);
+            let combat_is_melee_zero_gas = self.combat.price().gas == 0
+                && data
+                    .units
+                    .get(&self.combat.kind())
+                    .is_some_and(|k| k.ground_range <= 2.0);
+            let adv_is_ranged_gas_ready = self.advanced.as_ref().is_some_and(|a| {
+                a.price().gas > 0
+                    && a.prerequisites_ready()
+                    && data
+                        .units
+                        .get(&a.kind())
+                        .is_some_and(|k| k.ground_range > 2.0)
+            });
+            let study_gas_escrow_ok = !self.threatened
+                && allows_ready_study_gas_escrow(
+                    active_research,
+                    mining.ready_bases,
+                    gas_income,
+                    living_combat_halves,
+                    gas_combat_halves,
+                    combat_is_melee_zero_gas,
+                    adv_is_ranged_gas_ready,
+                );
             let mut gas_escrowed = false;
             for idx in ranked {
                 let cand = &self.soft_candidates[idx];
@@ -4343,13 +4473,16 @@ impl Frame {
                 };
                 let is_ready_study =
                     matches!(&cand.action, SoftMacroAction::Upgrade(Step::Study(_, _)));
-                let study_gas_escrow_u = if is_ready_study && !self.threatened && !gas_escrowed {
-                    ready_study_gas_escrow_utility(cand_u, cur_bank, price)
-                } else {
-                    cand_u
-                };
+                let study_escrow_permitted =
+                    !is_ready_study || (study_gas_escrow_ok && cand.allow_gas_escrow);
+                let study_gas_escrow_u =
+                    if is_ready_study && study_escrow_permitted && !gas_escrowed {
+                        ready_study_gas_escrow_utility(cand_u, cur_bank, price)
+                    } else {
+                        cand_u
+                    };
                 let can_ready_study_gas_escrow = is_ready_study
-                    && !self.threatened
+                    && study_escrow_permitted
                     && !gas_escrowed
                     && price.gas > cur_bank.gas
                     && gas_income > 0.0
@@ -4364,7 +4497,7 @@ impl Frame {
                         gas_escrowed = true;
                         continue;
                     }
-                    if !self.threatened && !gas_escrowed {
+                    if study_gas_escrow_ok && !gas_escrowed {
                         continue;
                     }
                     break;
@@ -4388,6 +4521,7 @@ impl Frame {
                     //    HydraliskDen / Evo +1 / BanelingNest / RoboBay / Colossus #1-#3 gas!
                     if !gas_escrowed
                         && (is_tech_or_upg || is_colossus_priority)
+                        && study_escrow_permitted
                         && cand_u >= core_open_floor.max(0.25) * 0.85
                         && price.gas > cur_bank.gas
                         && gas_income > 0.0
@@ -4413,6 +4547,7 @@ impl Frame {
                         cur_bank.gas as f32 / price.gas as f32
                     };
                     if cand_u >= required_floor.max(0.25)
+                        && study_escrow_permitted
                         && m_r >= 0.45
                         && g_r >= 0.45
                         && bank.supply_halves >= price.supply_halves
@@ -4824,11 +4959,18 @@ impl Frame {
             return Ok(None);
         }
         if zerg_saving_third_plus
-            && !self.threatened
-            && !self.worker_raid
-            && !self.prefer_army
-            && !zerg_army_priority
-            && !enemy_ground_exceeds_ours(world, data)
+            && should_protect_third_plus_expansion_minerals(
+                saving_third_plus,
+                self.threatened,
+                self.shelter,
+                self.worker_raid,
+                self.prefer_army,
+                enemy_outmatches_ground,
+                true,
+                zerg_army_priority,
+                living_combat_halves_early,
+                depleted_bases_early,
+            )
             && let Some(site) = &self.natural
         {
             ledger.protect(site.price());
@@ -6146,6 +6288,7 @@ mod tests {
             label: "z_lair",
             utility: 0.90,
             allow_when_threatened: true,
+            allow_gas_escrow: true,
             action: SoftMacroAction::Morph(lair_plan),
         });
         let mut ledger = frame.ledger(&w);
@@ -7448,6 +7591,7 @@ mod tests {
             label: "p_colossus",
             utility: 0.88,
             allow_when_threatened: true,
+            allow_gas_escrow: true,
             action: SoftMacroAction::Support(col),
         });
         let mut ledger_110 = frame.ledger(&world);
@@ -8512,5 +8656,199 @@ mod tests {
             storm_price.gas,
         );
         assert!(ready_study_gas_escrow_utility(broke_u, broke_bank, storm_price) < 0.30);
+    }
+
+    #[test]
+    fn w36_ready_study_gas_escrow_throttles_concurrent_and_protects_gas_army_backbone() {
+        use mothman::world::{Order, Unit, UnitType};
+        // 1. 2-base / low-gas economy caps concurrent gas-escrow at 1 in-flight upgrade,
+        //    preventing Protoss from chaining 4-5 simultaneous upgrade escrows on 2 bases.
+        assert!(allows_ready_study_gas_escrow(0, 2, 8.1, 40, 32, true, true));
+        assert!(
+            !allows_ready_study_gas_escrow(1, 2, 8.1, 40, 32, true, true),
+            "2-base economy must not escrow a 2nd upgrade while 1 is already researching"
+        );
+        // Brand-new 3rd base with < 8.0 gas/s (< 3 saturated geysers) also caps at 1 concurrent escrow.
+        assert!(!allows_ready_study_gas_escrow(
+            1, 3, 7.5, 56, 44, true, true
+        ));
+        // Mature 3+ base economy (>= 8.0 gas/s ~= 3+ saturated geysers, e.g. 3-base Zerg running
+        // Evo + Hydra/Roach speed) allows 2 concurrent escrows, while blocking a 3rd simultaneous escrow.
+        assert!(allows_ready_study_gas_escrow(1, 3, 8.1, 64, 48, true, true));
+        assert!(allows_ready_study_gas_escrow(
+            1, 3, 16.2, 64, 48, true, true
+        ));
+        assert!(!allows_ready_study_gas_escrow(
+            2, 3, 16.2, 64, 48, true, true
+        ));
+
+        // 2. Thin standing army blocks gas escrow so army rebuilds before upgrades lock gas.
+        assert!(!allows_ready_study_gas_escrow(
+            0, 2, 10.8, 24, 24, true, true
+        ));
+        assert!(!allows_ready_study_gas_escrow(
+            0, 3, 16.2, 36, 36, true, true
+        ));
+
+        // 3. Protoss Zealot-spam collapse (5 Stalkers = 20 halves, 18 Zealots = 72 halves ->
+        //    total 92 halves, gas 20 < 28, 92 > 40) blocks gas escrow so Stalkers recover.
+        assert!(
+            !allows_ready_study_gas_escrow(0, 3, 16.2, 92, 20, true, true),
+            "collapsed Protoss ranged gas backbone must stop upgrade gas escrow"
+        );
+        // Healthy Protoss (10 Stalkers + 2 Immortals + 4 Zealots -> total 72, gas 56 >= 28) passes.
+        assert!(allows_ready_study_gas_escrow(
+            0, 3, 16.2, 72, 56, true, true
+        ));
+        // Terran Bio/Tank (Marine is ranged -> combat_is_melee_zero_gas == false) always passes.
+        assert!(allows_ready_study_gas_escrow(
+            0, 3, 16.2, 64, 16, false, true
+        ));
+        // Zerg Ling/Bane without Roach Warren (adv_is_ranged_gas_ready == false) always passes.
+        assert!(allows_ready_study_gas_escrow(
+            0, 3, 16.2, 64, 10, true, false
+        ));
+
+        // 4. active_research_count counts busy research facilities and ignores unit producers.
+        let mut w = World::default();
+        w.allies.insert(
+            1,
+            Unit {
+                tag: 1,
+                kind: 63, // Forge researching +1 Weapons
+                health: 400.0,
+                progress: 1.0,
+                orders: vec![Order {
+                    ability: 1062,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        );
+        w.allies.insert(
+            2,
+            Unit {
+                tag: 2,
+                kind: 62, // Gateway training unit (NOT research)
+                health: 500.0,
+                progress: 1.0,
+                orders: vec![Order {
+                    ability: 917,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        );
+        w.allies.insert(
+            3,
+            Unit {
+                tag: 3,
+                kind: 90, // Evolution Chamber researching +1 Carapace
+                health: 750.0,
+                progress: 1.0,
+                orders: vec![Order {
+                    ability: 1189,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        );
+        assert_eq!(active_research_count(&w), 2);
+
+        // 5. living_combat_supply_halves excludes workers/Overlords/structures and splits gas units.
+        let mut data = UnitData::default();
+        data.units.insert(
+            73,
+            UnitType {
+                food_required: 2.0,
+                mineral_cost: 100,
+                vespene_cost: 0,
+                ..Default::default()
+            },
+        );
+        data.units.insert(
+            74,
+            UnitType {
+                food_required: 2.0,
+                mineral_cost: 125,
+                vespene_cost: 50,
+                ..Default::default()
+            },
+        );
+        data.units.insert(
+            84,
+            UnitType {
+                food_required: 1.0,
+                mineral_cost: 50,
+                vespene_cost: 0,
+                ..Default::default()
+            },
+        );
+        w.allies.insert(
+            10,
+            Unit {
+                tag: 10,
+                kind: 73,
+                health: 100.0,
+                progress: 1.0,
+                ..Default::default()
+            },
+        );
+        w.allies.insert(
+            11,
+            Unit {
+                tag: 11,
+                kind: 74,
+                health: 80.0,
+                progress: 1.0,
+                ..Default::default()
+            },
+        );
+        w.allies.insert(
+            12,
+            Unit {
+                tag: 12,
+                kind: 84, // Probe -> excluded
+                health: 20.0,
+                progress: 1.0,
+                ..Default::default()
+            },
+        );
+        assert_eq!(living_combat_supply_halves(&w, &data), (8, 4));
+    }
+
+    #[test]
+    fn w36_calm_protoss_third_base_mineral_protection_unblocks_two_base_cap() {
+        use mothman::economy::should_protect_third_plus_expansion_minerals;
+        // 1. Calm 2-base Protoss with a healthy army (>= 16 supply = 32 halves) reserves 400m
+        //    so WarpGates cannot permanently drain minerals below Nexus #3 cost.
+        assert!(should_protect_third_plus_expansion_minerals(
+            true, false, false, false, false, false, false, false, 40, 0
+        ));
+        // 2. Depleted main base also unlocks 400m mineral protection even with smaller army.
+        assert!(should_protect_third_plus_expansion_minerals(
+            true, false, false, false, false, false, false, false, 16, 1
+        ));
+        // 3. Thin army (< 16 supply) with non-depleted bases never freezes WarpGates.
+        assert!(!should_protect_third_plus_expansion_minerals(
+            true, false, false, false, false, false, false, false, 24, 0
+        ));
+        // 4. Any active threat, shelter, raid, prefer_army, or enemy ground advantage disables it.
+        assert!(!should_protect_third_plus_expansion_minerals(
+            true, true, false, false, false, false, false, false, 60, 1
+        ));
+        assert!(!should_protect_third_plus_expansion_minerals(
+            true, false, false, false, true, false, false, false, 60, 1
+        ));
+        assert!(!should_protect_third_plus_expansion_minerals(
+            true, false, false, false, false, true, false, false, 60, 1
+        ));
+        // 5. Zerg continues to respect zerg_army_priority.
+        assert!(should_protect_third_plus_expansion_minerals(
+            true, false, false, false, false, false, true, false, 10, 0
+        ));
+        assert!(!should_protect_third_plus_expansion_minerals(
+            true, false, false, false, false, false, true, true, 80, 1
+        ));
     }
 }

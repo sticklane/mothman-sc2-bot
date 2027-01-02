@@ -448,6 +448,7 @@ pub fn play(
         return Ok(json!({"mode":"idle", "requested":requested, "actions":0, "end_tick":tick}));
     }
     let (map, data) = game.load()?;
+    let map_arc = std::sync::Arc::new(map.clone());
     let opponent = game.opponent_requested();
     let mut resolved_opponent =
         opponent.filter(|&r| r != mothman::transport::game::Sc2Race::Random);
@@ -1022,6 +1023,7 @@ pub fn play(
         }
         world.wall.clone_from(&stats.wall);
         world.playable = Some(map.playable);
+        world.map_info = Some(std::sync::Arc::clone(&map_arc));
         let race = race.ok_or("missing initial race")?;
         if !is_tactical_drill && shadow_book.is_none() {
             let cur_home = mothman::local::building::home_hall(&world).map(|h| (h.x, h.y));
@@ -2099,6 +2101,7 @@ pub fn play(
                     label,
                     utility: 0.0,
                     allow_when_threatened,
+                    allow_gas_escrow: true,
                     action,
                 };
                 let cost = cand.price();
@@ -2607,9 +2610,22 @@ pub fn play(
                             macro_plan::SoftMacroAction::Unit(nuke),
                         );
                     }
+                    let combat_shield_status = combat_shield
+                        .as_mut()
+                        .map(|p| p.observe(&world, &mut stats));
+                    let combat_shield_done_or_started =
+                        world.upgrades.contains(&research::COMBAT_SHIELD)
+                            || matches!(
+                                combat_shield_status,
+                                Some(
+                                    research::Status::Pending
+                                        | research::Status::Started
+                                        | research::Status::Complete
+                                )
+                            );
                     if (world.upgrades.contains(&research::STIM) || stats.stim_order.is_some())
-                        && let Some(project) = combat_shield.as_mut()
-                        && project.observe(&world, &mut stats) == research::Status::Available
+                        && combat_shield_status == Some(research::Status::Available)
+                        && let Some(project) = combat_shield.as_ref()
                         && let Some(step) =
                             research::Step::observe(project.goal, &world, &data, &frame.combat)
                     {
@@ -2644,10 +2660,10 @@ pub fn play(
                         count_units_or_training(&world, &data, &[689, 734], &[28], &[689], None);
                     let hellion_total =
                         count_units_or_training(&world, &data, &[53, 484], &[27], &[53, 484], None);
-                    let terran_inf_2_2_done = world
+                    let terran_inf_3_3_done = world
                         .upgrades
-                        .contains(&research::TERRAN_INFANTRY_WEAPONS_2)
-                        && world.upgrades.contains(&research::TERRAN_INFANTRY_ARMOR_2);
+                        .contains(&research::TERRAN_INFANTRY_WEAPONS_3)
+                        && world.upgrades.contains(&research::TERRAN_INFANTRY_ARMOR_3);
                     for project in &mut special_upgrades {
                         if project.observe(&world, &mut stats) != research::Status::Available {
                             continue;
@@ -2661,6 +2677,10 @@ pub fn play(
                                 | research::HI_SEC_AUTO_TRACKING
                                 | research::TERRAN_BUILDING_ARMOR
                         );
+                        let is_engbay_luxury = matches!(
+                            id,
+                            research::HI_SEC_AUTO_TRACKING | research::TERRAN_BUILDING_ARMOR
+                        );
                         let eligible = if ready_only {
                             terran_ready_facility_upgrade_eligible(
                                 id,
@@ -2669,12 +2689,14 @@ pub fn play(
                                 liberator_total,
                                 has_fusion_core,
                                 hellion_total,
-                                terran_inf_2_2_done,
+                                terran_inf_3_3_done,
+                                bio_count,
                             )
                         } else {
                             terran_special_upgrade_eligible(
                                 id,
                                 marauder_count,
+                                combat_shield_done_or_started,
                                 ghost_total,
                                 has_ghost_acad,
                                 has_armory,
@@ -2746,14 +2768,19 @@ pub fn play(
                             research::Step::observe_investment(project.goal, &world, &data, 300)
                         };
                         if let Some(step) = step {
-                            let p = study_adjusted_prob(
-                                &step,
-                                meta_adv.active,
-                                raw_p,
-                                base_rate,
-                                frame.core_army_prob,
-                                fallback,
-                            );
+                            let p = if is_engbay_luxury {
+                                if meta_adv.active { raw_p } else { fallback }
+                            } else {
+                                study_adjusted_prob(
+                                    &step,
+                                    meta_adv.active,
+                                    raw_p,
+                                    base_rate,
+                                    frame.core_army_prob,
+                                    fallback,
+                                )
+                            };
+                            let prev_len = frame.soft_candidates.len();
                             push_soft(
                                 &mut frame,
                                 label,
@@ -2763,6 +2790,12 @@ pub fn play(
                                 false,
                                 macro_plan::SoftMacroAction::Upgrade(step),
                             );
+                            if is_engbay_luxury
+                                && frame.soft_candidates.len() > prev_len
+                                && let Some(last) = frame.soft_candidates.last_mut()
+                            {
+                                last.allow_gas_escrow = false;
+                            }
                         }
                     }
                     if let Some(step) = pick_upgrade_chain_step(
@@ -3181,10 +3214,7 @@ pub fn play(
                         0.50
                     };
                     let meta_lab_p = meta_marauder_p.max(meta_prod_p * 0.75);
-                    let learned_rax_r_share =
-                        (meta_adv.active && meta_adv.has_addon_targets).then(|| {
-                            meta_adv.eco_targets[mm::ECO_TERRAN_RAX_REACTOR_SHARE].clamp(0.0, 1.0)
-                        });
+                    let learned_rax_r_share = meta_adv.terran_rax_reactor_share();
                     if let Some((p, scale)) = terran_rax_lab_plan(
                         rax_total,
                         rax_labs,
@@ -3226,10 +3256,7 @@ pub fn play(
                             macro_plan::SoftMacroAction::Unit(reactor),
                         );
                     }
-                    if meta_adv.active && meta_adv.has_addon_targets {
-                        let learned_fsp_r_share = meta_adv.eco_targets
-                            [mm::ECO_TERRAN_FAC_SP_REACTOR_SHARE]
-                            .clamp(0.0, 1.0);
+                    if let Some(learned_fsp_r_share) = meta_adv.terran_fac_sp_reactor_share() {
                         let mut fsp_total = 0usize;
                         let mut fsp_labs = 0usize;
                         let mut fsp_reactors = 0usize;
@@ -3492,63 +3519,9 @@ pub fn play(
                             && !world.dead_units.contains(&u.tag)
                     });
                     if world.upgrades.contains(&research::WARP_GATE_RESEARCH) {
-                        let (mut air_cnt, mut air_invest) = (0u32, 0u32);
-                        let ability_is = |ab: u32, kind: u32| {
-                            data.units.get(&kind).is_some_and(|t| t.ability == ab)
-                        };
-                        for u in world.allies.values().filter(|u| {
-                            u.health > 0. && !u.hallucination && !world.dead_units.contains(&u.tag)
-                        }) {
-                            match u.kind {
-                                78 => {
-                                    air_cnt += 1;
-                                    air_invest += 250;
-                                }
-                                80 => {
-                                    air_cnt += 1;
-                                    air_invest += 400;
-                                }
-                                495 => {
-                                    air_cnt += 1;
-                                    air_invest += 300;
-                                }
-                                79 => {
-                                    air_cnt += 1;
-                                    air_invest += 600;
-                                }
-                                496 => {
-                                    air_cnt += 1;
-                                    air_invest += 425;
-                                }
-                                10 => {
-                                    air_cnt += 1;
-                                    air_invest += 800;
-                                }
-                                67 => {
-                                    for o in &u.orders {
-                                        if ability_is(o.ability, 78) {
-                                            air_cnt += 1;
-                                            air_invest += 250;
-                                        } else if ability_is(o.ability, 80) {
-                                            air_cnt += 1;
-                                            air_invest += 400;
-                                        } else if ability_is(o.ability, 495) {
-                                            air_cnt += 1;
-                                            air_invest += 300;
-                                        } else if ability_is(o.ability, 79) {
-                                            air_cnt += 1;
-                                            air_invest += 600;
-                                        } else if ability_is(o.ability, 496) {
-                                            air_cnt += 1;
-                                            air_invest += 425;
-                                        }
-                                    }
-                                }
-                                _ => {}
-                            }
-                        }
-                        if air_cnt >= 2
-                            && air_invest >= 450
+                        let (air_cnt, air_invest) = protoss_air_weapon_investment(&world, &data);
+                        if air_cnt >= 3
+                            && air_invest >= 600
                             && let Some(step) = pick_ready_upgrade_chain_step(
                                 &mut air_weapons_chain,
                                 &mut air_armor_chain,
@@ -3560,10 +3533,11 @@ pub fn play(
                                 UpgradeChainOrder::WeaponsFirst,
                             )
                         {
-                            let raw_p = meta_adv.research_probs[mm::RES_ATK_ARM_1]
-                                .max(meta_adv.research_probs[mm::RES_ATK_ARM_2_3])
-                                .max(meta_adv.research_probs[mm::RES_AIR_AA_TECH])
-                                .max(meta_adv.intent_probs[mm::INTENT_TECH_UPG]);
+                            let raw_p = protoss_air_upgrade_raw_prob(
+                                meta_adv.research_probs[mm::RES_AIR_AA_TECH],
+                                meta_adv.comp_probs[mm::COMP_PHOENIX],
+                                meta_adv.comp_probs[mm::COMP_TEMPEST_CARRIER],
+                            );
                             let p = study_adjusted_prob(
                                 &step,
                                 meta_adv.active,
@@ -3603,6 +3577,7 @@ pub fn play(
                             macro_plan::SoftMacroAction::Upgrade(step),
                         );
                     }
+                    let mut colossus_plan_active = false;
                     if has_robo
                         && let Some(col) = support_tech::Plan::observe_colossus(&world, &data)
                     {
@@ -3621,6 +3596,7 @@ pub fn play(
                             meta_adv.research_probs[mm::RES_SPLASH_TECH],
                             meta_adv.intent_probs[mm::INTENT_TECH_UPG],
                         );
+                        colossus_plan_active = p > 0.0;
                         push_soft(
                             &mut frame,
                             "p_colossus",
@@ -4062,6 +4038,21 @@ pub fn play(
                     let tempest_total =
                         count_units_or_training(&world, &data, &[496], &[67], &[496], None);
                     let has_colossus_or_pending = colossus_or_pending(&world, &data);
+                    let has_etl_complete =
+                        world.upgrades.contains(&research::EXTENDED_THERMAL_LANCE);
+                    let completed_nexuses = world
+                        .allies
+                        .values()
+                        .filter(|u| {
+                            u.kind == 59
+                                && u.health > 0.
+                                && u.progress >= 1.
+                                && !u.hallucination
+                                && !world.dead_units.contains(&u.tag)
+                        })
+                        .count() as u32;
+                    let archon_or_immortal_total =
+                        count_units_or_training(&world, &data, &[83, 141], &[71], &[83], None);
                     for project in &mut special_upgrades {
                         if project.observe(&world, &mut stats) != research::Status::Available {
                             continue;
@@ -4074,7 +4065,16 @@ pub fn play(
                                 | research::PHOENIX_RANGE
                                 | research::TEMPEST_GROUND_ATTACK
                         );
-                        let (eligible, label, raw_p, base_rate, fallback, allow_threat) = match id {
+                        let (
+                            eligible,
+                            label,
+                            raw_p,
+                            base_rate,
+                            fallback,
+                            allow_threat,
+                            lift_study,
+                            allow_gas_escrow,
+                        ) = match id {
                             research::EXTENDED_THERMAL_LANCE => (
                                 has_robo_bay && has_colossus_or_pending,
                                 "p_lance",
@@ -4083,6 +4083,8 @@ pub fn play(
                                 mm::RESEARCH_HEAD_BASE_RATES[mm::RES_SPLASH_TECH],
                                 0.60,
                                 false,
+                                true,
+                                true,
                             ),
                             research::PSI_STORM => (
                                 has_templar_arch,
@@ -4092,17 +4094,18 @@ pub fn play(
                                 mm::RESEARCH_HEAD_BASE_RATES[mm::RES_SPLASH_TECH],
                                 0.85,
                                 true,
+                                true,
+                                true,
                             ),
                             research::GRAVITIC_DRIVE => (
-                                protoss_ready_facility_upgrade_eligible(
-                                    id,
+                                protoss_gravitic_drive_eligible(
                                     has_robo_bay,
-                                    has_dark_shrine,
-                                    has_fleet_beacon,
                                     warp_prism_total,
-                                    dt_total,
-                                    phoenix_total,
-                                    tempest_total,
+                                    has_etl_complete,
+                                    has_colossus_or_pending,
+                                    colossus_plan_active,
+                                    completed_nexuses,
+                                    archon_or_immortal_total,
                                 ),
                                 "p_gravitic_drive",
                                 meta_adv.research_probs[mm::RES_CORE_UNIT]
@@ -4110,6 +4113,8 @@ pub fn play(
                                 mm::RESEARCH_HEAD_BASE_RATES[mm::RES_CORE_UNIT],
                                 0.55,
                                 false,
+                                has_etl_complete,
+                                has_etl_complete,
                             ),
                             research::DARK_TEMPLAR_BLINK => (
                                 protoss_ready_facility_upgrade_eligible(
@@ -4128,6 +4133,8 @@ pub fn play(
                                 mm::RESEARCH_HEAD_BASE_RATES[mm::RES_DETECT_TECH],
                                 0.50,
                                 false,
+                                true,
+                                true,
                             ),
                             research::PHOENIX_RANGE => (
                                 protoss_ready_facility_upgrade_eligible(
@@ -4146,6 +4153,8 @@ pub fn play(
                                 mm::RESEARCH_HEAD_BASE_RATES[mm::RES_AIR_AA_TECH],
                                 0.55,
                                 false,
+                                true,
+                                true,
                             ),
                             research::TEMPEST_GROUND_ATTACK => (
                                 protoss_ready_facility_upgrade_eligible(
@@ -4164,8 +4173,10 @@ pub fn play(
                                 mm::RESEARCH_HEAD_BASE_RATES[mm::RES_AIR_AA_TECH],
                                 0.55,
                                 false,
+                                true,
+                                true,
                             ),
-                            _ => (false, "", 0.0, 0.10, 0.0, false),
+                            _ => (false, "", 0.0, 0.10, 0.0, false, false, false),
                         };
                         let step = if !eligible {
                             None
@@ -4180,14 +4191,21 @@ pub fn play(
                             )
                         };
                         if let Some(step) = step {
-                            let p = study_adjusted_prob(
-                                &step,
-                                meta_adv.active,
-                                raw_p,
-                                base_rate,
-                                frame.core_army_prob,
-                                fallback,
-                            );
+                            let p = if lift_study {
+                                study_adjusted_prob(
+                                    &step,
+                                    meta_adv.active,
+                                    raw_p,
+                                    base_rate,
+                                    frame.core_army_prob,
+                                    fallback,
+                                )
+                            } else if meta_adv.active {
+                                raw_p
+                            } else {
+                                fallback
+                            };
+                            let before_len = frame.soft_candidates.len();
                             push_soft(
                                 &mut frame,
                                 label,
@@ -4197,6 +4215,9 @@ pub fn play(
                                 allow_threat,
                                 macro_plan::SoftMacroAction::Upgrade(step),
                             );
+                            if !allow_gas_escrow && frame.soft_candidates.len() > before_len {
+                                frame.soft_candidates.last_mut().unwrap().allow_gas_escrow = false;
+                            }
                         }
                     }
                     let bat_cnt = world
@@ -4387,6 +4408,7 @@ pub fn play(
                     label: "z_lair",
                     utility: u,
                     allow_when_threatened: true,
+                    allow_gas_escrow: true,
                     action: macro_plan::SoftMacroAction::Morph(lair_plan),
                 });
             }
@@ -4509,6 +4531,7 @@ pub fn play(
                             label,
                             utility: 0.0,
                             allow_when_threatened,
+                            allow_gas_escrow: true,
                             action,
                         };
                         let cost = cand.price();
@@ -8022,18 +8045,20 @@ fn detector_hidden_standoff_point(
     best.map(|(pt, _)| pt)
 }
 
-/// Gate specialist Terran upgrades on real unit commitments so Ghost Cloaking is
-/// never researched for 0-1 Ghosts and Drilling Claws is never researched for 1-2 Mines.
+/// Gate specialist Terran upgrades on real unit commitments and TechLab ordering so
+/// Concussive Shells never jumps ahead of Combat Shield or fires on 1-2 Marauders, Ghost
+/// Cloaking never researches for 0-1 Ghosts, and Drilling Claws requires >= 3 Mines.
 fn terran_special_upgrade_eligible(
     upgrade_id: u32,
     marauder_count: usize,
+    combat_shield_done_or_started: bool,
     ghost_total: u32,
     has_ghost_acad: bool,
     has_armory: bool,
     mine_total: u32,
 ) -> bool {
     match upgrade_id {
-        research::CONCUSSIVE_SHELLS => marauder_count >= 1,
+        research::CONCUSSIVE_SHELLS => combat_shield_done_or_started && marauder_count >= 3,
         research::PERSONAL_CLOAKING => has_ghost_acad && ghost_total >= 2,
         research::DRILLING_CLAWS => has_armory && mine_total >= 3,
         _ => false,
@@ -8041,7 +8066,9 @@ fn terran_special_upgrade_eligible(
 }
 
 /// Gate Terran ready-facility-only Base75689 upgrades strictly on existing beneficiary
-/// commitments and timing prerequisites (never constructs a facility solely for upgrades).
+/// commitments and timing prerequisites (never constructs a facility solely for upgrades,
+/// and never lets Engineering Bay luxury turret/armor upgrades starve Bio +3/+3).
+#[allow(clippy::too_many_arguments)]
 fn terran_ready_facility_upgrade_eligible(
     upgrade_id: u32,
     tick: u32,
@@ -8049,18 +8076,54 @@ fn terran_ready_facility_upgrade_eligible(
     liberator_total: u32,
     has_fusion_core: bool,
     hellion_total: u32,
-    infantry_2_2_done: bool,
+    infantry_3_3_done: bool,
+    bio_count: f32,
 ) -> bool {
     match upgrade_id {
         research::BANSHEE_CLOAK => banshee_total >= 1,
         research::LIBERATOR_AG_RANGE => has_fusion_core && liberator_total >= 2,
         research::HIGH_CAPACITY_BARRELS => hellion_total >= 4,
         research::HI_SEC_AUTO_TRACKING | research::TERRAN_BUILDING_ARMOR => {
-            tick >= 13_440 && infantry_2_2_done
+            tick >= 13_440 && (infantry_3_3_done || bio_count < 8.0)
         }
         _ => false,
     }
 }
+
+/// Count weapon-scaling Protoss combat air units (Phoenix 78, VoidRay 80, Carrier 79,
+/// Tempest 496, Mothership 10 plus Stargate training orders), strictly EXCLUDING Oracles (495)
+/// whose Pulsar Beam is a spell that gains 0 damage from Air Weapons.
+fn protoss_air_weapon_investment(world: &World, data: &UnitData) -> (u32, u32) {
+    let mut air_cnt = 0u32;
+    let mut air_invest = 0u32;
+    let ability_is = |ab: u32, kind: u32| data.units.get(&kind).is_some_and(|t| t.ability == ab);
+    for u in world
+        .allies
+        .values()
+        .filter(|u| u.health > 0. && !u.hallucination && !world.dead_units.contains(&u.tag))
+    {
+        if let Some(val) = mothman::local::macro_meta::protoss_air_weapon_unit_value(u.kind) {
+            air_cnt += 1;
+            air_invest += val;
+        } else if u.kind == 67 {
+            for o in &u.orders {
+                for kind in [78u32, 80, 79, 496] {
+                    if ability_is(o.ability, kind)
+                        && let Some(val) =
+                            mothman::local::macro_meta::protoss_air_weapon_unit_value(kind)
+                    {
+                        air_cnt += 1;
+                        air_invest += val;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    (air_cnt, air_invest)
+}
+
+use mothman::local::macro_meta::{protoss_air_upgrade_raw_prob, protoss_gravitic_drive_eligible};
 
 /// Gate Protoss ready-facility-only Base75689 upgrades strictly on completed facilities
 /// and live/in-flight beneficiary unit commitments.
@@ -9420,10 +9483,39 @@ mod rejection_tests {
     #[test]
     fn w14_terran_upgrade_gates_and_comp_diversity_helpers() {
         use mothman::transport::game::Sc2Race;
-        // Deliverable #2: PersonalCloaking requires >= 2 Ghosts, DrillingClaws >= 3 Mines.
+        // Deliverable #2: ConcussiveShells requires CombatShield done/started & >= 3 Marauders,
+        // PersonalCloaking requires >= 2 Ghosts, DrillingClaws >= 3 Mines.
+        assert!(!terran_special_upgrade_eligible(
+            research::CONCUSSIVE_SHELLS,
+            3,
+            false,
+            0,
+            false,
+            false,
+            0
+        ));
+        assert!(!terran_special_upgrade_eligible(
+            research::CONCUSSIVE_SHELLS,
+            2,
+            true,
+            0,
+            false,
+            false,
+            0
+        ));
+        assert!(terran_special_upgrade_eligible(
+            research::CONCUSSIVE_SHELLS,
+            3,
+            true,
+            0,
+            false,
+            false,
+            0
+        ));
         assert!(!terran_special_upgrade_eligible(
             research::PERSONAL_CLOAKING,
             0,
+            true,
             0,
             true,
             true,
@@ -9432,6 +9524,7 @@ mod rejection_tests {
         assert!(!terran_special_upgrade_eligible(
             research::PERSONAL_CLOAKING,
             0,
+            true,
             1,
             true,
             true,
@@ -9440,6 +9533,7 @@ mod rejection_tests {
         assert!(terran_special_upgrade_eligible(
             research::PERSONAL_CLOAKING,
             0,
+            true,
             2,
             true,
             true,
@@ -9448,6 +9542,7 @@ mod rejection_tests {
         assert!(!terran_special_upgrade_eligible(
             research::DRILLING_CLAWS,
             0,
+            true,
             0,
             false,
             true,
@@ -9456,6 +9551,7 @@ mod rejection_tests {
         assert!(terran_special_upgrade_eligible(
             research::DRILLING_CLAWS,
             0,
+            true,
             0,
             false,
             true,
@@ -10803,7 +10899,8 @@ mod rejection_tests {
             0,
             false,
             0,
-            false
+            false,
+            12.0
         ));
         assert!(terran_ready_facility_upgrade_eligible(
             research::BANSHEE_CLOAK,
@@ -10812,7 +10909,8 @@ mod rejection_tests {
             0,
             false,
             0,
-            false
+            false,
+            12.0
         ));
         assert!(!terran_ready_facility_upgrade_eligible(
             research::LIBERATOR_AG_RANGE,
@@ -10821,7 +10919,8 @@ mod rejection_tests {
             2,
             false,
             0,
-            false
+            false,
+            12.0
         ));
         assert!(!terran_ready_facility_upgrade_eligible(
             research::LIBERATOR_AG_RANGE,
@@ -10830,7 +10929,8 @@ mod rejection_tests {
             1,
             true,
             0,
-            false
+            false,
+            12.0
         ));
         assert!(terran_ready_facility_upgrade_eligible(
             research::LIBERATOR_AG_RANGE,
@@ -10839,7 +10939,8 @@ mod rejection_tests {
             2,
             true,
             0,
-            false
+            false,
+            12.0
         ));
         assert!(!terran_ready_facility_upgrade_eligible(
             research::HIGH_CAPACITY_BARRELS,
@@ -10848,7 +10949,8 @@ mod rejection_tests {
             0,
             false,
             3,
-            false
+            false,
+            12.0
         ));
         assert!(terran_ready_facility_upgrade_eligible(
             research::HIGH_CAPACITY_BARRELS,
@@ -10857,7 +10959,8 @@ mod rejection_tests {
             0,
             false,
             4,
-            false
+            false,
+            12.0
         ));
         assert!(!terran_ready_facility_upgrade_eligible(
             research::HI_SEC_AUTO_TRACKING,
@@ -10866,8 +10969,10 @@ mod rejection_tests {
             0,
             false,
             0,
-            true
+            true,
+            20.0
         ));
+        // Bio armies (>= 8 bio) must finish +3/+3 before EngBay luxury upgrades.
         assert!(!terran_ready_facility_upgrade_eligible(
             research::HI_SEC_AUTO_TRACKING,
             14_000,
@@ -10875,7 +10980,8 @@ mod rejection_tests {
             0,
             false,
             0,
-            false
+            false,
+            12.0
         ));
         assert!(terran_ready_facility_upgrade_eligible(
             research::HI_SEC_AUTO_TRACKING,
@@ -10884,7 +10990,8 @@ mod rejection_tests {
             0,
             false,
             0,
-            true
+            true,
+            20.0
         ));
         assert!(terran_ready_facility_upgrade_eligible(
             research::TERRAN_BUILDING_ARMOR,
@@ -10893,7 +11000,19 @@ mod rejection_tests {
             0,
             false,
             0,
-            true
+            true,
+            20.0
+        ));
+        // Pure mech (< 8 bio) may still research EngBay upgrades after 10:00 without +3/+3 bio.
+        assert!(terran_ready_facility_upgrade_eligible(
+            research::TERRAN_BUILDING_ARMOR,
+            13_440,
+            0,
+            0,
+            false,
+            0,
+            false,
+            4.0
         ));
 
         assert!(!protoss_ready_facility_upgrade_eligible(
@@ -11056,5 +11175,142 @@ mod rejection_tests {
             count_units_or_training(&cw, &count_data, &[76], &[62, 133], &[76], Some(1417)),
             2
         );
+    }
+
+    #[test]
+    fn w36_protoss_air_excludes_oracles_and_gravitic_drive_defers_behind_etl() {
+        use mothman::world::{Order, Unit, UnitType};
+        // 1. Oracles (495) must NEVER count toward Protoss Air Weapons eligibility.
+        let mut data = UnitData::default();
+        data.units.insert(
+            78,
+            UnitType {
+                ability: 946,
+                ..Default::default()
+            },
+        );
+        data.units.insert(
+            495,
+            UnitType {
+                ability: 954,
+                ..Default::default()
+            },
+        );
+        data.units.insert(
+            80,
+            UnitType {
+                ability: 950,
+                ..Default::default()
+            },
+        );
+        let mut w = World::default();
+        for tag in 1..=2 {
+            w.allies.insert(
+                tag,
+                Unit {
+                    tag,
+                    kind: 495, // Oracle (spell Pulsar Beam, 0 air-weapon scaling)
+                    health: 100.0,
+                    progress: 1.0,
+                    ..Default::default()
+                },
+            );
+        }
+        w.allies.insert(
+            3,
+            Unit {
+                tag: 3,
+                kind: 78, // 1 Phoenix
+                health: 120.0,
+                progress: 1.0,
+                ..Default::default()
+            },
+        );
+        w.allies.insert(
+            4,
+            Unit {
+                tag: 4,
+                kind: 67, // Stargate training another Oracle (must still be excluded!)
+                health: 600.0,
+                progress: 1.0,
+                orders: vec![Order {
+                    ability: 954,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        );
+        let (cnt_oracle_heavy, invest_oracle_heavy) = protoss_air_weapon_investment(&w, &data);
+        assert_eq!(cnt_oracle_heavy, 1);
+        assert_eq!(invest_oracle_heavy, 250);
+        assert!(cnt_oracle_heavy < 3);
+
+        // Adding 2 Void Rays (or 1 live + 1 training on Stargate) reaches >= 3 combat air units.
+        w.allies.insert(
+            5,
+            Unit {
+                tag: 5,
+                kind: 80,
+                health: 150.0,
+                progress: 1.0,
+                ..Default::default()
+            },
+        );
+        w.allies.get_mut(&4).unwrap().orders.push(Order {
+            ability: 950,
+            ..Default::default()
+        });
+        let (cnt_fleet, invest_fleet) = protoss_air_weapon_investment(&w, &data);
+        assert_eq!(cnt_fleet, 3);
+        assert!(invest_fleet >= 600);
+
+        // 2. Air upgrade raw prob ignores ground heads; quiet air heads suppress via model dominance.
+        let quiet_air = protoss_air_upgrade_raw_prob(0.01, 0.01, 0.01);
+        assert_eq!(
+            mothman::local::macro_meta::ready_facility_upgrade_prob(
+                true,
+                quiet_air,
+                mothman::local::macro_meta::RESEARCH_HEAD_BASE_RATES
+                    [mothman::local::macro_meta::RES_AIR_AA_TECH],
+                0.55,
+                0.55,
+            ),
+            0.0
+        );
+        let active_air = protoss_air_upgrade_raw_prob(0.01, 0.02, 0.30);
+        assert!(
+            mothman::local::macro_meta::ready_facility_upgrade_prob(
+                true,
+                active_air,
+                mothman::local::macro_meta::RESEARCH_HEAD_BASE_RATES
+                    [mothman::local::macro_meta::RES_AIR_AA_TECH],
+                0.55,
+                0.55,
+            ) > 0.70
+        );
+
+        // 3. GraviticDrive NEVER jumps RoboBay queue ahead of ExtendedThermalLance while
+        //    Colossus exists/is pending or RoboBay has an active Colossus plan.
+        assert!(!protoss_gravitic_drive_eligible(
+            true, 1, false, true, false, 3, 4
+        ));
+        assert!(!protoss_gravitic_drive_eligible(
+            true, 1, false, false, true, 3, 4
+        ));
+        // On 2 bases with no ETL and < 2 Archons/Immortals (even without Colossus plan) -> blocked.
+        assert!(!protoss_gravitic_drive_eligible(
+            true, 1, false, false, false, 2, 1
+        ));
+        // Once ExtendedThermalLance is complete -> allowed cleanly!
+        assert!(protoss_gravitic_drive_eligible(
+            true, 1, true, true, true, 2, 1
+        ));
+        // Non-Colossus RoboBay (e.g. Disruptor/Prism-drop) on 3+ bases or >= 2 Archons/Immortals -> allowed.
+        assert!(protoss_gravitic_drive_eligible(
+            true, 1, false, false, false, 3, 0
+        ));
+        assert!(protoss_gravitic_drive_eligible(
+            true, 1, false, false, false, 2, 2
+        ));
     }
 }

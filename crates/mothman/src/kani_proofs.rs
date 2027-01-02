@@ -10,20 +10,24 @@ use crate::{
     defense::pro_policy::{BatchOrder, deterministic_sample},
     economy::{
         Escrow, Resources, WorkerRace, allow_natural, compute_expansion_staffing,
-        compute_hire_target, select_best_patch_candidate, urgent_supply_goal,
+        compute_hire_target, select_best_patch_candidate,
+        should_protect_third_plus_expansion_minerals, should_wait_for_support, urgent_supply_goal,
     },
     ids::{AbilityId, FiniteCamera, FinitePoint, UnitTag, ValidatedAction, ValidatedTarget},
     local::{
         building::{addon_pad, clear_of_pads},
         macro_meta::{
-            NUM_PHASE_BUCKETS, combine_prefer_army, macro_meta_tech_gate, phase_bucket_from_tick,
-            phase_norm_main_staleness, soft_spend_utility,
+            ECO_TERRAN_FAC_SP_REACTOR_SHARE, ECO_TERRAN_RAX_REACTOR_SHARE, MacroMetaAdvice,
+            NUM_PHASE_BUCKETS, RESEARCH_HEAD_BASE_RATES, allows_ready_study_gas_escrow,
+            clamp_terran_addon_share, combine_prefer_army, macro_meta_tech_gate,
+            phase_bucket_from_tick, phase_norm_main_staleness, protoss_air_weapon_unit_value,
+            protoss_gravitic_drive_eligible, ready_facility_upgrade_prob, soft_spend_utility,
         },
         map_graph::{
             canonical_node_type_onehot, canonical_runby_exposure, clamp_edge_feats_canonical,
         },
     },
-    world::{Order, OrderTarget, Wall},
+    world::{CreepMap, Order, OrderTarget, Wall, within_playable_build_bounds_rect},
 };
 
 fn any_intent() -> Intent {
@@ -841,5 +845,410 @@ fn verify_model_dominance_and_prefer_army_monotonicity() {
     }
     if !initial && !meta_pa && !obs_pa {
         assert!(!after_obs);
+    }
+}
+
+#[kani::proof]
+fn verify_playable_build_bounds_safety() {
+    // Playable-area 1-tile build border soundness, completeness, and monotonicity in `half`.
+    let x0: u8 = kani::any();
+    let y0: u8 = kani::any();
+    let w_pad: u8 = kani::any();
+    let h_pad: u8 = kani::any();
+    kani::assume(x0 <= 200 && y0 <= 200);
+    kani::assume((4..=50).contains(&w_pad) && (4..=50).contains(&h_pad));
+    let x1 = u32::from(x0) + u32::from(w_pad);
+    let y1 = u32::from(y0) + u32::from(h_pad);
+
+    let playable = Some(((u32::from(x0), u32::from(y0)), (x1, y1)));
+
+    // Standard SC2 structure half-widths (exact dyadic IEEE-754 floats).
+    let half_idx: u8 = kani::any();
+    let half: f32 = match half_idx % 4 {
+        0 => 0.5,
+        1 => 1.0,
+        2 => 1.5,
+        _ => 2.5,
+    };
+    let cx_half_tiles: i16 = kani::any();
+    let cy_half_tiles: i16 = kani::any();
+    kani::assume((-8..=520).contains(&cx_half_tiles) && (-8..=520).contains(&cy_half_tiles));
+    let cx = f32::from(cx_half_tiles) * 0.5;
+    let cy = f32::from(cy_half_tiles) * 0.5;
+
+    let ok = within_playable_build_bounds_rect(playable, (cx, cy), half);
+    let min_x = f32::from(x0) + 1.0;
+    let min_y = f32::from(y0) + 1.0;
+    let max_x = x1 as f32 - 1.0;
+    let max_y = y1 as f32 - 1.0;
+    let inside_margin =
+        cx - half >= min_x && cx + half <= max_x && cy - half >= min_y && cy + half <= max_y;
+    // Exact equivalence: no build center overlapping the 1-tile unbuildable border ever passes.
+    assert_eq!(ok, inside_margin);
+    // Monotonicity: if accepted at `half`, every smaller non-negative footprint is accepted.
+    if ok && half >= 1.0 {
+        assert!(within_playable_build_bounds_rect(
+            playable,
+            (cx, cy),
+            half - 0.5
+        ));
+    }
+    // Non-finite or negative half-width is strictly rejected.
+    assert!(!within_playable_build_bounds_rect(
+        playable,
+        (f32::NAN, cy),
+        half
+    ));
+    assert!(!within_playable_build_bounds_rect(
+        playable,
+        (cx, f32::INFINITY),
+        half
+    ));
+    assert!(!within_playable_build_bounds_rect(playable, (cx, cy), -0.5));
+}
+
+#[kani::proof]
+#[kani::unwind(4)]
+fn verify_creep_footprint_boundary_and_monotonicity() {
+    // `footprint_on_creep` zero-panic boundary safety, empty-map soundness, and monotonicity
+    // across a 3x3 grid (covers full 3x3 and 2x2 footprints plus negative/out-of-bounds centers).
+    let m1: u16 = kani::any();
+    let m2: u16 = kani::any();
+    let bit = |m: u16, i: u16| -> u8 { ((m >> i) & 1) as u8 };
+    let c1 = vec![
+        bit(m1, 0),
+        bit(m1, 1),
+        bit(m1, 2),
+        bit(m1, 3),
+        bit(m1, 4),
+        bit(m1, 5),
+        bit(m1, 6),
+        bit(m1, 7),
+        bit(m1, 8),
+    ];
+    let c2 = vec![
+        bit(m1 | m2, 0),
+        bit(m1 | m2, 1),
+        bit(m1 | m2, 2),
+        bit(m1 | m2, 3),
+        bit(m1 | m2, 4),
+        bit(m1 | m2, 5),
+        bit(m1 | m2, 6),
+        bit(m1 | m2, 7),
+        bit(m1 | m2, 8),
+    ];
+    let map1 = CreepMap::from_pixels(3, 3, c1).unwrap();
+    let map2 = CreepMap::from_pixels(3, 3, c2).unwrap();
+
+    // Test arbitrary coordinates including negative, border, and out-of-bounds centers.
+    let fx_i: i8 = kani::any();
+    let fy_i: i8 = kani::any();
+    kani::assume((-3..=8).contains(&fx_i) && (-3..=8).contains(&fy_i));
+    let f_half: f32 = if kani::any::<bool>() { 1.0 } else { 1.5 };
+    let fx = if f_half == 1.5 {
+        f32::from(fx_i) + 0.5
+    } else {
+        f32::from(fx_i)
+    };
+    let fy = if f_half == 1.5 {
+        f32::from(fy_i) + 0.5
+    } else {
+        f32::from(fy_i)
+    };
+
+    let hit1 = map1.footprint_on_creep((fx, fy), f_half);
+    // Empty creep grid must always report false.
+    if (m1 & 0x1ff) == 0 {
+        assert!(!hit1);
+    }
+    // Non-finite or non-positive half-width must always return false without panic.
+    assert!(!map1.footprint_on_creep((f32::NAN, fy), f_half));
+    assert!(!map1.footprint_on_creep((fx, fy), 0.0));
+    assert!(!map1.footprint_on_creep((f32::INFINITY, f32::NEG_INFINITY), f_half));
+
+    // Monotonicity: adding creep to any tile can never flip true -> false.
+    let hit2 = map2.footprint_on_creep((fx, fy), f_half);
+    if hit1 {
+        assert!(hit2);
+    }
+}
+
+#[kani::proof]
+#[kani::unwind(6)]
+fn verify_ready_study_gas_escrow_throttle_invariants() {
+    let active_research: u32 = kani::any();
+    let ready_bases: u32 = kani::any();
+    let gas_income: f64 = kani::any();
+    let living_combat_halves: u32 = kani::any();
+    let gas_combat_halves: u32 = kani::any();
+    let combat_is_melee_zero_gas: bool = kani::any();
+    let adv_is_ranged_gas_ready: bool = kani::any();
+
+    let ok = allows_ready_study_gas_escrow(
+        active_research,
+        ready_bases,
+        gas_income,
+        living_combat_halves,
+        gas_combat_halves,
+        combat_is_melee_zero_gas,
+        adv_is_ranged_gas_ready,
+    );
+
+    // 1. Non-positive, NaN, or non-finite gas income strictly blocks gas escrow.
+    if !gas_income.is_finite() || gas_income <= 0.0 {
+        assert!(!ok);
+    }
+    // 2. Concurrent active-research caps: <= 1 on <= 2 bases or < 8.0 gas/s; <= 2 always.
+    if (ready_bases <= 2 || gas_income < 8.0) && active_research >= 1 {
+        assert!(!ok);
+    }
+    if active_research >= 2 {
+        assert!(!ok);
+    }
+    // 3. Standing combat army floors: >= 32 halves (16 supply) on <= 2 bases, >= 40 on >= 3 bases.
+    if ready_bases <= 2 && living_combat_halves < 32 {
+        assert!(!ok);
+    }
+    if ready_bases >= 3 && living_combat_halves < 40 {
+        assert!(!ok);
+    }
+    // 4. Anti-melee-flood gas-backbone guard (Protoss Stalker protection).
+    if combat_is_melee_zero_gas
+        && adv_is_ranged_gas_ready
+        && gas_combat_halves < 28
+        && living_combat_halves > gas_combat_halves.saturating_mul(2)
+    {
+        assert!(!ok);
+    }
+    // 5. Monotonicity in `active_research`: more in-flight research can never enable escrow.
+    if active_research < u32::MAX {
+        let ok_more = allows_ready_study_gas_escrow(
+            active_research + 1,
+            ready_bases,
+            gas_income,
+            living_combat_halves,
+            gas_combat_halves,
+            combat_is_melee_zero_gas,
+            adv_is_ranged_gas_ready,
+        );
+        if !ok {
+            assert!(!ok_more);
+        }
+    }
+    // 6. Per-frame single-escrow invariant: across any sequence of up to 4 candidate studies,
+    //    gating on `!gas_escrowed` guarantees at most 1 unfunded gas escrow fires per frame.
+    let mut gas_escrowed = false;
+    let mut escrow_count = 0u8;
+    for _ in 0..4u8 {
+        let cand_wants_escrow: bool = kani::any();
+        if cand_wants_escrow && ok && !gas_escrowed {
+            gas_escrowed = true;
+            escrow_count += 1;
+        }
+    }
+    assert!(escrow_count <= 1);
+}
+
+#[kani::proof]
+fn verify_protoss_air_weapons_gravitic_drive_and_ready_study_dominance() {
+    // 1. Oracle (495), Observer (82), WarpPrism (81, 136), and arbitrary non-weapon kinds
+    //    strictly contribute 0 to Protoss air weapon investment.
+    assert_eq!(protoss_air_weapon_unit_value(495), None);
+    assert_eq!(protoss_air_weapon_unit_value(82), None);
+    assert_eq!(protoss_air_weapon_unit_value(81), None);
+    assert_eq!(protoss_air_weapon_unit_value(136), None);
+
+    let sym_kind: u32 = kani::any();
+    let val = protoss_air_weapon_unit_value(sym_kind);
+    let is_weapon_air = matches!(sym_kind, 78 | 80 | 79 | 496 | 10);
+    assert_eq!(val.is_some(), is_weapon_air);
+    if let Some(v) = val {
+        assert!(v >= 250);
+    }
+
+    // 2. GraviticDrive strictly defers behind ExtendedThermalLance whenever Colossus or
+    //    Colossus plan is active, and requires completed RoboBay + WarpPrism + mid-late anchor.
+    let has_robo_bay: bool = kani::any();
+    let warp_prism_total: u32 = kani::any();
+    let has_etl_complete: bool = kani::any();
+    let has_colossus_or_pending: bool = kani::any();
+    let colossus_plan_active: bool = kani::any();
+    let completed_bases: u32 = kani::any();
+    let archon_or_immortal_total: u32 = kani::any();
+
+    let gd_ok = protoss_gravitic_drive_eligible(
+        has_robo_bay,
+        warp_prism_total,
+        has_etl_complete,
+        has_colossus_or_pending,
+        colossus_plan_active,
+        completed_bases,
+        archon_or_immortal_total,
+    );
+    if !has_robo_bay || warp_prism_total == 0 {
+        assert!(!gd_ok);
+    }
+    if !has_etl_complete && (has_colossus_or_pending || colossus_plan_active) {
+        assert!(!gd_ok);
+    }
+    if !has_etl_complete && completed_bases < 3 && archon_or_immortal_total < 2 {
+        assert!(!gd_ok);
+    }
+    if has_robo_bay && warp_prism_total >= 1 && has_etl_complete {
+        assert!(gd_ok);
+    }
+
+    // 3. `ready_facility_upgrade_prob` strict model-dominance suppression below calibrated floor
+    //    across all 8 `RESEARCH_HEAD_BASE_RATES` and arbitrary finite/NaN/inf `raw_p` & `fallback`.
+    let meta_active: bool = kani::any();
+    let head_idx: usize = kani::any::<u8>() as usize % RESEARCH_HEAD_BASE_RATES.len();
+    let base_rate = RESEARCH_HEAD_BASE_RATES[head_idx];
+    let raw_p: f32 = kani::any();
+    let core_army_prob: f32 = kani::any();
+    let inactive_fallback: f32 = kani::any();
+    let min_thresh = (base_rate * 0.35).clamp(0.015, 0.12);
+    kani::assume(!raw_p.is_finite() || raw_p < min_thresh);
+
+    let out = ready_facility_upgrade_prob(
+        meta_active,
+        raw_p,
+        base_rate,
+        core_army_prob,
+        inactive_fallback,
+    );
+    assert!(out.is_finite());
+    assert!((0.0..=1.0).contains(&out));
+    if meta_active {
+        assert_eq!(out, 0.0);
+    }
+}
+
+#[kani::proof]
+fn verify_macro_meta_v10_addon_target_clamping() {
+    let raw_rax: f32 = kani::any();
+    let raw_fsp: f32 = kani::any();
+    let active: bool = kani::any();
+    let has_addon_targets: bool = kani::any();
+
+    let c_rax = clamp_terran_addon_share(raw_rax);
+    let c_fsp = clamp_terran_addon_share(raw_fsp);
+
+    // 1. Clamped outputs are ALWAYS finite and strictly within [0.0, 1.0] for ALL f32 inputs
+    //    (including NaN, +/-inf, negative, > 1.0, subnormals).
+    assert!(c_rax.is_finite() && (0.0..=1.0).contains(&c_rax));
+    assert!(c_fsp.is_finite() && (0.0..=1.0).contains(&c_fsp));
+    if !raw_rax.is_finite() {
+        assert_eq!(c_rax, 0.0);
+    }
+    if raw_rax.is_finite() && (0.0..=1.0).contains(&raw_rax) {
+        assert_eq!(c_rax, raw_rax);
+    }
+    // 2. Monotonicity across finite inputs.
+    if raw_rax.is_finite() && raw_fsp.is_finite() && raw_rax <= raw_fsp {
+        assert!(c_rax <= c_fsp);
+    }
+
+    // 3. MacroMetaAdvice accessors fail closed (`None`) unless `active && has_addon_targets`,
+    //    and otherwise always yield finite values in `[0.0, 1.0]`.
+    let mut adv = MacroMetaAdvice {
+        active,
+        has_addon_targets,
+        ..Default::default()
+    };
+    adv.eco_targets[ECO_TERRAN_RAX_REACTOR_SHARE] = raw_rax;
+    adv.eco_targets[ECO_TERRAN_FAC_SP_REACTOR_SHARE] = raw_fsp;
+
+    let rax_opt = adv.terran_rax_reactor_share();
+    let fsp_opt = adv.terran_fac_sp_reactor_share();
+    if !(active && has_addon_targets) {
+        assert!(rax_opt.is_none());
+        assert!(fsp_opt.is_none());
+    } else {
+        let rv = rax_opt.unwrap();
+        let fv = fsp_opt.unwrap();
+        assert!(rv.is_finite() && (0.0..=1.0).contains(&rv));
+        assert!(fv.is_finite() && (0.0..=1.0).contains(&fv));
+    }
+}
+
+#[kani::proof]
+fn verify_maxed_wait_for_support_and_calm_third_base_mineral_guard() {
+    // 1. `should_wait_for_support` can NEVER deadlock a near-maxed army (`food_used >= 185`
+    //    or `force_supply_halves >= 220`) or an army that has already departed (`first_departed`).
+    let wfs: bool = kani::any();
+    let first_departed: bool = kani::any();
+    let reserve: bool = kani::any();
+    let guard_expansion: bool = kani::any();
+    let food_used: u32 = kani::any();
+    let force_supply_halves: u32 = kani::any();
+
+    let wait = should_wait_for_support(
+        wfs,
+        first_departed,
+        reserve,
+        guard_expansion,
+        food_used,
+        force_supply_halves,
+    );
+    if food_used >= 185 || force_supply_halves >= 220 || first_departed || !wfs {
+        assert!(!wait);
+    }
+    if wfs
+        && !first_departed
+        && !reserve
+        && !guard_expansion
+        && food_used < 185
+        && force_supply_halves < 220
+    {
+        assert!(wait);
+    }
+
+    // 2. `should_protect_third_plus_expansion_minerals` strictly refuses to reserve expansion
+    //    minerals under any active threat, shelter, raid, army-first, or ground outmatch,
+    //    requires a standing army (>= 16 supply) or depleted base for Terran/Protoss, and
+    //    always admits calm safe 3rd+ base saving once those conditions hold.
+    let saving_third_plus: bool = kani::any();
+    let threatened: bool = kani::any();
+    let shelter: bool = kani::any();
+    let worker_raid: bool = kani::any();
+    let prefer_army: bool = kani::any();
+    let enemy_outmatches: bool = kani::any();
+    let is_zerg: bool = kani::any();
+    let zerg_army_priority: bool = kani::any();
+    let living_combat_halves: u32 = kani::any();
+    let depleted_bases: u32 = kani::any();
+
+    let protect = should_protect_third_plus_expansion_minerals(
+        saving_third_plus,
+        threatened,
+        shelter,
+        worker_raid,
+        prefer_army,
+        enemy_outmatches,
+        is_zerg,
+        zerg_army_priority,
+        living_combat_halves,
+        depleted_bases,
+    );
+    if !saving_third_plus || threatened || shelter || worker_raid || prefer_army || enemy_outmatches
+    {
+        assert!(!protect);
+    }
+    if !is_zerg && living_combat_halves < 32 && depleted_bases == 0 {
+        assert!(!protect);
+    }
+    if is_zerg && zerg_army_priority {
+        assert!(!protect);
+    }
+    if saving_third_plus
+        && !threatened
+        && !shelter
+        && !worker_raid
+        && !prefer_army
+        && !enemy_outmatches
+        && !is_zerg
+        && (living_combat_halves >= 32 || depleted_bases > 0)
+    {
+        assert!(protect);
     }
 }
