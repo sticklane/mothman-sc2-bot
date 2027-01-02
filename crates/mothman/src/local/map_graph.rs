@@ -8,7 +8,7 @@ use crate::{
     transport::game::Sc2Race,
     world::{MapInfo, Unit, UnitData, World},
 };
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 pub const MAX_MAP_NODES: usize = 16;
 pub const OPS_NODE_FEAT_DIM: usize = 26;
@@ -18,8 +18,10 @@ pub const OPS_GLOBAL_FEAT_DIM_V2: usize = 14;
 pub const OPS_NODE_FEAT_DIM_V3: usize = 28;
 pub const OPS_GLOBAL_FEAT_DIM_V3: usize = 22;
 pub const OPS_GLOBAL_FEAT_DIM_V6: usize = 31;
+pub const OPS_GLOBAL_FEAT_DIM_V7: usize = 39;
 pub const OPS_NODE_FEAT_DIM_V4: usize = 32;
 pub const OPS_NODE_FEAT_DIM_V5: usize = 38;
+pub const OPS_NODE_FEAT_DIM_V7: usize = 45;
 pub const OPS_EDGE_FEAT_DIM_V4: usize = 6;
 
 // Canonical `pro_ops_extract.py` node feature layout (`0..27`).
@@ -62,6 +64,14 @@ pub const NF_NODE_CHOKE_OPENNESS: usize = 34;
 pub const NF_NODE_HAS_RAMP_ACCESS_FLAG: usize = 35;
 pub const NF_SEEN_ENEMY_SIEGE_VAL_NEAR: usize = 36;
 pub const NF_OWN_SIEGE_VAL_NEAR: usize = 37;
+// W34/W35 v7 appended node features (`38..44`: O-A own creep/vision, O-B spread, O-C 60s losses).
+pub const NF_OWN_CREEP_COVERAGE_FRAC: usize = 38;
+pub const NF_OWN_VISION_ONLY_NORM: usize = 39;
+pub const NF_OWN_ARMY_SPREAD_RADIUS_NORM: usize = 40;
+pub const NF_SEEN_ENEMY_ARMY_SPREAD_RADIUS_NORM: usize = 41;
+pub const NF_NODE_OWN_LOSS_60S: usize = 42;
+pub const NF_NODE_OBS_ENEMY_LOSS_60S: usize = 43;
+pub const NF_NODE_NET_TRADE_60S: usize = 44;
 
 pub const EF_DIST_IJ_NORM: usize = 0;
 pub const EF_FORWARD_DELTA_IJ: usize = 1;
@@ -186,6 +196,54 @@ pub const NODE_FEATURE_NAMES_V5: [&str; OPS_NODE_FEAT_DIM_V5] = [
     "own_siege_val_near",
 ];
 
+pub const NODE_FEATURE_NAMES_V7: [&str; OPS_NODE_FEAT_DIM_V7] = [
+    "node_type_own_base",
+    "node_type_enemy_base",
+    "node_type_neutral_exp",
+    "node_type_watchtower_choke",
+    "dist_to_own_main_norm",
+    "dist_to_enemy_main_norm",
+    "own_army_val_near",
+    "own_worker_cnt_near",
+    "own_static_def_val",
+    "seen_enemy_army_val_near",
+    "seen_enemy_worker_cnt_near",
+    "seen_enemy_static_def_val",
+    "min_dist_own_army_to_node",
+    "min_dist_seen_enemy_army_to_node",
+    "time_since_scouted_norm",
+    "recently_attacked_flag",
+    "is_forward_rally_cand",
+    "remaining_minerals_frac",
+    "runby_exposure_score",
+    "flank_angle_score",
+    "own_ground_sustain_val",
+    "own_aa_radar_val",
+    "seen_enemy_ground_sustain_val",
+    "seen_enemy_aa_radar_val",
+    "own_transit_here_flag",
+    "seen_enemy_transit_here_flag",
+    "remaining_gas_frac",
+    "node_local_val_adv",
+    "creep_or_vision_coverage_frac",
+    "own_production_near_node_norm",
+    "isolated_enemy_struct_flag",
+    "prev_10s_own_army_centroid_dist_norm",
+    "enemy_creep_coverage_frac",
+    "node_elevation_rel_norm",
+    "node_choke_openness",
+    "node_has_ramp_access_flag",
+    "seen_enemy_siege_val_near",
+    "own_siege_val_near",
+    "own_creep_coverage_frac",
+    "own_vision_only_norm",
+    "own_army_spread_radius_norm",
+    "seen_enemy_army_spread_radius_norm",
+    "node_own_loss_60s",
+    "node_obs_enemy_loss_60s",
+    "node_net_trade_60s",
+];
+
 // Canonical `pro_ops_extract.py` global feature layout (`0..21`).
 pub const GF_OWN_PROTOSS: usize = 0;
 pub const GF_OWN_TERRAN: usize = 1;
@@ -219,6 +277,15 @@ pub const GF_MATCHUP_PVZ: usize = 27;
 pub const GF_MATCHUP_ZVT: usize = 28;
 pub const GF_MATCHUP_ZVP: usize = 29;
 pub const GF_MATCHUP_ZVZ: usize = 30;
+// W34/W35 v7 appended global features (`31..38`: O-A own creep, O-B cohesion/span, O-C 60s trade).
+pub const GF_OWN_ARMY_ON_CREEP_FRAC: usize = 31;
+pub const GF_OWN_CREEP_FORWARD_REACH_NORM: usize = 32;
+pub const GF_OWN_MAIN_ARMY_SPREAD_RADIUS_NORM: usize = 33;
+pub const GF_OWN_ARMY_COHESION_FRAC: usize = 34;
+pub const GF_OWN_ARMY_MAP_SPAN_NORM: usize = 35;
+pub const GF_GLOBAL_OWN_LOSS_60S: usize = 36;
+pub const GF_GLOBAL_OBS_ENEMY_LOSS_60S: usize = 37;
+pub const GF_GLOBAL_NET_TRADE_60S: usize = 38;
 
 pub const GLOBAL_FEATURE_NAMES_V3: [&str; OPS_GLOBAL_FEAT_DIM_V3] = [
     "own_protoss",
@@ -279,6 +346,48 @@ pub const GLOBAL_FEATURE_NAMES_V6: [&str; OPS_GLOBAL_FEAT_DIM_V6] = [
     "matchup_zvz",
 ];
 
+pub const GLOBAL_FEATURE_NAMES_V7: [&str; OPS_GLOBAL_FEAT_DIM_V7] = [
+    "own_protoss",
+    "own_terran",
+    "own_zerg",
+    "enemy_protoss",
+    "enemy_terran",
+    "enemy_zerg",
+    "log_tick",
+    "own_army_val_k",
+    "seen_enemy_army_val_k",
+    "army_val_adv",
+    "home_threat_val_k",
+    "supply_used_frac",
+    "enemy_main_freshness",
+    "mean_enemy_exp_freshness",
+    "own_bases_norm",
+    "depleted_bases_frac",
+    "enemy_race_known_flag",
+    "phase_norm_main_staleness",
+    "own_mobile_harass_frac",
+    "own_siege_heavy_frac",
+    "seen_enemy_mobile_harass_frac",
+    "seen_enemy_siege_heavy_frac",
+    "matchup_tvt",
+    "matchup_tvp",
+    "matchup_tvz",
+    "matchup_pvt",
+    "matchup_pvp",
+    "matchup_pvz",
+    "matchup_zvt",
+    "matchup_zvp",
+    "matchup_zvz",
+    "own_army_on_creep_frac",
+    "own_creep_forward_reach_norm",
+    "own_main_army_spread_radius_norm",
+    "own_army_cohesion_frac",
+    "own_army_map_span_norm",
+    "global_own_loss_60s",
+    "global_obs_enemy_loss_60s",
+    "global_net_trade_60s",
+];
+
 pub type MapPoint = (f32, f32);
 
 const CLUSTER_RADIUS: f32 = 14.0;
@@ -286,6 +395,7 @@ const BASE_WORKER_RADIUS: f32 = 12.0;
 const NODE_RADIUS: f32 = 14.0;
 const TRANSIT_RADIUS: f32 = 16.0;
 const DEATH_WINDOW_LOOPS: u32 = 672;
+const DEATH_WINDOW_60S_LOOPS: u32 = 1344;
 const FRESHNESS_WINDOW_LOOPS: f32 = 2688.0;
 const MOBILE_MEMORY_LOOPS: u32 = 672;
 const PROXY_DIST_THRESH: f32 = 45.0;
@@ -342,9 +452,13 @@ pub struct MapGraph {
     init_total_patches: u32,
     alive_total_patches: u32,
     seen_enemies: HashMap<u64, SeenEnemy>,
+    seen_enemy_halls_v7: HashMap<u64, (f32, f32)>,
     counted_dead: HashSet<u64>,
     own_unit_last: HashMap<u64, (f32, f32)>,
+    own_unit_v7_val: HashMap<u64, f32>,
     recent_own_deaths: Vec<(u32, (f32, f32))>,
+    recent_own_deaths_60s: Vec<(u32, (f32, f32), f32)>,
+    recent_obs_opp_deaths_60s: Vec<(u32, (f32, f32), f32)>,
     army_centroid_hist: VecDeque<(u32, (f32, f32))>,
 }
 
@@ -468,6 +582,130 @@ fn is_transit_unit_or_struct(kind: u32) -> bool {
 
 fn is_creep_source_kind(kind: u32) -> bool {
     matches!(kind, 86 | 87 | 100 | 101 | 137 | 138)
+}
+
+fn own_creep_source_radius(kind: u32) -> Option<f32> {
+    match kind {
+        86 | 87 | 100 | 101 | 137 | 138 => Some(10.0),
+        142 => Some(6.0),
+        _ => None,
+    }
+}
+
+/// Value-weighted RMS distance of units from their local centroid, scaled `/ 10.0` in `[0, 1.5]`.
+/// Matches `pro_ops_extract.py::_local_spread_radius_norm` 1:1.
+pub fn local_spread_radius_norm(pts: &[(f32, f32, f32)]) -> f32 {
+    if pts.len() < 2 {
+        return 0.0;
+    }
+    let mut v_sum = 0.0_f64;
+    let mut wx = 0.0_f64;
+    let mut wy = 0.0_f64;
+    for &(x, y, v) in pts {
+        if x.is_finite() && y.is_finite() && v.is_finite() && v > 0.0 {
+            let vf = f64::from(v);
+            v_sum += vf;
+            wx += f64::from(x) * vf;
+            wy += f64::from(y) * vf;
+        }
+    }
+    if v_sum <= 1e-6 {
+        return 0.0;
+    }
+    let cx = wx / v_sum;
+    let cy = wy / v_sum;
+    let mut var = 0.0_f64;
+    for &(x, y, v) in pts {
+        if x.is_finite() && y.is_finite() && v.is_finite() && v > 0.0 {
+            let dx = f64::from(x) - cx;
+            let dy = f64::from(y) - cy;
+            var += f64::from(v) * (dx * dx + dy * dy);
+        }
+    }
+    var /= v_sum;
+    ((var.max(0.0).sqrt() / 10.0) as f32).clamp(0.0, 1.5)
+}
+
+/// Deterministic main-army cluster `(spread_radius_norm, cohesion_frac, map_span_norm)` via a
+/// 6x6 tile spatial hash and 3x3 neighborhood density peak. Matches
+/// `pro_ops_extract.py::_main_army_cluster_stats` 1:1.
+pub fn main_army_cluster_stats(
+    combat_pts: &[(f32, f32, f32)],
+    home_xy: (f32, f32),
+    opp_xy: (f32, f32),
+    main_dist: f32,
+) -> (f32, f32, f32) {
+    if combat_pts.is_empty() {
+        return (0.0, 0.0, 0.0);
+    }
+    let mut tot_v = 0.0_f64;
+    let mut cells: BTreeMap<(i32, i32), (f64, f64, f64)> = BTreeMap::new();
+    for &(px, py, v) in combat_pts {
+        if !px.is_finite() || !py.is_finite() || !v.is_finite() || v <= 0.0 {
+            continue;
+        }
+        let vf = f64::from(v);
+        tot_v += vf;
+        let ck = ((px / 6.0).floor() as i32, (py / 6.0).floor() as i32);
+        let entry = cells.entry(ck).or_insert((0.0, 0.0, 0.0));
+        entry.0 += vf;
+        entry.1 += f64::from(px) * vf;
+        entry.2 += f64::from(py) * vf;
+    }
+    if tot_v <= 1e-6 || cells.is_empty() {
+        return (0.0, 0.0, 0.0);
+    }
+    let mut best_ck = (0i32, 0i32);
+    let mut best_nb = -1.0_f64;
+    for &(gx, gy) in cells.keys() {
+        let mut nb = 0.0_f64;
+        for dx in -1..=1 {
+            for dy in -1..=1 {
+                if let Some(&(cv, _, _)) = cells.get(&(gx + dx, gy + dy)) {
+                    nb += cv;
+                }
+            }
+        }
+        if nb > best_nb {
+            best_nb = nb;
+            best_ck = (gx, gy);
+        }
+    }
+    let (bc_v, bc_wx, bc_wy) = cells[&best_ck];
+    let anchor_x = (bc_wx / bc_v.max(1e-6)) as f32;
+    let anchor_y = (bc_wy / bc_v.max(1e-6)) as f32;
+    let mut cluster: Vec<(f32, f32, f32)> = combat_pts
+        .iter()
+        .copied()
+        .filter(|&(px, py, v)| {
+            v > 0.0
+                && (px - anchor_x) * (px - anchor_x) + (py - anchor_y) * (py - anchor_y) <= 400.0
+        })
+        .collect();
+    if cluster.is_empty() {
+        cluster.extend_from_slice(combat_pts);
+    }
+    let mut c_val = 0.0_f64;
+    let mut c_wx = 0.0_f64;
+    let mut c_wy = 0.0_f64;
+    for &(px, py, v) in &cluster {
+        if v > 0.0 {
+            let vf = f64::from(v);
+            c_val += vf;
+            c_wx += f64::from(px) * vf;
+            c_wy += f64::from(py) * vf;
+        }
+    }
+    let mcx = c_wx / c_val.max(1e-6);
+    let mcy = c_wy / c_val.max(1e-6);
+    let spread_norm = local_spread_radius_norm(&cluster);
+    let cohesion = ((c_val / tot_v) as f32).clamp(0.0, 1.0);
+    let (hx, hy) = (f64::from(home_xy.0), f64::from(home_xy.1));
+    let (ox, oy) = (f64::from(opp_xy.0), f64::from(opp_xy.1));
+    let md2 = (f64::from(main_dist) * f64::from(main_dist)).max(1e-3);
+    let proj = ((mcx - hx) * (ox - hx) + (mcy - hy) * (oy - hy)) / md2;
+    let map_span = (proj as f32).clamp(0.0, 1.2);
+    (spread_norm, cohesion, map_span)
 }
 
 fn is_non_zerg_vision_or_spotter_kind(kind: u32) -> bool {
@@ -884,9 +1122,13 @@ impl MapGraph {
             init_total_patches: init_total_patches.max(1),
             alive_total_patches: init_total_patches,
             seen_enemies: HashMap::new(),
+            seen_enemy_halls_v7: HashMap::new(),
             counted_dead: HashSet::new(),
             own_unit_last: HashMap::new(),
+            own_unit_v7_val: HashMap::new(),
             recent_own_deaths: Vec::new(),
+            recent_own_deaths_60s: Vec::new(),
+            recent_obs_opp_deaths_60s: Vec::new(),
             army_centroid_hist: VecDeque::with_capacity(8),
         }
     }
@@ -956,7 +1198,7 @@ impl MapGraph {
     }
 
     /// Update fog-of-war node memory from the latest frame observation.
-    pub fn observe(&mut self, world: &World, data: &UnitData, _structures: &EnemyStructureHistory) {
+    pub fn observe(&mut self, world: &World, data: &UnitData, structures: &EnemyStructureHistory) {
         let now = world.tick;
         self.alive_total_patches = world
             .neutral
@@ -964,23 +1206,59 @@ impl MapGraph {
             .filter(|u| u.mineral_contents > 0)
             .count() as u32;
 
-        // Track recent 30s (672L) own unit deaths for `NF_RECENTLY_ATTACKED` (`d <= 16.0`).
+        // Track recent 30s (672L) own deaths for `NF_RECENTLY_ATTACKED` (`d <= 16.0`) and
+        // 60s (1344L) value-weighted own/observed-enemy deaths for OpsPointer v7 O-C (`42..44`, `36..38`).
         for &dead in &world.dead_units {
             if !self.counted_dead.insert(dead) {
                 continue;
             }
+            let own_v7 = self.own_unit_v7_val.remove(&dead);
             if let Some(pos) = self.own_unit_last.remove(&dead) {
                 self.recent_own_deaths.push((now, pos));
+                if let Some(val) = own_v7
+                    && val > 0.0
+                {
+                    self.recent_own_deaths_60s.push((now, pos, val));
+                }
                 if let Some(idx) = self.nearest_node(pos)
                     && dist(self.nodes[idx].pos, pos) <= TRANSIT_RADIUS
                 {
                     self.nodes[idx].recent_deaths.push((now, 1.0));
                 }
             }
-            self.seen_enemies.remove(&dead);
+            if let Some(eu) = self.seen_enemies.remove(&dead) {
+                let mut dv = if is_static_def(eu.kind) { 0.0 } else { eu.val };
+                if eu.is_worker {
+                    // Exclude visible Zerg Drone morphs into nascent Zerg structures.
+                    let is_drone_morph = eu.kind == 104
+                        && world.enemies.values().any(|s| {
+                            s.health > 0.0
+                                && !s.hallucination
+                                && !world.dead_units.contains(&s.tag)
+                                && s.progress < 0.25
+                                && data.units.get(&s.kind).is_some_and(|k| k.structure)
+                                && crate::local::macro_meta::race_from_unit_kind(s.kind)
+                                    == Some(Sc2Race::Zerg)
+                                && dist((s.x, s.y), eu.pos) <= 2.5
+                        });
+                    dv = if is_drone_morph { 0.0 } else { 50.0 };
+                } else if is_townhall(eu.kind) {
+                    dv = dv.max(400.0);
+                }
+                if dv > 0.0 {
+                    self.recent_obs_opp_deaths_60s.push((now, eu.pos, dv));
+                }
+                self.seen_enemy_halls_v7.remove(&dead);
+            } else if let Some(hpos) = self.seen_enemy_halls_v7.remove(&dead) {
+                self.recent_obs_opp_deaths_60s.push((now, hpos, 400.0));
+            }
         }
         self.recent_own_deaths
             .retain(|&(t, _)| now.saturating_sub(t) <= DEATH_WINDOW_LOOPS);
+        self.recent_own_deaths_60s
+            .retain(|&(t, _, _)| now.saturating_sub(t) <= DEATH_WINDOW_60S_LOOPS);
+        self.recent_obs_opp_deaths_60s
+            .retain(|&(t, _, _)| now.saturating_sub(t) <= DEATH_WINDOW_60S_LOOPS);
         for node in &mut self.nodes {
             node.recent_deaths
                 .retain(|&(t, _)| now.saturating_sub(t) <= DEATH_WINDOW_LOOPS);
@@ -1023,6 +1301,20 @@ impl MapGraph {
         for (&tag, u) in &world.allies {
             if u.health > 0.0 && !u.hallucination && !world.dead_units.contains(&tag) {
                 self.own_unit_last.insert(tag, (u.x, u.y));
+                let v7_val = if is_worker(u.kind) {
+                    50.0
+                } else if is_townhall(u.kind) {
+                    400.0
+                } else if is_combat_mobile(u, data) && !is_static_def(u.kind) {
+                    unit_val(u.kind, data)
+                } else {
+                    0.0
+                };
+                if v7_val > 0.0 {
+                    self.own_unit_v7_val.insert(tag, v7_val);
+                } else {
+                    self.own_unit_v7_val.remove(&tag);
+                }
                 if is_combat_mobile(u, data) && !is_static_def(u.kind) {
                     let v = unit_val(u.kind, data);
                     tot_cv += v;
@@ -1060,6 +1352,9 @@ impl MapGraph {
                     _ => None,
                 });
             }
+            if is_townhall(e.kind) && !self.counted_dead.contains(&tag) {
+                self.seen_enemy_halls_v7.insert(tag, (e.x, e.y));
+            }
             let proxy_pylon = e.kind == 60 && dist((e.x, e.y), self.enemy_main) > PROXY_DIST_THRESH;
             self.seen_enemies.insert(
                 tag,
@@ -1074,6 +1369,14 @@ impl MapGraph {
                     is_transit: is_transit_unit_or_struct(e.kind) || proxy_pylon,
                 },
             );
+        }
+        for rec in structures.records() {
+            if is_townhall(rec.kind)
+                && !world.dead_units.contains(&rec.tag)
+                && !self.counted_dead.contains(&rec.tag)
+            {
+                self.seen_enemy_halls_v7.insert(rec.tag, (rec.x, rec.y));
+            }
         }
         self.seen_enemies
             .retain(|_, eu| now.saturating_sub(eu.last_tick) <= MOBILE_MEMORY_LOOPS);
@@ -1752,6 +2055,232 @@ impl MapGraph {
         {
             gf[GF_MATCHUP_TVT + mu] = 1.0;
         }
+        (nf, gf, mask, edges)
+    }
+
+    /// Emit exact canonical `pro_ops_extract.py` `OpsPointer v7` tensors
+    /// (`[16, 45]`, `[39]`, `[16]`, `[16, 16, 6]`) appending O-A own creep coverage + vision split,
+    /// O-B local & global army cohesion/spread/map-span, and O-C 60s fight-outcome deltas (#817/#819).
+    #[allow(clippy::type_complexity)]
+    pub fn extract_ops_features_v7(
+        &self,
+        world: &World,
+        map: &MapInfo,
+        data: &UnitData,
+        structures: &EnemyStructureHistory,
+    ) -> (
+        [[f32; OPS_NODE_FEAT_DIM_V7]; MAX_MAP_NODES],
+        [f32; OPS_GLOBAL_FEAT_DIM_V7],
+        [f32; MAX_MAP_NODES],
+        [[[f32; OPS_EDGE_FEAT_DIM_V4]; MAX_MAP_NODES]; MAX_MAP_NODES],
+    ) {
+        let (nf6, gf6, mask, edges) = self.extract_ops_features_v6(world, map, data, structures);
+        let mut nf = [[0.0_f32; OPS_NODE_FEAT_DIM_V7]; MAX_MAP_NODES];
+        for i in 0..MAX_MAP_NODES {
+            nf[i][..OPS_NODE_FEAT_DIM_V5].copy_from_slice(&nf6[i]);
+        }
+        let mut gf = [0.0_f32; OPS_GLOBAL_FEAT_DIM_V7];
+        gf[..OPS_GLOBAL_FEAT_DIM_V6].copy_from_slice(&gf6);
+
+        let own_is_zerg = self.own_race == WorkerRace::Zerg;
+        let opp_is_zerg = self.enemy_race == Some(Sc2Race::Zerg);
+        let is_zvz = own_is_zerg && opp_is_zerg;
+
+        // Collect own active creep sources for Zerg forward reach & ZvZ own-creep attribution.
+        let mut own_creep_srcs: Vec<(f32, f32, f32, Option<u8>)> = Vec::new();
+        if own_is_zerg {
+            for (&tag, u) in &world.allies {
+                if u.health <= 0.0 || u.hallucination || world.dead_units.contains(&tag) {
+                    continue;
+                }
+                if let Some(rad) = own_creep_source_radius(u.kind)
+                    && (u.progress >= 1.0 || u.kind == 137)
+                {
+                    own_creep_srcs.push((u.x, u.y, rad, map.elevation(u.x, u.y)));
+                }
+            }
+        }
+        let on_own_creep = |px: f32, py: f32| -> bool {
+            if !own_is_zerg {
+                return false;
+            }
+            if !is_zvz {
+                return world.on_creep(px, py);
+            }
+            let pt_e = map.elevation(px, py);
+            own_creep_srcs.iter().any(|&(cx, cy, r, src_e)| {
+                let d2 = (px - cx) * (px - cx) + (py - cy) * (py - cy);
+                d2 <= r * r
+                    && match (pt_e, src_e) {
+                        (Some(pe), Some(se)) => i16::from(pe) <= i16::from(se) + 8,
+                        _ => true,
+                    }
+            })
+        };
+
+        // Collect live own mobile combat points `(x, y, val)` once for O-A/O-B global & node features.
+        let mut own_combat_pts: Vec<(f32, f32, f32)> = Vec::new();
+        let mut total_own_army_val = 0.0_f32;
+        for u in world.allies.values() {
+            if u.health > 0.0
+                && !u.hallucination
+                && !world.dead_units.contains(&u.tag)
+                && is_combat_mobile(u, data)
+                && !is_static_def(u.kind)
+            {
+                let v = unit_val(u.kind, data);
+                if v > 0.0 {
+                    total_own_army_val += v;
+                    own_combat_pts.push((u.x, u.y, v));
+                }
+            }
+        }
+
+        let mut seen_e_combat_pts: Vec<(f32, f32, f32)> = Vec::new();
+        for eu in self.seen_enemies.values() {
+            if eu.is_worker || is_static_def(eu.kind) || is_townhall(eu.kind) || eu.val <= 0.0 {
+                continue;
+            }
+            seen_e_combat_pts.push((eu.pos.0, eu.pos.1, eu.val));
+        }
+
+        // Per-node v7 features (`38..44`)
+        for (i, node) in self.nodes.iter().enumerate() {
+            let p = node.pos;
+
+            // [38] own_creep_coverage_frac (21-pt r=12t stencil, Zerg-only else 0.0)
+            let own_creep_cov = if !own_is_zerg {
+                0.0
+            } else {
+                let mut covered = 0u32;
+                let mut total = 0u32;
+                for &(dx, dy) in &crate::world::CREEP_NODE_STENCIL_R12 {
+                    let sx = p.0 + dx;
+                    let sy = p.1 + dy;
+                    if !map.pathable(sx, sy) {
+                        continue;
+                    }
+                    total += 1;
+                    if on_own_creep(sx, sy) {
+                        covered += 1;
+                    }
+                }
+                if total > 0 {
+                    covered as f32 / total as f32
+                } else {
+                    0.0
+                }
+            };
+
+            // [39] own_vision_only_norm (all races: VISION_ONLY_UNIT_TYPES_V7 | SPOTTER_UNIT_TYPES)
+            let mut own_vis_cnt = 0u32;
+            for u in world.allies.values() {
+                if u.health <= 0.0 || world.dead_units.contains(&u.tag) {
+                    continue;
+                }
+                if dist((u.x, u.y), p) <= TRANSIT_RADIUS
+                    && is_non_zerg_vision_or_spotter_kind(u.kind)
+                    && (!u.hallucination || u.kind == 78)
+                {
+                    own_vis_cnt += 1;
+                }
+            }
+
+            // [40..41] per-node own & seen enemy army spread radius (`d <= 16.0`)
+            let own_near: Vec<(f32, f32, f32)> = own_combat_pts
+                .iter()
+                .copied()
+                .filter(|&(ax, ay, _)| dist((ax, ay), p) <= TRANSIT_RADIUS)
+                .collect();
+            let opp_near: Vec<(f32, f32, f32)> = seen_e_combat_pts
+                .iter()
+                .copied()
+                .filter(|&(ex, ey, _)| dist((ex, ey), p) <= TRANSIT_RADIUS)
+                .collect();
+
+            // [42..44] per-node 60s own/observed-enemy losses & net trade (`dist^2 <= 324.0`, r=18t)
+            let n_own_l60: f32 = self
+                .recent_own_deaths_60s
+                .iter()
+                .filter(|&&(_, dp, _)| {
+                    (dp.0 - p.0) * (dp.0 - p.0) + (dp.1 - p.1) * (dp.1 - p.1) <= 324.0
+                })
+                .map(|&(_, _, dv)| dv)
+                .sum();
+            let n_opp_l60: f32 = self
+                .recent_obs_opp_deaths_60s
+                .iter()
+                .filter(|&&(_, dp, _)| {
+                    (dp.0 - p.0) * (dp.0 - p.0) + (dp.1 - p.1) * (dp.1 - p.1) <= 324.0
+                })
+                .map(|&(_, _, dv)| dv)
+                .sum();
+
+            nf[i][NF_OWN_CREEP_COVERAGE_FRAC] = own_creep_cov.clamp(0.0, 1.0);
+            nf[i][NF_OWN_VISION_ONLY_NORM] = (own_vis_cnt as f32 / 3.0).min(1.0);
+            nf[i][NF_OWN_ARMY_SPREAD_RADIUS_NORM] = local_spread_radius_norm(&own_near);
+            nf[i][NF_SEEN_ENEMY_ARMY_SPREAD_RADIUS_NORM] = local_spread_radius_norm(&opp_near);
+            nf[i][NF_NODE_OWN_LOSS_60S] = (n_own_l60 / 1500.0).min(2.0);
+            nf[i][NF_NODE_OBS_ENEMY_LOSS_60S] = (n_opp_l60 / 1500.0).min(2.0);
+            nf[i][NF_NODE_NET_TRADE_60S] = ((n_opp_l60 - n_own_l60) / 750.0).tanh();
+        }
+
+        // Global v7 features (`31..38`)
+        let main_dist = dist(self.own_main, self.enemy_main);
+        // [31] own_army_on_creep_frac
+        let own_army_on_cr = if own_is_zerg && !own_combat_pts.is_empty() {
+            let on_v: f32 = own_combat_pts
+                .iter()
+                .filter(|&&(px, py, _)| on_own_creep(px, py))
+                .map(|&(_, _, cv)| cv)
+                .sum();
+            (on_v / total_own_army_val.max(1.0)).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        // [32] own_creep_forward_reach_norm
+        let own_cr_reach = if own_is_zerg && main_dist > 1e-3 {
+            let (hx, hy) = self.own_main;
+            let (ox, oy) = self.enemy_main;
+            let ux = (ox - hx) / main_dist;
+            let uy = (oy - hy) / main_dist;
+            let mut best = 0.0_f32;
+            for &(sx, sy, rad, _) in &own_creep_srcs {
+                let proj = (sx - hx) * ux + (sy - hy) * uy + rad;
+                best = best.max(proj / main_dist);
+            }
+            best.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        // [33..35] global main-army spread radius, cohesion frac & map span
+        let (main_spread_n, main_cohesion, main_span_n) = main_army_cluster_stats(
+            &own_combat_pts,
+            self.own_main,
+            self.enemy_main,
+            main_dist.max(25.0),
+        );
+        // [36..38] global 60s own/observed-enemy losses & net trade
+        let g_own_l60: f32 = self
+            .recent_own_deaths_60s
+            .iter()
+            .map(|&(_, _, dv)| dv)
+            .sum();
+        let g_opp_l60: f32 = self
+            .recent_obs_opp_deaths_60s
+            .iter()
+            .map(|&(_, _, dv)| dv)
+            .sum();
+
+        gf[GF_OWN_ARMY_ON_CREEP_FRAC] = own_army_on_cr;
+        gf[GF_OWN_CREEP_FORWARD_REACH_NORM] = own_cr_reach;
+        gf[GF_OWN_MAIN_ARMY_SPREAD_RADIUS_NORM] = main_spread_n;
+        gf[GF_OWN_ARMY_COHESION_FRAC] = main_cohesion;
+        gf[GF_OWN_ARMY_MAP_SPAN_NORM] = main_span_n;
+        gf[GF_GLOBAL_OWN_LOSS_60S] = (g_own_l60 / 2000.0).min(3.0);
+        gf[GF_GLOBAL_OBS_ENEMY_LOSS_60S] = (g_opp_l60 / 2000.0).min(3.0);
+        gf[GF_GLOBAL_NET_TRADE_60S] = ((g_opp_l60 - g_own_l60) / 1000.0).tanh();
+
         (nf, gf, mask, edges)
     }
 
@@ -3301,5 +3830,135 @@ mod tests {
                 .sum::<f32>(),
             0.0
         );
+    }
+
+    #[test]
+    fn map_graph_v7_extracts_own_creep_spread_cluster_and_60s_trade() {
+        let (w_sz, h_sz) = (128u32, 128u32);
+        let map = MapInfo::from_test_grids(
+            w_sz,
+            h_sz,
+            vec![1u8; (w_sz * h_sz) as usize],
+            Some(vec![100u8; (w_sz * h_sz) as usize]),
+            vec![(24.0, 24.0), (104.0, 104.0)],
+        );
+        let mut creep_px = vec![0u8; (w_sz * h_sz) as usize];
+        for y in 10..42 {
+            for x in 10..42 {
+                creep_px[(y * w_sz + x) as usize] = 1;
+            }
+        }
+        let mut w = World {
+            tick: 7_000,
+            creep_map: crate::world::CreepMap::from_pixels(w_sz as usize, h_sz as usize, creep_px),
+            ..Default::default()
+        };
+        let mut data = UnitData::default();
+        for (uid, mc, vc, structure) in [
+            (86u32, 300u32, 0u32, true), // Hatchery
+            (18, 400, 0, true),          // CommandCenter
+            (106, 100, 0, false),        // Overlord (vision only)
+            (110, 75, 25, false),        // Roach (val=100)
+            (48, 50, 0, false),          // Marine (val=50)
+        ] {
+            data.units.insert(
+                uid,
+                crate::world::UnitType {
+                    mineral_cost: mc,
+                    vespene_cost: vc,
+                    structure,
+                    food_required: if structure || uid == 106 { 0.0 } else { 2.0 },
+                    ground_range: if structure || uid == 106 { 0.0 } else { 4.0 },
+                    ..Default::default()
+                },
+            );
+        }
+        // Own Hatchery at (24,24), 2 Overlords near (24,24), 2 Roaches on creep at (20,24) & (28,24),
+        // plus 1 Roach off creep at (90,90) and 2 enemy Marines at (100,104) & (108,104).
+        let add_u = |m: &mut HashMap<u64, Unit>, tag: u64, kind: u32, x: f32, y: f32| {
+            m.insert(
+                tag,
+                Unit {
+                    tag,
+                    kind,
+                    x,
+                    y,
+                    health: 100.0,
+                    progress: 1.0,
+                    ..Default::default()
+                },
+            );
+        };
+        add_u(&mut w.allies, 1, 86, 24.0, 24.0);
+        add_u(&mut w.allies, 2, 106, 26.0, 24.0);
+        add_u(&mut w.allies, 3, 106, 22.0, 24.0);
+        add_u(&mut w.allies, 10, 110, 20.0, 24.0);
+        add_u(&mut w.allies, 11, 110, 28.0, 24.0);
+        add_u(&mut w.allies, 12, 110, 90.0, 90.0);
+        add_u(&mut w.enemies, 20, 18, 104.0, 104.0);
+        add_u(&mut w.enemies, 21, 48, 100.0, 104.0);
+        add_u(&mut w.enemies, 22, 48, 108.0, 104.0);
+        let mut ntag = 100u64;
+        for &(bx, by) in &[(24.0_f32, 24.0_f32), (104.0, 104.0)] {
+            for k in 0..4 {
+                w.neutral.insert(
+                    ntag,
+                    Unit {
+                        tag: ntag,
+                        kind: 341,
+                        x: bx + (k as f32) * 1.1,
+                        y: by,
+                        mineral_contents: 1500,
+                        health: 1000.0,
+                        progress: 1.0,
+                        ..Default::default()
+                    },
+                );
+                ntag += 1;
+            }
+        }
+
+        let mut mg = MapGraph::from_initial_world(
+            crate::economy::WorkerRace::Zerg,
+            Some(crate::transport::game::Sc2Race::Terran),
+            &w,
+            &map,
+        );
+        let mut history = EnemyStructureHistory::default();
+        history.observe(&w, &data);
+        mg.observe(&w, &data, &history);
+
+        // Next step: 1 own Roach dies near own_main (val=100), 2 enemy Marines die near enemy_main (val=100).
+        w.tick = 7_112;
+        w.dead_units = vec![10, 21, 22];
+        w.allies.remove(&10);
+        w.enemies.remove(&21);
+        w.enemies.remove(&22);
+        mg.observe(&w, &data, &history);
+
+        let (nf7, gf7, _, _) = mg.extract_ops_features_v7(&w, &map, &data, &history);
+        // O-A: Node 0 (own_main) has full own creep coverage (1.0) and 2 Overlords (2/3 vision).
+        assert!((nf7[0][NF_OWN_CREEP_COVERAGE_FRAC] - 1.0).abs() < 1e-4);
+        assert!((nf7[0][NF_OWN_VISION_ONLY_NORM] - (2.0 / 3.0)).abs() < 1e-4);
+        assert_eq!(nf7[2][NF_OWN_CREEP_COVERAGE_FRAC], 0.0);
+        // Global O-A: 1 of 2 remaining Roaches (100 of 200 val) is on own creep -> 0.5.
+        assert!((gf7[GF_OWN_ARMY_ON_CREEP_FRAC] - 0.5).abs() < 1e-4);
+        assert!(gf7[GF_OWN_CREEP_FORWARD_REACH_NORM] > 0.05);
+
+        // O-B: local spread helper exact RMS test (two equal-value units 8t apart -> radius 4.0 -> 0.4).
+        let sp = local_spread_radius_norm(&[(20.0, 24.0, 100.0), (28.0, 24.0, 100.0)]);
+        assert!((sp - 0.4).abs() < 1e-5);
+        // Cluster stats: cohesion in (0, 1], span in [0, 1.2].
+        assert!((0.4..=1.0).contains(&gf7[GF_OWN_ARMY_COHESION_FRAC]));
+        assert!((0.0..=1.2).contains(&gf7[GF_OWN_ARMY_MAP_SPAN_NORM]));
+
+        // O-C: Node 0 lost 100 own (0 opp); Node 2 killed 100 opp (0 own); global net trade = 0.0.
+        assert!((nf7[0][NF_NODE_OWN_LOSS_60S] - (100.0 / 1500.0)).abs() < 1e-5);
+        assert!(nf7[0][NF_NODE_NET_TRADE_60S] < 0.0);
+        assert!((nf7[2][NF_NODE_OBS_ENEMY_LOSS_60S] - (100.0 / 1500.0)).abs() < 1e-5);
+        assert!(nf7[2][NF_NODE_NET_TRADE_60S] > 0.0);
+        assert!((gf7[GF_GLOBAL_OWN_LOSS_60S] - (100.0 / 2000.0)).abs() < 1e-5);
+        assert!((gf7[GF_GLOBAL_OBS_ENEMY_LOSS_60S] - (100.0 / 2000.0)).abs() < 1e-5);
+        assert!(gf7[GF_GLOBAL_NET_TRADE_60S].abs() < 1e-5);
     }
 }

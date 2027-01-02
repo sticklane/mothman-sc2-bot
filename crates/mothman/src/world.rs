@@ -586,6 +586,11 @@ pub struct World {
     pub score: Option<PlayerScore>,
     pub visibility_map: Option<VisibilityMap>,
     pub creep_map: Option<CreepMap>,
+    /// Static playable map rectangle `((x0, y0), (x1, y1))` from `MapInfo::playable`,
+    /// when attached by the runtime loop. Used to keep structure footprints strictly inside
+    /// SC2's 1-tile buildable playable border where placement queries can disagree with
+    /// immediate `RequestAction` validation (`CantBuildLocationInvalid = 41`).
+    pub playable: Option<((u32, u32), (u32, u32))>,
 }
 
 impl World {
@@ -598,6 +603,44 @@ impl World {
     /// True if SC2 reports Zerg creep at the cell containing this world point.
     pub fn on_creep(&self, x: f32, y: f32) -> bool {
         self.creep_map.as_ref().is_some_and(|map| map.at(x, y))
+    }
+
+    /// True if ANY integer tile covered by the square footprint `[x - half, x + half) x
+    /// [y - half, y + half)` reports Zerg creep (all 9 cells for 3x3 including cardinal edges,
+    /// all 4 cells for 2x2).
+    pub fn footprint_on_creep(&self, (x, y): (f32, f32), half: f32) -> bool {
+        if !x.is_finite() || !y.is_finite() || !half.is_finite() || half <= 0.0 {
+            return false;
+        }
+        let x_min = (x - half).floor() as i32;
+        let x_max = (x + half - 1e-4).floor() as i32;
+        let y_min = (y - half).floor() as i32;
+        let y_max = (y + half - 1e-4).floor() as i32;
+        for ty in y_min..=y_max {
+            for tx in x_min..=x_max {
+                if self.on_creep(tx as f32 + 0.5, ty as f32 + 0.5) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// True if the square footprint `[x - half, x + half] x [y - half, y + half]` stays
+    /// strictly inside SC2's 1-tile buildable playable-area margin when `self.playable` is set.
+    /// Returns `true` when `self.playable` is `None` (offline fixtures/unit tests).
+    pub fn within_playable_build_bounds(&self, (x, y): (f32, f32), half: f32) -> bool {
+        if !x.is_finite() || !y.is_finite() || !half.is_finite() || half < 0.0 {
+            return false;
+        }
+        let Some(((x0, y0), (x1, y1))) = self.playable else {
+            return true;
+        };
+        let min_x = x0 as f32 + 1.0;
+        let min_y = y0 as f32 + 1.0;
+        let max_x = x1 as f32 - 1.0;
+        let max_y = y1 as f32 - 1.0;
+        x - half >= min_x && x + half <= max_x && y - half >= min_y && y + half <= max_y
     }
 
     /// Decode an outer SC2 Response. Only units controlled by `owner` enter

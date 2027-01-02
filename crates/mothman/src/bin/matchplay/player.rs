@@ -972,6 +972,7 @@ pub fn play(
             race = Some(own);
         }
         world.wall.clone_from(&stats.wall);
+        world.playable = Some(map.playable);
         let race = race.ok_or("missing initial race")?;
         if !is_tactical_drill && shadow_book.is_none() {
             let cur_home = mothman::local::building::home_hall(&world).map(|h| (h.x, h.y));
@@ -1032,6 +1033,7 @@ pub fn play(
             {
                 stats.wall = Some(nat_wall);
                 world.wall.clone_from(&stats.wall);
+                world.playable = Some(map.playable);
             }
         }
         let twelve_pool = pool.is_some();
@@ -1322,7 +1324,34 @@ pub fn play(
                     && macro_meta.has_model()
                     && (threatened || !world.hidden_enemies.is_empty()))
             {
-                if macro_meta.schema() == Some(mothman::local::macro_meta::MACRO_META_SCHEMA_V9) {
+                if macro_meta.schema() == Some(mothman::local::macro_meta::MACRO_META_SCHEMA_V10) {
+                    let lagged = macro_meta.lagged_posture_state(world.tick);
+                    let feats = tracker.extract_features_v10(
+                        &world,
+                        &map,
+                        &data,
+                        &structures,
+                        rem_res_ratio,
+                        lagged,
+                    );
+                    if past_min {
+                        meta_adv = if early_meta_eligible {
+                            macro_meta.observe_v10_early(
+                                world.tick,
+                                threatened || feats[47] > 0.5,
+                                &feats,
+                            )
+                        } else {
+                            macro_meta.observe_v10(
+                                world.tick,
+                                threatened || feats[47] > 0.5,
+                                &feats,
+                            )
+                        };
+                    }
+                } else if macro_meta.schema()
+                    == Some(mothman::local::macro_meta::MACRO_META_SCHEMA_V9)
+                {
                     let lagged = macro_meta.lagged_posture_state(world.tick);
                     let feats = tracker.extract_features_v9(
                         &world,
@@ -1437,6 +1466,24 @@ pub fn play(
             let ops_due = world.tick % mothman::local::ops_pointer::OPS_POINTER_STEP_LOOPS == 0;
             if ops_due || threatened {
                 let (nf, ops_adv) = if ops_pointer.schema()
+                    == Some(mothman::local::ops_pointer::OPS_POINTER_SCHEMA_V7)
+                {
+                    let (nf7, gf7, mask, ef) =
+                        mg.extract_ops_features_v7(&world, &map, &data, &structures);
+                    let adv = if early_meta_eligible {
+                        ops_pointer.observe_v7_early(world.tick, threatened, &nf7, &gf7, &mask, &ef)
+                    } else {
+                        ops_pointer.observe_v7(world.tick, threatened, &nf7, &gf7, &mask, &ef)
+                    };
+                    let mut nf3 = [[0.0_f32; mothman::local::map_graph::OPS_NODE_FEAT_DIM_V3];
+                        mothman::local::map_graph::MAX_MAP_NODES];
+                    for i in 0..mothman::local::map_graph::MAX_MAP_NODES {
+                        nf3[i].copy_from_slice(
+                            &nf7[i][..mothman::local::map_graph::OPS_NODE_FEAT_DIM_V3],
+                        );
+                    }
+                    (nf3, adv)
+                } else if ops_pointer.schema()
                     == Some(mothman::local::ops_pointer::OPS_POINTER_SCHEMA_V6)
                 {
                     let (nf5, gf6, mask, ef) =
@@ -2994,12 +3041,17 @@ pub fn play(
                         0.50
                     };
                     let meta_lab_p = meta_marauder_p.max(meta_prod_p * 0.75);
+                    let learned_rax_r_share =
+                        (meta_adv.active && meta_adv.has_addon_targets).then(|| {
+                            meta_adv.eco_targets[mm::ECO_TERRAN_RAX_REACTOR_SHARE].clamp(0.0, 1.0)
+                        });
                     if let Some((p, scale)) = terran_rax_lab_plan(
                         rax_total,
                         rax_labs,
                         resolved_opponent,
                         eff_enemy_armored,
                         meta_lab_p,
+                        learned_rax_r_share,
                     ) && let Some(lab) =
                         mothman::economy::CombatProduction::observe_barracks_lab(&world, &data)
                     {
@@ -3020,6 +3072,7 @@ pub fn play(
                         meta_marauder_p,
                         meta_prod_p,
                         frame.core_army_prob,
+                        learned_rax_r_share,
                     ) && let Some(reactor) =
                         mothman::economy::CombatProduction::observe_barracks_reactor(&world, &data)
                     {
@@ -3032,6 +3085,80 @@ pub fn play(
                             false,
                             macro_plan::SoftMacroAction::Unit(reactor),
                         );
+                    }
+                    if meta_adv.active && meta_adv.has_addon_targets {
+                        let learned_fsp_r_share = meta_adv.eco_targets
+                            [mm::ECO_TERRAN_FAC_SP_REACTOR_SHARE]
+                            .clamp(0.0, 1.0);
+                        let mut fsp_total = 0usize;
+                        let mut fsp_labs = 0usize;
+                        let mut fsp_reactors = 0usize;
+                        for u in world.allies.values() {
+                            if u.hallucination
+                                || u.health <= 0.
+                                || world.dead_units.contains(&u.tag)
+                            {
+                                continue;
+                            }
+                            if matches!(u.kind, 27 | 28) && u.progress >= 1. {
+                                fsp_total += 1;
+                                if u.orders.iter().any(|o| matches!(o.ability, 454 | 487)) {
+                                    fsp_labs += 1;
+                                } else if u.orders.iter().any(|o| matches!(o.ability, 455 | 488)) {
+                                    fsp_reactors += 1;
+                                }
+                            } else if matches!(
+                                u.kind,
+                                mothman::economy::FACTORY_TECH_LAB
+                                    | mothman::economy::STARPORT_TECH_LAB
+                            ) {
+                                fsp_labs += 1;
+                            } else if matches!(
+                                u.kind,
+                                mothman::economy::FACTORY_REACTOR
+                                    | mothman::economy::STARPORT_REACTOR
+                            ) {
+                                fsp_reactors += 1;
+                            }
+                        }
+                        if let Some((p, scale)) = terran_fac_sp_reactor_plan(
+                            fsp_total,
+                            fsp_labs,
+                            fsp_reactors,
+                            learned_fsp_r_share,
+                            meta_prod_p,
+                            frame.core_army_prob,
+                        ) {
+                            if let Some(sp_r) =
+                                mothman::economy::CombatProduction::observe_starport_reactor(
+                                    &world, &data,
+                                )
+                            {
+                                push_soft(
+                                    &mut frame,
+                                    "t_sp_reactor",
+                                    p,
+                                    0.0,
+                                    scale,
+                                    false,
+                                    macro_plan::SoftMacroAction::Unit(sp_r),
+                                );
+                            } else if let Some(fac_r) =
+                                mothman::economy::CombatProduction::observe_factory_reactor(
+                                    &world, &data,
+                                )
+                            {
+                                push_soft(
+                                    &mut frame,
+                                    "t_fac_reactor",
+                                    p,
+                                    0.0,
+                                    scale,
+                                    false,
+                                    macro_plan::SoftMacroAction::Unit(fac_r),
+                                );
+                            }
+                        }
                     }
                 }
             } else if race == WorkerRace::Protoss {
@@ -7566,17 +7693,23 @@ fn terran_special_upgrade_eligible(
 }
 
 /// Scale Terran Barracks Tech Lab counts to support Marauder ratios vs armored/Protoss
-/// armies instead of capping at 2 Tech Labs across 8+ Barracks.
+/// armies instead of capping at 2 Tech Labs across 8+ Barracks. When `MacroMeta v10` provides
+/// `learned_reactor_share` (`eco[7]`), caps Tech Labs directly from the learned Reactor/TechLab split.
 fn terran_rax_lab_plan(
     rax_total: usize,
     rax_labs: usize,
     opponent: Option<mothman::transport::game::Sc2Race>,
     enemy_armored_ground: usize,
     meta_p: f32,
+    learned_reactor_share: Option<f32>,
 ) -> Option<(f32, f32)> {
     let armored_bias =
         opponent == Some(mothman::transport::game::Sc2Race::Protoss) || enemy_armored_ground >= 2;
-    let cap = if armored_bias {
+    let cap = if let Some(r_share) = learned_reactor_share {
+        let lab_share = (1.0 - r_share.clamp(0.0, 1.0)).clamp(0.15, 0.75);
+        ((rax_total as f32 * lab_share).round() as usize)
+            .clamp(1, rax_total.saturating_sub(1).max(1))
+    } else if armored_bias {
         (rax_total / 2).clamp(2, 4)
     } else {
         (rax_total / 3).clamp(2, 3)
@@ -7594,9 +7727,9 @@ fn terran_rax_lab_plan(
 }
 
 /// Model-driven Barracks Reactor attachment plan (zero hardcoded matchup branches):
-/// splits total Barracks cleanly between Tech Labs (driven by MacroMeta's `COMP_MARAUDER`
-/// probability) and Reactors on all remaining bare Barracks so Barracks throughput scales
-/// to ~1.0 addon/producer post-opening without starving Barracks #1's Tech Lab.
+/// splits total Barracks cleanly between Tech Labs and Reactors. Uses `MacroMeta v10`'s
+/// learned `target_terran_rax_reactor_share` (`eco[7]`) directly when present, falling back
+/// bit-identically to the v9 `COMP_MARAUDER` split on `schema <= 9`.
 fn terran_rax_reactor_plan(
     rax_total: usize,
     rax_labs: usize,
@@ -7604,12 +7737,17 @@ fn terran_rax_reactor_plan(
     comp_marauder_p: f32,
     meta_prod_p: f32,
     core_army_prob: f32,
+    learned_reactor_share: Option<f32>,
 ) -> Option<(f32, f32)> {
     let rax_bare = rax_total.saturating_sub(rax_labs.saturating_add(rax_reactors));
     if rax_total < 2 || rax_bare == 0 {
         return None;
     }
-    let lab_share = (0.25 + 0.35 * comp_marauder_p.clamp(0.0, 1.0)).clamp(0.25, 0.60);
+    let lab_share = if let Some(r_share) = learned_reactor_share {
+        (1.0 - r_share.clamp(0.0, 1.0)).clamp(0.15, 0.75)
+    } else {
+        (0.25 + 0.35 * comp_marauder_p.clamp(0.0, 1.0)).clamp(0.25, 0.60)
+    };
     let desired_labs =
         ((rax_total as f32 * lab_share).round() as usize).clamp(1, rax_total.saturating_sub(1));
     let missing_labs = desired_labs.saturating_sub(rax_labs);
@@ -7625,6 +7763,38 @@ fn terran_rax_reactor_plan(
     let missing_frac = (rax_bare as f32 / rax_total as f32).clamp(0.0, 1.0);
     let base_p = meta_prod_p.max(core_army_prob).clamp(0.0, 1.0);
     let p = (base_p + 0.22 + 0.10 * missing_frac).clamp(0.55, 0.98);
+    Some((p, 1.0))
+}
+
+/// Model-driven Factory/Starport Reactor plan gated strictly on `MacroMeta v10`'s learned
+/// `target_terran_fac_sp_reactor_share` (`eco[8]`), always preserving at least one Tech Lab
+/// across Factory/Starport so Siege Tank / Raven production is never locked out.
+fn terran_fac_sp_reactor_plan(
+    fsp_total: usize,
+    fsp_labs: usize,
+    fsp_reactors: usize,
+    learned_reactor_share: f32,
+    meta_prod_p: f32,
+    core_army_prob: f32,
+) -> Option<(f32, f32)> {
+    let fsp_bare = fsp_total.saturating_sub(fsp_labs.saturating_add(fsp_reactors));
+    if fsp_total < 2 || fsp_bare == 0 {
+        return None;
+    }
+    let r_share = learned_reactor_share.clamp(0.0, 1.0);
+    let target_reactors =
+        ((fsp_total as f32 * r_share).round() as usize).min(fsp_total.saturating_sub(1));
+    if target_reactors == 0 || fsp_reactors >= target_reactors {
+        return None;
+    }
+    let desired_labs = fsp_total.saturating_sub(target_reactors).max(1);
+    let missing_labs = desired_labs.saturating_sub(fsp_labs);
+    if (fsp_labs == 0 && fsp_bare <= 1) || fsp_bare <= missing_labs {
+        return None;
+    }
+    let missing_frac = (fsp_bare as f32 / fsp_total as f32).clamp(0.0, 1.0);
+    let base_p = meta_prod_p.max(core_army_prob).clamp(0.0, 1.0);
+    let p = (base_p + 0.16 + 0.08 * missing_frac).clamp(0.50, 0.94);
     Some((p, 1.0))
 }
 
@@ -8702,7 +8872,7 @@ mod rejection_tests {
         base.intent_probs[mm::INTENT_TECH_UPG] = 0.25;
         base.intent_probs[mm::INTENT_TIMING_PUSH] = 0.40;
         base.endgame_probs[mm::EG_REMAX_INFRA] = 0.35;
-        base.eco_targets = [0.50, 0.70, 0.50, 0.50, 0.0, 0.0, 0.0];
+        base.eco_targets = [0.50, 0.70, 0.50, 0.50, 0.0, 0.0, 0.0, 0.0, 0.0];
         let base_ops = operations::squads::OpsDirectives {
             p_main_push: 0.45,
             p_runby: 0.30,
@@ -8851,24 +9021,39 @@ mod rejection_tests {
         ));
 
         // Deliverable #3A: Barracks Tech Labs scale to 4 vs Protoss/armored instead of capping at 2.
-        let tvp_lab3 = terran_rax_lab_plan(8, 2, Some(Sc2Race::Protoss), 4, 0.30);
+        let tvp_lab3 = terran_rax_lab_plan(8, 2, Some(Sc2Race::Protoss), 4, 0.30, None);
         assert!(tvp_lab3.is_some());
         assert!(tvp_lab3.unwrap().0 >= 0.75);
-        assert!(terran_rax_lab_plan(8, 4, Some(Sc2Race::Protoss), 4, 0.30).is_none());
+        assert!(terran_rax_lab_plan(8, 4, Some(Sc2Race::Protoss), 4, 0.30, None).is_none());
 
         // W34: Model-driven Barracks Reactors cover remaining bare Barracks without stealing Tech Lab #1.
-        assert!(terran_rax_reactor_plan(1, 0, 0, 0.30, 0.60, 0.55).is_none());
-        assert!(terran_rax_reactor_plan(2, 0, 1, 0.30, 0.60, 0.55).is_none());
+        assert!(terran_rax_reactor_plan(1, 0, 0, 0.30, 0.60, 0.55, None).is_none());
+        assert!(terran_rax_reactor_plan(2, 0, 1, 0.30, 0.60, 0.55, None).is_none());
         // 2 Rax with 1 Tech Lab -> 1 bare Rax wants a Reactor with strong utility.
-        let r2 = terran_rax_reactor_plan(2, 1, 0, 0.30, 0.60, 0.55);
+        let r2 = terran_rax_reactor_plan(2, 1, 0, 0.30, 0.60, 0.55, None);
         assert!(r2.is_some() && r2.unwrap().0 >= 0.80);
         // 5 Rax with low Marauder prob (0.25 -> 2 TL, 3 Reactors): 2 TL + 0 R -> attaches Reactor.
-        assert!(terran_rax_reactor_plan(5, 2, 0, 0.25, 0.65, 0.60).is_some());
-        assert!(terran_rax_reactor_plan(5, 2, 2, 0.25, 0.65, 0.60).is_some());
-        assert!(terran_rax_reactor_plan(5, 2, 3, 0.25, 0.65, 0.60).is_none());
+        assert!(terran_rax_reactor_plan(5, 2, 0, 0.25, 0.65, 0.60, None).is_some());
+        assert!(terran_rax_reactor_plan(5, 2, 2, 0.25, 0.65, 0.60, None).is_some());
+        assert!(terran_rax_reactor_plan(5, 2, 3, 0.25, 0.65, 0.60, None).is_none());
         // High Marauder prob (0.85 -> 3 TL, 2 Reactors on 5 Rax): reserves 3rd TL before 3rd Reactor.
-        assert!(terran_rax_reactor_plan(5, 2, 2, 0.85, 0.65, 0.60).is_none());
-        assert!(terran_rax_reactor_plan(5, 3, 1, 0.85, 0.65, 0.60).is_some());
+        assert!(terran_rax_reactor_plan(5, 2, 2, 0.85, 0.65, 0.60, None).is_none());
+        assert!(terran_rax_reactor_plan(5, 3, 1, 0.85, 0.65, 0.60, None).is_some());
+
+        // W35: MacroMeta v10 learned Terran Reactor share overrides v9 COMP_MARAUDER heuristic directly.
+        // 5 Rax, learned_rax_reactor_share = 0.80 -> lab_share=0.20 -> 1 TL + 4 Reactors!
+        assert!(terran_rax_lab_plan(5, 1, Some(Sc2Race::Zerg), 0, 0.50, Some(0.80)).is_none());
+        assert!(terran_rax_reactor_plan(5, 1, 3, 0.85, 0.65, 0.60, Some(0.80)).is_some());
+        assert!(terran_rax_reactor_plan(5, 1, 4, 0.85, 0.65, 0.60, Some(0.80)).is_none());
+        // 5 Rax, learned_rax_reactor_share = 0.30 -> lab_share=0.70 -> 4 TL + 1 Reactor!
+        assert!(terran_rax_lab_plan(5, 3, Some(Sc2Race::Protoss), 4, 0.50, Some(0.30)).is_some());
+        assert!(terran_rax_reactor_plan(5, 2, 1, 0.10, 0.65, 0.60, Some(0.30)).is_none());
+        // Factory/Starport learned Reactor share preserves Tech Lab #1 and scales up to target share.
+        assert!(terran_fac_sp_reactor_plan(1, 0, 0, 0.60, 0.60, 0.55).is_none());
+        assert!(terran_fac_sp_reactor_plan(2, 0, 0, 0.60, 0.60, 0.55).is_some());
+        assert!(terran_fac_sp_reactor_plan(2, 1, 0, 0.60, 0.60, 0.55).is_some());
+        assert!(terran_fac_sp_reactor_plan(2, 1, 1, 0.60, 0.60, 0.55).is_none());
+        assert!(terran_fac_sp_reactor_plan(2, 1, 0, 0.10, 0.60, 0.55).is_none());
 
         // Deliverable #3B: Vikings scale cleanly past 3 against Liberator swarms & Ravens unlock in TvT.
         let (vp, vs) = terran_viking_comp_params(9000, Some(Sc2Race::Terran), 10, 0.50);
@@ -9748,7 +9933,7 @@ mod rejection_tests {
         let mut meta_before = mothman::local::macro_meta::MacroMetaAdvice {
             active: true,
             has_eco_targets: true,
-            eco_targets: [0.50; mothman::local::macro_meta::NUM_ECO_TARGETS_V7],
+            eco_targets: [0.50; mothman::local::macro_meta::NUM_ECO_TARGETS_V10],
             ..Default::default()
         };
         let mut ops_before = operations::squads::OpsDirectives::default();
@@ -9770,7 +9955,7 @@ mod rejection_tests {
         let mut meta_after = mothman::local::macro_meta::MacroMetaAdvice {
             active: true,
             has_eco_targets: true,
-            eco_targets: [0.50; mothman::local::macro_meta::NUM_ECO_TARGETS_V7],
+            eco_targets: [0.50; mothman::local::macro_meta::NUM_ECO_TARGETS_V10],
             ..Default::default()
         };
         let mut ops_after = operations::squads::OpsDirectives::default();

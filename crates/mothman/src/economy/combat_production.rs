@@ -21,8 +21,10 @@ const SIEGED_TANK: u32 = 32;
 const SIEGE_TANK: u32 = 33;
 const VIKING_ASSAULT: u32 = 34;
 pub const VIKING_FIGHTER: u32 = 35;
-const FACTORY_TECH_LAB: u32 = 39;
+pub const FACTORY_TECH_LAB: u32 = 39;
+pub const FACTORY_REACTOR: u32 = 40;
 pub const STARPORT_TECH_LAB: u32 = 41;
+pub const STARPORT_REACTOR: u32 = 42;
 pub const GHOST: u32 = 50;
 const MARAUDER: u32 = 51;
 pub const HELLION: u32 = 53;
@@ -877,6 +879,16 @@ impl CombatProduction {
     /// An idle, grounded Factory can build its own Tech Lab.
     pub fn observe_factory_lab(world: &World, data: &UnitData) -> Option<Self> {
         Self::observe_unit(world, data, FACTORY_TECH_LAB, FACTORY, WorkerRace::Terran)
+    }
+
+    /// An idle, grounded bare Factory can attach a Reactor to double light mech output.
+    pub fn observe_factory_reactor(world: &World, data: &UnitData) -> Option<Self> {
+        Self::observe_unit(world, data, FACTORY_REACTOR, FACTORY, WorkerRace::Terran)
+    }
+
+    /// An idle, grounded bare Starport can attach a Reactor to double Medivac/Viking/Liberator output.
+    pub fn observe_starport_reactor(world: &World, data: &UnitData) -> Option<Self> {
+        Self::observe_unit(world, data, STARPORT_REACTOR, STARPORT, WorkerRace::Terran)
     }
 
     /// Read the unit's command from match data and the physical producer from

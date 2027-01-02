@@ -350,6 +350,8 @@ impl FirstBuilding {
             vec![sites]
         };
         if !expansion {
+            let addon_space = AddonSpace::for_building(building);
+            filter_addon_pad_sites(world, addon_space, &mut site_groups[0]);
             world
                 .placement_failures
                 .exclude(building.ability(), &mut site_groups[0]);
@@ -749,6 +751,7 @@ impl SiteRequest {
         checked: &mut usize,
     ) -> Result<SiteChoice, Box<dyn Error>> {
         let mut sites = self.sites;
+        filter_addon_pad_sites(world, addon_space, &mut sites);
         world.placement_failures.exclude(self.ability, &mut sites);
         let Some(&first) = sites.first() else {
             return Ok(SiteChoice::Exposed(None));
@@ -871,8 +874,13 @@ pub fn available_lab(
     let legal = game.placements(BUILD_SUPPLY_DEPOT, worker, &pads)?;
     let allowed: Vec<_> = lab
         .open_slots()
+        .zip(&pads)
         .zip(legal)
-        .filter_map(|(slot, ok)| ok.then_some(slot))
+        .filter_map(|((slot, &pad), ok)| {
+            (ok && !footprint_on_creep(world, pad, 1.0)
+                && world.within_playable_build_bounds(pad, 1.0))
+            .then_some(slot)
+        })
         .collect();
     lab.retain_producers(|slot| allowed.contains(slot));
     Ok((!allowed.is_empty()).then_some(lab))
@@ -1443,13 +1451,24 @@ impl ProducerPocketCheck {
     }
 }
 
-fn footprint_on_creep(world: &World, (x, y): (f32, f32), half: f32) -> bool {
-    let d = (half - 0.5).max(0.0);
-    world.on_creep(x, y)
-        || (d > 0.0
-            && [(-d, -d), (d, -d), (-d, d), (d, d)]
-                .into_iter()
-                .any(|(ox, oy)| world.on_creep(x + ox, y + oy)))
+fn footprint_on_creep(world: &World, center: (f32, f32), half: f32) -> bool {
+    world.footprint_on_creep(center, half)
+}
+
+/// Filter candidate Terran producer sites so the southeast 2x2 `addon_pad` stays off creep
+/// and inside playable build bounds (`Required` filters strictly; `Prefer` filters whenever
+/// at least one clean site exists, preserving cramped-base fallback).
+fn filter_addon_pad_sites(world: &World, addon_space: AddonSpace, sites: &mut Vec<(f32, f32)>) {
+    if addon_space == AddonSpace::None {
+        return;
+    }
+    let clean = |site: (f32, f32)| -> bool {
+        let pad = addon_pad(site);
+        !footprint_on_creep(world, pad, 1.0) && world.within_playable_build_bounds(pad, 1.0)
+    };
+    if addon_space == AddonSpace::Required || sites.iter().copied().any(clean) {
+        sites.retain(|&site| clean(site));
+    }
 }
 
 pub(super) fn home_grid(
@@ -1486,6 +1505,7 @@ pub(super) fn home_grid(
             let y = cy + dy as f32;
             let d = (x - hall.x).hypot(y - hall.y);
             if ((3.5 + half)..=HOME_RADIUS as f32).contains(&d)
+                && world.within_playable_build_bounds((x, y), half)
                 && (zerg_hall || !footprint_on_creep(world, (x, y), half))
                 && world.wall.as_ref().is_none_or(|w| w.clear((x, y), half))
                 && clear_of_pads((x, y), half, &pads)
@@ -1535,6 +1555,7 @@ pub(super) fn outer_supply_ring(hall: &Unit, world: &World, data: &UnitData) -> 
             let d = (x - hall.x).hypot(y - hall.y);
             if d > HOME_RADIUS as f32
                 && d <= OUTER_RADIUS as f32
+                && world.within_playable_build_bounds((x, y), half)
                 && !footprint_on_creep(world, (x, y), half)
                 && clear_of_pads((x, y), half, &pads)
                 && exp_pads.iter().all(|&(ex, ey)| {
@@ -2968,6 +2989,106 @@ mod tests {
                 d > HOME_RADIUS as f32 && d <= 24.0 && !w.on_creep(x, y)
             }),
             "every outer_supply_ring site must lie in (14, 24] and off creep"
+        );
+    }
+
+    #[test]
+    fn w35_cardinal_creep_playable_bounds_wall_and_addon_pad_exclusion() {
+        // 1. Full 9-cell 3x3 creep detection catches cardinal edge cells (0, +-1) & (+-1, 0)
+        //    that the legacy 5-point corner+center check missed.
+        let mut pixels = vec![0u8; 64 * 64];
+        // Creep on a single cardinal north-edge cell (30, 31) of 3x3 centered at (30.5, 30.5).
+        pixels[31 * 64 + 30] = 1;
+        let w_creep = World {
+            creep_map: crate::world::CreepMap::from_pixels(64, 64, pixels),
+            ..Default::default()
+        };
+        assert!(
+            footprint_on_creep(&w_creep, (30.5, 30.5), 1.5),
+            "3x3 footprint must detect creep on cardinal north edge (30, 31)"
+        );
+        assert!(
+            !footprint_on_creep(&w_creep, (30.5, 29.5), 1.5),
+            "3x3 footprint one tile south (y in 28..=30) must stay clear of (30, 31)"
+        );
+
+        // 2. Playable build bounds reject 3x3 sites touching the 1-tile unbuildable playable border
+        //    (e.g. y=12.5 on playable y0=11 or y=151.5 on playable y1=153 -> SC2 code 41 rejects),
+        //    while allowing sites 1 tile further inward (y=13.5 and y=150.5).
+        let w_bounds = World {
+            playable: Some(((15, 11), (141, 153))),
+            ..Default::default()
+        };
+        assert!(!w_bounds.within_playable_build_bounds((118.5, 12.5), 1.5));
+        assert!(!w_bounds.within_playable_build_bounds((121.5, 12.5), 1.5));
+        assert!(!w_bounds.within_playable_build_bounds((34.5, 151.5), 1.5));
+        assert!(!w_bounds.within_playable_build_bounds((35.5, 151.5), 1.5));
+        assert!(w_bounds.within_playable_build_bounds((118.5, 13.5), 1.5));
+        assert!(w_bounds.within_playable_build_bounds((34.5, 150.5), 1.5));
+        assert!(w_bounds.within_playable_build_bounds((20.5, 135.5), 1.5));
+        assert!(w_bounds.within_playable_build_bounds((135.5, 28.5), 1.5));
+
+        let cc = Unit {
+            tag: 1,
+            kind: 18,
+            x: 123.5,
+            y: 24.5,
+            radius: 2.75,
+            health: 1500.0,
+            progress: 1.0,
+            ..Default::default()
+        };
+        let sites = home_grid(&cc, &w_bounds, &UnitData::default(), Footprint::Production);
+        assert!(
+            !sites.contains(&(118.5, 12.5)) && !sites.contains(&(121.5, 12.5)),
+            "home_grid must exclude 3x3 sites overhanging playable y0=11 border"
+        );
+        assert!(
+            sites.contains(&(118.5, 13.5)),
+            "home_grid must keep legal 3x3 site one tile inside playable border"
+        );
+
+        // 3. Wall::prefer skips creep-touched non-Zerg wall slots.
+        let mut wall_sites = vec![(20.5, 20.5)];
+        let mut w_wall = w_creep.clone();
+        w_wall.wall = Some(crate::world::Wall {
+            supply: vec![(30.0, 31.0)],
+            production: vec![(30.5, 30.5)],
+            gap: None,
+            passage: vec![],
+        });
+        w_wall
+            .wall
+            .as_ref()
+            .unwrap()
+            .prefer(&w_wall, 21, &mut wall_sites);
+        assert_eq!(
+            wall_sites,
+            vec![(20.5, 20.5)],
+            "wall.prefer must not prepend a Barracks wall slot touching creep"
+        );
+
+        // 4. filter_addon_pad_sites rejects Terran sites whose southeast 2x2 addon_pad hits creep
+        //    or playable borders (strictly for Required, preferred when clean sites exist for Prefer).
+        let mut creep_pad_px = vec![0u8; 64 * 64];
+        // Site (20.5, 20.5) has addon_pad (23.0, 20.0) covering x in {22,23}, y in {19,20}.
+        creep_pad_px[20 * 64 + 23] = 1;
+        let w_pad = World {
+            creep_map: crate::world::CreepMap::from_pixels(64, 64, creep_pad_px),
+            playable: Some(((10, 10), (50, 50))),
+            ..Default::default()
+        };
+        let mut req_sites = vec![(20.5, 20.5), (46.5, 20.5), (30.5, 30.5)];
+        filter_addon_pad_sites(&w_pad, AddonSpace::Required, &mut req_sites);
+        // (20.5, 20.5) addon_pad touches creep; (46.5, 20.5) addon_pad (49.0, 20.0) hits x1=50 border.
+        assert_eq!(req_sites, vec![(30.5, 30.5)]);
+
+        let mut pref_only_dirty = vec![(20.5, 20.5)];
+        filter_addon_pad_sites(&w_pad, AddonSpace::Prefer, &mut pref_only_dirty);
+        assert_eq!(
+            pref_only_dirty,
+            vec![(20.5, 20.5)],
+            "Prefer preserves fallback when every candidate addon pad is obstructed"
         );
     }
 }

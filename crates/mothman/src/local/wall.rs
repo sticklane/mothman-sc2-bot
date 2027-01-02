@@ -525,22 +525,24 @@ impl Wall {
     }
 
     pub(super) fn prefer(&self, world: &crate::world::World, kind: u32, sites: &mut Vec<Point>) {
-        let slots = match kind {
-            19 | 60 => &self.supply,
-            21 | 62 | 72 => &self.production,
+        let (slots, half) = match kind {
+            19 | 60 => (&self.supply, 1.0_f32),
+            21 | 62 | 72 => (&self.production, 1.5_f32),
             _ => return,
         };
         let free = slots.iter().copied().filter(|&p| {
-            !world.allies.values().any(|u| {
-                !u.flying
-                    && !u.hallucination
-                    && u.health > 0.
-                    && ((u.x, u.y) == p && matches!(u.kind, 19 | 47 | 60 | 21 | 62 | 72 | 133)
-                        || u.orders.iter().any(|o| {
-                            o.point_xy() == Some(p)
-                                && matches!(o.ability, 319 | 321 | 881 | 883 | 894)
-                        }))
-            })
+            world.within_playable_build_bounds(p, half)
+                && !world.footprint_on_creep(p, half)
+                && !world.allies.values().any(|u| {
+                    !u.flying
+                        && !u.hallucination
+                        && u.health > 0.
+                        && ((u.x, u.y) == p && matches!(u.kind, 19 | 47 | 60 | 21 | 62 | 72 | 133)
+                            || u.orders.iter().any(|o| {
+                                o.point_xy() == Some(p)
+                                    && matches!(o.ability, 319 | 321 | 881 | 883 | 894)
+                            }))
+                })
         });
         sites.splice(..0, free);
     }

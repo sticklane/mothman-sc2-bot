@@ -26,6 +26,7 @@ pub const MACRO_META_SCHEMA_V6: u32 = 6;
 pub const MACRO_META_SCHEMA_V7: u32 = 7;
 pub const MACRO_META_SCHEMA_V8: u32 = 8;
 pub const MACRO_META_SCHEMA_V9: u32 = 9;
+pub const MACRO_META_SCHEMA_V10: u32 = 10;
 pub const MACRO_META_NAME: &str = "pro-macro-meta-v1";
 pub const MACRO_META_NAME_V3: &str = "pro-macro-meta-v3";
 pub const MACRO_META_NAME_V4: &str = "pro-macro-meta-v4";
@@ -34,6 +35,7 @@ pub const MACRO_META_NAME_V6: &str = "pro-macro-meta-v6";
 pub const MACRO_META_NAME_V7: &str = "pro-macro-meta-v7";
 pub const MACRO_META_NAME_V8: &str = "pro-macro-meta-v8";
 pub const MACRO_META_NAME_V9: &str = "pro-macro-meta-v9";
+pub const MACRO_META_NAME_V10: &str = "pro-macro-meta-v10";
 pub const MACRO_META_FEAT_DIM: usize = 48;
 pub const MACRO_META_V3_FEAT_DIM: usize = 60;
 pub const MACRO_META_V4_FEAT_DIM: usize = 74;
@@ -42,6 +44,7 @@ pub const MACRO_META_V6_FEAT_DIM: usize = 98;
 pub const MACRO_META_V7_FEAT_DIM: usize = 109;
 pub const MACRO_META_V8_FEAT_DIM: usize = 114;
 pub const MACRO_META_V9_FEAT_DIM: usize = 123;
+pub const MACRO_META_V10_FEAT_DIM: usize = 132;
 pub const NUM_PHASE_BUCKETS: usize = 4;
 pub const NUM_MATCHUPS: usize = 9;
 pub const MATCHUP_NAMES: [&str; NUM_MATCHUPS] = [
@@ -64,6 +67,7 @@ pub const NUM_INTEL: usize = 8;
 pub const NUM_INTEL_V5: usize = 9;
 pub const NUM_ECO_TARGETS: usize = 4;
 pub const NUM_ECO_TARGETS_V7: usize = 7;
+pub const NUM_ECO_TARGETS_V10: usize = 9;
 
 // Research priority indices (#383/#388 + W16 v5 8-way)
 pub const RES_CORE_UNIT: usize = 0;
@@ -179,6 +183,18 @@ pub const MM_MATCHUP_PVZ: usize = 119;
 pub const MM_MATCHUP_ZVT: usize = 120;
 pub const MM_MATCHUP_ZVP: usize = 121;
 pub const MM_MATCHUP_ZVZ: usize = 122;
+
+// W34/W35 v10 appended feature slot indices (`123..131`, kept M5 = M-A + M-C, dropping M-B)
+// matching `w34_v10_v7_ablation.py::MACRO_ARM_SPECS["M5_kept_MA_MC"]` 1:1 (#817/#819).
+pub const MM_OWN_ARMY_VAL_LOST_60S: usize = 123;
+pub const MM_OWN_WORKERS_LOST_60S: usize = 124;
+pub const MM_NET_ARMY_TRADE_60S: usize = 125;
+pub const MM_DELTA_OWN_ARMY_VAL_60S: usize = 126;
+pub const MM_ATTACK_OUTCOME_PROXY_60S: usize = 127;
+pub const MM_OWN_RAX_REACTOR_FRAC: usize = 128;
+pub const MM_OWN_RAX_TECHLAB_FRAC: usize = 129;
+pub const MM_OWN_RAX_REACTOR_SHARE: usize = 130;
+pub const MM_OWN_FAC_SP_REACTOR_SHARE: usize = 131;
 
 /// Canonical 9-way matchup index (`0..8`: TvT, TvP, TvZ, PvT, PvP, PvZ, ZvT, ZvP, ZvZ),
 /// or `None` when the opponent is unrevealed Random.
@@ -773,6 +789,153 @@ pub const MACRO_FEATURE_NAMES_V9: [&str; MACRO_META_V9_FEAT_DIM] = [
     "matchup_zvz",
 ];
 
+pub const MACRO_FEATURE_NAMES_V10: [&str; MACRO_META_V10_FEAT_DIM] = [
+    "own_protoss",
+    "own_terran",
+    "own_zerg",
+    "enemy_protoss",
+    "enemy_terran",
+    "enemy_zerg",
+    "is_rush_profile",
+    "log_tick",
+    "bases_ready",
+    "bases_pending",
+    "workers",
+    "minerals_k",
+    "gas_k",
+    "supply_used_frac",
+    "supply_free_frac",
+    "income_rate_m",
+    "income_rate_g",
+    "prod_sites_total",
+    "tech_tier",
+    "army_val_k",
+    "aa_frac",
+    "detectors_cnt",
+    "upgrades_cnt",
+    "active_front_val_adv",
+    "home_threat_val_k",
+    "recent_worker_losses_30s",
+    "recent_army_net_30s",
+    "seen_enemy_bases",
+    "seen_enemy_army_val_k",
+    "seen_enemy_workers",
+    "seen_air_val_k",
+    "seen_cloak_burrow_flag",
+    "seen_static_def_val_k",
+    "enemy_closest_dist_to_home",
+    "time_since_last_scout_norm",
+    "seen_nat_by_3m_flag",
+    "seen_third_by_6m_flag",
+    "seen_tech_tier_1",
+    "seen_tech_tier_2",
+    "seen_tech_tier_3",
+    "delta_army_val_30s",
+    "delta_bases_30s",
+    "delta_seen_enemy_val_30s",
+    "past_6m_rush_flag",
+    "floating_minerals_flag",
+    "supply_block_sec_30s",
+    "idle_prod_frac",
+    "enemy_harass_at_home_flag",
+    "map_remaining_res_ratio",
+    "worker_supply_share",
+    "army_val_per_supply",
+    "log_minerals_bank",
+    "log_gas_bank",
+    "own_static_def_cnt_norm",
+    "prod_cap_vs_supply",
+    "is_maxed_or_late_flag",
+    "own_ground_sustain_static",
+    "own_aa_radar_static",
+    "seen_enemy_static_fort",
+    "seen_enemy_transit_tech",
+    "enemy_main_freshness",
+    "enemy_nat_freshness",
+    "mean_enemy_exp_freshness",
+    "own_map_vision_norm",
+    "active_mining_bases_norm",
+    "depleted_bases_frac",
+    "active_gas_geysers_norm",
+    "own_orbitals_or_pf_norm",
+    "seen_enemy_melee_swarm_frac",
+    "seen_enemy_ranged_bio_gate_frac",
+    "seen_enemy_mech_robo_armored_frac",
+    "seen_enemy_siege_splash_caster_frac",
+    "seen_enemy_light_harass_air_frac",
+    "seen_enemy_capital_air_frac",
+    "own_bio_rax_frac",
+    "own_mech_fac_frac",
+    "own_starport_frac",
+    "own_stargate_commit",
+    "own_robo_commit",
+    "own_twilight_commit",
+    "own_roach_commit",
+    "own_ling_bane_commit",
+    "own_hydra_lurker_commit",
+    "own_spire_commit",
+    "seen_opp_air_or_sg_commit",
+    "seen_opp_mech_or_robo_commit",
+    "seen_opp_twilight_or_bane_commit",
+    "seen_opp_siege_lurker_sh_commit",
+    "enemy_race_known_flag",
+    "phase_norm_main_staleness",
+    "own_rem_gas_patches_norm",
+    "active_prod_buildings_norm",
+    "own_completed_tech_tier_norm",
+    "enemy_air_to_ground_supply_ratio",
+    "own_worker_to_active_base_ratio",
+    "mined_out_bases_count_norm",
+    "recent_army_trade_30s",
+    "gas_bank_to_min_ratio",
+    "own_zerg_queens_norm",
+    "own_total_halls_norm",
+    "obs_enemy_workers_killed_60s",
+    "obs_enemy_bases_killed_60s",
+    "obs_enemy_army_val_killed_60s",
+    "prev_posture_one_base",
+    "prev_posture_two_base_timing",
+    "prev_posture_macro_3base",
+    "prev_posture_tech_harass",
+    "prev_posture_defensive",
+    "time_in_posture_norm",
+    "front_on_own_creep_flag",
+    "front_on_enemy_creep_flag",
+    "own_creep_forward_reach_norm",
+    "seen_enemy_creep_reach_norm",
+    "front_high_ground_adv",
+    "matchup_tvt",
+    "matchup_tvp",
+    "matchup_tvz",
+    "matchup_pvt",
+    "matchup_pvp",
+    "matchup_pvz",
+    "matchup_zvt",
+    "matchup_zvp",
+    "matchup_zvz",
+    "own_army_val_lost_60s",
+    "own_workers_lost_60s",
+    "net_army_trade_60s",
+    "delta_own_army_val_60s",
+    "attack_outcome_proxy_60s",
+    "own_rax_reactor_frac",
+    "own_rax_techlab_frac",
+    "own_rax_reactor_share",
+    "own_fac_sp_reactor_share",
+];
+
+pub const ECO_TARGET_NAMES_V10: [&str; NUM_ECO_TARGETS_V10] = [
+    "target_active_mining_bases_norm",
+    "target_workers_norm",
+    "target_active_gas_geysers_norm",
+    "target_orbitals_plus_pf_norm",
+    "target_prod_sites_norm",
+    "target_zerg_hatcheries_norm",
+    "target_zerg_queens_norm",
+    "target_terran_rax_reactor_share",
+    "target_terran_fac_sp_reactor_share",
+];
+
 /// Map a game tick into the 4 canonical W21 phase calibration buckets
 /// (`0-5m`, `5-10m`, `10-15m`, `15m+`).
 #[inline]
@@ -813,7 +976,7 @@ pub fn phase_norm_main_staleness(enemy_main_freshness: f32, tick: u32) -> f32 {
     ((1.0 - fresh) * phase).clamp(0.0, 1.0)
 }
 
-// Endgame continuous eco-target regression indices (W11 v4 4-way + W27 v7 7-way, clamped [0, 2])
+// Endgame continuous eco-target regression indices (W11 v4 4-way + W27 v7 7-way + W35 v10 9-way, clamped [0, 2])
 pub const ECO_ACTIVE_BASES: usize = 0;
 pub const ECO_WORKERS: usize = 1;
 pub const ECO_ACTIVE_GAS: usize = 2;
@@ -821,6 +984,8 @@ pub const ECO_OC_PF: usize = 3;
 pub const ECO_PROD_SITES: usize = 4;
 pub const ECO_ZERG_HATCHERIES: usize = 5;
 pub const ECO_ZERG_QUEENS: usize = 6;
+pub const ECO_TERRAN_RAX_REACTOR_SHARE: usize = 7;
+pub const ECO_TERRAN_FAC_SP_REACTOR_SHARE: usize = 8;
 
 // Intent indices matching pro_macro_extract.py / macro_meta_v1.json `intent_names`.
 pub const INTENT_EXPAND: usize = 0;
@@ -1110,7 +1275,8 @@ impl MacroMetaBundle {
             || (self.schema == MACRO_META_SCHEMA_V6 && self.name == MACRO_META_NAME_V6)
             || (self.schema == MACRO_META_SCHEMA_V7 && self.name == MACRO_META_NAME_V7)
             || (self.schema == MACRO_META_SCHEMA_V8 && self.name == MACRO_META_NAME_V8)
-            || (self.schema == MACRO_META_SCHEMA_V9 && self.name == MACRO_META_NAME_V9);
+            || (self.schema == MACRO_META_SCHEMA_V9 && self.name == MACRO_META_NAME_V9)
+            || (self.schema == MACRO_META_SCHEMA_V10 && self.name == MACRO_META_NAME_V10);
         if !valid_header {
             return Err(format!(
                 "unsupported macro_meta schema={} name={}",
@@ -1118,7 +1284,7 @@ impl MacroMetaBundle {
             ));
         }
         let fdim = self.feature_dim;
-        if fdim == 0 || fdim > MACRO_META_V9_FEAT_DIM {
+        if fdim == 0 || fdim > MACRO_META_V10_FEAT_DIM {
             return Err(format!("unsupported macro_meta feature_dim={fdim}"));
         }
         if self.schema == MACRO_META_SCHEMA_V6 && fdim != MACRO_META_V6_FEAT_DIM {
@@ -1139,6 +1305,11 @@ impl MacroMetaBundle {
         if self.schema == MACRO_META_SCHEMA_V9 && fdim != MACRO_META_V9_FEAT_DIM {
             return Err(format!(
                 "macro_meta v9 requires feature_dim={MACRO_META_V9_FEAT_DIM}, got {fdim}"
+            ));
+        }
+        if self.schema == MACRO_META_SCHEMA_V10 && fdim != MACRO_META_V10_FEAT_DIM {
+            return Err(format!(
+                "macro_meta v10 requires feature_dim={MACRO_META_V10_FEAT_DIM}, got {fdim}"
             ));
         }
         if self.norm.mean.len() != fdim || self.norm.inv_std.len() != fdim {
@@ -1188,6 +1359,7 @@ impl MacroMetaBundle {
                 | MACRO_META_SCHEMA_V7
                 | MACRO_META_SCHEMA_V8
                 | MACRO_META_SCHEMA_V9
+                | MACRO_META_SCHEMA_V10
         ) {
             let sh = self
                 .dims
@@ -1254,6 +1426,7 @@ impl MacroMetaBundle {
                     | MACRO_META_SCHEMA_V7
                     | MACRO_META_SCHEMA_V8
                     | MACRO_META_SCHEMA_V9
+                    | MACRO_META_SCHEMA_V10
             ) {
                 let num_intel =
                     self.dims
@@ -1263,7 +1436,9 @@ impl MacroMetaBundle {
                         } else {
                             NUM_INTEL
                         });
-                let expected_num_eco = if self.schema >= MACRO_META_SCHEMA_V7 {
+                let expected_num_eco = if self.schema >= MACRO_META_SCHEMA_V10 {
+                    NUM_ECO_TARGETS_V10
+                } else if self.schema >= MACRO_META_SCHEMA_V7 {
                     NUM_ECO_TARGETS_V7
                 } else {
                     NUM_ECO_TARGETS
@@ -1414,6 +1589,16 @@ impl MacroMetaBundle {
     /// Exact pure-Rust forward pass matching W32/W33 (`v9`, 123-dim with canonical 9-way matchup
     /// one-hot & factorized phase -> matchup calibration; backward-compatible with `v1..v8`).
     pub fn forward_v9(&self, x: &[f32; MACRO_META_V9_FEAT_DIM], adaptive: bool) -> MacroMetaOutput {
+        self.forward_slice(x, adaptive)
+    }
+
+    /// Exact pure-Rust forward pass matching W34/W35 (`v10`, 132-dim M-A + M-C, 9 eco targets
+    /// including Terran Reactor share targets; backward-compatible with `v1..v9`).
+    pub fn forward_v10(
+        &self,
+        x: &[f32; MACRO_META_V10_FEAT_DIM],
+        adaptive: bool,
+    ) -> MacroMetaOutput {
         self.forward_slice(x, adaptive)
     }
 
@@ -1901,9 +2086,10 @@ pub struct MacroMetaAdvice {
     pub comp_probs: [f32; NUM_COMP_V5],
     pub endgame_probs: [f32; NUM_ENDGAME],
     pub intel_probs: [f32; NUM_INTEL_V5],
-    pub eco_targets: [f32; NUM_ECO_TARGETS_V7],
+    pub eco_targets: [f32; NUM_ECO_TARGETS_V10],
     pub has_eco_targets: bool,
     pub has_prod_targets: bool,
+    pub has_addon_targets: bool,
     pub want_trim_workers: bool,
     pub want_remax_infra: bool,
     pub want_static_anchor: bool,
@@ -2390,6 +2576,26 @@ impl MacroMetaController {
         self.observe_slice_from(tick, MACRO_META_EARLY_MIN_TICK, home_threat, features)
     }
 
+    /// Evaluate `MacroMeta v10` (`132d`, `eco[9]`; backward-compatible with `v1..v9`).
+    pub fn observe_v10(
+        &mut self,
+        tick: u32,
+        home_threat: bool,
+        features: &[f32; MACRO_META_V10_FEAT_DIM],
+    ) -> MacroMetaAdvice {
+        self.observe_slice(tick, home_threat, features)
+    }
+
+    /// Evaluate `MacroMeta v10` (`132d`, `eco[9]`) from `1:00` (`MACRO_META_EARLY_MIN_TICK`) onward.
+    pub fn observe_v10_early(
+        &mut self,
+        tick: u32,
+        home_threat: bool,
+        features: &[f32; MACRO_META_V10_FEAT_DIM],
+    ) -> MacroMetaAdvice {
+        self.observe_slice_from(tick, MACRO_META_EARLY_MIN_TICK, home_threat, features)
+    }
+
     pub fn observe_slice(
         &mut self,
         tick: u32,
@@ -2495,8 +2701,8 @@ impl MacroMetaController {
                 *dst = src;
             }
         }
-        let mut eco_targets = [0.0_f32; NUM_ECO_TARGETS_V7];
-        let (has_eco_targets, has_prod_targets) = match &out.eco_targets {
+        let mut eco_targets = [0.0_f32; NUM_ECO_TARGETS_V10];
+        let (has_eco_targets, has_prod_targets, has_addon_targets) = match &out.eco_targets {
             Some(eco) => {
                 for (dst, &src) in eco_targets.iter_mut().zip(eco.iter()) {
                     *dst = src;
@@ -2504,9 +2710,10 @@ impl MacroMetaController {
                 (
                     true,
                     model_schema >= MACRO_META_SCHEMA_V7 && eco.len() >= NUM_ECO_TARGETS_V7,
+                    model_schema >= MACRO_META_SCHEMA_V10 && eco.len() >= NUM_ECO_TARGETS_V10,
                 )
             }
-            None => (false, false),
+            None => (false, false, false),
         };
 
         self.current = MacroMetaAdvice {
@@ -2535,6 +2742,7 @@ impl MacroMetaController {
             eco_targets,
             has_eco_targets,
             has_prod_targets,
+            has_addon_targets,
             want_trim_workers: endgame_probs[EG_TRIM_WORKERS] >= 0.45,
             want_remax_infra: endgame_probs[EG_REMAX_INFRA] >= 0.40,
             want_static_anchor: endgame_probs[EG_STATIC_ANCHOR] >= 0.45,
@@ -2557,6 +2765,8 @@ struct Snapshot30s {
     opp_workers_killed: u32,
     opp_bases_killed: u32,
     opp_combat_killed_val: f32,
+    fwd_own_loss_val: f32,
+    fwd_obs_kill_val: f32,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -2592,20 +2802,28 @@ pub struct MacroMetaTracker {
     seen_third_by_6m: bool,
     seen_enemy_tier: u8,
     seen_enemy_mobile: HashMap<u64, SeenEnemyUnit>,
-    seen_enemy_halls: HashSet<u64>,
+    seen_enemy_halls: HashMap<u64, (f32, f32)>,
     seen_enemy_dead: HashSet<u64>,
     own_worker_tags: HashSet<u64>,
     own_army_vals: HashMap<u64, f32>,
+    own_army_pos: HashMap<u64, (f32, f32)>,
     own_workers_lost_cum: u32,
     own_army_lost_cum: f32,
     opp_army_lost_cum: f32,
     opp_workers_killed_cum: u32,
     opp_bases_killed_cum: u32,
     opp_combat_killed_cum: f32,
+    fwd_own_loss_cum: f32,
+    fwd_obs_kill_cum: f32,
     last_army_trade_diff_30s: f32,
     last_obs_workers_killed_60s: u32,
     last_obs_bases_killed_60s: u32,
     last_obs_army_val_killed_60s: f32,
+    last_own_army_lost_60s: f32,
+    last_own_workers_lost_60s: u32,
+    last_delta_own_army_val_60s: f32,
+    last_fwd_own_loss_60s: f32,
+    last_fwd_obs_kill_60s: f32,
     history: VecDeque<Snapshot30s>,
 }
 
@@ -2645,20 +2863,28 @@ impl MacroMetaTracker {
             seen_third_by_6m: false,
             seen_enemy_tier: 1,
             seen_enemy_mobile: HashMap::new(),
-            seen_enemy_halls: HashSet::new(),
+            seen_enemy_halls: HashMap::new(),
             seen_enemy_dead: HashSet::new(),
             own_worker_tags: HashSet::new(),
             own_army_vals: HashMap::new(),
+            own_army_pos: HashMap::new(),
             own_workers_lost_cum: 0,
             own_army_lost_cum: 0.0,
             opp_army_lost_cum: 0.0,
             opp_workers_killed_cum: 0,
             opp_bases_killed_cum: 0,
             opp_combat_killed_cum: 0.0,
+            fwd_own_loss_cum: 0.0,
+            fwd_obs_kill_cum: 0.0,
             last_army_trade_diff_30s: 0.0,
             last_obs_workers_killed_60s: 0,
             last_obs_bases_killed_60s: 0,
             last_obs_army_val_killed_60s: 0.0,
+            last_own_army_lost_60s: 0.0,
+            last_own_workers_lost_60s: 0,
+            last_delta_own_army_val_60s: 0.0,
+            last_fwd_own_loss_60s: 0.0,
+            last_fwd_obs_kill_60s: 0.0,
             history: VecDeque::with_capacity(20),
         }
     }
@@ -2688,6 +2914,14 @@ impl MacroMetaTracker {
         self.enemy_exp_pads = opp_exps;
     }
 
+    fn is_forward_point(&self, x: f32, y: f32) -> bool {
+        let (Some((hx, hy)), Some((ox, oy))) = (self.own_home, self.enemy_main) else {
+            return false;
+        };
+        let main_dist = (ox - hx).hypot(oy - hy).max(25.0);
+        (x - hx).hypot(y - hy) > 0.45 * main_dist
+    }
+
     /// Update fog-of-war memory from the latest player observation. Call every game frame.
     pub fn observe(&mut self, world: &World, data: &UnitData, structures: &EnemyStructureHistory) {
         if self.own_home.is_none()
@@ -2704,11 +2938,19 @@ impl MacroMetaTracker {
             if self.own_worker_tags.remove(&dead) {
                 self.own_workers_lost_cum = self.own_workers_lost_cum.saturating_add(1);
             }
+            let own_pos = self.own_army_pos.remove(&dead);
             if let Some(val) = self.own_army_vals.remove(&dead) {
                 self.own_army_lost_cum += val;
+                if val > 0.0
+                    && let Some((dx, dy)) = own_pos
+                    && self.is_forward_point(dx, dy)
+                {
+                    self.fwd_own_loss_cum += val;
+                }
             }
             if let Some(eu) = self.seen_enemy_mobile.remove(&dead) {
                 if self.seen_enemy_dead.insert(dead) {
+                    let is_fwd = self.is_forward_point(eu.x, eu.y);
                     if eu.is_worker {
                         // Exclude visible Zerg Drone morphs into a nascent Zerg structure (#716).
                         let is_drone_morph = eu.kind == 104
@@ -2723,16 +2965,27 @@ impl MacroMetaTracker {
                         if !is_drone_morph {
                             self.opp_workers_killed_cum =
                                 self.opp_workers_killed_cum.saturating_add(1);
+                            if is_fwd {
+                                self.fwd_obs_kill_cum += 50.0;
+                            }
                         }
                     } else {
                         self.opp_army_lost_cum += eu.value;
                         if !eu.is_static_def {
                             self.opp_combat_killed_cum += eu.value;
+                            if is_fwd && eu.value > 0.0 {
+                                self.fwd_obs_kill_cum += eu.value;
+                            }
                         }
                     }
                 }
-            } else if self.seen_enemy_halls.remove(&dead) && self.seen_enemy_dead.insert(dead) {
+            } else if let Some((hx, hy)) = self.seen_enemy_halls.remove(&dead)
+                && self.seen_enemy_dead.insert(dead)
+            {
                 self.opp_bases_killed_cum = self.opp_bases_killed_cum.saturating_add(1);
+                if self.is_forward_point(hx, hy) {
+                    self.fwd_obs_kill_cum += 400.0;
+                }
             }
         }
 
@@ -2744,6 +2997,7 @@ impl MacroMetaTracker {
                 self.own_worker_tags.insert(tag);
             } else if is_combat_unit(u, data) {
                 self.own_army_vals.insert(tag, unit_cost_val(u.kind, data));
+                self.own_army_pos.insert(tag, (u.x, u.y));
             }
         }
 
@@ -2784,7 +3038,7 @@ impl MacroMetaTracker {
             let is_sd = is_static_def_kind(e.kind);
             let val = unit_cost_val(e.kind, data);
             if is_townhall_kind(e.kind) && !self.seen_enemy_dead.contains(&tag) {
-                self.seen_enemy_halls.insert(tag);
+                self.seen_enemy_halls.insert(tag, (e.x, e.y));
             }
             if !is_struct || is_sd {
                 self.seen_enemy_mobile.insert(
@@ -2831,7 +3085,7 @@ impl MacroMetaTracker {
                 && !world.dead_units.contains(&rec.tag)
                 && !self.seen_enemy_dead.contains(&rec.tag)
             {
-                self.seen_enemy_halls.insert(rec.tag);
+                self.seen_enemy_halls.insert(rec.tag, (rec.x, rec.y));
             }
         }
 
@@ -3113,6 +3367,20 @@ impl MacroMetaTracker {
         self.last_obs_army_val_killed_60s = prev_60s.map_or(self.opp_combat_killed_cum, |s| {
             (self.opp_combat_killed_cum - s.opp_combat_killed_val).max(0.0)
         });
+        self.last_own_army_lost_60s = prev_60s.map_or(self.own_army_lost_cum, |s| {
+            (self.own_army_lost_cum - s.own_army_lost_val).max(0.0)
+        });
+        self.last_own_workers_lost_60s = prev_60s.map_or(self.own_workers_lost_cum, |s| {
+            self.own_workers_lost_cum.saturating_sub(s.own_workers_lost)
+        });
+        self.last_delta_own_army_val_60s =
+            own_army_val - prev_60s.map_or(own_army_val, |s| s.own_army_val);
+        self.last_fwd_own_loss_60s = prev_60s.map_or(self.fwd_own_loss_cum, |s| {
+            (self.fwd_own_loss_cum - s.fwd_own_loss_val).max(0.0)
+        });
+        self.last_fwd_obs_kill_60s = prev_60s.map_or(self.fwd_obs_kill_cum, |s| {
+            (self.fwd_obs_kill_cum - s.fwd_obs_kill_val).max(0.0)
+        });
 
         // 19..26: own military & flow
         x[19] = (own_army_val / 5000.0).min(3.0);
@@ -3198,6 +3466,8 @@ impl MacroMetaTracker {
                 opp_workers_killed: self.opp_workers_killed_cum,
                 opp_bases_killed: self.opp_bases_killed_cum,
                 opp_combat_killed_val: self.opp_combat_killed_cum,
+                fwd_own_loss_val: self.fwd_own_loss_cum,
+                fwd_obs_kill_val: self.fwd_obs_kill_cum,
             });
             while self.history.len() > 20 {
                 self.history.pop_front();
@@ -4014,6 +4284,82 @@ impl MacroMetaTracker {
         x[..MACRO_META_V8_FEAT_DIM].copy_from_slice(&base114);
         if let Some(mu) = canonical_matchup_index(self.own_race, self.enemy_race) {
             x[MM_MATCHUP_TVT + mu] = 1.0;
+        }
+        x
+    }
+
+    /// Compute the exact 132-dim `macro_meta_v10` feature vector (`0..131`, W34/W35 kept
+    /// M5 = M-A + M-C, dropping M-B), matching `pro_macro_extract.py` + `w34_v10_v7_ablation.py`
+    /// slot-for-slot on cols `123..131` (#817/#819).
+    pub fn extract_features_v10(
+        &mut self,
+        world: &World,
+        map: &MapInfo,
+        data: &UnitData,
+        structures: &EnemyStructureHistory,
+        map_remaining_res_ratio: f32,
+        lagged_posture: ([f32; NUM_POSTURES], f32),
+    ) -> [f32; MACRO_META_V10_FEAT_DIM] {
+        let base123 = self.extract_features_v9(
+            world,
+            map,
+            data,
+            structures,
+            map_remaining_res_ratio,
+            lagged_posture,
+        );
+        let mut x = [0.0_f32; MACRO_META_V10_FEAT_DIM];
+        x[..MACRO_META_V9_FEAT_DIM].copy_from_slice(&base123);
+
+        // Group M-A: 60s momentum & fight-outcome deltas (123..127)
+        x[MM_OWN_ARMY_VAL_LOST_60S] = (self.last_own_army_lost_60s / 2000.0).min(3.0);
+        x[MM_OWN_WORKERS_LOST_60S] = (self.last_own_workers_lost_60s as f32 / 10.0).min(2.0);
+        x[MM_NET_ARMY_TRADE_60S] =
+            ((self.last_obs_army_val_killed_60s - self.last_own_army_lost_60s) / 1000.0).tanh();
+        x[MM_DELTA_OWN_ARMY_VAL_60S] = (self.last_delta_own_army_val_60s / 2000.0).clamp(-1.5, 1.5);
+        x[MM_ATTACK_OUTCOME_PROXY_60S] =
+            if (self.last_fwd_obs_kill_60s + self.last_fwd_own_loss_60s) >= 150.0 {
+                ((self.last_fwd_obs_kill_60s - self.last_fwd_own_loss_60s) / 800.0).tanh()
+            } else {
+                0.0
+            };
+
+        // Group M-C: Terran Reactor-vs-TechLab addon state (128..131, Terran-only else 0.0)
+        if self.own_race == WorkerRace::Terran {
+            let mut t_rax = 0u32;
+            let mut rax_r = 0u32;
+            let mut rax_tl = 0u32;
+            let mut fac_r = 0u32;
+            let mut fac_tl = 0u32;
+            let mut sp_r = 0u32;
+            let mut sp_tl = 0u32;
+            for (&tag, u) in &world.allies {
+                if u.health <= 0.0 || u.hallucination || world.dead_units.contains(&tag) {
+                    continue;
+                }
+                match u.kind {
+                    21 | 46 => t_rax += 1,
+                    38 => rax_r += 1,
+                    37 => rax_tl += 1,
+                    40 => fac_r += 1,
+                    39 => fac_tl += 1,
+                    42 => sp_r += 1,
+                    41 => sp_tl += 1,
+                    _ => {}
+                }
+            }
+            if t_rax > 0 {
+                x[MM_OWN_RAX_REACTOR_FRAC] = (rax_r as f32 / t_rax as f32).min(1.5);
+                x[MM_OWN_RAX_TECHLAB_FRAC] = (rax_tl as f32 / t_rax as f32).min(1.5);
+            }
+            let rax_addons = rax_r + rax_tl;
+            if rax_addons > 0 {
+                x[MM_OWN_RAX_REACTOR_SHARE] = rax_r as f32 / rax_addons as f32;
+            }
+            let fsp_addons = fac_r + fac_tl + sp_r + sp_tl;
+            if fsp_addons > 0 {
+                x[MM_OWN_FAC_SP_REACTOR_SHARE] = (fac_r + sp_r) as f32 / fsp_addons as f32;
+            }
         }
         x
     }
@@ -7049,5 +7395,539 @@ mod tests {
         assert!(after_meta);
         assert!(combine_prefer_army(after_meta, false, false));
         assert!(!combine_prefer_army(false, false, false));
+    }
+
+    #[test]
+    fn macro_meta_v10_schema_extraction_addon_targets_and_compat() {
+        let d = 8usize;
+        let sh = 6usize;
+        let z_dim = d + NUM_POSTURES + NUM_THREATS;
+        let lin = |out: usize, inp: usize, bias: f32| LinearLayer {
+            w: vec![vec![0.0; inp]; out],
+            b: vec![bias; out],
+        };
+        let ln = |dim: usize| LayerNormParams {
+            w: vec![1.0; dim],
+            b: vec![0.0; dim],
+        };
+        let mut eco_b = vec![0.5; NUM_ECO_TARGETS_V10];
+        eco_b[ECO_TERRAN_RAX_REACTOR_SHARE] = 0.72;
+        eco_b[ECO_TERRAN_FAC_SP_REACTOR_SHARE] = 0.44;
+        let v10_bundle = MacroMetaBundle {
+            schema: MACRO_META_SCHEMA_V10,
+            name: MACRO_META_NAME_V10.to_owned(),
+            step_loops: 112,
+            feature_dim: MACRO_META_V10_FEAT_DIM,
+            feature_names: MACRO_FEATURE_NAMES_V10
+                .iter()
+                .map(|&s| s.to_owned())
+                .collect(),
+            posture_names: vec![],
+            threat_names: vec![],
+            intent_names: vec![],
+            intel_names: vec![],
+            eco_target_names: ECO_TARGET_NAMES_V10.iter().map(|&s| s.to_owned()).collect(),
+            matchup_names: MATCHUP_NAMES.iter().map(|&s| s.to_owned()).collect(),
+            dims: MacroMetaDims {
+                d,
+                loop_mid_dim: 8,
+                max_loops: 2,
+                pol_h: 4,
+                strat_h: Some(sh),
+                crit_h: 4,
+                num_research: Some(NUM_RESEARCH_V5),
+                num_comp: Some(NUM_COMP_V5),
+                num_intel: Some(NUM_INTEL_V5),
+                num_eco_targets: Some(NUM_ECO_TARGETS_V10),
+            },
+            adaptive_exit: AdaptiveExitConfig {
+                kl_thresh: 0.0,
+                min_loops: 1,
+                fixedpt_eps: 0.01,
+            },
+            norm: NormParams {
+                mean: vec![0.0; MACRO_META_V10_FEAT_DIM],
+                inv_std: vec![1.0; MACRO_META_V10_FEAT_DIM],
+            },
+            weights: MacroMetaWeights {
+                pre_fc: lin(d, MACRO_META_V10_FEAT_DIM, 0.0),
+                pre_ln: ln(d),
+                core_ln: ln(d),
+                core_fc1: lin(8, d, 0.0),
+                core_fc2: lin(d, 8, 0.0),
+                step_emb: None,
+                posture_head: lin(NUM_POSTURES, d, 0.0),
+                threat_head: lin(NUM_THREATS, d, -2.0),
+                policy_fc: lin(4, z_dim, 0.0),
+                policy_ln: ln(4),
+                intent_head: lin(NUM_INTENTS, 4, 0.0),
+                strat_fc: Some(lin(sh, z_dim, 0.0)),
+                strat_ln: Some(ln(sh)),
+                research_head: Some(lin(NUM_RESEARCH_V5, sh, 0.0)),
+                comp_head: Some(lin(NUM_COMP_V5, sh, 0.0)),
+                endgame_head: Some(lin(NUM_ENDGAME, sh, 0.0)),
+                intel_head: Some(lin(NUM_INTEL_V5, sh, 0.0)),
+                eco_head: Some(LinearLayer {
+                    w: vec![vec![0.0; sh]; NUM_ECO_TARGETS_V10],
+                    b: eco_b,
+                }),
+                critic_fc: lin(4, z_dim, 0.0),
+                critic_ln: ln(4),
+                q_head: lin(NUM_INTENTS, 4, 0.0),
+                v_head: lin(1, 4, 0.0),
+            },
+            calibration: MacroMetaCalibration {
+                posture_temp: 1.0,
+                threat_temps: [1.0, 1.0],
+                intent_temp: 1.0,
+                research_temps: Some(vec![1.0; NUM_RESEARCH_V5]),
+                comp_temps: Some(vec![1.0; NUM_COMP_V5]),
+                endgame_temps: Some([1.0; NUM_ENDGAME]),
+                intel_temps: Some(vec![1.0; NUM_INTEL_V5]),
+                phase_posture_temps: Some(vec![1.0; NUM_PHASE_BUCKETS]),
+                phase_intent_temps: Some(vec![1.0; NUM_PHASE_BUCKETS]),
+                phase_threat_temps: Some(vec![vec![1.0; NUM_THREATS]; NUM_PHASE_BUCKETS]),
+                phase_research_temps: Some(vec![vec![1.0; NUM_RESEARCH_V5]; NUM_PHASE_BUCKETS]),
+                phase_research_biases: Some(vec![vec![0.0; NUM_RESEARCH_V5]; NUM_PHASE_BUCKETS]),
+                phase_comp_temps: Some(vec![vec![1.0; NUM_COMP_V5]; NUM_PHASE_BUCKETS]),
+                phase_comp_biases: Some(vec![vec![0.0; NUM_COMP_V5]; NUM_PHASE_BUCKETS]),
+                phase_endgame_temps: Some(vec![vec![1.0; NUM_ENDGAME]; NUM_PHASE_BUCKETS]),
+                phase_endgame_biases: Some(vec![vec![0.0; NUM_ENDGAME]; NUM_PHASE_BUCKETS]),
+                phase_intel_temps: Some(vec![vec![1.0; NUM_INTEL_V5]; NUM_PHASE_BUCKETS]),
+                phase_intel_biases: Some(vec![vec![0.0; NUM_INTEL_V5]; NUM_PHASE_BUCKETS]),
+                comp_base_rates: Some(vec![0.20; NUM_COMP_V5]),
+                comp_calibrated_thresholds: Some(vec![0.33; NUM_COMP_V5]),
+                threat_base_rates: Some(vec![0.15; NUM_THREATS]),
+                matchup_posture_temps: Some(vec![1.0; NUM_MATCHUPS]),
+                matchup_intent_temps: Some(vec![1.0; NUM_MATCHUPS]),
+                matchup_threat_temps: Some(vec![vec![1.0; NUM_THREATS]; NUM_MATCHUPS]),
+                matchup_research_temps: Some(vec![vec![1.0; NUM_RESEARCH_V5]; NUM_MATCHUPS]),
+                matchup_research_biases: Some(vec![vec![0.0; NUM_RESEARCH_V5]; NUM_MATCHUPS]),
+                matchup_comp_temps: Some(vec![vec![1.0; NUM_COMP_V5]; NUM_MATCHUPS]),
+                matchup_comp_biases: Some(vec![vec![0.0; NUM_COMP_V5]; NUM_MATCHUPS]),
+                matchup_endgame_temps: Some(vec![vec![1.0; NUM_ENDGAME]; NUM_MATCHUPS]),
+                matchup_endgame_biases: Some(vec![vec![0.0; NUM_ENDGAME]; NUM_MATCHUPS]),
+                matchup_intel_temps: Some(vec![vec![1.0; NUM_INTEL_V5]; NUM_MATCHUPS]),
+                matchup_intel_biases: Some(vec![vec![0.0; NUM_INTEL_V5]; NUM_MATCHUPS]),
+                matchup_comp_base_rates: Some(vec![vec![0.20; NUM_COMP_V5]; NUM_MATCHUPS]),
+                matchup_comp_calibrated_thresholds: Some(vec![
+                    vec![0.33; NUM_COMP_V5];
+                    NUM_MATCHUPS
+                ]),
+                matchup_threat_base_rates: Some(vec![vec![0.15; NUM_THREATS]; NUM_MATCHUPS]),
+            },
+            q_rerank: MacroMetaQRerank {
+                beta: 0.5,
+                min_pro_prob: 0.03,
+                q_clip: 1.0,
+            },
+        };
+        v10_bundle.validate().expect("v10 bundle must validate");
+
+        // 1. Live feature extraction for M-A (60s losses, forward attack proxy, delta army) & M-C (Terran addons).
+        let map = MapInfo::from_test_grids(
+            128,
+            128,
+            vec![1; 128 * 128],
+            None,
+            vec![(20.0, 20.0), (100.0, 100.0)],
+        );
+        let mut data = UnitData::default();
+        for (uid, mc, vc, structure) in [
+            (18u32, 400u32, 0u32, true), // CommandCenter
+            (21, 150, 0, true),          // Barracks
+            (37, 50, 25, true),          // BarracksTechLab
+            (38, 50, 50, true),          // BarracksReactor
+            (39, 50, 25, true),          // FactoryTechLab
+            (40, 50, 50, true),          // FactoryReactor
+            (42, 50, 50, true),          // StarportReactor
+            (45, 50, 0, false),          // SCV
+            (48, 50, 0, false),          // Marine
+            (110, 75, 25, false),        // Roach (val=100)
+        ] {
+            data.units.insert(
+                uid,
+                crate::world::UnitType {
+                    mineral_cost: mc,
+                    vespene_cost: vc,
+                    structure,
+                    ground_range: if structure || uid == 45 { 0.0 } else { 5.0 },
+                    ..Default::default()
+                },
+            );
+        }
+        let mut w = World {
+            tick: 6720,
+            ..Default::default()
+        };
+        let add_u = |map_u: &mut HashMap<u64, Unit>, tag: u64, kind: u32, x: f32, y: f32| {
+            map_u.insert(
+                tag,
+                Unit {
+                    tag,
+                    kind,
+                    x,
+                    y,
+                    health: 100.0,
+                    progress: 1.0,
+                    ..Default::default()
+                },
+            );
+        };
+        // Home CC at (20,20), 4 Barracks (3 Reactors, 1 TechLab), 1 Fac TechLab, 1 Fac Reactor, 1 SP Reactor.
+        add_u(&mut w.allies, 1, 18, 20.0, 20.0);
+        for t in 10..14 {
+            add_u(&mut w.allies, t, 21, 24.0, 24.0);
+        }
+        for t in 20..23 {
+            add_u(&mut w.allies, t, 38, 26.5, 23.5);
+        }
+        add_u(&mut w.allies, 23, 37, 26.5, 23.5);
+        add_u(&mut w.allies, 24, 39, 26.5, 23.5);
+        add_u(&mut w.allies, 25, 40, 26.5, 23.5);
+        add_u(&mut w.allies, 26, 42, 26.5, 23.5);
+        // 2 SCVs + 4 Marines forward at (90,90); 4 enemy Roaches forward at (92,92).
+        add_u(&mut w.allies, 30, 45, 20.0, 21.0);
+        add_u(&mut w.allies, 31, 45, 20.0, 22.0);
+        for t in 40..44 {
+            add_u(&mut w.allies, t, 48, 90.0, 90.0);
+        }
+        for t in 100..104 {
+            add_u(&mut w.enemies, t, 110, 92.0, 92.0);
+        }
+
+        let mut structures = EnemyStructureHistory::default();
+        let mut tracker = MacroMetaTracker::new(
+            WorkerRace::Terran,
+            Some(Sc2Race::Zerg),
+            false,
+            Some((20.0, 20.0)),
+            &map,
+        );
+        structures.observe(&w, &data);
+        tracker.observe(&w, &data, &structures);
+        let _ = tracker.extract_features_v10(&w, &map, &data, &structures, 1.0, ([0.0; 5], 0.0));
+
+        // 10s later: 1 SCV + 2 forward Marines die (val=100), 4 forward enemy Roaches die (val=400).
+        w.tick = 6944;
+        w.dead_units = vec![30, 40, 41, 100, 101, 102, 103];
+        for dead in &w.dead_units {
+            w.allies.remove(dead);
+            w.enemies.remove(dead);
+        }
+        tracker.observe(&w, &data, &structures);
+        let f10 = tracker.extract_features_v10(&w, &map, &data, &structures, 1.0, ([0.0; 5], 0.0));
+
+        assert!((f10[MM_OWN_ARMY_VAL_LOST_60S] - (100.0 / 2000.0)).abs() < 1e-5);
+        assert!((f10[MM_OWN_WORKERS_LOST_60S] - (1.0 / 10.0)).abs() < 1e-5);
+        assert!((f10[MM_NET_ARMY_TRADE_60S] - ((400.0 - 100.0) / 1000.0_f32).tanh()).abs() < 1e-5);
+        assert!((f10[MM_DELTA_OWN_ARMY_VAL_60S] - (-100.0 / 2000.0)).abs() < 1e-5);
+        assert!(
+            (f10[MM_ATTACK_OUTCOME_PROXY_60S] - ((400.0 - 100.0) / 800.0_f32).tanh()).abs() < 1e-5
+        );
+        // Group M-C: 3/4 rax reactor, 1/4 rax techlab, 3/4 rax reactor share, 2/3 fac+sp reactor share.
+        assert!((f10[MM_OWN_RAX_REACTOR_FRAC] - 0.75).abs() < 1e-5);
+        assert!((f10[MM_OWN_RAX_TECHLAB_FRAC] - 0.25).abs() < 1e-5);
+        assert!((f10[MM_OWN_RAX_REACTOR_SHARE] - 0.75).abs() < 1e-5);
+        assert!((f10[MM_OWN_FAC_SP_REACTOR_SHARE] - (2.0 / 3.0)).abs() < 1e-5);
+
+        // Non-Terran zeroes M-C cleanly.
+        let mut z_tracker = MacroMetaTracker::new(
+            WorkerRace::Zerg,
+            Some(Sc2Race::Terran),
+            false,
+            Some((20.0, 20.0)),
+            &map,
+        );
+        let zf10 =
+            z_tracker.extract_features_v10(&w, &map, &data, &structures, 1.0, ([0.0; 5], 0.0));
+        assert_eq!(
+            zf10[MM_OWN_RAX_REACTOR_FRAC..MACRO_META_V10_FEAT_DIM],
+            [0.0; 4]
+        );
+
+        // 2. Controller forward_v10 & observe_v10_early expose has_addon_targets & eco_targets[7..9].
+        let mut ctrl = MacroMetaController::from_bundle(Arc::new(v10_bundle), "v10test".into());
+        assert_eq!(ctrl.schema(), Some(MACRO_META_SCHEMA_V10));
+        let adv = ctrl.observe_v10_early(6944, false, &f10);
+        assert!(adv.active && adv.has_eco_targets && adv.has_prod_targets && adv.has_addon_targets);
+        assert_eq!(ctrl.active_matchup(), Some(2)); // TvZ
+        assert!((adv.eco_targets[ECO_TERRAN_RAX_REACTOR_SHARE] - 0.72).abs() < 1e-5);
+        assert!((adv.eco_targets[ECO_TERRAN_FAC_SP_REACTOR_SHARE] - 0.44).abs() < 1e-5);
+    }
+
+    #[test]
+    #[ignore = "B7 golden parity: set MOTHMAN_MACRO_META_V10_GOLDEN_DIR once v10 bundle is exported"]
+    fn macro_meta_v10_golden_parity() {
+        #[derive(Deserialize)]
+        struct ExpectedFixed {
+            posture_logits: Vec<f32>,
+            threat_logits: Vec<f32>,
+            intent_logits: Vec<f32>,
+            posture_probs: Vec<f32>,
+            threat_probs: Vec<f32>,
+            intent_probs: Vec<f32>,
+            q_values: Vec<f32>,
+            v_value: f32,
+            reranked_intent_probs: Vec<f32>,
+            research_logits: Vec<f32>,
+            research_probs: Vec<f32>,
+            comp_logits: Vec<f32>,
+            comp_probs: Vec<f32>,
+            endgame_logits: Vec<f32>,
+            endgame_probs: Vec<f32>,
+            intel_logits: Vec<f32>,
+            intel_probs: Vec<f32>,
+            eco_targets: Vec<f32>,
+        }
+        #[derive(Deserialize)]
+        struct ExpectedAdaptive {
+            loops_used: usize,
+            posture_probs: Vec<f32>,
+            threat_probs: Vec<f32>,
+            intent_probs: Vec<f32>,
+            q_values: Vec<f32>,
+            v_value: f32,
+            reranked_intent_probs: Vec<f32>,
+            research_probs: Vec<f32>,
+            comp_probs: Vec<f32>,
+            endgame_probs: Vec<f32>,
+            intel_probs: Vec<f32>,
+            eco_targets: Vec<f32>,
+        }
+        #[derive(Deserialize)]
+        struct GoldenCase {
+            #[serde(default)]
+            source: String,
+            x: Vec<f32>,
+            expected_fixed_max: ExpectedFixed,
+            expected_adaptive: ExpectedAdaptive,
+        }
+        #[derive(Deserialize)]
+        struct GoldenFile {
+            schema: u32,
+            name: String,
+            model_sha256: String,
+            cases: Vec<GoldenCase>,
+        }
+
+        let dir = env::var_os("MOTHMAN_MACRO_META_V10_GOLDEN_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                PathBuf::from(
+                    "/home/sjaconette/sc2-local-arena/eval-loop/runtime/checks/w35-v10-v7/models/macro-meta-v10",
+                )
+            });
+        let model_path = dir.join("macro_meta_v10.json");
+        let golden_path = dir.join("golden_vectors.json");
+        if !model_path.exists() || !golden_path.exists() {
+            return;
+        }
+        let (bundle, sha) =
+            MacroMetaBundle::from_file(&model_path).expect("load macro_meta_v10.json");
+        assert_eq!(bundle.schema, MACRO_META_SCHEMA_V10);
+        assert_eq!(bundle.feature_dim, MACRO_META_V10_FEAT_DIM);
+        let expected_names: Vec<String> = MACRO_FEATURE_NAMES_V10
+            .iter()
+            .map(|&s| s.to_owned())
+            .collect();
+        assert_eq!(bundle.feature_names, expected_names);
+        let expected_eco: Vec<String> =
+            ECO_TARGET_NAMES_V10.iter().map(|&s| s.to_owned()).collect();
+        assert_eq!(bundle.eco_target_names, expected_eco);
+        let expected_mu: Vec<String> = MATCHUP_NAMES.iter().map(|&s| s.to_owned()).collect();
+        assert_eq!(bundle.matchup_names, expected_mu);
+
+        let golden: GoldenFile = serde_json::from_str(
+            &fs::read_to_string(&golden_path).expect("read v10 golden_vectors.json"),
+        )
+        .expect("parse v10 golden_vectors.json");
+        assert_eq!(golden.schema, MACRO_META_SCHEMA_V10);
+        assert_eq!(golden.name, MACRO_META_NAME_V10);
+        assert_eq!(golden.model_sha256, sha);
+        assert!(golden.cases.len() >= 16);
+
+        let mut max_diff = 0.0_f32;
+        let mut unrevealed_count = 0usize;
+        let mut check = |label: &str, actual: &[f32], expected: &[f32]| {
+            assert_eq!(actual.len(), expected.len(), "{label} len mismatch");
+            let d = actual
+                .iter()
+                .zip(expected)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0_f32, f32::max);
+            max_diff = max_diff.max(d);
+            assert!(d < 1e-4, "{label} max_diff {d} >= 1e-4");
+        };
+
+        for (idx, case) in golden.cases.iter().enumerate() {
+            assert_eq!(case.x.len(), MACRO_META_V10_FEAT_DIM);
+            if matchup_index_from_onehot(&case.x[MM_MATCHUP_TVT..MACRO_META_V9_FEAT_DIM]).is_none()
+            {
+                unrevealed_count += 1;
+            }
+            let mut x_arr = [0.0_f32; MACRO_META_V10_FEAT_DIM];
+            x_arr.copy_from_slice(&case.x);
+            let tag = format!("v10_case_{idx}({})", case.source);
+
+            let fixed = bundle.forward_v10(&x_arr, false);
+            check(
+                &format!("{tag}:f.pl"),
+                &fixed.posture_logits,
+                &case.expected_fixed_max.posture_logits,
+            );
+            check(
+                &format!("{tag}:f.tl"),
+                &fixed.threat_logits,
+                &case.expected_fixed_max.threat_logits,
+            );
+            check(
+                &format!("{tag}:f.il"),
+                &fixed.intent_logits,
+                &case.expected_fixed_max.intent_logits,
+            );
+            check(
+                &format!("{tag}:f.pp"),
+                &fixed.posture_probs,
+                &case.expected_fixed_max.posture_probs,
+            );
+            check(
+                &format!("{tag}:f.tp"),
+                &fixed.threat_probs,
+                &case.expected_fixed_max.threat_probs,
+            );
+            check(
+                &format!("{tag}:f.ip"),
+                &fixed.intent_probs,
+                &case.expected_fixed_max.intent_probs,
+            );
+            check(
+                &format!("{tag}:f.qv"),
+                &fixed.q_values,
+                &case.expected_fixed_max.q_values,
+            );
+            check(
+                &format!("{tag}:f.vv"),
+                &[fixed.v_value],
+                &[case.expected_fixed_max.v_value],
+            );
+            check(
+                &format!("{tag}:f.rr"),
+                &fixed.reranked_intent_probs,
+                &case.expected_fixed_max.reranked_intent_probs,
+            );
+            check(
+                &format!("{tag}:f.rl"),
+                fixed.research_logits.as_ref().unwrap(),
+                &case.expected_fixed_max.research_logits,
+            );
+            check(
+                &format!("{tag}:f.rp"),
+                fixed.research_probs.as_ref().unwrap(),
+                &case.expected_fixed_max.research_probs,
+            );
+            check(
+                &format!("{tag}:f.cl"),
+                fixed.comp_logits.as_ref().unwrap(),
+                &case.expected_fixed_max.comp_logits,
+            );
+            check(
+                &format!("{tag}:f.cp"),
+                fixed.comp_probs.as_ref().unwrap(),
+                &case.expected_fixed_max.comp_probs,
+            );
+            check(
+                &format!("{tag}:f.el"),
+                fixed.endgame_logits.as_ref().unwrap(),
+                &case.expected_fixed_max.endgame_logits,
+            );
+            check(
+                &format!("{tag}:f.ep"),
+                fixed.endgame_probs.as_ref().unwrap(),
+                &case.expected_fixed_max.endgame_probs,
+            );
+            check(
+                &format!("{tag}:f.inl"),
+                fixed.intel_logits.as_ref().unwrap(),
+                &case.expected_fixed_max.intel_logits,
+            );
+            check(
+                &format!("{tag}:f.inp"),
+                fixed.intel_probs.as_ref().unwrap(),
+                &case.expected_fixed_max.intel_probs,
+            );
+            check(
+                &format!("{tag}:f.eco"),
+                fixed.eco_targets.as_ref().unwrap(),
+                &case.expected_fixed_max.eco_targets,
+            );
+
+            let adapt = bundle.forward_v10(&x_arr, true);
+            assert_eq!(
+                adapt.loops_used, case.expected_adaptive.loops_used,
+                "{tag}:loops_used"
+            );
+            check(
+                &format!("{tag}:a.pp"),
+                &adapt.posture_probs,
+                &case.expected_adaptive.posture_probs,
+            );
+            check(
+                &format!("{tag}:a.tp"),
+                &adapt.threat_probs,
+                &case.expected_adaptive.threat_probs,
+            );
+            check(
+                &format!("{tag}:a.ip"),
+                &adapt.intent_probs,
+                &case.expected_adaptive.intent_probs,
+            );
+            check(
+                &format!("{tag}:a.qv"),
+                &adapt.q_values,
+                &case.expected_adaptive.q_values,
+            );
+            check(
+                &format!("{tag}:a.vv"),
+                &[adapt.v_value],
+                &[case.expected_adaptive.v_value],
+            );
+            check(
+                &format!("{tag}:a.rr"),
+                &adapt.reranked_intent_probs,
+                &case.expected_adaptive.reranked_intent_probs,
+            );
+            check(
+                &format!("{tag}:a.rp"),
+                adapt.research_probs.as_ref().unwrap(),
+                &case.expected_adaptive.research_probs,
+            );
+            check(
+                &format!("{tag}:a.cp"),
+                adapt.comp_probs.as_ref().unwrap(),
+                &case.expected_adaptive.comp_probs,
+            );
+            check(
+                &format!("{tag}:a.ep"),
+                adapt.endgame_probs.as_ref().unwrap(),
+                &case.expected_adaptive.endgame_probs,
+            );
+            check(
+                &format!("{tag}:a.inp"),
+                adapt.intel_probs.as_ref().unwrap(),
+                &case.expected_adaptive.intel_probs,
+            );
+            check(
+                &format!("{tag}:a.eco"),
+                adapt.eco_targets.as_ref().unwrap(),
+                &case.expected_adaptive.eco_targets,
+            );
+        }
+        println!(
+            "macro_meta_v10 golden parity: {} cases (incl. {} random_unrevealed), max_abs_diff = {:.3e}",
+            golden.cases.len(),
+            unrevealed_count,
+            max_diff
+        );
     }
 }
