@@ -4,8 +4,8 @@
 
 - **Read [docs/DESIGN_GUIDELINES.md](docs/DESIGN_GUIDELINES.md) and [ARCHITECTURE-INVARIANTS.md](ARCHITECTURE-INVARIANTS.md) before modifying bot code, model interfaces, or evaluation pipelines.**
 - **Strict Rust vs. Model boundary:** Keep SC2 physics, legality masks, exact mechanics, resource accounting, and formally verified invariants in Rust; keep strategic priorities (upgrades, tech timing, unit mix, map rotations, combat micro) in learned models via direct concrete action heads rather than coarse-bucket translation glue.
-- **Anti-band-aid gate:** Never add a strategic priority `if` guard or symptom patch in Rust when the root cause belongs in a model head, feature, calibration, or training dataset. Tag any temporary migration fallback with `TEMP_MIGRATION_FALLBACK(remove_after:<schema>)` and delete it immediately after `<schema>` ships.
-- **Model & module discipline:** Maintain `3 live actors (MacroMeta, OpsPointer, ProCombat) + 1 unified offline multi-head critic`, retain at most 2 active schemas per loader (current + 1 fallback), and keep matchplay modules split cleanly along `observation -> policy -> legality_and_escrow -> execution`.
+- **Anti-band-aid gate:** Never add a strategic priority `if` guard or symptom patch in Rust when the root cause belongs in a model head, feature, calibration, or training dataset. Let Git/jj handle versioning: do not build multi-version fallback branches into the runtime.
+- **Model & module discipline:** Maintain `3 live actors (MacroMeta, OpsPointer, ProCombat) + 1 unified offline multi-head critic`, implement **only the single active schema** per model loader (replace old schemas cleanly on upgrade branches; never carry legacy `v1..vN-1` loaders or fallback glue), and keep matchplay modules split cleanly along `observation -> policy -> legality_and_escrow -> execution`.
 
 ## Keep long training runs efficient
 

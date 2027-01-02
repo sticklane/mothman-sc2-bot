@@ -44,8 +44,8 @@ Before adding any new `if` guard, threshold, priority boost, or unit/upgrade spe
 2. **No Coarse-Bucket Translation Glue**
    - Live models must output calibrated probabilities directly over concrete legal SC2 actions (individual upgrades, concrete buildings, concrete unit lines, map nodes, per-unit actions), masked purely by deterministic Rust legality.
    - Do not add new coarse summary buckets in Python that force hundreds of lines of Rust translation heuristics to decode back into SC2 actions.
-3. **Explicit Expiration on Migration Fallbacks**
-   - If a temporary fallback guard is strictly required while migrating from an older model schema to a direct-action schema, tag it with `// TEMP_MIGRATION_FALLBACK(remove_after:<schema>)` and delete it immediately after `<schema>` certifies on `main`. Temporary compatibility code must never fossilize.
+3. **Git/jj Is Our Versioning (Zero Fallback Glue)**
+   - Do not build multi-version fallback branches (`if schema == v11 ... else /* old v10 heuristics */`) into the runtime. Develop the next schema cleanly on its branch replacing the prior schema and its obsolete glue outright; compare the new branch binary against `main`'s built binary in A/B certification, and merge once certified. Git/jj history preserves every prior version cleanly without cluttering production code.
 
 ---
 
@@ -66,8 +66,9 @@ Do not spin up disconnected single-purpose offline critic pipelines with duplica
 
 ## 4. Codebase Clarity, Schema Retention, and Module Budgets
 
-1. **Max 2 Active Schemas per Loader (+1 During Active Migration)**
-   - Each model loader (`macro_meta.rs`, `ops_pointer.rs`, `pro_combat`) should retain only the current production schema and at most one previous fallback schema. Delete older dead schemas, feature extractors, and tests as soon as a new schema ships cleanly.
+1. **Single Active Schema per Loader (Let Git/jj Version History)**
+   - Every release binary embeds one exact pinned JSON bundle per live model into `.rodata` (`build.rs`), so there is no runtime need to support multiple historical schemas.
+   - Each loader (`macro_meta.rs`, `ops_pointer.rs`, `pro_combat`) must implement **only the single current production schema** - no `v1..vN-1` loaders, extractors, or fallback branches. When upgrading a schema, replace the old schema cleanly on the upgrade branch and let Git/jj hold prior versions.
 2. **Small, Single-Responsibility Modules**
    - Organize matchplay code along the linear runtime pipeline:
      `observation -> policy -> legality_and_escrow -> execution`
