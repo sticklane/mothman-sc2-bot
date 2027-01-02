@@ -34,6 +34,7 @@ pub fn digest(world: &World) -> String {
         placement_failures: _, // Derived from past receipts, outside this SC2 observation.
         wall: _,               // Derived from the initial terrain.
         playable: _,           // Derived from the initial map info.
+        map_info: _,           // Derived from the initial map info.
         score,
         visibility_map,
         creep_map,

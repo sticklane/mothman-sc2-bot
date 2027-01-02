@@ -591,6 +591,10 @@ pub struct World {
     /// SC2's 1-tile buildable playable border where placement queries can disagree with
     /// immediate `RequestAction` validation (`CantBuildLocationInvalid = 41`).
     pub playable: Option<((u32, u32), (u32, u32))>,
+    /// Shared static map geometry (pathing grid / cliffs) attached once by the runtime loop
+    /// so main-base building placement can preserve a 2x2-wide passable exit corridor to the
+    /// main ramp without ever walling in ground armies.
+    pub map_info: Option<std::sync::Arc<MapInfo>>,
 }
 
 impl World {

@@ -2156,9 +2156,10 @@ pub fn allows_ready_study_gas_escrow(
     if !gas_income.is_finite() || gas_income <= 0.0 {
         return false;
     }
-    // 1 saturated geyser ~= 2.7 gas/s; allow 2 concurrent escrows only on mature 3+ base
-    // economies (>= 12.0 gas/s ~= 4.5+ saturated geysers), otherwise cap at 1 in flight.
-    let max_concurrent = if ready_bases >= 3 && gas_income >= 12.0 {
+    // 1 saturated geyser ~= 2.7 gas/s; allow 2 concurrent escrows on mature 3+ base
+    // economies (>= 8.0 gas/s ~= 3+ saturated geysers, matching 3-base Zerg's 3-4 geysers
+    // while keeping <= 2 base economies strictly capped at 1 in flight).
+    let max_concurrent = if ready_bases >= 3 && gas_income >= 8.0 {
         2
     } else {
         1

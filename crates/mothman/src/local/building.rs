@@ -1206,7 +1206,7 @@ fn shortest_reachable(points: &[(f32, f32)], paths: &[f32]) -> Option<(f32, f32)
 // Search the same home area for power, supply and production. Keep
 // resource lanes, add-on pads and one tile around the town hall clear.
 const HOME_RADIUS: i32 = 14;
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Footprint {
     Supply,
     Production,
@@ -1451,6 +1451,253 @@ impl ProducerPocketCheck {
     }
 }
 
+const MAIN_CORRIDOR_WIN: i32 = 18;
+const MAIN_CORRIDOR_SIDE: usize = (2 * MAIN_CORRIDOR_WIN + 1) as usize;
+
+/// Precomputed 2x2-wide main-base exit corridor check anchored at `world.wall.passage`
+/// (with real SC2 terrain pathing from `world.map_info` when present) so `home_grid`
+/// rejects any candidate structure that would cut off `hall` or any grounded combat
+/// producer (`Barracks`/`Factory`/`Gateway`/`RoboticsFacility`) from the main ramp exit.
+struct MainExitCorridorCheck {
+    ox: i32,
+    oy: i32,
+    base_blocked: [[bool; MAIN_CORRIDOR_SIDE]; MAIN_CORRIDOR_SIDE],
+    base_vis: [[bool; MAIN_CORRIDOR_SIDE]; MAIN_CORRIDOR_SIDE],
+    seeds: Vec<(u8, u8)>,
+    anchors: Vec<(f32, f32, f32)>,
+    hall_reachable: bool,
+}
+
+impl MainExitCorridorCheck {
+    fn new(hall: &Unit, world: &World, buildings: &[&Unit], resources: &[&Unit]) -> Option<Self> {
+        let wall = world.wall.as_ref()?;
+        if wall.passage.is_empty() {
+            return None;
+        }
+        let inner = wall
+            .passage
+            .iter()
+            .copied()
+            .min_by(|a, b| distance(*a, hall).total_cmp(&distance(*b, hall)))?;
+        if distance(inner, hall) > 24.0 {
+            return None;
+        }
+        let ox = hall.x.floor() as i32 - MAIN_CORRIDOR_WIN;
+        let oy = hall.y.floor() as i32 - MAIN_CORRIDOR_WIN;
+        let mut base_blocked = [[false; MAIN_CORRIDOR_SIDE]; MAIN_CORRIDOR_SIDE];
+        for (gy, row) in base_blocked.iter_mut().enumerate() {
+            let ty = (oy + gy as i32) as f32 + 0.5;
+            for (gx, cell) in row.iter_mut().enumerate() {
+                let tx = (ox + gx as i32) as f32 + 0.5;
+                let cliff = world.map_info.as_ref().is_some_and(|m| !m.pathable(tx, ty));
+                let bld = !cliff
+                    && buildings.iter().any(|u| {
+                        let half = (u.radius * 2.).floor() / 2.;
+                        (tx - u.x).abs() < half && (ty - u.y).abs() < half
+                    });
+                let res = !cliff
+                    && !bld
+                    && resources.iter().any(|r| {
+                        let (rx, ry) = if r.vespene_contents > 0 {
+                            (1.5, 1.5)
+                        } else {
+                            (1.0, 0.5)
+                        };
+                        (tx - r.x).abs() < rx && (ty - r.y).abs() < ry
+                    });
+                *cell = cliff || bld || res;
+            }
+        }
+        let last = MAIN_CORRIDOR_SIDE - 2;
+        let open2 = |blocked: &[[bool; MAIN_CORRIDOR_SIDE]; MAIN_CORRIDOR_SIDE],
+                     gx: usize,
+                     gy: usize|
+         -> bool {
+            gx <= last
+                && gy <= last
+                && !blocked[gy][gx]
+                && !blocked[gy][gx + 1]
+                && !blocked[gy + 1][gx]
+                && !blocked[gy + 1][gx + 1]
+        };
+        let mut seeds = Vec::new();
+        for gy in 0..=last {
+            let ay = (oy + gy as i32) as f32 + 1.0;
+            for gx in 0..=last {
+                if !open2(&base_blocked, gx, gy) {
+                    continue;
+                }
+                let ax = (ox + gx as i32) as f32 + 1.0;
+                if wall.passage.iter().any(|&(px, py)| {
+                    (px - inner.0).hypot(py - inner.1) <= 5.0 && (ax - px).hypot(ay - py) <= 2.6
+                }) {
+                    seeds.push((gx as u8, gy as u8));
+                }
+            }
+        }
+        if seeds.is_empty() {
+            return None;
+        }
+        let base_vis = Self::flood(&base_blocked, &seeds);
+        let mut anchors = Vec::new();
+        let hall_reachable = Self::anchor_reached(&base_vis, ox, oy, hall.x, hall.y, 3.6);
+        if hall_reachable {
+            anchors.push((hall.x, hall.y, 3.6));
+        }
+        for &u in buildings {
+            if matches!(u.kind, 21 | 27 | 62 | 71)
+                && Self::anchor_reached(&base_vis, ox, oy, u.x, u.y, 2.6)
+            {
+                anchors.push((u.x, u.y, 2.6));
+            }
+        }
+        if anchors.is_empty() {
+            return None;
+        }
+        Some(Self {
+            ox,
+            oy,
+            base_blocked,
+            base_vis,
+            seeds,
+            anchors,
+            hall_reachable,
+        })
+    }
+
+    fn flood(
+        blocked: &[[bool; MAIN_CORRIDOR_SIDE]; MAIN_CORRIDOR_SIDE],
+        seeds: &[(u8, u8)],
+    ) -> [[bool; MAIN_CORRIDOR_SIDE]; MAIN_CORRIDOR_SIDE] {
+        let last = MAIN_CORRIDOR_SIDE - 2;
+        let open2 = |gx: usize, gy: usize| -> bool {
+            gx <= last
+                && gy <= last
+                && !blocked[gy][gx]
+                && !blocked[gy][gx + 1]
+                && !blocked[gy + 1][gx]
+                && !blocked[gy + 1][gx + 1]
+        };
+        let mut vis = [[false; MAIN_CORRIDOR_SIDE]; MAIN_CORRIDOR_SIDE];
+        let mut queue = [(0u8, 0u8); MAIN_CORRIDOR_SIDE * MAIN_CORRIDOR_SIDE];
+        let mut head = 0usize;
+        let mut tail = 0usize;
+        for &(sx, sy) in seeds {
+            let (gx, gy) = (sx as usize, sy as usize);
+            if open2(gx, gy) && !vis[gy][gx] {
+                vis[gy][gx] = true;
+                queue[tail] = (sx, sy);
+                tail += 1;
+            }
+        }
+        while head < tail {
+            let (x, y) = queue[head];
+            head += 1;
+            for (dx, dy) in [(-1i32, 0), (1, 0), (0, -1), (0, 1)] {
+                let nx = x as i32 + dx;
+                let ny = y as i32 + dy;
+                if nx >= 0 && ny >= 0 {
+                    let (nx, ny) = (nx as usize, ny as usize);
+                    if nx <= last && ny <= last && !vis[ny][nx] && open2(nx, ny) {
+                        vis[ny][nx] = true;
+                        queue[tail] = (nx as u8, ny as u8);
+                        tail += 1;
+                    }
+                }
+            }
+        }
+        vis
+    }
+
+    fn anchor_reached(
+        vis: &[[bool; MAIN_CORRIDOR_SIDE]; MAIN_CORRIDOR_SIDE],
+        ox: i32,
+        oy: i32,
+        ax: f32,
+        ay: f32,
+        reach: f32,
+    ) -> bool {
+        let last = MAIN_CORRIDOR_SIDE - 2;
+        let gx_min = ((ax - reach - 1.0).floor() as i32 - ox).max(0) as usize;
+        let gx_max = (((ax + reach - 1.0).ceil() as i32 - ox).min(last as i32)).max(0) as usize;
+        let gy_min = ((ay - reach - 1.0).floor() as i32 - oy).max(0) as usize;
+        let gy_max = (((ay + reach - 1.0).ceil() as i32 - oy).min(last as i32)).max(0) as usize;
+        for (gy, row) in vis.iter().enumerate().take(gy_max + 1).skip(gy_min) {
+            let cy = (oy + gy as i32) as f32 + 1.0;
+            if (cy - ay).abs() > reach {
+                continue;
+            }
+            for (gx, &reached) in row.iter().enumerate().take(gx_max + 1).skip(gx_min) {
+                if !reached {
+                    continue;
+                }
+                let cx = (ox + gx as i32) as f32 + 1.0;
+                if (cx - ax).abs() <= reach {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn seals(&self, cand: (f32, f32), cand_half: f32, require_self_exit: bool) -> bool {
+        let gx_min = ((cand.0 - cand_half).floor() as i32 - self.ox).max(0) as usize;
+        let gx_max = (((cand.0 + cand_half).ceil() as i32 - self.ox).min(MAIN_CORRIDOR_SIDE as i32))
+            .max(0) as usize;
+        let gy_min = ((cand.1 - cand_half).floor() as i32 - self.oy).max(0) as usize;
+        let gy_max = (((cand.1 + cand_half).ceil() as i32 - self.oy).min(MAIN_CORRIDOR_SIDE as i32))
+            .max(0) as usize;
+        let mut touches_corridor = false;
+        let mut blocked = self.base_blocked;
+        let last = MAIN_CORRIDOR_SIDE - 2;
+        for (gy, row) in blocked.iter_mut().enumerate().take(gy_max).skip(gy_min) {
+            let ty = (self.oy + gy as i32) as f32 + 0.5;
+            if (ty - cand.1).abs() >= cand_half {
+                continue;
+            }
+            for (gx, cell) in row.iter_mut().enumerate().take(gx_max).skip(gx_min) {
+                let tx = (self.ox + gx as i32) as f32 + 0.5;
+                if (tx - cand.0).abs() < cand_half {
+                    *cell = true;
+                    for dy in 0..=1usize {
+                        for dx in 0..=1usize {
+                            if gy >= dy && gx >= dx {
+                                let (vx, vy) = (gx - dx, gy - dy);
+                                if vx <= last && vy <= last && self.base_vis[vy][vx] {
+                                    touches_corridor = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !touches_corridor {
+            return require_self_exit
+                && self.hall_reachable
+                && !Self::anchor_reached(
+                    &self.base_vis,
+                    self.ox,
+                    self.oy,
+                    cand.0,
+                    cand.1,
+                    cand_half + 1.1,
+                );
+        }
+        let vis = Self::flood(&blocked, &self.seeds);
+        if self
+            .anchors
+            .iter()
+            .any(|&(ax, ay, reach)| !Self::anchor_reached(&vis, self.ox, self.oy, ax, ay, reach))
+        {
+            return true;
+        }
+        require_self_exit
+            && self.hall_reachable
+            && !Self::anchor_reached(&vis, self.ox, self.oy, cand.0, cand.1, cand_half + 1.1)
+    }
+}
+
 fn footprint_on_creep(world: &World, center: (f32, f32), half: f32) -> bool {
     world.footprint_on_creep(center, half)
 }
@@ -1492,6 +1739,7 @@ pub(super) fn home_grid(
         .values()
         .filter(|r| r.mineral_contents > 0 || r.vespene_contents > 0)
         .collect();
+    let main_corridor = MainExitCorridorCheck::new(hall, world, &buildings, &resources);
     // Keep non-hall structures (Pylons, Depots, production, tech) strictly outside
     // unoccupied 5x5 expansion town-hall footprints so we never self-block future bases (#701).
     let exp_pads: Vec<(f32, f32)> = expansion_sites(hall, world, data)
@@ -1504,6 +1752,10 @@ pub(super) fn home_grid(
             let x = cx + dx as f32;
             let y = cy + dy as f32;
             let d = (x - hall.x).hypot(y - hall.y);
+            let is_planned_wall = world
+                .wall
+                .as_ref()
+                .is_some_and(|w| w.production.contains(&(x, y)) || w.supply.contains(&(x, y)));
             if ((3.5 + half)..=HOME_RADIUS as f32).contains(&d)
                 && world.within_playable_build_bounds((x, y), half)
                 && (zerg_hall || !footprint_on_creep(world, (x, y), half))
@@ -1519,6 +1771,10 @@ pub(super) fn home_grid(
                         .any(|&pad| clear_of_pads((x, y), half, &[pad]))
                 })
                 && !pocket_check.seals((x, y), half)
+                && (is_planned_wall
+                    || main_corridor
+                        .as_ref()
+                        .is_none_or(|c| !c.seals((x, y), half, footprint == Footprint::Production)))
                 && resources.iter().all(|r| (x - r.x).hypot(y - r.y) > 5.)
             {
                 sites.push(((x, y), d));
@@ -3089,6 +3345,75 @@ mod tests {
             pref_only_dirty,
             vec![(20.5, 20.5)],
             "Prefer preserves fallback when every candidate addon pad is obstructed"
+        );
+    }
+
+    #[test]
+    fn w36_main_exit_corridor_check_prevents_sealing_main_base_from_ramp() {
+        // Reproduce end#03 IncorporealAIE main-base self-wall-in geometry:
+        // OrbitalCommand at (28.5, 24.5), west ramp passage around (16.5, 24.5),
+        // north cliff at y >= 33, south cliff at y <= 15, and a building chain
+        // (Ebay + Factory + Barracks + Barracks + Ebay) leaving ONLY the 3-tile north
+        // corridor y=30..32 open. Placing a 3x3 Barracks at (17.5, 31.5) seals the last
+        // 2x2-wide route from OrbitalCommand/Factory/Barracks to the main ramp and MUST
+        // be rejected by home_grid, while an open site behind the CC remains legal.
+        let mut pathable = vec![0u8; 64 * 64];
+        for y in 16..33usize {
+            for x in 10..42usize {
+                pathable[y * 64 + x] = 1;
+            }
+        }
+        let map =
+            crate::world::MapInfo::from_test_grids(64, 64, pathable, None, vec![(28.5, 24.5)]);
+        let mut data = UnitData::default();
+        for (kind, structure) in [(132, true), (21, true), (27, true), (22, true), (29, true)] {
+            data.units.insert(
+                kind,
+                UnitType {
+                    structure,
+                    ..Default::default()
+                },
+            );
+        }
+        let bld = |tag: u64, kind: u32, x: f32, y: f32, radius: f32| Unit {
+            tag,
+            kind,
+            x,
+            y,
+            radius,
+            health: 1000.0,
+            progress: 1.0,
+            ..Default::default()
+        };
+        let hall = bld(1, 132, 28.5, 24.5, 2.75);
+        let mut w = World {
+            wall: Some(crate::world::Wall {
+                supply: vec![(16.0, 24.0), (16.0, 26.0)],
+                production: vec![(13.5, 22.5)],
+                gap: None,
+                passage: vec![(14.5, 24.5), (15.5, 24.5), (16.5, 24.5), (17.5, 24.5)],
+            }),
+            map_info: Some(std::sync::Arc::new(map)),
+            ..Default::default()
+        };
+        w.allies.insert(1, hall.clone());
+        // Vertical chain from south cliff (Armory at y=16.5) up to y=29.5
+        // (3x3 footprint radius 1.8125 -> half 1.5).
+        w.allies.insert(7, bld(7, 29, 19.5, 16.5, 1.8125));
+        w.allies.insert(2, bld(2, 22, 16.5, 19.5, 1.8125));
+        w.allies.insert(3, bld(3, 21, 19.5, 20.5, 1.8125));
+        w.allies.insert(4, bld(4, 21, 22.5, 22.5, 1.8125));
+        w.allies.insert(5, bld(5, 27, 22.5, 25.5, 1.8125));
+        w.allies.insert(6, bld(6, 22, 20.5, 28.5, 1.8125));
+
+        let sites = home_grid(&hall, &w, &data, Footprint::Production);
+        assert!(
+            !sites.contains(&(17.5, 31.5)),
+            "3x3 Barracks at (17.5, 31.5) must be rejected because it seals the last 2x2 ramp exit"
+        );
+        assert!(
+            sites.contains(&(35.5, 28.5)),
+            "open 3x3 production site on the spacious side of the main base must remain legal"
         );
     }
 }

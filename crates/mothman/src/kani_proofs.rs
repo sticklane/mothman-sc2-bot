@@ -10,7 +10,8 @@ use crate::{
     defense::pro_policy::{BatchOrder, deterministic_sample},
     economy::{
         Escrow, Resources, WorkerRace, allow_natural, compute_expansion_staffing,
-        compute_hire_target, select_best_patch_candidate, urgent_supply_goal,
+        compute_hire_target, select_best_patch_candidate,
+        should_protect_third_plus_expansion_minerals, should_wait_for_support, urgent_supply_goal,
     },
     ids::{AbilityId, FiniteCamera, FinitePoint, UnitTag, ValidatedAction, ValidatedTarget},
     local::{
@@ -997,8 +998,8 @@ fn verify_ready_study_gas_escrow_throttle_invariants() {
     if !gas_income.is_finite() || gas_income <= 0.0 {
         assert!(!ok);
     }
-    // 2. Concurrent active-research caps: <= 1 on <= 2 bases or < 12.0 gas/s; <= 2 always.
-    if (ready_bases <= 2 || gas_income < 12.0) && active_research >= 1 {
+    // 2. Concurrent active-research caps: <= 1 on <= 2 bases or < 8.0 gas/s; <= 2 always.
+    if (ready_bases <= 2 || gas_income < 8.0) && active_research >= 1 {
         assert!(!ok);
     }
     if active_research >= 2 {
@@ -1167,5 +1168,87 @@ fn verify_macro_meta_v10_addon_target_clamping() {
         let fv = fsp_opt.unwrap();
         assert!(rv.is_finite() && (0.0..=1.0).contains(&rv));
         assert!(fv.is_finite() && (0.0..=1.0).contains(&fv));
+    }
+}
+
+#[kani::proof]
+fn verify_maxed_wait_for_support_and_calm_third_base_mineral_guard() {
+    // 1. `should_wait_for_support` can NEVER deadlock a near-maxed army (`food_used >= 185`
+    //    or `force_supply_halves >= 220`) or an army that has already departed (`first_departed`).
+    let wfs: bool = kani::any();
+    let first_departed: bool = kani::any();
+    let reserve: bool = kani::any();
+    let guard_expansion: bool = kani::any();
+    let food_used: u32 = kani::any();
+    let force_supply_halves: u32 = kani::any();
+
+    let wait = should_wait_for_support(
+        wfs,
+        first_departed,
+        reserve,
+        guard_expansion,
+        food_used,
+        force_supply_halves,
+    );
+    if food_used >= 185 || force_supply_halves >= 220 || first_departed || !wfs {
+        assert!(!wait);
+    }
+    if wfs
+        && !first_departed
+        && !reserve
+        && !guard_expansion
+        && food_used < 185
+        && force_supply_halves < 220
+    {
+        assert!(wait);
+    }
+
+    // 2. `should_protect_third_plus_expansion_minerals` strictly refuses to reserve expansion
+    //    minerals under any active threat, shelter, raid, army-first, or ground outmatch,
+    //    requires a standing army (>= 16 supply) or depleted base for Terran/Protoss, and
+    //    always admits calm safe 3rd+ base saving once those conditions hold.
+    let saving_third_plus: bool = kani::any();
+    let threatened: bool = kani::any();
+    let shelter: bool = kani::any();
+    let worker_raid: bool = kani::any();
+    let prefer_army: bool = kani::any();
+    let enemy_outmatches: bool = kani::any();
+    let is_zerg: bool = kani::any();
+    let zerg_army_priority: bool = kani::any();
+    let living_combat_halves: u32 = kani::any();
+    let depleted_bases: u32 = kani::any();
+
+    let protect = should_protect_third_plus_expansion_minerals(
+        saving_third_plus,
+        threatened,
+        shelter,
+        worker_raid,
+        prefer_army,
+        enemy_outmatches,
+        is_zerg,
+        zerg_army_priority,
+        living_combat_halves,
+        depleted_bases,
+    );
+    if !saving_third_plus || threatened || shelter || worker_raid || prefer_army || enemy_outmatches
+    {
+        assert!(!protect);
+    }
+    if !is_zerg && living_combat_halves < 32 && depleted_bases == 0 {
+        assert!(!protect);
+    }
+    if is_zerg && zerg_army_priority {
+        assert!(!protect);
+    }
+    if saving_third_plus
+        && !threatened
+        && !shelter
+        && !worker_raid
+        && !prefer_army
+        && !enemy_outmatches
+        && !is_zerg
+        && (living_combat_halves >= 32 || depleted_bases > 0)
+    {
+        assert!(protect);
     }
 }

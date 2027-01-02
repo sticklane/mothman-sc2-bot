@@ -3699,6 +3699,22 @@ impl Frame {
             hard_save_natural(self.race, build_natural, completed_bases, self.threatened);
         let saving_third_plus =
             saving_third_plus_base(self.race, build_natural, completed_bases, self.threatened);
+        let (living_combat_halves_early, _) = living_combat_supply_halves(world, data);
+        let depleted_bases_early = income::observe(world, self.race).depleted_bases;
+        let enemy_outmatches_ground = enemy_ground_exceeds_ours(world, data);
+        let calm_non_zerg_third_plus_save = self.race != WorkerRace::Zerg
+            && should_protect_third_plus_expansion_minerals(
+                saving_third_plus,
+                self.threatened,
+                self.shelter,
+                self.worker_raid,
+                self.prefer_army,
+                enemy_outmatches_ground,
+                false,
+                false,
+                living_combat_halves_early,
+                depleted_bases_early,
+            );
         // Protoss late-game splash priority: once Robotics Bay is complete and Colossus
         // (either legacy `self.splash` or soft-utility `p_colossus`) is live (< 3 Colossi,
         // not pure-air), protect `200g` gas-only escrow and defer Immortal on the sole open
@@ -3707,6 +3723,7 @@ impl Frame {
         let mut defer_immortal_for_colossus = false;
         let soft_colossus = if self.race == WorkerRace::Protoss
             && !counter_air
+            && !calm_non_zerg_third_plus_save
             && (!self.threatened || midgame_tech_ready)
             && (build_natural == super::natural::Action::Wait || saving_third_plus)
         {
@@ -3727,6 +3744,7 @@ impl Frame {
         };
         if self.race == WorkerRace::Protoss
             && !counter_air
+            && !calm_non_zerg_third_plus_save
             && (!self.threatened || midgame_tech_ready)
             && (build_natural == super::natural::Action::Wait || saving_third_plus)
             && let Some(splash) = self.splash.as_ref().or(soft_colossus)
@@ -3788,6 +3806,7 @@ impl Frame {
         if let Some(plan) = &self.support
             && !(defer_immortal_for_colossus && plan.unit.kind() == 83)
             && !saving_natural
+            && !calm_non_zerg_third_plus_save
             && !need_first
             && !self.pair_due
             && !self.pair_budget
@@ -4244,6 +4263,16 @@ impl Frame {
         // base >= 3 continues cycling active Barracks/Factory/Starport/Gateway/Robo lines (#648).
         if saving_natural {
             return Ok(None);
+        }
+        // Calm, unthreatened Terran/Protoss 3rd+ base expansion mineral reservation: once a
+        // healthy standing army exists (>= 16 supply) or a mineral line is depleting, protect
+        // expansion minerals (400m) for ~12s so continuous WarpGate/Barracks cycling cannot
+        // permanently cap the economy at 2 bases (`end#01`/`lad#18`, W36).
+        if calm_non_zerg_third_plus_save && let Some(site) = &self.natural {
+            ledger.protect(Resources {
+                minerals: site.price().minerals,
+                ..Resources::default()
+            });
         }
         if let Some((step, preserve)) = &self.blink
             && !counter_air
@@ -4930,11 +4959,18 @@ impl Frame {
             return Ok(None);
         }
         if zerg_saving_third_plus
-            && !self.threatened
-            && !self.worker_raid
-            && !self.prefer_army
-            && !zerg_army_priority
-            && !enemy_ground_exceeds_ours(world, data)
+            && should_protect_third_plus_expansion_minerals(
+                saving_third_plus,
+                self.threatened,
+                self.shelter,
+                self.worker_raid,
+                self.prefer_army,
+                enemy_outmatches_ground,
+                true,
+                zerg_army_priority,
+                living_combat_halves_early,
+                depleted_bases_early,
+            )
             && let Some(site) = &self.natural
         {
             ledger.protect(site.price());
@@ -8632,12 +8668,13 @@ mod tests {
             !allows_ready_study_gas_escrow(1, 2, 8.1, 40, 32, true, true),
             "2-base economy must not escrow a 2nd upgrade while 1 is already researching"
         );
-        // Brand-new 3rd base with < 12.0 gas/s (~4 geysers) also caps at 1 concurrent escrow.
+        // Brand-new 3rd base with < 8.0 gas/s (< 3 saturated geysers) also caps at 1 concurrent escrow.
         assert!(!allows_ready_study_gas_escrow(
-            1, 3, 10.8, 56, 44, true, true
+            1, 3, 7.5, 56, 44, true, true
         ));
-        // Mature 3+ base economy (>= 12.0 gas/s, e.g. Zerg double-Evo) allows 2 concurrent escrows,
-        // while blocking a 3rd simultaneous escrow.
+        // Mature 3+ base economy (>= 8.0 gas/s ~= 3+ saturated geysers, e.g. 3-base Zerg running
+        // Evo + Hydra/Roach speed) allows 2 concurrent escrows, while blocking a 3rd simultaneous escrow.
+        assert!(allows_ready_study_gas_escrow(1, 3, 8.1, 64, 48, true, true));
         assert!(allows_ready_study_gas_escrow(
             1, 3, 16.2, 64, 48, true, true
         ));
@@ -8778,5 +8815,40 @@ mod tests {
             },
         );
         assert_eq!(living_combat_supply_halves(&w, &data), (8, 4));
+    }
+
+    #[test]
+    fn w36_calm_protoss_third_base_mineral_protection_unblocks_two_base_cap() {
+        use mothman::economy::should_protect_third_plus_expansion_minerals;
+        // 1. Calm 2-base Protoss with a healthy army (>= 16 supply = 32 halves) reserves 400m
+        //    so WarpGates cannot permanently drain minerals below Nexus #3 cost.
+        assert!(should_protect_third_plus_expansion_minerals(
+            true, false, false, false, false, false, false, false, 40, 0
+        ));
+        // 2. Depleted main base also unlocks 400m mineral protection even with smaller army.
+        assert!(should_protect_third_plus_expansion_minerals(
+            true, false, false, false, false, false, false, false, 16, 1
+        ));
+        // 3. Thin army (< 16 supply) with non-depleted bases never freezes WarpGates.
+        assert!(!should_protect_third_plus_expansion_minerals(
+            true, false, false, false, false, false, false, false, 24, 0
+        ));
+        // 4. Any active threat, shelter, raid, prefer_army, or enemy ground advantage disables it.
+        assert!(!should_protect_third_plus_expansion_minerals(
+            true, true, false, false, false, false, false, false, 60, 1
+        ));
+        assert!(!should_protect_third_plus_expansion_minerals(
+            true, false, false, false, true, false, false, false, 60, 1
+        ));
+        assert!(!should_protect_third_plus_expansion_minerals(
+            true, false, false, false, false, true, false, false, 60, 1
+        ));
+        // 5. Zerg continues to respect zerg_army_priority.
+        assert!(should_protect_third_plus_expansion_minerals(
+            true, false, false, false, false, false, true, false, 10, 0
+        ));
+        assert!(!should_protect_third_plus_expansion_minerals(
+            true, false, false, false, false, false, true, true, 80, 1
+        ));
     }
 }

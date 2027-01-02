@@ -285,12 +285,18 @@ impl SquadManager {
                     | SquadRole::FlankBackstab
                     | SquadRole::LiberatorHarass => now.saturating_sub(sq.created_tick) <= 1008,
                     SquadRole::Cleanup => {
+                        let squad_can_hit_air = sq.members.iter().any(|t| {
+                            world.allies.get(t).is_some_and(|u| {
+                                data.units.get(&u.kind).is_some_and(|k| k.air_range > 0.0)
+                            })
+                        });
                         let cleared = world.visibility(sq.goal.0, sq.goal.1) == Some(2)
                             && !world.enemies.values().any(|e| {
                                 e.health > 0.0
                                     && !e.hallucination
                                     && e.cloak != 1
                                     && !matches!(e.kind, 87 | 137 | 138)
+                                    && (!e.flying || squad_can_hit_air)
                                     && !world.dead_units.contains(&e.tag)
                                     && dist((e.x, e.y), sq.goal) <= 14.0
                             });
@@ -3402,5 +3408,78 @@ mod tests {
             .expect("closest HT pair (2, 3) must morph into Archon despite isolated HT #1");
         assert_eq!(morph.tags, vec![2, 3]);
         assert!(owned.contains(&2) && owned.contains(&3) && !owned.contains(&1));
+    }
+
+    #[test]
+    fn w36_ground_cleanup_squad_clears_site_with_untargetable_overlord() {
+        let mut mgr = SquadManager::default();
+        let mut data = UnitData::default();
+        data.units.insert(
+            110, // Roach (ground-only)
+            UnitType {
+                ground_range: 4.0,
+                air_range: 0.0,
+                mineral_cost: 75,
+                vespene_cost: 25,
+                food_required: 2.0,
+                ..Default::default()
+            },
+        );
+        data.units.insert(
+            106, // Overlord (flying)
+            UnitType {
+                ground_range: 0.0,
+                air_range: 0.0,
+                mineral_cost: 100,
+                ..Default::default()
+            },
+        );
+        let map = open_map();
+        let mut w = World {
+            tick: 16_000,
+            visibility_map: mothman::world::VisibilityMap::from_pixels(
+                200,
+                200,
+                vec![2u8; 200 * 200],
+            ),
+            ..Default::default()
+        };
+        let mut tags = Vec::new();
+        for tag in 1..=6 {
+            w.allies.insert(tag, unit(tag, 110, 60.0, 118.0));
+            tags.push(tag);
+        }
+        let mut ovie = unit(99, 106, 61.0, 119.0);
+        ovie.flying = true;
+        w.enemies.insert(99, ovie);
+
+        // Seed an active ground-only Cleanup squad at (61, 118) where visibility == 2 and only
+        // an untargetable flying Overlord remains.
+        mgr.squads.push(Squad {
+            id: 1,
+            role: SquadRole::Cleanup,
+            goal: (61.0, 118.0),
+            waypoint: None,
+            members: tags.clone(),
+            created_tick: 15_900,
+        });
+        let mut ext = Vec::new();
+        mgr.plan(
+            &w,
+            &data,
+            &map,
+            Some((120.0, 30.0)),
+            &tags,
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            OpsDirectives::default(),
+            &mut ext,
+        );
+        assert!(
+            !mgr.squads
+                .iter()
+                .any(|s| s.role == SquadRole::Cleanup && dist(s.goal, (61.0, 118.0)) < 2.0),
+            "ground-only Cleanup squad must mark site cleared when only untargetable Overlord remains"
+        );
     }
 }

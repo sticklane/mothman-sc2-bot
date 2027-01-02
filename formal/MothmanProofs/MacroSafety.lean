@@ -63,7 +63,7 @@ def allowsReadyStudyGasEscrow
   if gasIncome10 = 0 then
     false
   else
-    let maxConcurrent := if readyBases >= 3 /\ gasIncome10 >= 120 then 2 else 1
+    let maxConcurrent := if readyBases >= 3 /\ gasIncome10 >= 80 then 2 else 1
     if activeResearch >= maxConcurrent then
       false
     else
@@ -76,19 +76,19 @@ def allowsReadyStudyGasEscrow
       else
         true
 
-/-- Theorem 3 (2-Base / Low-Gas Concurrent Cap): On <= 2 bases or < 12.0 gas/s, at most 1
+/-- Theorem 3 (2-Base / Low-Gas Concurrent Cap): On <= 2 bases or < 8.0 gas/s, at most 1
     upgrade may trigger gas-only escrow concurrently (`activeResearch >= 1 -> false`). -/
 theorem escrow_cap_two_base_or_low_gas
     (activeResearch readyBases gasIncome10 livingHalves gasHalves : Nat)
     (meleeZero advRanged : Bool)
-    (hlow : readyBases <= 2 \/ gasIncome10 < 120)
+    (hlow : readyBases <= 2 \/ gasIncome10 < 80)
     (hact : activeResearch >= 1) :
     allowsReadyStudyGasEscrow activeResearch readyBases gasIncome10
       livingHalves gasHalves meleeZero advRanged = false := by
   unfold allowsReadyStudyGasEscrow
   by_cases hgas : gasIncome10 = 0
   · simp [hgas]
-  · have hnot3 : ¬(readyBases >= 3 /\ gasIncome10 >= 120) := by omega
+  · have hnot3 : ¬(readyBases >= 3 /\ gasIncome10 >= 80) := by omega
     simp [hgas, hnot3, hact]
 
 /-- Theorem 4 (Global Concurrent Cap): Across all economies, `activeResearch >= 2` strictly
@@ -102,7 +102,7 @@ theorem escrow_cap_global
   unfold allowsReadyStudyGasEscrow
   by_cases hgas : gasIncome10 = 0
   · simp [hgas]
-  · by_cases h3 : readyBases >= 3 /\ gasIncome10 >= 120
+  · by_cases h3 : readyBases >= 3 /\ gasIncome10 >= 80
     · have hge2 : activeResearch >= 2 := hact
       simp [hgas, h3, hge2]
     · have hge1 : activeResearch >= 1 := by omega
@@ -120,7 +120,7 @@ theorem escrow_army_floor
   by_cases hgas : gasIncome10 = 0
   · simp [hgas]
   · simp only [hgas, ↓reduceIte]
-    by_cases hact : activeResearch >= (if readyBases >= 3 /\ gasIncome10 >= 120 then 2 else 1)
+    by_cases hact : activeResearch >= (if readyBases >= 3 /\ gasIncome10 >= 80 then 2 else 1)
     · simp [hact]
     · simp only [hact, ↓reduceIte]
       rcases hthin with ⟨h2, hlt⟩ | ⟨h3, hlt⟩
@@ -141,7 +141,7 @@ theorem escrow_anti_melee_flood_guard
   by_cases hgas : gasIncome10 = 0
   · simp [hgas]
   · simp only [hgas, ↓reduceIte]
-    by_cases hact : activeResearch >= (if readyBases >= 3 /\ gasIncome10 >= 120 then 2 else 1)
+    by_cases hact : activeResearch >= (if readyBases >= 3 /\ gasIncome10 >= 80 then 2 else 1)
     · simp [hact]
     · simp only [hact, ↓reduceIte]
       by_cases hlt : livingHalves < (if readyBases >= 3 then 40 else 32)
@@ -161,9 +161,9 @@ theorem escrow_monotonic_active_research
   by_cases hgas : gasIncome10 = 0
   · simp [hgas]
   · simp only [hgas, ↓reduceIte] at hdis ⊢
-    by_cases hact1 : activeResearch + 1 >= (if readyBases >= 3 /\ gasIncome10 >= 120 then 2 else 1)
+    by_cases hact1 : activeResearch + 1 >= (if readyBases >= 3 /\ gasIncome10 >= 80 then 2 else 1)
     · simp [hact1]
-    · have hact0 : ¬(activeResearch >= (if readyBases >= 3 /\ gasIncome10 >= 120 then 2 else 1)) := by
+    · have hact0 : ¬(activeResearch >= (if readyBases >= 3 /\ gasIncome10 >= 80 then 2 else 1)) := by
         omega
       simp only [hact0, ↓reduceIte] at hdis
       simp only [hact1, ↓reduceIte]
@@ -255,5 +255,71 @@ theorem clampAddonShareBp_mono_and_id (a b : Int) (hle : a <= b) :
     have hnot0 : ¬(a < 0) := by omega
     have hnot1 : ¬(a > 10000) := by omega
     simp [hnot0, hnot1]
+
+/-- Mirror of `should_wait_for_support` in `crates/mothman/src/economy/macro_invariants.rs`. -/
+def shouldWaitForSupport
+    (waitForSupport firstDeparted reserve guardExpansion : Bool)
+    (foodUsed forceSupplyHalves : Nat) : Bool :=
+  waitForSupport && !firstDeparted && !reserve && !guardExpansion &&
+  decide (foodUsed < 185) && decide (forceSupplyHalves < 220)
+
+/-- Theorem 12 (Near-Maxed `wait_for_support` Anti-Deadlock): Any near-maxed army
+    (`foodUsed >= 185` or `forceSupplyHalves >= 220`) or already-departed army never stalls
+    waiting on support tech. -/
+theorem waitForSupport_never_deadlocks_near_maxed
+    (wfs firstDeparted reserve guardExpansion : Bool)
+    (foodUsed forceSupplyHalves : Nat)
+    (hmax : foodUsed >= 185 \/ forceSupplyHalves >= 220 \/ firstDeparted = true) :
+    shouldWaitForSupport wfs firstDeparted reserve guardExpansion
+      foodUsed forceSupplyHalves = false := by
+  unfold shouldWaitForSupport
+  rcases hmax with hf | hs | hd
+  · have hnf : ¬(foodUsed < 185) := by omega
+    simp [hnf]
+  · have hns : ¬(forceSupplyHalves < 220) := by omega
+    simp [hns]
+  · simp [hd]
+
+/-- Mirror of `should_protect_third_plus_expansion_minerals` in `macro_invariants.rs`. -/
+def shouldProtectThirdPlusMinerals
+    (savingThirdPlus threatened shelter workerRaid preferArmy enemyOutmatches
+     isZerg zergArmyPriority : Bool)
+    (livingCombatHalves depletedBases : Nat) : Bool :=
+  if !savingThirdPlus || threatened || shelter || workerRaid || preferArmy || enemyOutmatches then
+    false
+  else if isZerg then
+    !zergArmyPriority
+  else
+    decide (livingCombatHalves >= 32) || decide (depletedBases > 0)
+
+/-- Theorem 13 (Calm 3rd+ Base Mineral Protection Safety & Non-Zerg Unblock):
+    Never reserves minerals under threat/raid/shelter/`preferArmy`/outmatch, never reserves for
+    thin non-Zerg armies without depletion, and always reserves for calm safe Terran/Protoss
+    with >= 16 standing combat supply or a depleting mineral line. -/
+theorem protectThirdPlus_safety_and_unblock
+    (savingThirdPlus threatened shelter workerRaid preferArmy enemyOutmatches
+     isZerg zergArmyPriority : Bool)
+    (livingCombatHalves depletedBases : Nat) :
+    ((threatened = true \/ shelter = true \/ workerRaid = true \/ preferArmy = true \/
+      enemyOutmatches = true) ->
+      shouldProtectThirdPlusMinerals savingThirdPlus threatened shelter workerRaid preferArmy
+        enemyOutmatches isZerg zergArmyPriority livingCombatHalves depletedBases = false) /\
+    ((savingThirdPlus = true /\ threatened = false /\ shelter = false /\ workerRaid = false /\
+      preferArmy = false /\ enemyOutmatches = false /\ isZerg = false /\
+      (livingCombatHalves >= 32 \/ depletedBases > 0)) ->
+      shouldProtectThirdPlusMinerals savingThirdPlus threatened shelter workerRaid preferArmy
+        enemyOutmatches isZerg zergArmyPriority livingCombatHalves depletedBases = true) := by
+  constructor
+  · intro hbad
+    unfold shouldProtectThirdPlusMinerals
+    rcases hbad with ht | hs | hr | hp | he
+    · simp [ht]
+    · simp [hs]
+    · simp [hr]
+    · simp [hp]
+    · simp [he]
+  · rintro ⟨hsav, ht, hsh, hr, hp, he, hnz, hready⟩
+    unfold shouldProtectThirdPlusMinerals
+    simp [hsav, ht, hsh, hr, hp, he, hnz, hready]
 
 end MothmanProofs.MacroSafety
