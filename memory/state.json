@@ -1,13 +1,13 @@
 {
   "schema": "mothman-state/v1",
-  "rebuilt_at": "2027-01-01T23:18:18Z",
+  "rebuilt_at": "2027-01-02T01:10:07Z",
   "record_counts": {
     "decisions": 42,
-    "waves": 187
+    "waves": 189
   },
   "head_record_ids": {
     "decisions": "dec-20261231-1920-01",
-    "waves": "wav-20270101-2318-02"
+    "waves": "wav-20270102-0110-02"
   },
   "live_production": {
     "wave_id": "W30-v3.20",
