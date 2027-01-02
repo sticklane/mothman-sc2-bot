@@ -2099,6 +2099,7 @@ pub fn play(
                     label,
                     utility: 0.0,
                     allow_when_threatened,
+                    allow_gas_escrow: true,
                     action,
                 };
                 let cost = cand.price();
@@ -3492,63 +3493,9 @@ pub fn play(
                             && !world.dead_units.contains(&u.tag)
                     });
                     if world.upgrades.contains(&research::WARP_GATE_RESEARCH) {
-                        let (mut air_cnt, mut air_invest) = (0u32, 0u32);
-                        let ability_is = |ab: u32, kind: u32| {
-                            data.units.get(&kind).is_some_and(|t| t.ability == ab)
-                        };
-                        for u in world.allies.values().filter(|u| {
-                            u.health > 0. && !u.hallucination && !world.dead_units.contains(&u.tag)
-                        }) {
-                            match u.kind {
-                                78 => {
-                                    air_cnt += 1;
-                                    air_invest += 250;
-                                }
-                                80 => {
-                                    air_cnt += 1;
-                                    air_invest += 400;
-                                }
-                                495 => {
-                                    air_cnt += 1;
-                                    air_invest += 300;
-                                }
-                                79 => {
-                                    air_cnt += 1;
-                                    air_invest += 600;
-                                }
-                                496 => {
-                                    air_cnt += 1;
-                                    air_invest += 425;
-                                }
-                                10 => {
-                                    air_cnt += 1;
-                                    air_invest += 800;
-                                }
-                                67 => {
-                                    for o in &u.orders {
-                                        if ability_is(o.ability, 78) {
-                                            air_cnt += 1;
-                                            air_invest += 250;
-                                        } else if ability_is(o.ability, 80) {
-                                            air_cnt += 1;
-                                            air_invest += 400;
-                                        } else if ability_is(o.ability, 495) {
-                                            air_cnt += 1;
-                                            air_invest += 300;
-                                        } else if ability_is(o.ability, 79) {
-                                            air_cnt += 1;
-                                            air_invest += 600;
-                                        } else if ability_is(o.ability, 496) {
-                                            air_cnt += 1;
-                                            air_invest += 425;
-                                        }
-                                    }
-                                }
-                                _ => {}
-                            }
-                        }
-                        if air_cnt >= 2
-                            && air_invest >= 450
+                        let (air_cnt, air_invest) = protoss_air_weapon_investment(&world, &data);
+                        if air_cnt >= 3
+                            && air_invest >= 600
                             && let Some(step) = pick_ready_upgrade_chain_step(
                                 &mut air_weapons_chain,
                                 &mut air_armor_chain,
@@ -3560,10 +3507,11 @@ pub fn play(
                                 UpgradeChainOrder::WeaponsFirst,
                             )
                         {
-                            let raw_p = meta_adv.research_probs[mm::RES_ATK_ARM_1]
-                                .max(meta_adv.research_probs[mm::RES_ATK_ARM_2_3])
-                                .max(meta_adv.research_probs[mm::RES_AIR_AA_TECH])
-                                .max(meta_adv.intent_probs[mm::INTENT_TECH_UPG]);
+                            let raw_p = protoss_air_upgrade_raw_prob(
+                                meta_adv.research_probs[mm::RES_AIR_AA_TECH],
+                                meta_adv.comp_probs[mm::COMP_PHOENIX],
+                                meta_adv.comp_probs[mm::COMP_TEMPEST_CARRIER],
+                            );
                             let p = study_adjusted_prob(
                                 &step,
                                 meta_adv.active,
@@ -3603,6 +3551,7 @@ pub fn play(
                             macro_plan::SoftMacroAction::Upgrade(step),
                         );
                     }
+                    let mut colossus_plan_active = false;
                     if has_robo
                         && let Some(col) = support_tech::Plan::observe_colossus(&world, &data)
                     {
@@ -3621,6 +3570,7 @@ pub fn play(
                             meta_adv.research_probs[mm::RES_SPLASH_TECH],
                             meta_adv.intent_probs[mm::INTENT_TECH_UPG],
                         );
+                        colossus_plan_active = p > 0.0;
                         push_soft(
                             &mut frame,
                             "p_colossus",
@@ -4062,6 +4012,21 @@ pub fn play(
                     let tempest_total =
                         count_units_or_training(&world, &data, &[496], &[67], &[496], None);
                     let has_colossus_or_pending = colossus_or_pending(&world, &data);
+                    let has_etl_complete =
+                        world.upgrades.contains(&research::EXTENDED_THERMAL_LANCE);
+                    let completed_nexuses = world
+                        .allies
+                        .values()
+                        .filter(|u| {
+                            u.kind == 59
+                                && u.health > 0.
+                                && u.progress >= 1.
+                                && !u.hallucination
+                                && !world.dead_units.contains(&u.tag)
+                        })
+                        .count() as u32;
+                    let archon_or_immortal_total =
+                        count_units_or_training(&world, &data, &[83, 141], &[71], &[83], None);
                     for project in &mut special_upgrades {
                         if project.observe(&world, &mut stats) != research::Status::Available {
                             continue;
@@ -4074,7 +4039,16 @@ pub fn play(
                                 | research::PHOENIX_RANGE
                                 | research::TEMPEST_GROUND_ATTACK
                         );
-                        let (eligible, label, raw_p, base_rate, fallback, allow_threat) = match id {
+                        let (
+                            eligible,
+                            label,
+                            raw_p,
+                            base_rate,
+                            fallback,
+                            allow_threat,
+                            lift_study,
+                            allow_gas_escrow,
+                        ) = match id {
                             research::EXTENDED_THERMAL_LANCE => (
                                 has_robo_bay && has_colossus_or_pending,
                                 "p_lance",
@@ -4083,6 +4057,8 @@ pub fn play(
                                 mm::RESEARCH_HEAD_BASE_RATES[mm::RES_SPLASH_TECH],
                                 0.60,
                                 false,
+                                true,
+                                true,
                             ),
                             research::PSI_STORM => (
                                 has_templar_arch,
@@ -4092,17 +4068,18 @@ pub fn play(
                                 mm::RESEARCH_HEAD_BASE_RATES[mm::RES_SPLASH_TECH],
                                 0.85,
                                 true,
+                                true,
+                                true,
                             ),
                             research::GRAVITIC_DRIVE => (
-                                protoss_ready_facility_upgrade_eligible(
-                                    id,
+                                protoss_gravitic_drive_eligible(
                                     has_robo_bay,
-                                    has_dark_shrine,
-                                    has_fleet_beacon,
                                     warp_prism_total,
-                                    dt_total,
-                                    phoenix_total,
-                                    tempest_total,
+                                    has_etl_complete,
+                                    has_colossus_or_pending,
+                                    colossus_plan_active,
+                                    completed_nexuses,
+                                    archon_or_immortal_total,
                                 ),
                                 "p_gravitic_drive",
                                 meta_adv.research_probs[mm::RES_CORE_UNIT]
@@ -4110,6 +4087,8 @@ pub fn play(
                                 mm::RESEARCH_HEAD_BASE_RATES[mm::RES_CORE_UNIT],
                                 0.55,
                                 false,
+                                has_etl_complete,
+                                has_etl_complete,
                             ),
                             research::DARK_TEMPLAR_BLINK => (
                                 protoss_ready_facility_upgrade_eligible(
@@ -4128,6 +4107,8 @@ pub fn play(
                                 mm::RESEARCH_HEAD_BASE_RATES[mm::RES_DETECT_TECH],
                                 0.50,
                                 false,
+                                true,
+                                true,
                             ),
                             research::PHOENIX_RANGE => (
                                 protoss_ready_facility_upgrade_eligible(
@@ -4146,6 +4127,8 @@ pub fn play(
                                 mm::RESEARCH_HEAD_BASE_RATES[mm::RES_AIR_AA_TECH],
                                 0.55,
                                 false,
+                                true,
+                                true,
                             ),
                             research::TEMPEST_GROUND_ATTACK => (
                                 protoss_ready_facility_upgrade_eligible(
@@ -4164,8 +4147,10 @@ pub fn play(
                                 mm::RESEARCH_HEAD_BASE_RATES[mm::RES_AIR_AA_TECH],
                                 0.55,
                                 false,
+                                true,
+                                true,
                             ),
-                            _ => (false, "", 0.0, 0.10, 0.0, false),
+                            _ => (false, "", 0.0, 0.10, 0.0, false, false, false),
                         };
                         let step = if !eligible {
                             None
@@ -4180,14 +4165,21 @@ pub fn play(
                             )
                         };
                         if let Some(step) = step {
-                            let p = study_adjusted_prob(
-                                &step,
-                                meta_adv.active,
-                                raw_p,
-                                base_rate,
-                                frame.core_army_prob,
-                                fallback,
-                            );
+                            let p = if lift_study {
+                                study_adjusted_prob(
+                                    &step,
+                                    meta_adv.active,
+                                    raw_p,
+                                    base_rate,
+                                    frame.core_army_prob,
+                                    fallback,
+                                )
+                            } else if meta_adv.active {
+                                raw_p
+                            } else {
+                                fallback
+                            };
+                            let before_len = frame.soft_candidates.len();
                             push_soft(
                                 &mut frame,
                                 label,
@@ -4197,6 +4189,9 @@ pub fn play(
                                 allow_threat,
                                 macro_plan::SoftMacroAction::Upgrade(step),
                             );
+                            if !allow_gas_escrow && frame.soft_candidates.len() > before_len {
+                                frame.soft_candidates.last_mut().unwrap().allow_gas_escrow = false;
+                            }
                         }
                     }
                     let bat_cnt = world
@@ -4387,6 +4382,7 @@ pub fn play(
                     label: "z_lair",
                     utility: u,
                     allow_when_threatened: true,
+                    allow_gas_escrow: true,
                     action: macro_plan::SoftMacroAction::Morph(lair_plan),
                 });
             }
@@ -4509,6 +4505,7 @@ pub fn play(
                             label,
                             utility: 0.0,
                             allow_when_threatened,
+                            allow_gas_escrow: true,
                             action,
                         };
                         let cost = cand.price();
@@ -8062,6 +8059,97 @@ fn terran_ready_facility_upgrade_eligible(
     }
 }
 
+/// Count weapon-scaling Protoss combat air units (Phoenix 78, VoidRay 80, Carrier 79,
+/// Tempest 496, Mothership 10 plus Stargate training orders), strictly EXCLUDING Oracles (495)
+/// whose Pulsar Beam is a spell that gains 0 damage from Air Weapons.
+fn protoss_air_weapon_investment(world: &World, data: &UnitData) -> (u32, u32) {
+    let mut air_cnt = 0u32;
+    let mut air_invest = 0u32;
+    let ability_is = |ab: u32, kind: u32| data.units.get(&kind).is_some_and(|t| t.ability == ab);
+    for u in world
+        .allies
+        .values()
+        .filter(|u| u.health > 0. && !u.hallucination && !world.dead_units.contains(&u.tag))
+    {
+        match u.kind {
+            78 => {
+                air_cnt += 1;
+                air_invest += 250;
+            }
+            80 => {
+                air_cnt += 1;
+                air_invest += 400;
+            }
+            79 => {
+                air_cnt += 1;
+                air_invest += 600;
+            }
+            496 => {
+                air_cnt += 1;
+                air_invest += 425;
+            }
+            10 => {
+                air_cnt += 1;
+                air_invest += 800;
+            }
+            67 => {
+                for o in &u.orders {
+                    if ability_is(o.ability, 78) {
+                        air_cnt += 1;
+                        air_invest += 250;
+                    } else if ability_is(o.ability, 80) {
+                        air_cnt += 1;
+                        air_invest += 400;
+                    } else if ability_is(o.ability, 79) {
+                        air_cnt += 1;
+                        air_invest += 600;
+                    } else if ability_is(o.ability, 496) {
+                        air_cnt += 1;
+                        air_invest += 425;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    (air_cnt, air_invest)
+}
+
+/// Gate Protoss CyberCore Air Weapons/Armor strictly on air/fleet `MacroMeta` heads
+/// (never ground `RES_ATK_ARM_1` / `RES_ATK_ARM_2_3` or generic `INTENT_TECH_UPG`).
+fn protoss_air_upgrade_raw_prob(
+    res_air_aa_tech: f32,
+    comp_phoenix: f32,
+    comp_tempest_carrier: f32,
+) -> f32 {
+    res_air_aa_tech
+        .max(comp_phoenix * 0.50)
+        .max(comp_tempest_carrier * 0.65)
+}
+
+/// Gate `GraviticDrive` (Warp Prism speed) strictly behind `ExtendedThermalLance` whenever a
+/// Colossus exists, is pending, or Robotics Bay has an active Colossus plan, and require
+/// mid-late game commitment (`ExtendedThermalLance` complete, `>= 3` completed bases, or
+/// `>= 2` Archons/Immortals in active Prism-drop posture).
+#[allow(clippy::too_many_arguments)]
+fn protoss_gravitic_drive_eligible(
+    has_robo_bay: bool,
+    warp_prism_total: u32,
+    has_etl_complete: bool,
+    has_colossus_or_pending: bool,
+    colossus_plan_active: bool,
+    completed_bases: u32,
+    archon_or_immortal_total: u32,
+) -> bool {
+    if !has_robo_bay || warp_prism_total == 0 {
+        return false;
+    }
+    if !has_etl_complete && (has_colossus_or_pending || colossus_plan_active) {
+        return false;
+    }
+    has_etl_complete || completed_bases >= 3 || archon_or_immortal_total >= 2
+}
+
 /// Gate Protoss ready-facility-only Base75689 upgrades strictly on completed facilities
 /// and live/in-flight beneficiary unit commitments.
 #[allow(clippy::too_many_arguments)]
@@ -11056,5 +11144,142 @@ mod rejection_tests {
             count_units_or_training(&cw, &count_data, &[76], &[62, 133], &[76], Some(1417)),
             2
         );
+    }
+
+    #[test]
+    fn w36_protoss_air_excludes_oracles_and_gravitic_drive_defers_behind_etl() {
+        use mothman::world::{Order, Unit, UnitType};
+        // 1. Oracles (495) must NEVER count toward Protoss Air Weapons eligibility.
+        let mut data = UnitData::default();
+        data.units.insert(
+            78,
+            UnitType {
+                ability: 946,
+                ..Default::default()
+            },
+        );
+        data.units.insert(
+            495,
+            UnitType {
+                ability: 954,
+                ..Default::default()
+            },
+        );
+        data.units.insert(
+            80,
+            UnitType {
+                ability: 950,
+                ..Default::default()
+            },
+        );
+        let mut w = World::default();
+        for tag in 1..=2 {
+            w.allies.insert(
+                tag,
+                Unit {
+                    tag,
+                    kind: 495, // Oracle (spell Pulsar Beam, 0 air-weapon scaling)
+                    health: 100.0,
+                    progress: 1.0,
+                    ..Default::default()
+                },
+            );
+        }
+        w.allies.insert(
+            3,
+            Unit {
+                tag: 3,
+                kind: 78, // 1 Phoenix
+                health: 120.0,
+                progress: 1.0,
+                ..Default::default()
+            },
+        );
+        w.allies.insert(
+            4,
+            Unit {
+                tag: 4,
+                kind: 67, // Stargate training another Oracle (must still be excluded!)
+                health: 600.0,
+                progress: 1.0,
+                orders: vec![Order {
+                    ability: 954,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        );
+        let (cnt_oracle_heavy, invest_oracle_heavy) = protoss_air_weapon_investment(&w, &data);
+        assert_eq!(cnt_oracle_heavy, 1);
+        assert_eq!(invest_oracle_heavy, 250);
+        assert!(cnt_oracle_heavy < 3);
+
+        // Adding 2 Void Rays (or 1 live + 1 training on Stargate) reaches >= 3 combat air units.
+        w.allies.insert(
+            5,
+            Unit {
+                tag: 5,
+                kind: 80,
+                health: 150.0,
+                progress: 1.0,
+                ..Default::default()
+            },
+        );
+        w.allies.get_mut(&4).unwrap().orders.push(Order {
+            ability: 950,
+            ..Default::default()
+        });
+        let (cnt_fleet, invest_fleet) = protoss_air_weapon_investment(&w, &data);
+        assert_eq!(cnt_fleet, 3);
+        assert!(invest_fleet >= 600);
+
+        // 2. Air upgrade raw prob ignores ground heads; quiet air heads suppress via model dominance.
+        let quiet_air = protoss_air_upgrade_raw_prob(0.01, 0.01, 0.01);
+        assert_eq!(
+            mothman::local::macro_meta::ready_facility_upgrade_prob(
+                true,
+                quiet_air,
+                mothman::local::macro_meta::RESEARCH_HEAD_BASE_RATES
+                    [mothman::local::macro_meta::RES_AIR_AA_TECH],
+                0.55,
+                0.55,
+            ),
+            0.0
+        );
+        let active_air = protoss_air_upgrade_raw_prob(0.01, 0.02, 0.30);
+        assert!(
+            mothman::local::macro_meta::ready_facility_upgrade_prob(
+                true,
+                active_air,
+                mothman::local::macro_meta::RESEARCH_HEAD_BASE_RATES
+                    [mothman::local::macro_meta::RES_AIR_AA_TECH],
+                0.55,
+                0.55,
+            ) > 0.70
+        );
+
+        // 3. GraviticDrive NEVER jumps RoboBay queue ahead of ExtendedThermalLance while
+        //    Colossus exists/is pending or RoboBay has an active Colossus plan.
+        assert!(!protoss_gravitic_drive_eligible(
+            true, 1, false, true, false, 3, 4
+        ));
+        assert!(!protoss_gravitic_drive_eligible(
+            true, 1, false, false, true, 3, 4
+        ));
+        // On 2 bases with no ETL and < 2 Archons/Immortals (even without Colossus plan) -> blocked.
+        assert!(!protoss_gravitic_drive_eligible(
+            true, 1, false, false, false, 2, 1
+        ));
+        // Once ExtendedThermalLance is complete -> allowed cleanly!
+        assert!(protoss_gravitic_drive_eligible(
+            true, 1, true, true, true, 2, 1
+        ));
+        // Non-Colossus RoboBay (e.g. Disruptor/Prism-drop) on 3+ bases or >= 2 Archons/Immortals -> allowed.
+        assert!(protoss_gravitic_drive_eligible(
+            true, 1, false, false, false, 3, 0
+        ));
+        assert!(protoss_gravitic_drive_eligible(
+            true, 1, false, false, false, 2, 2
+        ));
     }
 }
