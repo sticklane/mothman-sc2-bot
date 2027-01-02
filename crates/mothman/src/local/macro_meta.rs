@@ -79,6 +79,20 @@ pub const RES_DETECT_TECH: usize = 5;
 pub const RES_HIVE_T3_TECH: usize = 6;
 pub const RES_OVERLORD_SPEED: usize = 7;
 
+/// Calibrated 60s marginal base-rate priors for `MacroMeta` `research_probs[0..8]`,
+/// used by `ready_facility_upgrade_prob` to normalize lift on ALREADY-COMPLETED idle
+/// upgrade facilities without forcing upgrades when the model is quiet.
+pub const RESEARCH_HEAD_BASE_RATES: [f32; NUM_RESEARCH_V5] = [
+    0.20, // RES_CORE_UNIT
+    0.06, // RES_ATK_ARM_1
+    0.12, // RES_ATK_ARM_2_3
+    0.03, // RES_SPLASH_TECH
+    0.08, // RES_AIR_AA_TECH
+    0.20, // RES_DETECT_TECH
+    0.06, // RES_HIVE_T3_TECH
+    0.02, // RES_OVERLORD_SPEED
+];
+
 // Comp counter indices (#383/#388 + W11 v4 17-way + W16 v5 25-way)
 pub const COMP_GHOST_EMP: usize = 0;
 pub const COMP_VIKING_AA: usize = 1;
@@ -2173,6 +2187,58 @@ pub fn macro_meta_tech_gate(
         return 0.0;
     }
     calibrated_comp_signal(p, base_rate, tau)
+}
+
+/// Calibrated model-driven probability for researching an upgrade (`Step::Study`) on an
+/// ALREADY-COMPLETED idle upgrade facility (Evolution Chamber, Spire, Lurker Den, Forge,
+/// Twilight Council, Templar Archive, Robotics Bay, Engineering Bay, Armory, Tech Lab, etc.).
+///
+/// `MacroMeta`'s `research_probs` are calibrated 60-second marginal probabilities whose natural
+/// base rates are small (`0.02..0.20`), whereas `core_army_prob` sits in `[0.45, 0.75]`.
+/// Strictly preserves model dominance: when `meta_active` and `raw_p` is below the calibrated
+/// activation floor `(base_rate * 0.35).clamp(0.015, 0.12)`, returns `0.0` (never forces
+/// unwanted upgrades). When `raw_p` clears the activation floor on a completed idle facility,
+/// maps positive calibrated lift `raw_p / base_rate` smoothly above `core_army_prob` so the
+/// idle upgrade facility is not permanently starved by open core army slots.
+/// Must ONLY be applied to `Step::Study`, never to `Step::Build` structure construction.
+pub fn ready_facility_upgrade_prob(
+    meta_active: bool,
+    raw_p: f32,
+    base_rate: f32,
+    core_army_prob: f32,
+    inactive_fallback: f32,
+) -> f32 {
+    let fallback = if inactive_fallback.is_finite() {
+        inactive_fallback.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    if !meta_active {
+        return fallback;
+    }
+    let p = if raw_p.is_finite() {
+        raw_p.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let br = if base_rate.is_finite() {
+        base_rate.clamp(0.01, 0.95)
+    } else {
+        0.10
+    };
+    let core = if core_army_prob.is_finite() {
+        core_army_prob.clamp(0.0, 1.0)
+    } else {
+        0.45
+    };
+    let min_thresh = (br * 0.35).clamp(0.015, 0.12);
+    if p < min_thresh {
+        return 0.0;
+    }
+    let lift = (p / br).clamp(0.35, 10.0);
+    let lift_norm = ((lift / 0.35).ln() / (10.0_f32 / 0.35).ln()).clamp(0.0, 1.0);
+    let base_lift = (core * 1.22).max(0.62);
+    (base_lift + 0.26 * lift_norm).max(p).clamp(0.0, 0.96)
 }
 
 /// Monotonic `prefer_army` combination across `MacroMeta` and legacy observer snapshots:
@@ -7928,6 +7994,80 @@ mod tests {
             golden.cases.len(),
             unrevealed_count,
             max_diff
+        );
+    }
+
+    #[test]
+    fn w35_ready_facility_upgrade_prob_lifts_active_model_and_preserves_dominance() {
+        // Inactive MacroMeta preserves exact fallback (zero drift).
+        assert!(
+            (ready_facility_upgrade_prob(
+                false,
+                0.0,
+                RESEARCH_HEAD_BASE_RATES[RES_ATK_ARM_1],
+                0.50,
+                0.62
+            ) - 0.62)
+                .abs()
+                < 1e-6
+        );
+
+        // Active MacroMeta below calibrated activation floor strictly returns 0.0 (model dominance).
+        assert_eq!(
+            ready_facility_upgrade_prob(
+                true,
+                0.0,
+                RESEARCH_HEAD_BASE_RATES[RES_ATK_ARM_1],
+                0.50,
+                0.62
+            ),
+            0.0
+        );
+        assert_eq!(
+            ready_facility_upgrade_prob(
+                true,
+                0.01,
+                RESEARCH_HEAD_BASE_RATES[RES_SPLASH_TECH],
+                0.50,
+                0.62
+            ),
+            0.0
+        );
+        assert_eq!(
+            ready_facility_upgrade_prob(true, f32::NAN, 0.06, 0.50, 0.62),
+            0.0
+        );
+
+        // Realistic MacroMeta v9 marginal probs on ready facilities (Evo/Spire/Lurker/Forge/Storm)
+        // cleanly outscore core_open_floor while remaining strictly monotonic in raw_p.
+        let evo_lo = ready_facility_upgrade_prob(
+            true,
+            0.06,
+            RESEARCH_HEAD_BASE_RATES[RES_ATK_ARM_1],
+            0.50,
+            0.62,
+        );
+        let evo_hi = ready_facility_upgrade_prob(
+            true,
+            0.24,
+            RESEARCH_HEAD_BASE_RATES[RES_ATK_ARM_1],
+            0.50,
+            0.62,
+        );
+        assert!(evo_lo > 0.68 && evo_lo < evo_hi && evo_hi <= 0.96);
+
+        let lurker_p = ready_facility_upgrade_prob(
+            true,
+            0.05,
+            RESEARCH_HEAD_BASE_RATES[RES_SPLASH_TECH],
+            0.55,
+            0.62,
+        );
+        let core_floor = soft_spend_utility(0.55, 0.0, 1.0, 300, 150, 75, 25);
+        let lurker_u = soft_spend_utility(lurker_p, 0.0, 1.0, 300, 150, 150, 150);
+        assert!(
+            lurker_u > core_floor,
+            "funded ready-facility Lurker upgrade ({lurker_u:.3}) must clear core_open_floor ({core_floor:.3})"
         );
     }
 }

@@ -7,10 +7,15 @@ use mothman::{
 };
 
 pub const STIM: u32 = Upgrade::STIM;
+pub const HI_SEC_AUTO_TRACKING: u32 = 5;
+pub const TERRAN_BUILDING_ARMOR: u32 = 6;
 pub const COMBAT_SHIELD: u32 = 16;
 pub const CONCUSSIVE_SHELLS: u32 = 17;
+pub const HIGH_CAPACITY_BARRELS: u32 = 19;
+pub const BANSHEE_CLOAK: u32 = 20;
 pub const PERSONAL_CLOAKING: u32 = 25;
 pub const DRILLING_CLAWS: u32 = 122;
+pub const LIBERATOR_AG_RANGE: u32 = 140;
 pub const TERRAN_INFANTRY_WEAPONS_1: u32 = 7;
 pub const TERRAN_INFANTRY_WEAPONS_2: u32 = 8;
 pub const TERRAN_INFANTRY_WEAPONS_3: u32 = 9;
@@ -42,10 +47,15 @@ pub const PROTOSS_AIR_WEAPONS_3: u32 = 80;
 pub const PROTOSS_AIR_ARMORS_1: u32 = 81;
 pub const PROTOSS_AIR_ARMORS_2: u32 = 82;
 pub const PROTOSS_AIR_ARMORS_3: u32 = 83;
+pub const GRAVITIC_DRIVE: u32 = 49;
 pub const EXTENDED_THERMAL_LANCE: u32 = 50;
 pub const PSI_STORM: u32 = 52;
 pub const CHARGE: u32 = 86;
 pub const BLINK: u32 = 87;
+pub const PHOENIX_RANGE: u32 = 99;
+pub const DARK_TEMPLAR_BLINK: u32 = 141;
+pub const TEMPEST_GROUND_ATTACK: u32 = 297;
+pub const NEURAL_PARASITE: u32 = 101;
 pub const ADRENAL_GLANDS: u32 = 65;
 pub const BURROW: u32 = 64;
 pub const PNEUMATIZED_CARAPACE: u32 = 62;
@@ -131,6 +141,17 @@ fn attached_to_starport(world: &World, lab: u64) -> bool {
         })
 }
 
+/// Select the live research facility for `LiberatorAGRangeUpgrade` (ID 140):
+/// Patch 4.10.0 (Base75689) exposes ability 805 on `StarportTechLab`, whereas
+/// Patch 4.11+/5.0+ exposes ability 1533 on `FusionCore`.
+pub const fn liberator_ag_range_site(ability: u32) -> Site {
+    if ability == 1533 {
+        Site::Structure(OpeningBuilding::FusionCore)
+    } else {
+        Site::StarportLab
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct Goal {
     pub facility: Site,
@@ -156,6 +177,7 @@ impl Goal {
                             | OpeningBuilding::CyberneticsCore
                             | OpeningBuilding::Forge
                             | OpeningBuilding::RoboticsBay
+                            | OpeningBuilding::FleetBeacon
                             | OpeningBuilding::TemplarArchive
                             | OpeningBuilding::DarkShrine,
                         ) => u.powered,
@@ -713,5 +735,129 @@ mod tests {
             );
             assert_eq!(p.goal.upgrade.ability, lotv_ab);
         }
+    }
+
+    #[test]
+    fn w35_fleet_beacon_power_liberator_site_and_ready_facility_upgrades() {
+        // LiberatorAGRangeUpgrade (140) resolves StarportLab on 4.10.0 (805) and FusionCore on 4.11+/5.0+ (1533).
+        assert!(liberator_ag_range_site(805) == Site::StarportLab);
+        assert!(liberator_ag_range_site(1533) == Site::Structure(OpeningBuilding::FusionCore));
+
+        // FleetBeacon upgrades require powered FleetBeacon and never emit Step::Build.
+        let mut w = World::default();
+        let phoenix_goal = Goal {
+            facility: Site::Structure(OpeningBuilding::FleetBeacon),
+            upgrade: Upgrade {
+                id: PHOENIX_RANGE,
+                ability: 46,
+                minerals: 150,
+                gas: 150,
+            },
+        };
+        let tempest_goal = Goal {
+            facility: Site::Structure(OpeningBuilding::FleetBeacon),
+            upgrade: Upgrade {
+                id: TEMPEST_GROUND_ATTACK,
+                ability: 49,
+                minerals: 150,
+                gas: 150,
+            },
+        };
+        assert!(Step::observe_ready_facility(phoenix_goal, &w, 300).is_none());
+        w.allies.insert(
+            20,
+            Unit {
+                tag: 20,
+                kind: OpeningBuilding::FleetBeacon.kind(),
+                health: 500.0,
+                progress: 1.0,
+                powered: false,
+                ..Default::default()
+            },
+        );
+        assert!(
+            Step::observe_ready_facility(phoenix_goal, &w, 300).is_none(),
+            "unpowered FleetBeacon must not offer PhoenixRange"
+        );
+        assert!(
+            Step::observe_ready_facility(tempest_goal, &w, 300).is_none(),
+            "unpowered FleetBeacon must not offer TempestGroundAttack"
+        );
+        w.allies.get_mut(&20).unwrap().powered = true;
+        assert!(matches!(
+            Step::observe_ready_facility(phoenix_goal, &w, 300),
+            Some(Step::Study(_, s)) if s.producer.0 == 20
+        ));
+        assert!(matches!(
+            Step::observe_ready_facility(tempest_goal, &w, 300),
+            Some(Step::Study(_, s)) if s.producer.0 == 20
+        ));
+
+        // NeuralParasite (101) on InfestationPit (94), GraviticDrive (49) on powered RoboBay (70),
+        // DarkTemplarBlink (141) on powered DarkShrine (69), BansheeCloak (20) on attached StarportLab,
+        // HighCapacityBarrels (19) on attached FactoryLab, HiSec (5)/BldgArmor (6) on EngBay (22).
+        let neural_goal = Goal {
+            facility: Site::Structure(OpeningBuilding::InfestationPit),
+            upgrade: Upgrade {
+                id: NEURAL_PARASITE,
+                ability: 1455,
+                minerals: 150,
+                gas: 150,
+            },
+        };
+        assert!(Step::observe_ready_facility(neural_goal, &w, 300).is_none());
+        w.allies.insert(
+            21,
+            Unit {
+                tag: 21,
+                kind: OpeningBuilding::InfestationPit.kind(),
+                health: 850.0,
+                progress: 1.0,
+                ..Default::default()
+            },
+        );
+        assert!(matches!(
+            Step::observe_ready_facility(neural_goal, &w, 300),
+            Some(Step::Study(_, s)) if s.producer.0 == 21
+        ));
+
+        let banshee_goal = Goal {
+            facility: Site::StarportLab,
+            upgrade: Upgrade {
+                id: BANSHEE_CLOAK,
+                ability: 790,
+                minerals: 100,
+                gas: 100,
+            },
+        };
+        w.allies.insert(
+            30,
+            Unit {
+                tag: 30,
+                kind: STARPORT_TECH_LAB,
+                health: 400.0,
+                progress: 1.0,
+                ..Default::default()
+            },
+        );
+        assert!(
+            Step::observe_ready_facility(banshee_goal, &w, 300).is_none(),
+            "detached StarportTechLab must not offer BansheeCloak"
+        );
+        w.allies.insert(
+            31,
+            Unit {
+                tag: 31,
+                kind: OpeningBuilding::Starport.kind(),
+                add_on_tag: 30,
+                health: 1300.0,
+                progress: 1.0,
+                ..Default::default()
+            },
+        );
+        assert!(matches!(
+            Step::observe_ready_facility(banshee_goal, &w, 300),
+            Some(Step::Study(_, s)) if s.producer.0 == 30
+        ));
     }
 }

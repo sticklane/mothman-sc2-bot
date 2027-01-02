@@ -482,6 +482,25 @@ pub(super) enum SoftMacroAction {
     Morph(roach_tech::Plan),
 }
 
+/// Recover the gas-ready utility of an unfunded `Step::Study` upgrade on an already-completed
+/// idle facility when minerals are largely available and only gas is accumulating.
+/// Prevents `soft_spend_utility`'s low-gas affordability discount (`0.25 + 0.75 * g_ratio`)
+/// from aborting gas-only anti-snipe escrow while cheaper gas units continuously drain gas.
+fn ready_study_gas_escrow_utility(cand_u: f32, bank: Resources, price: Resources) -> f32 {
+    if !cand_u.is_finite() || cand_u <= 0.0 || price.gas <= bank.gas {
+        return cand_u;
+    }
+    let m_r = if price.minerals == 0 {
+        1.0
+    } else {
+        (bank.minerals as f32 / price.minerals as f32).clamp(0.0, 1.0)
+    };
+    let g_r = (bank.gas as f32 / price.gas.max(1) as f32).clamp(0.0, 1.0);
+    let cur_aff = 0.25 + 0.75 * m_r.min(g_r);
+    let gas_ready_aff = 0.25 + 0.75 * m_r;
+    (cand_u / cur_aff) * gas_ready_aff
+}
+
 pub(super) struct SoftMacroCandidate {
     pub(super) label: &'static str,
     pub(super) utility: f32,
@@ -4322,7 +4341,32 @@ impl Frame {
                     SoftMacroAction::Support(p) => !p.building.goal_already_complete(),
                     _ => false,
                 };
+                let is_ready_study =
+                    matches!(&cand.action, SoftMacroAction::Upgrade(Step::Study(_, _)));
+                let study_gas_escrow_u = if is_ready_study && !self.threatened && !gas_escrowed {
+                    ready_study_gas_escrow_utility(cand_u, cur_bank, price)
+                } else {
+                    cand_u
+                };
+                let can_ready_study_gas_escrow = is_ready_study
+                    && !self.threatened
+                    && !gas_escrowed
+                    && price.gas > cur_bank.gas
+                    && gas_income > 0.0
+                    && bank.supply_halves >= price.supply_halves
+                    && study_gas_escrow_u >= core_open_floor.max(0.25) * 0.85;
                 if cand_u < core_open_floor * 0.85 {
+                    if can_ready_study_gas_escrow {
+                        ledger.protect(Resources {
+                            gas: price.gas,
+                            ..Resources::default()
+                        });
+                        gas_escrowed = true;
+                        continue;
+                    }
+                    if !self.threatened && !gas_escrowed {
+                        continue;
+                    }
                     break;
                 }
                 let required_floor = if is_addon {
@@ -8397,5 +8441,76 @@ mod tests {
             step_job(13, true),
             ov_ability,
         ));
+    }
+
+    #[test]
+    fn w35_ready_study_gas_escrow_utility_recovers_low_gas_discount_cleanly() {
+        let bank = Resources {
+            minerals: 250,
+            gas: 25,
+            supply_halves: 20,
+        };
+        let evo_price = Resources {
+            minerals: 100,
+            gas: 100,
+            supply_halves: 0,
+        };
+        let roach_floor = mothman::local::macro_meta::soft_spend_utility(
+            0.55,
+            0.0,
+            1.0,
+            bank.minerals,
+            bank.gas,
+            75,
+            25,
+        );
+        let evo_p = mothman::local::macro_meta::ready_facility_upgrade_prob(
+            true,
+            0.08,
+            mothman::local::macro_meta::RESEARCH_HEAD_BASE_RATES
+                [mothman::local::macro_meta::RES_ATK_ARM_1],
+            0.55,
+            0.62,
+        );
+        let raw_cand_u = mothman::local::macro_meta::soft_spend_utility(
+            evo_p,
+            0.0,
+            1.0,
+            bank.minerals,
+            bank.gas,
+            evo_price.minerals,
+            evo_price.gas,
+        );
+        // Raw unfunded utility is discounted below 0.85 * roach_floor due to 25/100 gas ratio.
+        assert!(raw_cand_u < roach_floor * 0.85);
+        // Gas-ready escrow utility cleanly clears 0.85 * roach_floor so gas-only escrow protects 100g.
+        let escrow_u = ready_study_gas_escrow_utility(raw_cand_u, bank, evo_price);
+        assert!(
+            escrow_u >= roach_floor * 0.85,
+            "gas-ready utility ({escrow_u:.3}) must clear 0.85 * roach_floor ({:.3})",
+            roach_floor * 0.85
+        );
+
+        // When minerals are severely short (10m vs 200m), escrow utility remains low and does not lock gas.
+        let broke_bank = Resources {
+            minerals: 10,
+            gas: 25,
+            supply_halves: 20,
+        };
+        let storm_price = Resources {
+            minerals: 200,
+            gas: 200,
+            supply_halves: 0,
+        };
+        let broke_u = mothman::local::macro_meta::soft_spend_utility(
+            0.75,
+            0.0,
+            1.0,
+            broke_bank.minerals,
+            broke_bank.gas,
+            storm_price.minerals,
+            storm_price.gas,
+        );
+        assert!(ready_study_gas_escrow_utility(broke_u, broke_bank, storm_price) < 0.30);
     }
 }
