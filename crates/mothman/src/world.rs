@@ -607,40 +607,19 @@ impl World {
 
     /// True if ANY integer tile covered by the square footprint `[x - half, x + half) x
     /// [y - half, y + half)` reports Zerg creep (all 9 cells for 3x3 including cardinal edges,
-    /// all 4 cells for 2x2).
-    pub fn footprint_on_creep(&self, (x, y): (f32, f32), half: f32) -> bool {
-        if !x.is_finite() || !y.is_finite() || !half.is_finite() || half <= 0.0 {
-            return false;
-        }
-        let x_min = (x - half).floor() as i32;
-        let x_max = (x + half - 1e-4).floor() as i32;
-        let y_min = (y - half).floor() as i32;
-        let y_max = (y + half - 1e-4).floor() as i32;
-        for ty in y_min..=y_max {
-            for tx in x_min..=x_max {
-                if self.on_creep(tx as f32 + 0.5, ty as f32 + 0.5) {
-                    return true;
-                }
-            }
-        }
-        false
+    /// all 4 cells for 2x2). Clamps iteration strictly to the map grid so negative, huge,
+    /// or out-of-bounds coordinates never wrap or panic.
+    pub fn footprint_on_creep(&self, center: (f32, f32), half: f32) -> bool {
+        self.creep_map
+            .as_ref()
+            .is_some_and(|map| map.footprint_on_creep(center, half))
     }
 
     /// True if the square footprint `[x - half, x + half] x [y - half, y + half]` stays
     /// strictly inside SC2's 1-tile buildable playable-area margin when `self.playable` is set.
     /// Returns `true` when `self.playable` is `None` (offline fixtures/unit tests).
-    pub fn within_playable_build_bounds(&self, (x, y): (f32, f32), half: f32) -> bool {
-        if !x.is_finite() || !y.is_finite() || !half.is_finite() || half < 0.0 {
-            return false;
-        }
-        let Some(((x0, y0), (x1, y1))) = self.playable else {
-            return true;
-        };
-        let min_x = x0 as f32 + 1.0;
-        let min_y = y0 as f32 + 1.0;
-        let max_x = x1 as f32 - 1.0;
-        let max_y = y1 as f32 - 1.0;
-        x - half >= min_x && x + half <= max_x && y - half >= min_y && y + half <= max_y
+    pub fn within_playable_build_bounds(&self, center: (f32, f32), half: f32) -> bool {
+        within_playable_build_bounds_rect(self.playable, center, half)
     }
 
     /// Decode an outer SC2 Response. Only units controlled by `owner` enter
@@ -829,11 +808,7 @@ impl CreepMap {
         })
     }
 
-    fn at(&self, x: f32, y: f32) -> bool {
-        if !x.is_finite() || !y.is_finite() || x < 0.0 || y < 0.0 {
-            return false;
-        }
-        let (x, y) = (x.floor() as usize, y.floor() as usize);
+    fn at_cell(&self, x: usize, y: usize) -> bool {
         if x >= self.width || y >= self.height {
             return false;
         }
@@ -846,6 +821,70 @@ impl CreepMap {
             self.pixels[index] != 0
         }
     }
+
+    fn at(&self, x: f32, y: f32) -> bool {
+        if !x.is_finite() || !y.is_finite() || x < 0.0 || y < 0.0 {
+            return false;
+        }
+        self.at_cell(x.floor() as usize, y.floor() as usize)
+    }
+
+    /// True if ANY integer tile covered by the square footprint `[x - half, x + half) x
+    /// [y - half, y + half)` reports Zerg creep. Clamps iteration strictly to `[0, width-1] x
+    /// [0, height-1]` so negative, huge, or out-of-bounds coordinates never wrap or panic.
+    pub fn footprint_on_creep(&self, (x, y): (f32, f32), half: f32) -> bool {
+        if !x.is_finite()
+            || !y.is_finite()
+            || !half.is_finite()
+            || half <= 0.0
+            || self.width == 0
+            || self.height == 0
+        {
+            return false;
+        }
+        let max_tx = (self.width - 1).min(i32::MAX as usize) as i32;
+        let max_ty = (self.height - 1).min(i32::MAX as usize) as i32;
+        let lo_x = (x - half).floor();
+        let hi_x = (x + half - 1e-4).floor();
+        let lo_y = (y - half).floor();
+        let hi_y = (y + half - 1e-4).floor();
+        if hi_x < 0.0 || hi_y < 0.0 || lo_x > max_tx as f32 || lo_y > max_ty as f32 {
+            return false;
+        }
+        let x_min = (lo_x.max(0.0) as i32).min(max_tx);
+        let x_max = (hi_x.min(max_tx as f32) as i32).max(0);
+        let y_min = (lo_y.max(0.0) as i32).min(max_ty);
+        let y_max = (hi_y.min(max_ty as f32) as i32).max(0);
+        for ty in y_min..=y_max {
+            for tx in x_min..=x_max {
+                if self.at_cell(tx as usize, ty as usize) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+}
+
+/// True if the square footprint `[x - half, x + half] x [y - half, y + half]` stays
+/// strictly inside SC2's 1-tile buildable playable-area margin when `playable` is `Some`.
+/// Returns `true` when `playable` is `None` (offline fixtures/unit tests).
+pub fn within_playable_build_bounds_rect(
+    playable: Option<((u32, u32), (u32, u32))>,
+    (x, y): (f32, f32),
+    half: f32,
+) -> bool {
+    if !x.is_finite() || !y.is_finite() || !half.is_finite() || half < 0.0 {
+        return false;
+    }
+    let Some(((x0, y0), (x1, y1))) = playable else {
+        return true;
+    };
+    let min_x = x0 as f32 + 1.0;
+    let min_y = y0 as f32 + 1.0;
+    let max_x = x1 as f32 - 1.0;
+    let max_y = y1 as f32 - 1.0;
+    x - half >= min_x && x + half <= max_x && y - half >= min_y && y + half <= max_y
 }
 
 impl Unit {

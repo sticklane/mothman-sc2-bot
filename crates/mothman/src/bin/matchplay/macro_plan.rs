@@ -572,51 +572,7 @@ fn living_combat_supply_halves(world: &World, data: &UnitData) -> (u32, u32) {
     (total_halves, gas_halves)
 }
 
-/// Race-agnostic economic guard deciding whether an unfunded `Step::Study` upgrade may lock
-/// gas-only anti-snipe escrow away from core army production. Already-funded upgrades still
-/// spend available bank normally; this guard only prevents stacked gas escrow from starving
-/// ranged gas-core armies (e.g., Protoss Stalkers collapsing into mineral-only Zealots) on
-/// 2-base or thin midgame economies while preserving 3+ base double-upgrade macro.
-fn allows_ready_study_gas_escrow(
-    active_research: u32,
-    ready_bases: u32,
-    gas_income: f64,
-    living_combat_supply_halves: u32,
-    gas_combat_supply_halves: u32,
-    combat_is_melee_zero_gas: bool,
-    adv_is_ranged_gas_ready: bool,
-) -> bool {
-    if gas_income <= 0.0 {
-        return false;
-    }
-    // 1 saturated geyser ~= 2.7 gas/s; allow 2 concurrent escrows only on mature 3+ base
-    // economies (>= 12.0 gas/s ~= 4.5+ saturated geysers), otherwise cap at 1 in flight.
-    let max_concurrent = if ready_bases >= 3 && gas_income >= 12.0 {
-        2
-    } else {
-        1
-    };
-    if active_research >= max_concurrent {
-        return false;
-    }
-    // Require a minimum standing combat army before locking gas away from unit production
-    // (16 combat supply on <= 2 bases, 20 combat supply on >= 3 bases).
-    let min_combat_halves = if ready_bases >= 3 { 40 } else { 32 };
-    if living_combat_supply_halves < min_combat_halves {
-        return false;
-    }
-    // When mineral-only melee `combat` (e.g. Zealot) has flooded past a thin ranged gas-core
-    // line (`advanced`, e.g. Stalker, with prerequisites ready), hold off upgrade gas escrow
-    // until the ranged gas backbone recovers to >= 14 supply (e.g. 7 Stalkers).
-    if combat_is_melee_zero_gas
-        && adv_is_ranged_gas_ready
-        && gas_combat_supply_halves < 28
-        && living_combat_supply_halves > gas_combat_supply_halves.saturating_mul(2)
-    {
-        return false;
-    }
-    true
-}
+use mothman::local::macro_meta::allows_ready_study_gas_escrow;
 
 pub(super) struct SoftMacroCandidate {
     pub(super) label: &'static str,

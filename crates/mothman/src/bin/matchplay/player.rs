@@ -3182,10 +3182,7 @@ pub fn play(
                         0.50
                     };
                     let meta_lab_p = meta_marauder_p.max(meta_prod_p * 0.75);
-                    let learned_rax_r_share =
-                        (meta_adv.active && meta_adv.has_addon_targets).then(|| {
-                            meta_adv.eco_targets[mm::ECO_TERRAN_RAX_REACTOR_SHARE].clamp(0.0, 1.0)
-                        });
+                    let learned_rax_r_share = meta_adv.terran_rax_reactor_share();
                     if let Some((p, scale)) = terran_rax_lab_plan(
                         rax_total,
                         rax_labs,
@@ -3227,10 +3224,7 @@ pub fn play(
                             macro_plan::SoftMacroAction::Unit(reactor),
                         );
                     }
-                    if meta_adv.active && meta_adv.has_addon_targets {
-                        let learned_fsp_r_share = meta_adv.eco_targets
-                            [mm::ECO_TERRAN_FAC_SP_REACTOR_SHARE]
-                            .clamp(0.0, 1.0);
+                    if let Some(learned_fsp_r_share) = meta_adv.terran_fac_sp_reactor_share() {
                         let mut fsp_total = 0usize;
                         let mut fsp_labs = 0usize;
                         let mut fsp_reactors = 0usize;
@@ -8071,84 +8065,28 @@ fn protoss_air_weapon_investment(world: &World, data: &UnitData) -> (u32, u32) {
         .values()
         .filter(|u| u.health > 0. && !u.hallucination && !world.dead_units.contains(&u.tag))
     {
-        match u.kind {
-            78 => {
-                air_cnt += 1;
-                air_invest += 250;
-            }
-            80 => {
-                air_cnt += 1;
-                air_invest += 400;
-            }
-            79 => {
-                air_cnt += 1;
-                air_invest += 600;
-            }
-            496 => {
-                air_cnt += 1;
-                air_invest += 425;
-            }
-            10 => {
-                air_cnt += 1;
-                air_invest += 800;
-            }
-            67 => {
-                for o in &u.orders {
-                    if ability_is(o.ability, 78) {
+        if let Some(val) = mothman::local::macro_meta::protoss_air_weapon_unit_value(u.kind) {
+            air_cnt += 1;
+            air_invest += val;
+        } else if u.kind == 67 {
+            for o in &u.orders {
+                for kind in [78u32, 80, 79, 496] {
+                    if ability_is(o.ability, kind)
+                        && let Some(val) =
+                            mothman::local::macro_meta::protoss_air_weapon_unit_value(kind)
+                    {
                         air_cnt += 1;
-                        air_invest += 250;
-                    } else if ability_is(o.ability, 80) {
-                        air_cnt += 1;
-                        air_invest += 400;
-                    } else if ability_is(o.ability, 79) {
-                        air_cnt += 1;
-                        air_invest += 600;
-                    } else if ability_is(o.ability, 496) {
-                        air_cnt += 1;
-                        air_invest += 425;
+                        air_invest += val;
+                        break;
                     }
                 }
             }
-            _ => {}
         }
     }
     (air_cnt, air_invest)
 }
 
-/// Gate Protoss CyberCore Air Weapons/Armor strictly on air/fleet `MacroMeta` heads
-/// (never ground `RES_ATK_ARM_1` / `RES_ATK_ARM_2_3` or generic `INTENT_TECH_UPG`).
-fn protoss_air_upgrade_raw_prob(
-    res_air_aa_tech: f32,
-    comp_phoenix: f32,
-    comp_tempest_carrier: f32,
-) -> f32 {
-    res_air_aa_tech
-        .max(comp_phoenix * 0.50)
-        .max(comp_tempest_carrier * 0.65)
-}
-
-/// Gate `GraviticDrive` (Warp Prism speed) strictly behind `ExtendedThermalLance` whenever a
-/// Colossus exists, is pending, or Robotics Bay has an active Colossus plan, and require
-/// mid-late game commitment (`ExtendedThermalLance` complete, `>= 3` completed bases, or
-/// `>= 2` Archons/Immortals in active Prism-drop posture).
-#[allow(clippy::too_many_arguments)]
-fn protoss_gravitic_drive_eligible(
-    has_robo_bay: bool,
-    warp_prism_total: u32,
-    has_etl_complete: bool,
-    has_colossus_or_pending: bool,
-    colossus_plan_active: bool,
-    completed_bases: u32,
-    archon_or_immortal_total: u32,
-) -> bool {
-    if !has_robo_bay || warp_prism_total == 0 {
-        return false;
-    }
-    if !has_etl_complete && (has_colossus_or_pending || colossus_plan_active) {
-        return false;
-    }
-    has_etl_complete || completed_bases >= 3 || archon_or_immortal_total >= 2
-}
+use mothman::local::macro_meta::{protoss_air_upgrade_raw_prob, protoss_gravitic_drive_eligible};
 
 /// Gate Protoss ready-facility-only Base75689 upgrades strictly on completed facilities
 /// and live/in-flight beneficiary unit commitments.

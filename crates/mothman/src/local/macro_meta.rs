@@ -2111,6 +2111,132 @@ pub struct MacroMetaAdvice {
     pub want_starve_map_split: bool,
 }
 
+/// Clamp a `MacroMeta v10` Terran addon share target (`ECO_TERRAN_RAX_REACTOR_SHARE`
+/// or `ECO_TERRAN_FAC_SP_REACTOR_SHARE`) strictly into finite `[0.0, 1.0]`, mapping
+/// non-finite (`NaN`/`inf`) inputs cleanly to `0.0` (fail-closed).
+#[inline]
+pub fn clamp_terran_addon_share(raw: f32) -> f32 {
+    if raw.is_finite() {
+        raw.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+impl MacroMetaAdvice {
+    /// Learned `MacroMeta v10` Barracks Reactor share target, clamped strictly to finite `[0.0, 1.0]`.
+    #[inline]
+    pub fn terran_rax_reactor_share(&self) -> Option<f32> {
+        (self.active && self.has_addon_targets)
+            .then(|| clamp_terran_addon_share(self.eco_targets[ECO_TERRAN_RAX_REACTOR_SHARE]))
+    }
+
+    /// Learned `MacroMeta v10` Factory/Starport Reactor share target, clamped strictly to finite `[0.0, 1.0]`.
+    #[inline]
+    pub fn terran_fac_sp_reactor_share(&self) -> Option<f32> {
+        (self.active && self.has_addon_targets)
+            .then(|| clamp_terran_addon_share(self.eco_targets[ECO_TERRAN_FAC_SP_REACTOR_SHARE]))
+    }
+}
+
+/// Race-agnostic economic guard deciding whether an unfunded `Step::Study` upgrade may lock
+/// gas-only anti-snipe escrow away from core army production. Already-funded upgrades still
+/// spend available bank normally; this guard only prevents stacked gas escrow from starving
+/// ranged gas-core armies (e.g., Protoss Stalkers collapsing into mineral-only Zealots) on
+/// 2-base or thin midgame economies while preserving 3+ base double-upgrade macro.
+pub fn allows_ready_study_gas_escrow(
+    active_research: u32,
+    ready_bases: u32,
+    gas_income: f64,
+    living_combat_supply_halves: u32,
+    gas_combat_supply_halves: u32,
+    combat_is_melee_zero_gas: bool,
+    adv_is_ranged_gas_ready: bool,
+) -> bool {
+    if !gas_income.is_finite() || gas_income <= 0.0 {
+        return false;
+    }
+    // 1 saturated geyser ~= 2.7 gas/s; allow 2 concurrent escrows only on mature 3+ base
+    // economies (>= 12.0 gas/s ~= 4.5+ saturated geysers), otherwise cap at 1 in flight.
+    let max_concurrent = if ready_bases >= 3 && gas_income >= 12.0 {
+        2
+    } else {
+        1
+    };
+    if active_research >= max_concurrent {
+        return false;
+    }
+    // Require a minimum standing combat army before locking gas away from unit production
+    // (16 combat supply on <= 2 bases, 20 combat supply on >= 3 bases).
+    let min_combat_halves = if ready_bases >= 3 { 40 } else { 32 };
+    if living_combat_supply_halves < min_combat_halves {
+        return false;
+    }
+    // When mineral-only melee `combat` (e.g. Zealot) has flooded past a thin ranged gas-core
+    // line (`advanced`, e.g. Stalker, with prerequisites ready), hold off upgrade gas escrow
+    // until the ranged gas backbone recovers to >= 14 supply (e.g. 7 Stalkers).
+    if combat_is_melee_zero_gas
+        && adv_is_ranged_gas_ready
+        && gas_combat_supply_halves < 28
+        && living_combat_supply_halves > gas_combat_supply_halves.saturating_mul(2)
+    {
+        return false;
+    }
+    true
+}
+
+/// Investment weight of a weapon-scaling Protoss combat air unit for CyberCore Air Weapons/Armor
+/// eligibility. Strictly excludes Oracles (`495`, whose Pulsar Beam is a spell with 0 air-weapon
+/// scaling), Observers (`82`), and Warp Prisms (`81 | 136`).
+#[inline]
+pub const fn protoss_air_weapon_unit_value(kind: u32) -> Option<u32> {
+    match kind {
+        78 => Some(250),  // Phoenix
+        80 => Some(400),  // VoidRay
+        79 => Some(600),  // Carrier
+        496 => Some(425), // Tempest
+        10 => Some(800),  // Mothership
+        _ => None,
+    }
+}
+
+/// Gate Protoss CyberCore Air Weapons/Armor strictly on air/fleet `MacroMeta` heads
+/// (never ground `RES_ATK_ARM_1` / `RES_ATK_ARM_2_3` or generic `INTENT_TECH_UPG`).
+#[inline]
+pub fn protoss_air_upgrade_raw_prob(
+    res_air_aa_tech: f32,
+    comp_phoenix: f32,
+    comp_tempest_carrier: f32,
+) -> f32 {
+    res_air_aa_tech
+        .max(comp_phoenix * 0.50)
+        .max(comp_tempest_carrier * 0.65)
+}
+
+/// Gate `GraviticDrive` (Warp Prism speed) strictly behind `ExtendedThermalLance` whenever a
+/// Colossus exists, is pending, or Robotics Bay has an active Colossus plan, and require
+/// mid-late game commitment (`ExtendedThermalLance` complete, `>= 3` completed bases, or
+/// `>= 2` Archons/Immortals in active Prism-drop posture).
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub const fn protoss_gravitic_drive_eligible(
+    has_robo_bay: bool,
+    warp_prism_total: u32,
+    has_etl_complete: bool,
+    has_colossus_or_pending: bool,
+    colossus_plan_active: bool,
+    completed_bases: u32,
+    archon_or_immortal_total: u32,
+) -> bool {
+    if !has_robo_bay || warp_prism_total == 0 {
+        return false;
+    }
+    if !has_etl_complete && (has_colossus_or_pending || colossus_plan_active) {
+        return false;
+    }
+    has_etl_complete || completed_bases >= 3 || archon_or_immortal_total >= 2
+}
+
 /// Map a calibrated `MacroMeta v6` rare-tech probability `raw_p` using its learned
 /// `base_rate` and `cal_thresh` into the `[0, 1]` soft-utility probability scale (#693):
 /// - Below `cal_thresh`: stays strictly at `raw_p` (no false-positive spam when model is quiet).
